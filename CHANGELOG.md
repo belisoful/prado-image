@@ -300,6 +300,16 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   full scrub, and making one throws. And the test suite assumed GD: without it the tests that
   draw or decode a picture now skip, and a CI job with no graphics library keeps it so.
   ([php-image#3](https://github.com/belisoful/php-image/issues/3))
+- IPTC text in a block that declares no character set was read as ASCII: anything beyond it
+  failed to convert and was written empty by the first edit, and what the edit added went out
+  as UTF-8 with nothing saying so, which other readers take for Latin-1. Such text is read for
+  what it is — UTF-8 when it is valid UTF-8, else the fallback character set or Windows-1252 —
+  and an edited set holding text beyond ASCII is written as UTF-8 with the
+  `CodedCharacterSet` that says so. The XMP setters took text a packet cannot hold: bytes that
+  are not UTF-8 made the whole packet unreadable once saved, and a NUL cut the text short.
+  That, and names and namespaces no XML can have, is refused with `TInvalidDataValueException`
+  before anything is changed.
+  ([php-image#4](https://github.com/belisoful/php-image/issues/4))
 - One IPTC dataset with no definition made the whole block read as absent, and a rewrite of
   the file then dropped it: byline, copyright and all. A dataset in records 1 to 9 that
   `TIPTC` does not define is kept as its bytes and written back where it stood.

@@ -889,6 +889,65 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		self::assertFalse($this->obj->read($block));
 	}
 
+	public function testTextWithNoDeclaredCharacterSetIsReadForWhatItIs()
+	{
+		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
+		$parse = static fn (string $block, ?string $charset = null): false|TIPTC => TIPTC::parse($block, $charset);
+		// Declared nothing and wrote UTF-8, as much software does.
+		$iptc = $parse($dataset(105, "gr\xC3\xBC\xC3\x9F"));
+		self::assertSame('grüß', $iptc[TIPTCTags::Headline]);
+		// Declared nothing and wrote Windows-1252: read as ASCII, this text failed to
+		// convert and the first edit of the set then wrote the dataset empty.
+		$latin = $dataset(105, "gr\xFC\xDF \x93so\x94") . $dataset(90, 'Oslo');
+		$iptc = $parse($latin);
+		self::assertSame('grüß “so”', $iptc[TIPTCTags::Headline]);
+		self::assertSame($latin, $iptc->toBinary(null, false), 'unchanged, it is written back as read');
+		// A byte Windows-1252 leaves undefined: as Latin-1, where every byte is a character
+		// (and that one a control character, which a headline does not keep).
+		$iptc = $parse($dataset(105, "a\x81\xE9"));
+		self::assertSame('aé', $iptc[TIPTCTags::Headline]);
+
+		// A fallback that is a real character set is the one used; a set given to read() is not second-guessed.
+		$block = $dataset(105, "\xA3\xF3d\xBC");
+		self::assertSame('Łódź', TLatin2IPTC::parse($block)[TIPTCTags::Headline]);
+		$block = $dataset(105, "\xA3\xF3d\xBC");
+		self::assertSame('Łódź', $parse($block, 'ISO-8859-2')[TIPTCTags::Headline]);
+		// A declaration in the block ends the guessing.
+		$declared = "\x1C\x01\x5A\x00\x03\x1B%G" . $dataset(105, "gr\xC3\xBC\xC3\x9F");
+		self::assertSame('grüß', $parse($declared)[TIPTCTags::Headline]);
+	}
+
+	public function testAnEditedSetThatDeclaredNothingSaysWhatItIsWrittenIn()
+	{
+		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
+		$parse = static fn (string $block, ?string $charset = null): false|TIPTC => TIPTC::parse($block, $charset);
+		$declaration = "\x1C\x01\x5A\x00\x03\x1B%G";
+		$iptc = $parse($dataset(105, "gr\xFC\xDF") . $dataset(90, 'Oslo'));
+		$iptc[TIPTCTags::City] = 'geändert';
+		$written = $iptc->toBinary(null, false);
+		self::assertSame($declaration . $dataset(105, 'grüß') . $dataset(90, 'geändert'), $written);
+		$round = $parse($written);
+		self::assertSame(['grüß', 'geändert'], [$round[TIPTCTags::Headline], $round[TIPTCTags::City]]);
+
+		// Nothing beyond ASCII needs no declaration, and a set that has one keeps it as it is.
+		$iptc = $parse($dataset(105, 'plain') . $dataset(90, 'Oslo'));
+		$iptc[TIPTCTags::City] = 'Bergen';
+		self::assertSame($dataset(105, 'plain') . $dataset(90, 'Bergen'), $iptc->toBinary(null, false));
+		$iptc = $parse($declaration . $dataset(90, 'Oslo'));
+		$iptc[TIPTCTags::City] = 'Tromsø';
+		self::assertSame($declaration . $dataset(90, 'Tromsø'), $iptc->toBinary(null, false));
+
+		// A caller that names the character set has chosen: nothing is declared for it.
+		$iptc = $parse($dataset(90, 'Oslo'));
+		$iptc[TIPTCTags::City] = 'Tromsø';
+		self::assertSame($dataset(90, "Troms\xF8"), $iptc->toBinary('ISO-8859-1', false));
+
+		// Numbers and the envelope's own text do not count as text to declare for.
+		$iptc = $parse("\x1C\x02\x00\x00\x02\x00\x04" . $dataset(90, 'Oslo'));
+		$iptc[TIPTCTags::City] = 'Bergen';
+		self::assertStringNotContainsString("\x1B%G", $iptc->toBinary(null, false));
+	}
+
 	public function testADatasetWithNoDefinitionIsKeptAsItsBytes()
 	{
 		// One dataset this class does not define used to make the whole block read as
@@ -1461,5 +1520,12 @@ class TIPTCWithoutIconv extends TIPTC
 	protected static function hasIconv(): bool
 	{
 		return false;
+	}
+}/** A record set in an application whose character set is Latin-2, which is where the fallback comes from. */
+class TLatin2IPTC extends TIPTC
+{
+	protected static function defaultCharset(): string
+	{
+		return 'ISO-8859-2';
 	}
 }

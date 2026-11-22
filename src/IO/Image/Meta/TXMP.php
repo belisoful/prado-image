@@ -11,6 +11,7 @@
 namespace Prado\IO\Image\Meta;
 
 use Prado\Exceptions\TConfigurationException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\IConformable;
 use Prado\IO\Image\TConformanceCategory;
 use Prado\IO\Image\IPrivacyScrubbable;
@@ -196,6 +197,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	private array $_prefixes = [];
 
 	/**
+	 * @var string What the text of a packet may consist of: the characters XML 1.0 allows,
+	 *   as UTF-8.  Text that is not valid UTF-8 does not match at all.
+	 */
+	public const TextPattern = '/^[\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]*$/Du';
+
+	/** @var string What a property name, a field name or a prefix may be: an XML name with no colon. */
+	public const NamePattern = '/^[\pL_][\pL\pN_.\-]*$/Du';
+
+	/**
 	 * Constructs an XMP over a DOM (a blank skeleton by default).
 	 * @param ?\DOMDocument $dom The packet DOM, or null for a blank packet.
 	 */
@@ -329,7 +339,60 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function registerNamespace(string $namespace, string $prefix): void
 	{
+		self::assertNamespace($namespace);
+		self::assertName($prefix);
 		$this->_prefixes[$namespace] = $prefix;
+	}
+
+	/**
+	 * Refuses text a packet cannot hold: bytes that are not UTF-8, and the characters XML
+	 * has no way to write (a NUL, most control characters).  Written anyway, the first
+	 * makes the whole packet unreadable and the second cuts the text short, and neither
+	 * says so.  An array is checked through: its items, and the names of a structure's
+	 * fields.
+	 * @param mixed $value The value about to be written.
+	 * @param bool $namesFields Whether the string keys of an array are field names, as
+	 *   they are everywhere but in a language alternative. Default true.
+	 * @throws TInvalidDataValueException When any text or field name cannot be written.
+	 */
+	protected static function assertValue(mixed $value, bool $namesFields = true): void
+	{
+		if (is_array($value)) {
+			foreach ($value as $key => $item) {
+				if (is_string($key) && $namesFields) {
+					array_map([self::class, 'assertName'], explode(':', $key, 2));
+				}
+				self::assertValue(is_string($key) && !$namesFields ? [$key, $item] : $item, $namesFields);
+			}
+			return;
+		}
+		if (is_string($value) && preg_match(self::TextPattern, $value) !== 1) {
+			throw new TInvalidDataValueException('xmp_text_invalid');
+		}
+	}
+
+	/**
+	 * Refuses a name no XML element, attribute or prefix can have.
+	 * @param string $name The property name, field name or prefix.
+	 * @throws TInvalidDataValueException When it is not a name.
+	 */
+	protected static function assertName(string $name): void
+	{
+		if (preg_match(self::NamePattern, $name) !== 1) {
+			throw new TInvalidDataValueException('xmp_name_invalid', $name);
+		}
+	}
+
+	/**
+	 * Refuses a namespace that is empty or is not text a packet can hold.
+	 * @param string $namespace The namespace URI.
+	 * @throws TInvalidDataValueException When it cannot name a schema.
+	 */
+	protected static function assertNamespace(string $namespace): void
+	{
+		if (preg_match(self::TextPattern, $namespace) !== 1 || preg_match('/^\S+$/u', $namespace) !== 1) {
+			throw new TInvalidDataValueException('xmp_namespace_invalid', $namespace);
+		}
 	}
 
 	/**
@@ -672,6 +735,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function setLangAlt(string $namespace, string $name, array $values): void
 	{
+		self::assertNamespace($namespace);
+		self::assertName($name);
+		self::assertValue($values, false);   // before anything is removed: a refusal leaves the packet as it was
 		$this->removeProperty($namespace, $name);
 		if ($values === []) {
 			return;
@@ -999,6 +1065,11 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function setProperty(string $namespace, string $name, null|string|int|float|bool|array $value, ?string $arrayType = null): void
 	{
+		self::assertNamespace($namespace);
+		self::assertName($name);
+		if ($value !== null && ($arrayType !== null || !TXMPSchemas::isLangAlt($namespace, $name))) {
+			self::assertValue($value);   // before anything is removed: a refusal leaves the packet as it was
+		}
 		if ($value !== null && $arrayType === null && TXMPSchemas::isLangAlt($namespace, $name)) {
 			$this->setLangAlt($namespace, $name, $this->langMap(is_array($value) ? $value : (string) $value));
 			return;

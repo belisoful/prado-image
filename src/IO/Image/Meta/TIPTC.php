@@ -93,6 +93,12 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	private array $_unknown = [];
 
+	/** @var bool Whether the set being read has declared no character set, and none was given for it. */
+	private bool $_charsetUndeclared = false;
+
+	/** The character set text is taken to be in when a block declares none and it is neither ASCII nor UTF-8. */
+	public const UndeclaredCharset = 'CP1252';
+
 	public const TAGID_REGEX = '/^(240|[123789])#((?:0?|1)(?:0?|[1-9])\d|2(?:[0-4]\d|5[0-5]))$/';
 	public const DATEVALUE_REGEX = '/^\d{4}(?:0[\d]|1[012])(?:[012]\d|3[01])$/i'; // "CCYYMMDD"
 	/**
@@ -508,6 +514,9 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			}
 			$position = 0;
 		}
+		// With no character set given, and until the block declares one, the text is in
+		// whatever its writer used: it is read by what it turns out to be.
+		$this->_charsetUndeclared = $charset === null;
 		$charset ??= self::defaultCharset();
 
 		if (!is_string($iptc_block)) {
@@ -633,14 +642,68 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				// not lose it, and the text that follows stays in the fallback charset.
 				return $value;
 			}
+			$this->_charsetUndeclared = false;
 			return $charset = $name;
 		}
 		if ($record > 1 && $metaType === self::TYPE_STRING) {
+			if ($this->_charsetUndeclared) {
+				return static::decodeUndeclared($value);
+			}
 			// Silenced: iconv raises a notice on bytes the charset does not hold, and the
 			// converter already answers with the text unconverted when that happens.
 			return static::hasIconv() ? @TUtf8Converter::toUTF8($value, $charset) : $value;
 		}
 		return $value;
+	}
+
+	/**
+	 * Decodes text whose block declares no character set.  The standard's default is
+	 * seven-bit, so anything beyond ASCII is in a set the file does not name: text that
+	 * is valid UTF-8 is taken as UTF-8, and anything else as the
+	 * fallback character set — or, where that is the ASCII or the UTF-8 it cannot be, as
+	 * Windows-1252, which is what software that declared nothing most often wrote.  Read
+	 * as ASCII instead, such text failed to convert and was then lost to the first edit.
+	 * @param string $value The value bytes.
+	 * @return string The text as UTF-8.
+	 */
+	protected static function decodeUndeclared(string $value): string
+	{
+		if (preg_match('//u', $value) === 1) {
+			return $value;
+		}
+		$fallback = static::defaultCharset();
+		// ASCII cannot hold these bytes and they are not UTF-8, so neither is what they are in.
+		$sevenBit = in_array(strtoupper($fallback), ['ASCII', 'US-ASCII', 'UTF-8'], true);
+		$text = static::hasIconv() ? @TUtf8Converter::toUTF8($value, $sevenBit ? self::UndeclaredCharset : $fallback) : $value;
+		if (preg_match('//u', $text) === 1) {
+			return $text;
+		}
+		// No conversion to be had (no iconv, or a byte the set leaves undefined): as
+		// Latin-1, where every byte is a character.
+		return preg_replace_callback(
+			'/[\x80-\xFF]/',
+			static fn (array $byte): string => chr(0xC0 | (ord($byte[0]) >> 6)) . chr(0x80 | (ord($byte[0]) & 0x3F)),
+			$value,
+		);
+	}
+
+	/**
+	 * Indicates whether any text of the application records holds a byte beyond ASCII.
+	 * @return bool Whether writing the set needs a character set to be declared.
+	 */
+	protected function holdsTextBeyondAscii(): bool
+	{
+		foreach ($this->_d as $id => $values) {
+			if (self::TAG_MAP[$id][self::TYPE_KEY] !== self::TYPE_STRING || str_starts_with($id, '1#')) {
+				continue;
+			}
+			foreach ((array) $values as $value) {
+				if (preg_match('/[\x80-\xFF]/', (string) $value) === 1) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -750,9 +813,17 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		if ($this->_raw !== null) {
 			return $photoshopEncode ? TPhotoshop8BIM::iptcEncode($this->_raw) : $this->_raw;
 		}
+		$declare = $charset === null;
 		$charset ??= self::defaultCharset();
 		if (!$this->_asRead) {
 			$this->conform(TConformanceCategory::All);
+		}
+		// Text beyond ASCII in a set that declares no character set is written as UTF-8
+		// and said to be: written without saying so, a reader takes it for Latin-1.  A
+		// caller that names a character set has chosen, and nothing is declared for it.
+		$declare = $declare && !isset($this->_d[TIPTCTags::CodedCharacterSet]) && $this->holdsTextBeyondAscii();
+		if ($declare) {
+			$charset = 'UTF-8';
 		}
 
 		// The datasets read with no definition go back where they stood: after the dataset
@@ -762,7 +833,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$slot = $after === null ? '' : (isset($this->_d[$after]) ? $after : "\0");
 			$unknown[$slot] = ($unknown[$slot] ?? '') . $dataset;
 		}
-		$result = $unknown[''];
+		$result = ($declare ? self::datasetBinary(1, 90, (string) TEscCharsetConverter::encodeEscapeCharset('UTF-8')) : '') . $unknown[''];
 		foreach ($this->toArray() as $id => $values) {
 			$singleValue = (self::TAG_MAP[$id][self::PROPERTY_KEY] & self::PROP_REPEATABLE) === 0;
 			foreach (is_array($values) ? $values : [$values] as $value) {

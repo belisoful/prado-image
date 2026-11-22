@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TJPEG;
 
@@ -120,5 +121,55 @@ class TXMPTest extends PHPUnit\Framework\TestCase
 		// PNG iTXt with the keyword and no text.  That is no packet, not an error.
 		self::assertFalse(TXMP::parse(''));
 		self::assertFalse(TXMP::parse('   '));
+	}
+
+	public function testTextAPacketCannotHoldIsRefusedBeforeAnythingIsWritten()
+	{
+		// Bytes that are not UTF-8 made the whole packet unreadable once it was saved, and
+		// a NUL cut the text short; neither said so.
+		$xmp = new TXMP();
+		$xmp->setProperty(TXMP::NS_DC, 'source', 'kept');
+		$xmp->setProperty(TXMP::NS_DC, 'title', 'a title');
+		$before = $xmp->toPacketText();
+		$refused = [
+			'bytes that are not UTF-8' => fn () => $xmp->setProperty(TXMP::NS_DC, 'source', "bad \xFF\xFE bytes"),
+			'a NUL' => fn () => $xmp->setProperty(TXMP::NS_DC, 'source', "nul\0inside"),
+			'a control character' => fn () => $xmp->setProperty(TXMP::NS_DC, 'source', "bell\x07"),
+			'an item of a list' => fn () => $xmp->setProperty(TXMP::NS_DC, 'subject', ['fine', "not\xC3"]),
+			'an item added to a list' => fn () => $xmp->addArrayItem(TXMP::NS_DC, 'subject', "not\xC3"),
+			'a field of a structure' => fn () => $xmp->setProperty(TXMP::NS_XMP, 'custom', ['field' => "nul\0"]),
+			'a language alternative' => fn () => $xmp->setProperty(TXMP::NS_DC, 'title', "bad\xFF"),
+			'a language alternative set directly' => fn () => $xmp->setLangAlt(TXMP::NS_DC, 'title', ['x-default' => "bad\xFF"]),
+			'a language that is not text' => fn () => $xmp->setLangAlt(TXMP::NS_DC, 'title', ["bad\xFF" => 'fine']),
+			'a language alternative given a form' => fn () => $xmp->setProperty(TXMP::NS_DC, 'title', ["bad\xFF"], 'Bag'),
+			'a property name with a space' => fn () => $xmp->setProperty(TXMP::NS_DC, 'two words', 'x'),
+			'an empty property name' => fn () => $xmp->setProperty(TXMP::NS_DC, '', 'x'),
+			'a field name with a space' => fn () => $xmp->setProperty(TXMP::NS_XMP, 'custom', ['two words' => 'x']),
+			'a field prefix that is no name' => fn () => $xmp->setProperty(TXMP::NS_XMP, 'custom', ['1x:field' => 'x']),
+			'an empty namespace' => fn () => $xmp->setProperty('', 'name', 'x'),
+			'a namespace with a space' => fn () => $xmp->setProperty('not a uri', 'name', 'x'),
+			'a language alternative in no namespace' => fn () => $xmp->setLangAlt('', 'title', ['x-default' => 'x']),
+			'a prefix that is no name' => fn () => $xmp->registerNamespace('http://example.com/ns/', '1 bad prefix'),
+			'a prefix for no namespace' => fn () => $xmp->registerNamespace('', 'ex'),
+		];
+		foreach ($refused as $what => $write) {
+			try {
+				$write();
+				self::fail("$what was written");
+			} catch (TInvalidDataValueException $e) {
+				self::assertSame($before, $xmp->toPacketText(), "$what left the packet as it was");
+			}
+		}
+
+		// Everything a packet can hold still goes in: other scripts, a tab and line ends, numbers and no value.
+		$xmp->setProperty(TXMP::NS_DC, 'source', "Zoë\t日本語\n𝄞");
+		$xmp->setProperty(TXMP::NS_XMP, 'Rating', 5);
+		$xmp->setProperty(TXMP::NS_XMP, 'custom', ['xmp:field' => 'x', 'other' => ['a', 'b']]);
+		$xmp->setProperty(TXMP::NS_DC, 'source', null);
+		$xmp->registerNamespace('http://example.com/ns/', 'ex');
+		$xmp->setProperty('http://example.com/ns/', 'name', 'value');
+		$round = TXMP::parse($xmp->toPacketText());
+		self::assertNotFalse($round);
+		self::assertSame('value', $round->getProperty('http://example.com/ns/', 'name'));
 	}
 }

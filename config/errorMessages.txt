@@ -92,3 +92,6 @@ fileinfo_date_invalid			= File Info date ''{0}'' must be YYYY-MM-DD.
 exif_learning_default_required	= The LearningOptOutIn tag requires the usage 0 (All / Individual usage is not specified) set.
 exif_iconv_required				= Encoding {0} text requires the iconv extension.
 xmp_dom_required				= An XMP packet requires the dom extension.
+xmp_text_invalid				= XMP text must be valid UTF-8 and hold only characters XML allows.
+xmp_name_invalid				= ''{0}'' is not a name an XMP property or prefix can have.
+xmp_namespace_invalid			= ''{0}'' is not a namespace an XMP schema can have.
