@@ -1,6 +1,7 @@
 <?php
 
 use Prado\Exceptions\TConfigurationException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TAVI;
 use Prado\IO\Image\BMFF\TBMFFItem;
@@ -11,6 +12,7 @@ use Prado\IO\Image\TJPEG;
 use Prado\IO\Image\TJXL;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
+use Prado\IO\Image\Meta\TJFXX;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TPhotoshopIRB;
 use Prado\IO\Image\TPhotoshopResource;
@@ -538,5 +540,32 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$file = TBMFF::fromString($movie);
 		$this->expectException(TIOException::class);
 		$file->setUserDataValue("\xA9xyz", '+48.1234+009.56/');
+	}
+
+	public function testAJpegThumbnailInAJfxxSegmentHasNoSizeLimit()
+	{
+		// A side is a byte in the palette and color forms.  A JPEG thumbnail states its own.
+		$jfxx = new TJFXX();
+		$jfxx->setFormat(TJFXX::JPEG_THUMB);
+		$jfxx->setXThumbnail(300);
+		$jfxx->setYThumbnail(300);
+		$jfxx->setThumbnail("\xFF\xD8thumb\xFF\xD9");
+		self::assertStringEndsWith("\xFF\xD8thumb\xFF\xD9", (string) $jfxx->toBinary());
+		$jfxx->setFormat(TJFXX::COLOR_THUMB);
+		try {
+			$jfxx->toBinary();
+			self::fail('a color thumbnail of 300 pixels a side was written');
+		} catch (TInvalidDataValueException $e) {
+			self::assertStringContainsString('255x255', $e->getMessage());
+		}
+		if (!function_exists('imagecreatetruecolor')) {
+			self::markTestSkipped('ext-gd is required to make a thumbnail from an image');
+		}
+		$image = imagecreatetruecolor(300, 20);
+		self::assertTrue($jfxx->setImage($image, TJFXX::EFFICIENCY_THUMB));
+		self::assertSame(TJFXX::JPEG_THUMB, $jfxx->getFormat(), 'the smallest encoding of a larger picture can only be a JPEG');
+		self::assertTrue($jfxx->setImage($image, TJFXX::JPEG_THUMB));
+		$this->expectException(TInvalidDataValueException::class);
+		$jfxx->setImage($image, TJFXX::PALETTE_THUMB);
 	}
 }

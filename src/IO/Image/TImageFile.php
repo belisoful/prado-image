@@ -402,10 +402,11 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
-	 * Creates a reader from a raw byte string.
+	 * Creates a reader from a raw byte string.  Called on this class, the format is told
+	 * from the bytes and the container that reads it is returned.
 	 * @param string $bytes The image bytes.
 	 * @throws TIOException When the bytes are longer than the
-	 *   {@see getMaxFileSize() file ceiling}.
+	 *   {@see getMaxFileSize() file ceiling}, or are in no format this library reads.
 	 * @return static The parsed image reader.
 	 */
 	public static function fromString(string $bytes): self
@@ -450,7 +451,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * (a seekable stream is rewound first).
 	 * @param mixed $stream The image {@see StreamInterface} or PHP stream resource.
 	 * @throws TIOException When the stream is longer than the
-	 *   {@see getMaxFileSize() file ceiling}.
+	 *   {@see getMaxFileSize() file ceiling}, or is in no format this library reads.
 	 * @return static The parsed image reader.
 	 */
 	public static function fromStream(mixed $stream): self
@@ -467,8 +468,8 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	/**
 	 * Creates a reader from a file path.
 	 * @param string $path The file path.
-	 * @throws TIOException When the file cannot be read, or is longer than the
-	 *   {@see getMaxFileSize() file ceiling}.
+	 * @throws TIOException When the file cannot be read, is longer than the
+	 *   {@see getMaxFileSize() file ceiling}, or is in no format this library reads.
 	 * @return static The parsed image reader.
 	 */
 	public static function fromFile(string $path): self

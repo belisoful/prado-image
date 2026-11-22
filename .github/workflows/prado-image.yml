@@ -7,6 +7,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+# The token the jobs run with can read the repository and nothing else.  The actions are
+# pinned to the commit of a release, which Dependabot moves on; a tag can be moved under us.
+permissions:
+  contents: read
+
 jobs:
   composerext:
     name: Image (PHP ${{ matrix.php-versions }}${{ matrix.imagick && ', GD + ImageMagick' || (matrix.nogd && ', no graphics library' || ', GD only') }})
@@ -35,16 +40,16 @@ jobs:
 
     steps:
       - name: Checkout extension
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: prado-image
 
       - name: Setup PHP, with composer and extensions
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php-versions }}
           extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'imagick, ' || '' }}intl, json, mbstring, pcre, spl
-          tools: php-cs-fixer, phpstan, cs2pr
+          tools: php-cs-fixer:3, phpstan:2, cs2pr
           coverage: pcov
 
       - name: Validate composer.json and composer.lock
@@ -61,7 +66,7 @@ jobs:
         run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
 
       - name: Cache dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.composer-cache.outputs.dir }}
           key: ${{ runner.os }}-php${{ matrix.php-versions }}-composer-${{ hashFiles('prado-image/composer.json') }}
@@ -79,7 +84,7 @@ jobs:
       # this one job; the tests skip wherever it is not installed.
       - name: Checkout ExifTool 13.64
         if: ${{ matrix.imagick && matrix.php-versions == '8.3' }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: exiftool/exiftool
           ref: 3d7a0538324e9b04aa8930201b007009491321d2
@@ -123,12 +128,12 @@ jobs:
 
     steps:
       - name: Checkout extension
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: prado-image
 
       - name: Setup PHP, with composer and extensions
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.3'
           # xdebug is pinned to a stable release: setup-php otherwise takes the newest

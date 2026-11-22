@@ -338,6 +338,20 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - Removing a value from a movie whose `moov` box sits ahead of its media with no free space
   between threw, although the box only had to shrink. It keeps its length by gaining free
   space of its own, when at least the eight bytes of a box are given up.
+  ([php-image#6](https://github.com/belisoful/php-image/issues/6))
+- A JFXX thumbnail stored as a JPEG could not be written when a side passed 255 pixels,
+  which is the limit of the two uncompressed forms only.
+  ([php-image#6](https://github.com/belisoful/php-image/issues/6))
+- The message for bytes in no known format named five of the eight formats that are read,
+  and the factories' docblocks did not name the exception for it (`TIOException`).
+  ([php-image#6](https://github.com/belisoful/php-image/issues/6))
+- The three PHPStan level 5 findings are corrected here as well. What remains at that level
+  is the framework's exception constructors declaring their message arguments as strings,
+  which is not this library's to change.
+  ([php-image#6](https://github.com/belisoful/php-image/issues/6))
+- CI: the actions are pinned to the commit of a release, the workflow's token can read the
+  repository and nothing more, and the style and analysis tools are pinned to their major
+  version. ([php-image#6](https://github.com/belisoful/php-image/issues/6))
 
 ### Changed
 

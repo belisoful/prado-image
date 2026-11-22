@@ -50,7 +50,7 @@ class TTIFFTag extends TComponent
 	/** @var bool Whether the writer must keep the value at its original offset. */
 	private bool $_preserveOffset = false;
 
-	/** @var ?string[] The captured data blocks of an offsets tag (strips/tiles), or null. */
+	/** @var null|array<int, \Prado\IO\Image\TSourceRange|string> The captured data blocks of an offsets tag (strips/tiles), or null. */
 	private ?array $_externalData = null;
 
 	/**
@@ -241,7 +241,7 @@ class TTIFFTag extends TComponent
 	 * Returns the captured external data blocks of an offsets tag: the strip or tile
 	 * bytes each value element points at.  The writer re-emits the blocks and rewrites
 	 * the offsets (and the paired byte-counts tag) accordingly.
-	 * @return ?string[] The data blocks, or null when the tag carries none.
+	 * @return null|array<int, \Prado\IO\Image\TSourceRange|string> The data blocks, or null when the tag carries none.
 	 */
 	public function getExternalData(): ?array
 	{
@@ -250,7 +250,7 @@ class TTIFFTag extends TComponent
 
 	/**
 	 * Sets (or clears, when null) the external data blocks of an offsets tag.
-	 * @param ?string[] $blocks The data blocks, one per value element, or null.
+	 * @param null|array<int, \Prado\IO\Image\TSourceRange|string> $blocks The data blocks, one per value element, or null.
 	 */
 	public function setExternalData(?array $blocks): void
 	{

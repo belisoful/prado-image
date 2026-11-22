@@ -53,6 +53,9 @@ class TJFXX extends TComponent
 	public const JPEG_THUMB = 0x10;
 	public const PALETTE_THUMB = 0x11;
 	public const COLOR_THUMB = 0x13;
+
+	/** @var int The longest side of a palette or color thumbnail, whose width and height are a byte each. */
+	public const MaxUncompressedSide = 255;
 	public const EFFICIENCY_THUMB = 0xFF;
 
 	/** @var int The number of palette bytes (256 entries * 3 channels). */
@@ -308,7 +311,14 @@ class TJFXX extends TComponent
 			return false;
 		}
 		[$sx, $sy] = static::GraphicsClass::getSize($image);
-		if ($sx > 255 || $sy > 255) {
+		// A side is one byte in the two uncompressed forms.  A JPEG thumbnail states its
+		// own size, so it has no such limit, and is what the smallest encoding of a larger
+		// picture can only be.
+		$large = $sx > self::MaxUncompressedSide || $sy > self::MaxUncompressedSide;
+		if ($large && $format === self::EFFICIENCY_THUMB) {
+			$format = self::JPEG_THUMB;
+		}
+		if ($large && $format !== self::JPEG_THUMB) {
 			throw new TInvalidDataValueException('jfxx_thumbnail_over_max', $sx, $sy);
 		}
 
@@ -349,19 +359,19 @@ class TJFXX extends TComponent
 		$height = $this->getYThumbnail();
 		$format = $this->getFormat();
 		$thumbnail = (string) $this->getThumbnail();
-		if ($width > 255 || $height > 255) {
+		$head = pack('a5C', self::IDENTIFIER, $format);
+		if ($format === self::JPEG_THUMB) {
+			return $head . $thumbnail;   // a JPEG states its own size: the one-byte limit is not its
+		}
+		if ($width > self::MaxUncompressedSide || $height > self::MaxUncompressedSide) {
 			throw new TInvalidDataValueException('jfxx_thumbnail_over_max', $width, $height);
 		}
-		$head = pack('a5C', self::IDENTIFIER, $format);
 		if ($format === self::COLOR_THUMB) {
 			return $head . pack('CC', $width, $height) . $thumbnail;
 		}
 		if ($format === self::PALETTE_THUMB) {
 			$palette = str_pad((string) $this->getPalette(), self::PALETTE_SIZE, "\0", STR_PAD_RIGHT);
 			return $head . pack('CC', $width, $height) . $palette . $thumbnail;
-		}
-		if ($format === self::JPEG_THUMB) {
-			return $head . $thumbnail;
 		}
 		return false;
 	}

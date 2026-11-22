@@ -1116,7 +1116,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$form = in_array($arrayType, ['Alt', 'Bag', 'Seq'], true) ? $arrayType : 'Bag';
 		$collection = $this->_dom->createElementNS(self::NS_RDF, 'rdf:' . $form);
 		$element->appendChild($collection);
-		foreach (array_values($value) as $index => $item) {
+		foreach ($value as $index => $item) {   // a list by now: a structure was written above
 			$li = $this->_dom->createElementNS(self::NS_RDF, 'rdf:li');
 			if ($form === 'Alt' && $index === 0 && !is_array($item)) {
 				$li->setAttributeNS(self::NS_XML, 'xml:lang', self::DefaultLanguage);
