@@ -79,6 +79,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testModeDetection()
 	{
+		TestGraphics::requireGd();
 		self::assertSame(extension_loaded('gd'), TImageGraphics::hasGd());
 		self::assertSame(extension_loaded('imagick'), TImageGraphics::hasImagick());
 		self::assertSame(TImageGraphics::hasGd(), TImageGraphics::hasMode(TImageGraphicsMode::GD));
@@ -89,6 +90,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testDefaultMode()
 	{
+		TestGraphics::requireGd();
 		self::assertSame(TImageGraphicsMode::GD, TImageGraphics::getDefaultMode());
 
 		TImageGraphics::setDefaultMode(TImageGraphicsMode::GD);
@@ -122,6 +124,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testRgbRoundTripGd()
 	{
+		TestGraphics::requireGd();
 		$rgb = "\xFF\x00\x00" . "\x00\xFF\x00" . "\x00\x00\xFF" . "\x10\x20\x30";
 		$image = TImageGraphics::fromRgbPixels($rgb, 2, 2, TImageGraphicsMode::GD);
 		self::assertInstanceOf(\GdImage::class, $image);
@@ -191,6 +194,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testLibraryResolution()
 	{
+		TestGraphics::requireGd();
 		$gd = TImageGraphics::getLibrary(TImageGraphicsMode::GD);
 		self::assertInstanceOf(TImageGraphicsGD::class, $gd);
 		self::assertInstanceOf(IImageGraphicsLibrary::class, $gd);
@@ -215,6 +219,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testCapabilities()
 	{
+		TestGraphics::requireGd();
 		// GD's format support follows how the extension was built.
 		self::assertSame(function_exists('imagejpeg'), TImageGraphics::supports(IImageGraphicsLibrary::CapabilityJpeg, TImageGraphicsMode::GD));
 		self::assertSame(function_exists('imagewebp'), TImageGraphics::supports(IImageGraphicsLibrary::CapabilityWebP, TImageGraphicsMode::GD));
@@ -433,6 +438,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testCmykPixelsRoundTrip()
 	{
+		TestGraphics::requireGd();
 		foreach ([TImageGraphicsMode::GD, TImageGraphicsMode::Imagick] as $mode) {
 			if (!TImageGraphics::hasMode($mode)) {
 				continue;
@@ -460,6 +466,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testCmykSeparationOfKnownColors()
 	{
+		TestGraphics::requireGd();
 		// The straightforward separation GD performs: no ink for white, black only for
 		// black, and one full primary ink for each secondary.
 		$image = TImageGraphics::fromRgbPixels("\xFF\xFF\xFF" . "\x00\x00\x00" . "\x00\xFF\xFF" . "\xFF\x00\xFF", 4, 1, TImageGraphicsMode::GD);
@@ -471,6 +478,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testGetCapableLibrary()
 	{
+		TestGraphics::requireGd();
 		// The default library answers when it can do the job.
 		self::assertSame(
 			TImageGraphics::getLibrary(TImageGraphicsMode::GD),
@@ -541,6 +549,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testDefaultModeFollowsTheAvailableLibraries()
 	{
+		TestGraphics::requireGd();
 		// The extension detection is the seam every resolution routes through, so a
 		// subclass reporting a library missing stands in for an installation without it.
 		if (TImageGraphics::hasImagick()) {
@@ -582,6 +591,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testGdReportsAnImpossibleAllocationAsFailure()
 	{
+		TestGraphics::requireGd();
 		// GD refuses an allocation whose size overflows; both entry points answer false
 		// rather than handing back a broken image.
 		$huge = 200000000;

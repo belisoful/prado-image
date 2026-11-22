@@ -328,7 +328,12 @@ class TPhotoshopResource extends TComponent
 		$pos += 4;
 		$utf16 = substr($this->_data, $pos, $length * 2);
 		$pos += $length * 2;
-		$decoded = $this->hasIconv() ? @iconv('UTF-16BE', 'UTF-8//IGNORE', $utf16) : false;
+		// Asked plainly first, and with `//IGNORE` only when that fails: the suffix is not
+		// part of iconv everywhere, and where it is missing every conversion with it fails.
+		$decoded = $this->hasIconv() ? @iconv('UTF-16BE', 'UTF-8', $utf16) : false;
+		if ($decoded === false && $this->hasIconv()) {
+			$decoded = @iconv('UTF-16BE', 'UTF-8//IGNORE', $utf16);
+		}
 		return rtrim($decoded === false ? '' : $decoded, "\0");
 	}
 

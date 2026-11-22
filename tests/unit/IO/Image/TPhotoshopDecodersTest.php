@@ -140,6 +140,19 @@ class TPhotoshopDecodersTest extends PHPUnit\Framework\TestCase
 		self::assertNull($decoded['fileVersion']);
 	}
 
+	public function testAUnicodeStringThatIsNotQuiteUnicodeGivesTheTextItHolds()
+	{
+		// A lone surrogate among the code units: converted plainly the string is refused
+		// whole, so it is asked for again with what cannot be converted left out.  The
+		// plain request comes first because the option to leave things out is not one
+		// every iconv has, and where it is missing a request made with it always fails.
+		$broken = pack('N', 3) . "\x00A\xD8\x00\x00B";
+		$data = pack('N', 1) . "\x01" . $broken . $this->psUnicode('Reader');
+		$decoded = (new TPhotoshopResource(TPhotoshopResource::VersionInfo, $data))->decodeVersionInfo();
+		self::assertContains($decoded['writer'], ['AB', ''], 'what converts is kept where iconv can leave the rest out');
+		self::assertSame('Reader', $decoded['reader']);
+	}
+
 	public function testBooleanAndIntegerDecodersOnUndersizedPayloads()
 	{
 		// An empty payload has no flag byte to read, and fewer than four bytes is not an

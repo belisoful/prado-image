@@ -10,6 +10,7 @@
 
 namespace Prado\IO\Image\Meta;
 
+use Prado\Exceptions\TConfigurationException;
 use Prado\IO\Image\IConformable;
 use Prado\IO\Image\TConformanceCategory;
 use Prado\IO\Image\IPrivacyScrubbable;
@@ -205,11 +206,26 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * Indicates whether ext-dom, which is suggested rather than required, is loaded.
+	 * Without it a packet reads as absent, as one that does not parse does, and making one
+	 * throws.
+	 * @return bool Whether the DOM classes are available.
+	 */
+	protected static function hasDom(): bool
+	{
+		return class_exists(\DOMDocument::class, false);
+	}
+
+	/**
 	 * Builds the minimal x:xmpmeta / rdf:RDF skeleton.
+	 * @throws TConfigurationException When ext-dom is not loaded.
 	 * @return \DOMDocument The blank packet DOM.
 	 */
 	protected static function blankDom(): \DOMDocument
 	{
+		if (!static::hasDom()) {
+			throw new TConfigurationException('xmp_dom_required');
+		}
 		$dom = new \DOMDocument('1.0', 'UTF-8');
 		$meta = $dom->createElementNS(self::NS_X, 'x:xmpmeta');
 		$dom->appendChild($meta);
@@ -234,7 +250,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public static function parse(string $xml): false|static
 	{
-		if ($xml === '') {
+		if ($xml === '' || !static::hasDom()) {
 			return false;   // DOMDocument::loadXML() throws a \ValueError on an empty source
 		}
 		$dom = new \DOMDocument('1.0', 'UTF-8');

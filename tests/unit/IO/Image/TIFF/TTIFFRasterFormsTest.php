@@ -167,6 +167,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testTiledRgbRaster()
 	{
+		TestGraphics::requireLibrary();
 		// 4x4 image in four 2x2 tiles, each a solid color.
 		$colors = ["\xFF\x00\x00", "\x00\xFF\x00", "\x00\x00\xFF", "\xFF\xFF\x00"];
 		$tiles = array_map(fn ($c) => str_repeat($c, 4), $colors);
@@ -189,6 +190,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testTilesPaddedAtTheEdges()
 	{
+		TestGraphics::requireLibrary();
 		// 3x3 image in 2x2 tiles: the right and bottom tiles carry padding.
 		$tile = fn (string $color) => str_repeat($color, 4);
 		$tiles = [$tile("\x10\x20\x30"), $tile("\x40\x50\x60"), $tile("\x70\x80\x90"), $tile("\xA0\xB0\xC0")];
@@ -207,6 +209,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testPlanarConfigurationSeparate()
 	{
+		TestGraphics::requireLibrary();
 		// Three separate planes, one per channel, two strips' worth of a 2x2 image.
 		$width = 2;
 		$height = 2;
@@ -226,6 +229,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testTiledPlanarConfigurationSeparate()
 	{
+		TestGraphics::requireLibrary();
 		// 4x4 in 2x2 tiles with the channels in separate planes: four red tiles, then
 		// four green, then four blue, so the tile index carries both plane and position.
 		$solid = fn (array $values) => array_map(fn ($value) => str_repeat(chr($value), 4), $values);
@@ -277,6 +281,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testTwoDimensionalGroup3FileDecodesThroughTheNormalPath()
 	{
+		TestGraphics::requireLibrary();
 		// A real file, not a probe: Compression 3 with T4Options bit 0 set is how a fax
 		// writer records two-dimensional coding, and reading tag 292 is what tells the
 		// decoder to expect it.  Four 64-pixel rows, each run shifted one pixel right.
@@ -316,6 +321,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testFourBitGrayscaleAndFillOrderTwo()
 	{
+		TestGraphics::requireLibrary();
 		// 4-bit gray: two pixels per byte, values scaled to the 0-15 range.
 		$tags = $this->baseTags(4, 1, TTIFFRaster::BlackIsZero, [4], 1);
 		$tiff = TTIFF::fromString($this->buildTiff($tags, 273, ["\x0F\x80"], 279));
@@ -340,6 +346,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testOneAndTwoBitDepths()
 	{
+		TestGraphics::requireLibrary();
 		// 1-bit black-is-zero: 0b10100000 -> white, black, white, black.
 		$tags = $this->baseTags(4, 1, TTIFFRaster::BlackIsZero, [1], 1);
 		$rgb = TImageGraphics::rgbPixels(TTIFF::fromString($this->buildTiff($tags, 273, ["\xA0"], 279))->getImage());
@@ -356,6 +363,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSixteenBitSamples()
 	{
+		TestGraphics::requireLibrary();
 		// 16-bit gray reduces to its high byte.
 		$tags = $this->baseTags(2, 1, TTIFFRaster::BlackIsZero, [16], 1);
 		$data = pack('n', 0xFFFF) . pack('n', 0x8000);
@@ -366,6 +374,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testPaletteColor()
 	{
+		TestGraphics::requireLibrary();
 		// A 4-entry palette; ColorMap values are 16-bit, reds then greens then blues.
 		$map = [0xFFFF, 0x0000, 0x0000, 0x8000,   // red
 			0x0000, 0xFFFF, 0x0000, 0x8000,       // green
@@ -381,6 +390,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSeparatedCmyk()
 	{
+		TestGraphics::requireLibrary();
 		$tags = $this->baseTags(3, 1, TTIFFRaster::Separated, [8, 8, 8, 8], 4);
 		$pixels = "\x00\x00\x00\x00"      // no ink -> white
 			. "\xFF\x00\x00\x00"          // cyan
@@ -393,6 +403,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testYCbCrUnsubsampled()
 	{
+		TestGraphics::requireLibrary();
 		$tags = $this->baseTags(2, 1, TTIFFRaster::YCbCr, [8, 8, 8], 3);
 		$tags[530] = [TTIFFDataType::UShort, [1, 1]];
 		// Y=255 with neutral chroma is white; Y=0 neutral is black.
@@ -404,6 +415,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testYCbCrSubsampled()
 	{
+		TestGraphics::requireLibrary();
 		// 2x2 subsampling: four luma samples then one shared Cb/Cr pair per unit.
 		$tags = $this->baseTags(2, 2, TTIFFRaster::YCbCr, [8, 8, 8], 3);
 		$tags[530] = [TTIFFDataType::UShort, [2, 2]];
@@ -418,6 +430,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testCieLab()
 	{
+		TestGraphics::requireLibrary();
 		// L*=100 with neutral a*/b* is white; L*=0 is black.
 		$tags = $this->baseTags(2, 1, TTIFFRaster::CieLab, [8, 8, 8], 3);
 		$pixels = "\xFF\x00\x00" . "\x00\x00\x00";
@@ -428,6 +441,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testIccLabOffsetsItsChromaWhereCieLabSignsIt()
 	{
+		TestGraphics::requireLibrary();
 		// L*=100 with a*=b*=-128 is cyan and with a*=b*=0 is white; CIE L*a*b* stores
 		// those chroma values as signed bytes, ICC L*a*b* as bytes offset by 128, so the
 		// two encodings carry the same pair of pixels in the opposite order.
@@ -444,6 +458,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testCompressedTilesWithPredictor()
 	{
+		TestGraphics::requireLibrary();
 		// LZW + horizontal predictor inside tiles.
 		$tile = function (string $solid): string {
 			$rows = str_repeat($solid, 4);
@@ -465,6 +480,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testPackBitsStripsAndMultipleStrips()
 	{
+		TestGraphics::requireLibrary();
 		$rows = [str_repeat("\x11\x22\x33", 4), str_repeat("\x44\x55\x66", 4)];
 		$tags = $this->baseTags(4, 2, TTIFFRaster::Rgb, [8, 8, 8], 3);
 		$tags[259] = [TTIFFDataType::UShort, [32773]];
@@ -478,6 +494,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSubsampledYCbCrCompressedStrips()
 	{
+		TestGraphics::requireLibrary();
 		// Two white and two black luma samples with neutral chroma, LZW- and PackBits-coded.
 		$unit = "\xFF\xFF\x00\x00" . "\x80\x80";
 		$strips = [
@@ -496,6 +513,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSubsampledYCbCrClipsUnitsToTheCanvas()
 	{
+		TestGraphics::requireLibrary();
 		// 3x1 image in 2x1 units: the second unit's right luma sample lies off-canvas.
 		$tags = $this->baseTags(3, 1, TTIFFRaster::YCbCr, [8, 8, 8], 3);
 		$tags[530] = [TTIFFDataType::UShort, [2, 1]];
@@ -509,6 +527,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSubsampledYCbCrStopsAtTruncatedData()
 	{
+		TestGraphics::requireLibrary();
 		// One 2x2 unit needs six bytes; five leave the whole canvas at its initial black.
 		$tags = $this->baseTags(2, 2, TTIFFRaster::YCbCr, [8, 8, 8], 3);
 		$tags[530] = [TTIFFDataType::UShort, [2, 2]];
@@ -518,6 +537,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSubsampledYCbCrHonoursTheFillOrder()
 	{
+		TestGraphics::requireLibrary();
 		// White and black luma under neutral chroma, each byte bit-mirrored: 0x80 is 0x01.
 		$tags = $this->baseTags(2, 2, TTIFFRaster::YCbCr, [8, 8, 8], 3);
 		$tags[530] = [TTIFFDataType::UShort, [2, 2]];
@@ -586,6 +606,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testWideSamplesAreReadInTheDocumentsByteOrder()
 	{
+		TestGraphics::requireLibrary();
 		// The most significant byte is first in a big-endian file and last in a little-endian
 		// one; reading the first byte of either is right only half the time.
 		foreach ([true, false] as $bigEndian) {
@@ -602,6 +623,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSignedSamplesAreOffsetSoTheMostNegativeIsBlack()
 	{
+		TestGraphics::requireLibrary();
 		// Read as unsigned, -128 (0x80) would be mid-grey and -1 (0xFF) white.
 		$signed = [339 => [TTIFFDataType::UShort, [TTIFFRaster::FormatSigned]]];
 		self::assertSame('00807f', $this->greyRow(8, "\x80\x00\xFF", $signed));
@@ -614,6 +636,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testFloatSamplesScaleFromZeroToOneAndClamp()
 	{
+		TestGraphics::requireLibrary();
 		$float = [339 => [TTIFFDataType::UShort, [TTIFFRaster::FormatFloat]]];
 		$values = [0.0, 0.5, 1.0, 2.0, -1.0, NAN, INF, -INF];
 		$expected = '0080ffff0000ff00';   // out of range clamps; NaN is black
@@ -626,6 +649,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testHalfAndTwentyFourBitFloatSamples()
 	{
+		TestGraphics::requireLibrary();
 		$float = [339 => [TTIFFDataType::UShort, [TTIFFRaster::FormatFloat]]];
 		// Half: 0, 0.5, 1, -0.5, +inf, -inf, NaN.
 		$half = [0x0000, 0x3800, 0x3C00, 0xB800, 0x7C00, 0xFC00, 0x7E00];
@@ -649,6 +673,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testFloatRangeComesFromSMinAndSMaxSampleValue()
 	{
+		TestGraphics::requireLibrary();
 		$rgb = function (array $pixel, array $extra, bool $planar = false): string {
 			$tags = $extra + $this->baseTags(1, 1, TTIFFRaster::Rgb, [32, 32, 32], 3);
 			$tags[339] = [TTIFFDataType::UShort, [3, 3, 3]];
@@ -678,6 +703,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testHorizontalPredictorOnWideSamples()
 	{
+		TestGraphics::requireLibrary();
 		$predicted = [317 => [TTIFFDataType::UShort, [2]]];
 		foreach ([true, false] as $bigEndian) {
 			[$short, $long] = $bigEndian ? ['n*', 'N*'] : ['v*', 'V*'];
@@ -699,6 +725,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testFloatingPointPredictor()
 	{
+		TestGraphics::requireLibrary();
 		// The predictor's byte planes are most significant first whatever the document's
 		// byte order, so the same bytes decode the same in both.
 		$tags = [
@@ -723,6 +750,7 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 
 	public function testSampleFormsWithNoColourAnswerFalse()
 	{
+		TestGraphics::requireLibrary();
 		$format = fn (int ...$formats) => [339 => [TTIFFDataType::UShort, $formats]];
 
 		// Complex integer and complex floating-point samples.
