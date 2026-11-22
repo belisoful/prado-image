@@ -85,8 +85,15 @@ trait TStreamIOTrait
 	 * {@see writeTo()} a handle it opened itself.
 	 *
 	 * Only where there is no file to replace are the bytes written directly: a path with a
-	 * stream-wrapper scheme, and a target that is not a regular file -- a device, a pipe, a
-	 * link to nothing.
+	 * stream-wrapper scheme other than `file://`, and a target that is not a regular file --
+	 * a device, a pipe.
+	 *
+	 * What this does not do: the new file is not flushed to the disk before the rename, so
+	 * a power failure just after can still lose it; and since it is a new file, the owner,
+	 * any access-control list and any hard links of the old one do not carry over -- only
+	 * the permission bits.  A link is followed wherever it leads, so a caller writing into a
+	 * directory other people can write to checks for one itself.  The messages of the
+	 * exceptions name the path as it was given.
 	 * @param string $path The destination file path.
 	 * @param string $bytes The bytes to write.
 	 * @throws TIOException When the file cannot be written, or cannot be replaced.
@@ -94,6 +101,9 @@ trait TStreamIOTrait
 	 */
 	protected function writeFile(string $path, string $bytes): int
 	{
+		if (stripos($path, 'file://') === 0) {
+			$path = substr($path, 7);   // a file by its long name is replaced like any other
+		}
 		$target = str_contains($path, '://') ? null : self::replaceableFile($path);
 		if ($target === null) {
 			$written = @file_put_contents($path, $bytes);
@@ -109,15 +119,24 @@ trait TStreamIOTrait
 		if ($handle === false) {
 			throw new TIOException('imagefile_no_temporary_file', $path);
 		}
-		$written = $this->writeHandle($handle, $bytes);
-		fclose($handle);
-		if ($written !== strlen($bytes)) {
-			@unlink($temp);
-			throw new TIOException('imagefile_unwritable', $path);
-		}
+		// The permission bits go on before the bytes do.  Made with the process's defaults
+		// and corrected afterwards, the new content of a private file stood readable to
+		// others for as long as the write took.
 		$mode = @fileperms($target);
 		if ($mode !== false) {
 			@chmod($temp, $mode & 0o7777);
+		}
+		$written = false;
+		try {
+			$written = $this->writeHandle($handle, $bytes);
+		} finally {
+			fclose($handle);
+			if ($written !== strlen($bytes)) {
+				@unlink($temp);   // also when the write threw: nothing is left beside the file
+			}
+		}
+		if ($written !== strlen($bytes)) {
+			throw new TIOException('imagefile_unwritable', $path);
 		}
 		if (!@rename($temp, $target)) {
 			@unlink($temp);
@@ -130,16 +149,22 @@ trait TStreamIOTrait
 	 * Resolves the file a path's bytes are to replace.
 	 * @param string $path The destination file path.
 	 * @return ?string The file to write beside and rename over -- a link followed to the
-	 *   file it names, a path that names nothing yet as it stands -- or null when the path
-	 *   is not a regular file to replace: a device, a pipe, a directory, a link to nothing.
+	 *   file it names, whether or not that file exists yet, and a path that names nothing
+	 *   yet as it stands -- or null when the path is not a regular file to replace: a
+	 *   device, a pipe, a directory, links that lead only to one another.
 	 */
 	private static function replaceableFile(string $path): ?string
 	{
 		$target = realpath($path);
-		if ($target === false) {
-			return is_link($path) ? null : $path;
+		if ($target !== false) {
+			return is_file($target) ? $target : null;
 		}
-		return is_file($target) ? $target : null;
+		// It names nothing yet: itself, or, through links to nothing, the file they name.
+		for ($hops = 0; $hops < 16 && is_link($path); $hops++) {   // as many as a system follows, about
+			$next = (string) readlink($path);
+			$path = str_starts_with($next, DIRECTORY_SEPARATOR) ? $next : dirname($path) . DIRECTORY_SEPARATOR . $next;
+		}
+		return is_link($path) ? null : $path;
 	}
 
 	/**

@@ -310,6 +310,15 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   That, and names and namespaces no XML can have, is refused with `TInvalidDataValueException`
   before anything is changed.
   ([php-image#4](https://github.com/belisoful/php-image/issues/4))
+- `save()` made its temporary file with the process's default permissions and set the
+  target's afterwards, so the new content of a private file stood readable to others for as
+  long as the write took; the bits are now set before the bytes are written. A write that
+  threw, as it does where warnings are turned into exceptions, left the temporary file
+  behind. A `file://` path was written in place as if it were a stream, and so was a path
+  through a link to a file that did not exist yet; both are now written beside the file and
+  renamed over like any other. The docblock and the README say what a save does not do: flush
+  to the disk, keep the owner or hard links, or hide the path in its messages.
+  ([php-image#5](https://github.com/belisoful/php-image/issues/5))
 - One IPTC dataset with no definition made the whole block read as absent, and a rewrite of
   the file then dropped it: byline, copyright and all. A dataset in records 1 to 9 that
   `TIPTC` does not define is kept as its bytes and written back where it stood.

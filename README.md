@@ -332,6 +332,23 @@ $exif->setGpsTimestamp(new DateTimeImmutable('now'));   // stored as UTC
 
 TIFF files read through the same model — `TTIFF::fromFile('scan.tif')->getEXIF()` — and the Kodak APP3 `Meta` block through `$jpeg->getMeta()`.
 
+### Saving
+
+`save()` writes the new bytes to a temporary file beside the target and renames it over, so
+the file holds the old content or the new and never part of one; whatever stops that throws
+`TIOException` and leaves the original as it was. A few things follow from doing it that way:
+
+- The new file takes the old one's permission bits, before any byte is written to it. Its
+  owner, access-control list and hard links do not carry over, since it is a new file.
+- Nothing is flushed to the disk before the rename. A power failure just after a save can
+  still lose it.
+- A symbolic link is followed to the file it names, whether or not that file exists yet. In
+  a directory other people can write to, check `is_link()` before saving.
+- The exception messages name the path as it was given. An application that shows messages
+  to its users should log these and show its own.
+
+To write somewhere else, or over a file in place, hand `writeTo()` a stream you opened.
+
 ### Privacy: clearing identifying information
 
 A photo leaving a user's control carries where, when, by whom, and with what it was

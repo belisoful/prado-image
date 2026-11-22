@@ -277,6 +277,97 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		});
 	}
 
+	public function testThePermissionBitsAreSetBeforeTheBytesAreWritten()
+	{
+		// Made with the process's defaults and corrected after the write, the new content
+		// of a private file stood readable to others for as long as the write took.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			chmod($path, 0o600);
+			$jpeg = TModeWatchingJpeg::fromString((string) file_get_contents($path));
+			$jpeg->setEXIF($this->sampleExif());
+			$jpeg->save($path);
+			self::assertSame(0o600, TModeWatchingJpeg::$modeWhileWriting);
+			clearstatcache();
+			self::assertSame(0o600, fileperms($path) & 0o777);
+		});
+	}
+
+	public function testAWriteThatThrowsLeavesNothingBesideTheFile()
+	{
+		// An application that turns warnings into exceptions: the write does not return.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$jpeg = TThrowingWriteJpeg::fromString($original);
+			$jpeg->setEXIF($this->sampleExif());
+			try {
+				$jpeg->save($path);
+				self::fail('the write did not throw');
+			} catch (\ErrorException $e) {
+				self::assertSame('fwrite(): write failed', $e->getMessage());
+			}
+			self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+			self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
+		});
+	}
+
+	public function testAFileUrlIsReplacedLikeAnyOtherFile()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$before = fileinode($path);
+			$jpeg = $this->editedJpeg($path);
+			$jpeg->save('file://' . $path);
+			clearstatcache();
+			self::assertNotSame($before, fileinode($path), 'written beside and renamed over, not in place');
+			self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents($path)));
+
+			// And a write that fails leaves it whole, as for any other path.
+			$original = (string) file_get_contents($path);
+			$failing = TFullDiskJpeg::fromString($original);
+			$failing->setEXIF($this->sampleExif());
+			try {
+				$failing->save('FILE://' . $path);
+				self::fail('a short write was reported as a save');
+			} catch (TIOException $e) {
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+			}
+		});
+	}
+
+	public function testALinkToNothingIsWrittenThroughWithoutWritingInPlace()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$jpeg = $this->editedJpeg($path);
+			// Two links to a file that is not there yet, the second named in full.
+			symlink('second.jpg', $dir . '/first.jpg');
+			symlink($dir . '/absent.jpg', $dir . '/second.jpg');
+			$jpeg->save($dir . '/first.jpg');
+			clearstatcache();
+			self::assertTrue(is_link($dir . '/first.jpg') && is_link($dir . '/second.jpg'));
+			self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents($dir . '/absent.jpg')));
+
+			// A write that fails leaves no half-written file where the links lead.
+			unlink($dir . '/absent.jpg');
+			$failing = TFullDiskJpeg::fromString((string) file_get_contents($path));
+			$failing->setEXIF($this->sampleExif());
+			try {
+				$failing->save($dir . '/first.jpg');
+				self::fail('a short write was reported as a save');
+			} catch (TIOException $e) {
+				self::assertFileDoesNotExist($dir . '/absent.jpg');
+			}
+
+			// Links that lead only to one another name no file at all.
+			symlink('loop-b.jpg', $dir . '/loop-a.jpg');
+			symlink('loop-a.jpg', $dir . '/loop-b.jpg');
+			try {
+				$jpeg->save($dir . '/loop-a.jpg');
+				self::fail('a loop of links was written');
+			} catch (TIOException $e) {
+				self::assertStringContainsString('cannot be written', $e->getMessage());
+			}
+		});
+	}
+
 	public function testSaveThroughALinkToNothingWritesTheFileItNames()
 	{
 		$this->withSavedFile(function (string $path, string $dir): void {
@@ -402,6 +493,32 @@ class TFullDiskJpeg extends TJPEG
 	protected function writeHandle($handle, string $bytes): false|int
 	{
 		return fwrite($handle, substr($bytes, 0, intdiv(strlen($bytes), 2)));
+	}
+}
+
+/**
+ * A JPEG that notes the permission bits of the file it is being written to.
+ */
+class TModeWatchingJpeg extends TJPEG
+{
+	/** @var ?int The permission bits the file had while the bytes went into it. */
+	public static ?int $modeWhileWriting = null;
+
+	protected function writeHandle($handle, string $bytes): false|int
+	{
+		self::$modeWhileWriting = fstat($handle)['mode'] & 0o777;
+		return parent::writeHandle($handle, $bytes);
+	}
+}
+
+/**
+ * A JPEG whose write does not return: the application's error handler throws instead.
+ */
+class TThrowingWriteJpeg extends TJPEG
+{
+	protected function writeHandle($handle, string $bytes): false|int
+	{
+		throw new \ErrorException('fwrite(): write failed');
 	}
 }
 
