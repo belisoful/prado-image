@@ -144,8 +144,22 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 			self::assertStringStartsWith(TPhotoshopIRB::Signature, $segment);
 			self::assertLessThanOrEqual(TPhotoshopIRB::ChunkSize + strlen(TPhotoshopIRB::Signature), strlen($segment));
 		}
-		$reparsed = TPhotoshopIRB::parse(implode('', $segments));
+		$reparsed = TPhotoshopIRB::parse(TPhotoshopIRB::joinSegments($segments));
 		self::assertSame(str_repeat('A', 70000), $reparsed->getResource(0x0999)->getData());
+	}
+
+	public function testTheSignatureInsideAResourceIsItsOwnText()
+	{
+		// A caption that holds the bytes of the signature: taken out wherever they occur,
+		// the caption lost them.
+		$caption = 'Text before ' . TPhotoshopIRB::Signature . ' and after';
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(0x03F0, $caption));
+		$segments = $irb->toSegments();
+		self::assertSame($caption, TPhotoshopIRB::parse($segments[0])->getResource(0x03F0)->getData());
+		self::assertSame($caption, TPhotoshopIRB::parse(TPhotoshopIRB::joinSegments($segments))->getResource(0x03F0)->getData());
+		// A piece with no signature of its own is joined as it is.
+		self::assertSame('8BIMab', TPhotoshopIRB::joinSegments([TPhotoshopIRB::Signature . '8BIM', 'ab']));
 	}
 
 	public function testJpegIntegrationWithIrbAndIptcSync()

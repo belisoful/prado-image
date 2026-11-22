@@ -114,6 +114,36 @@ class TTIFFTag extends TComponent
 	}
 
 	/**
+	 * Returns the values as whole numbers, whatever the field was stored as: the values
+	 * of an integer type, the bytes of a string type, and nothing for a type whose values
+	 * are not whole numbers.  A file may store any tag in any type, so a reader that
+	 * shifts, masks or looks up what it is given asks for them this way: a rational or a
+	 * float where it expected a number is then an empty list, not an error.
+	 * @return int[] The values.
+	 */
+	public function getIntegers(): array
+	{
+		if (is_string($this->_values)) {
+			return array_values(unpack('C*', $this->_values));
+		}
+		return TTIFFDataType::isInteger($this->_type) ? array_values($this->_values) : [];
+	}
+
+	/**
+	 * Returns the values as bytes, one to a value: a string type's own bytes, and the low
+	 * byte of each value of an integer type, which is how a tag of bytes stored as BYTE
+	 * reads.  A type whose values are not whole numbers gives no bytes.
+	 * @return string The bytes.
+	 */
+	public function getBytes(): string
+	{
+		if (is_string($this->_values)) {
+			return $this->_values;
+		}
+		return implode('', array_map(static fn (int $value): string => chr($value & 0xFF), $this->getIntegers()));
+	}
+
+	/**
 	 * Returns the element count of the value set.
 	 * @return int The element count.
 	 */

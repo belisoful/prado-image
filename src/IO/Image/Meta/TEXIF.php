@@ -135,6 +135,12 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/** The IFD1 thumbnail length (JPEGInterchangeFormatLength) tag. */
 	public const ThumbnailLengthTag = 514;
 
+	/** The NewSubfileType tag: bit 0 marks a reduced-resolution version of another image. */
+	public const NewSubfileTypeTag = 254;
+
+	/** The older SubfileType tag: 2 marks a reduced-resolution image. */
+	public const SubfileTypeTag = 255;
+
 	/** @var TTIFFDocument The TIFF structure. */
 	private TTIFFDocument $_tiff;
 
@@ -143,6 +149,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 
 	/** @var ?string The IFD1 JPEG thumbnail bytes. */
 	private ?string $_thumbnail = null;
+
+	/** @var ?bool Whether a holder said this is the directory of a TIFF file; null to tell by the first directory. */
+	private ?bool $_isTiffFile = null;
 
 	/** @var ?string The original TIFF bytes the EXIF was parsed from, for makernote decoding. */
 	private ?string $_rawTiff = null;
@@ -742,7 +751,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 				['ExifIFD:PixelXDimension', 0xA002, TTIFFDataType::ULong, null],
 				['ExifIFD:PixelYDimension', 0xA003, TTIFFDataType::ULong, null],
 			];
-		} elseif ($ifd0->getTag(273) !== null || $ifd0->getTag(324) !== null) {
+		} elseif ($this->describesTiffFile()) {
 			$fields[] = [$ifd0, 'IFD0:XResolution', 282, TTIFFDataType::URational, [[72, 1]]];
 			$fields[] = [$ifd0, 'IFD0:YResolution', 283, TTIFFDataType::URational, [[72, 1]]];
 			$inExif = [$version, ['ExifIFD:FlashpixVersion', 0xA000, TTIFFDataType::Undefined, '0100'], $colour];
@@ -1252,6 +1261,51 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	];
 
 	/**
+	 * Reports the carriers held as fields of the first directory that this class does not
+	 * clean: an XMP packet, an IPTC record set and a Photoshop resource block.  In a TIFF
+	 * file those fields are the file's carriers and the container reads and cleans each;
+	 * in an Exif block inside another format nothing reads them, and each may hold
+	 * everything its kind holds.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$unread = [];
+		foreach ($this->findUnreadCarriers() as $name => $tag) {
+			if ($types & TPrivacyCategory::UnreadCarrier) {
+				$unread[$name] = sprintf('%d bytes held as a field of the Exif block, where nothing reads it', strlen($this->tagBytes($tag)));
+			}
+		}
+		return $unread;
+	}
+
+	/**
+	 * Finds the carriers held as fields of an Exif block ({@see getUnreadData()}).
+	 * @return array<string, TTIFFTag> The fields, by the name of what each holds; none for
+	 *   the directory of a TIFF file.
+	 */
+	protected function findUnreadCarriers(): array
+	{
+		if ($this->describesTiffFile()) {
+			return [];
+		}
+		$found = [];
+		$fields = [
+			'field holding an XMP packet' => self::XmpTag,
+			'field holding an IPTC record set' => self::IptcTag,
+			'field holding a Photoshop resource block' => self::IrbTag,
+		];
+		foreach ($fields as $name => $id) {
+			$tag = $this->_tiff->getIfd(0)?->getTag($id);
+			if ($tag !== null) {
+				$found[$name] = $tag;
+			}
+		}
+		return $found;
+	}
+
+	/**
 	 * Removes identifying information from the EXIF block, by category, so a photo can
 	 * leave a user's control without disclosing where, when, by whom, or with what it was
 	 * taken.  The default clears **everything**; pass a combination of
@@ -1278,6 +1332,12 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = 0;
+		if ($types & TPrivacyCategory::UnreadCarrier) {
+			foreach ($this->findUnreadCarriers() as $tag) {
+				$this->getIfd0()->removeTag($tag->getId());
+				$removed++;
+			}
+		}
 
 		foreach (self::PrivacyTags as $flag => $tags) {
 			if (($types & $flag) === 0) {
@@ -1299,15 +1359,69 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		if (($types & TPrivacyCategory::Interoperability) && $this->getExifIfd()?->removeTag(TTIFFDocument::InteropIfdTag) !== null) {
 			$removed++;
 		}
-		if (($types & TPrivacyCategory::Thumbnail) && ($this->_thumbnail !== null || $this->_tiff->getIfd(1) !== null)) {
-			$this->_thumbnail = null;
-			if ($this->_tiff->getIfd(1) !== null) {
-				$this->_tiff->removeIfd(1);   // the whole IFD1, not just the pointer pair
+		if ($types & TPrivacyCategory::Thumbnail) {
+			// A thumbnail set and not yet given its directory is one too.
+			$pending = $this->_tiff->getIfd(1) === null && $this->_thumbnail !== null;
+			$gone = 0;
+			$firstGone = false;
+			for ($index = count($this->_tiff->getIfds()) - 1; $index > 0; $index--) {
+				if ($this->isThumbnailIfd($index)) {
+					$this->_tiff->removeIfd($index);   // the whole directory, not just the pointer pair
+					$gone++;
+					$firstGone = $firstGone || $index === 1;
+				}
 			}
-			$removed++;
+			if ($firstGone || $pending) {
+				$this->_thumbnail = null;
+			}
+			if ($gone > 0 || $pending) {
+				$removed++;
+			}
 		}
 
 		return $removed;
+	}
+
+	/**
+	 * Indicates whether this is the directory of a TIFF file rather than an Exif block
+	 * inside another format: what its holder {@see setIsTiffFile() said}, and otherwise
+	 * whether it is a bare TIFF whose first directory holds a picture's strips or tiles.
+	 * @return bool Whether this describes a TIFF file.
+	 */
+	protected function describesTiffFile(): bool
+	{
+		$ifd0 = $this->getIfd0();
+		return $this->_isTiffFile ?? ($this->_signature === '' && ($ifd0->hasTag(273) || $ifd0->hasTag(324)));
+	}
+
+	/**
+	 * States whether this is the directory of a TIFF file, for a holder that knows.  A
+	 * TIFF container says so of its own, since a file with its picture in a later
+	 * directory has no strips in its first to tell by.
+	 * @param ?bool $value Whether it is, or null to tell by the first directory again.
+	 */
+	public function setIsTiffFile(?bool $value): void
+	{
+		$this->_isTiffFile = $value;
+	}
+
+	/**
+	 * Indicates whether a directory after the first is a thumbnail.  In an Exif block the
+	 * second directory is the thumbnail and that is all it can be.  In a TIFF file the
+	 * directories after the first are its other pages, and one is a thumbnail only when
+	 * it says so itself: a reduced-resolution version of another image, by NewSubfileType
+	 * or the older SubfileType.
+	 * @param int $index The directory's place in the chain, 1 or more.
+	 * @return bool Whether the directory holds a thumbnail.
+	 */
+	protected function isThumbnailIfd(int $index): bool
+	{
+		if (!$this->describesTiffFile()) {
+			return $index === 1;
+		}
+		$ifd = $this->_tiff->getIfd($index);
+		$kind = $ifd->getTagValue(self::NewSubfileTypeTag);
+		return (is_int($kind) && ($kind & 1) === 1) || $ifd->getTagValue(self::SubfileTypeTag) === 2;
 	}
 
 	/**

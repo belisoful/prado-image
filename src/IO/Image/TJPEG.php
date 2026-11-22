@@ -81,6 +81,12 @@ class TJPEG extends TImageFile
 	/** @var int The byte that introduces every marker. */
 	public const MARKER_PREFIX = 0xFF;
 
+	/**
+	 * @var int The most bytes a segment's payload may hold: its sixteen-bit length counts
+	 *   the two bytes of the length itself.
+	 */
+	public const MaxSegmentPayload = 0xFFFD;
+
 	// Standalone markers (no length field, no payload).
 	public const TEM = 0x01;   // temporary, arithmetic coding
 	public const RES = 0x02;   // reserved (0x02-0xBF)
@@ -216,6 +222,9 @@ class TJPEG extends TImageFile
 	/** @var array<int, array{marker: int, kind: string, payload: string}> The ordered segments (kind: raw|jfif|jfxx|iptc|irb|icc|exif|meta|xmp). */
 	private array $_segments = [];
 
+	/** @var array<string, true> The kinds of the segments in the list. */
+	private array $_segmentKinds = [];
+
 	/** @var ?TPhotoshopIRB The parsed Photoshop image resources (APP13), or null when absent. */
 	private ?TPhotoshopIRB $_irb = null;
 
@@ -290,6 +299,21 @@ class TJPEG extends TImageFile
 			return false;
 		}
 		return $marker < self::RST0 || $marker > self::RST7;
+	}
+
+	/**
+	 * Refuses a segment whose stated length is under the two bytes the length itself
+	 * takes.  No such segment exists; read as one, its payload would be taken from a
+	 * negative length — the rest of the file — while the walk moved on by two or three
+	 * bytes to the next marker, holding the file again for every one of them.
+	 * @param int $length The stated segment length.
+	 * @throws TIOException When the length is 0 or 1.
+	 */
+	protected static function assertSegmentLength(int $length): void
+	{
+		if ($length < 2) {
+			throw new TIOException('jpeg_invalid', 'a segment states a length shorter than the length field itself');
+		}
 	}
 
 	/**
@@ -401,6 +425,7 @@ class TJPEG extends TImageFile
 	protected function setSegmentsDirect(array $segments): void
 	{
 		$this->_segments = $segments;
+		$this->_segmentKinds = array_fill_keys(array_column($segments, 'kind'), true);
 	}
 
 	/**
@@ -412,21 +437,19 @@ class TJPEG extends TImageFile
 	protected function addSegment(int $marker, string $kind, string $payload = ''): void
 	{
 		$this->_segments[] = ['marker' => $marker, 'kind' => $kind, 'payload' => $payload];
+		$this->_segmentKinds[$kind] = true;
 	}
 
 	/**
-	 * Indicates whether a segment of the given kind was recorded during parsing.
+	 * Indicates whether a segment of the given kind was recorded during parsing.  The
+	 * kinds are kept as a set beside the list, since this is asked for every segment read
+	 * and looking through the list each time is the square of the segment count.
 	 * @param string $kind The segment kind.
 	 * @return bool Whether such a segment is present.
 	 */
 	protected function hasSegmentKind(string $kind): bool
 	{
-		foreach ($this->getSegmentsDirect() as $segment) {
-			if ($segment['kind'] === $kind) {
-				return true;
-			}
-		}
-		return false;
+		return isset($this->_segmentKinds[$kind]);
 	}
 
 	/**
@@ -666,8 +689,9 @@ class TJPEG extends TImageFile
 	 * MPF index segment that addresses the secondary images among them, which would
 	 * otherwise point past the end of the file.  A deferred scan is shortened without
 	 * being loaded into the object, though it is read once to find its end.
-	 * {@see clearPrivateData()} does this for every category, since what the trailing
-	 * bytes carry is a whole second set of metadata that no carrier reaches.
+	 * {@see clearPrivateData()} does this when {@see TPrivacyCategory::TrailingData} is
+	 * among the categories asked for, as it is by default: what the trailing bytes carry
+	 * is a whole second set of metadata that no carrier reaches.
 	 * @return bool Whether anything was removed.
 	 */
 	public function removeTrailingData(): bool
@@ -771,19 +795,6 @@ class TJPEG extends TImageFile
 	}
 
 	/**
-	 * Extends {@see clearPrivateData()} to the carriers only a JPEG has: the COM comment
-	 * (free text, {@see TPrivacyCategory::Description}), the JFIF and JFXX APP0
-	 * thumbnails ({@see TPrivacyCategory::Thumbnail} — the density fields stay), and the
-	 * legacy APP12 Picture Info block, whose `Camera=`, `Serial=`, and `TimeDate=` lines
-	 * make the whole block identifying ({@see TPrivacyCategory::CameraModel},
-	 * {@see TPrivacyCategory::SerialNumber}, or {@see TPrivacyCategory::Timestamp}).
-	 * Any category also drops the data after the end of the image and its MPF index
-	 * ({@see removeTrailingData()}): the secondary images there carry their own EXIF,
-	 * GPS included, which no flag-by-flag scrub of this file's carriers can reach.
-	 * @param int $types The {@see TPrivacyCategory} flags to remove.
-	 * @return int The number of fields removed.
-	 */
-	/**
 	 * Reports an extended XMP packet whose digest is not the name it goes by.  The packet
 	 * is read all the same -- writers in the wild name them with digests of something
 	 * else -- so this is advice, and a rewrite names the packet by its own digest.
@@ -817,6 +828,18 @@ class TJPEG extends TImageFile
 		return $added;
 	}
 
+	/**
+	 * Extends {@see clearPrivateData()} to the carriers only a JPEG has: the COM comment
+	 * (free text, {@see TPrivacyCategory::Description}), the JFIF and JFXX APP0
+	 * thumbnails ({@see TPrivacyCategory::Thumbnail} — the density fields stay), and the
+	 * legacy APP12 Picture Info block, whose `Camera=`, `Serial=`, and `TimeDate=` lines
+	 * make the whole block identifying ({@see TPrivacyCategory::CameraModel},
+	 * {@see TPrivacyCategory::SerialNumber}, or {@see TPrivacyCategory::Timestamp}).
+	 * What the file holds and this class does not read is not removed here but by its own
+	 * flags ({@see findUnreadData()}).
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @return int The number of fields removed.
+	 */
 	protected function clearFormatPrivateData(int $types): int
 	{
 		$removed = 0;
@@ -841,10 +864,88 @@ class TJPEG extends TImageFile
 			$this->setPictureInfo(null);
 			$removed++;
 		}
-		if ($types !== 0 && $this->removeTrailingData()) {
-			$removed++;
-		}
 		return $removed;
+	}
+
+	/**
+	 * Finds what a JPEG holds that this class does not read: the bytes after the end of
+	 * the image with the index segment that addresses them, and the segments kept as raw
+	 * bytes that are, or may be, metadata ({@see classifyUnreadSegment()}).
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$found = [];
+		$trailing = strlen($this->getTrailingData());
+		$kinds = [];
+		$indexes = 0;
+		foreach ($this->getSegmentsDirect() as $segment) {
+			if ($segment['kind'] !== 'raw') {
+				continue;
+			}
+			if ($segment['marker'] === self::APP2 && str_starts_with($segment['payload'], self::MPF_IDENTIFIER)) {
+				$indexes++;
+				continue;
+			}
+			$kind = $this->classifyUnreadSegment($segment['marker'], $segment['payload']);
+			if ($kind !== null) {
+				[$name, $category, $what] = $kind;
+				$kinds[$name] ??= [$category, $what, 0, 0];
+				$kinds[$name][2]++;
+				$kinds[$name][3] += strlen($segment['payload']);
+			}
+		}
+		if ($trailing > 0 || $indexes > 0) {
+			$found['data after the end of the image'] = [
+				TPrivacyCategory::TrailingData,
+				sprintf('%d bytes and %d index segment%s: further images or video, each with metadata of its own', $trailing, $indexes, $indexes === 1 ? '' : 's'),
+				fn () => $this->removeTrailingData(),
+			];
+		}
+		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
+			$found[$name] = [$category, self::describeUnread($count, 'segment', $bytes, $what), function () use ($name): void {
+				$this->setSegmentsDirect(array_values(array_filter(
+					$this->getSegmentsDirect(),
+					fn (array $segment): bool => $segment['kind'] !== 'raw'
+						|| ($this->classifyUnreadSegment($segment['marker'], $segment['payload'])[0] ?? null) !== $name,
+				)));
+			}];
+		}
+		return $found;
+	}
+
+	/**
+	 * Says what a segment kept as raw bytes is, when it is something a scrub should know
+	 * of.  A carrier this class models once and met a second time, or one that did not
+	 * parse, is an unread carrier; any other application segment is a block of unknown
+	 * purpose, where vendors keep what they like.  The tables, the frame and the scan are
+	 * the picture, and Adobe's APP14 says how its colors are stored: none of those is
+	 * reported.
+	 * @param int $marker The marker byte.
+	 * @param string $payload The segment payload.
+	 * @return ?array{0: string, 1: int, 2: string} The name of its kind, the
+	 *   {@see TPrivacyCategory::Unread} flag, and what it is; null for a segment that is
+	 *   part of the picture.
+	 */
+	protected function classifyUnreadSegment(int $marker, string $payload): ?array
+	{
+		if ($marker < self::APP0 || $marker > self::APP15 || $marker === self::APP14) {
+			return null;
+		}
+		$carrier = match (true) {
+			$marker === self::APP1 && str_starts_with($payload, TEXIF::ExifSignature) => 'Exif',
+			$marker === self::APP1 && (str_starts_with($payload, self::XMP_IDENTIFIER) || str_starts_with($payload, self::XMP_EXTENSION_IDENTIFIER)) => 'XMP',
+			$marker === self::APP3 && str_starts_with($payload, TEXIF::MetaSignature) => 'Meta',
+			$marker === self::APP0 && (TJFIF::isJFIF($payload) || TJFXX::isJFXX($payload)) => 'JFIF',
+			$marker === self::APP12 && TPictureInfo::isPictureInfo($payload) => 'picture information',
+			$marker === self::APP13 && $this->isIptc($payload) => 'IPTC',
+			default => null,
+		};
+		if ($carrier !== null) {
+			return ["$carrier segments not read", TPrivacyCategory::UnreadCarrier, 'a second copy, or one that did not parse'];
+		}
+		return ['application segments of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a carrier this library knows'];
 	}
 
 	/**
@@ -882,6 +983,7 @@ class TJPEG extends TImageFile
 				break;
 			}
 			$segLen = (ord($bytes[$i + 2]) << 8) | ord($bytes[$i + 3]);
+			self::assertSegmentLength($segLen);
 			$payload = substr($bytes, $i + 4, $segLen - 2);
 			self::assertPartCount(++$parts, $len);
 			$this->ingestSegment($marker, $payload, $chunks);
@@ -903,7 +1005,7 @@ class TJPEG extends TImageFile
 			$this->setICCProfileDirect(implode('', $chunks['icc']));
 		}
 		if ($chunks['irb'] !== []) {
-			$irb = static::IrbClass::parse(implode('', $chunks['irb']));
+			$irb = static::IrbClass::parse(static::IrbClass::joinSegments($chunks['irb']));
 			if ($irb !== false) {
 				$this->setPhotoshopIRB($irb);
 				$this->setIptcDirect($irb->getIPTC());
@@ -971,6 +1073,7 @@ class TJPEG extends TImageFile
 				continue;
 			}
 			$segLen = (int) unpack('n', TStreamHelper::copyToString($stream, 2))[1];
+			self::assertSegmentLength($segLen);
 			$payload = TStreamHelper::copyToString($stream, $segLen - 2);
 			self::assertPartCount(++$parts, $stream->tell());
 			if (self::isStartOfFrameMarker($m) || $m === self::DHP) {
@@ -1268,11 +1371,13 @@ class TJPEG extends TImageFile
 				break;
 			}
 			$segLen = (ord($bytes[$i + 2]) << 8) | ord($bytes[$i + 3]);
-			$payload = substr($bytes, $i + 4, $segLen - 2);
+			if ($segLen < 2) {
+				break;   // not a segment; the walk that follows refuses the file
+			}
 			if (self::isStartOfFrameMarker($marker) || $marker === self::DHP) {
-				$this->readStartOfFrame($payload);
+				$this->readStartOfFrame(substr($bytes, $i + 4, $segLen - 2));
 			} elseif ($marker === self::DNL) {
-				$this->readDefineNumberOfLines($payload);
+				$this->readDefineNumberOfLines(substr($bytes, $i + 4, $segLen - 2));
 			}
 			$i += 2 + $segLen;
 			if ($marker === self::SOS) {
@@ -1479,10 +1584,16 @@ class TJPEG extends TImageFile
 	 * Builds one marker segment from its marker byte and payload (marker, length, payload).
 	 * @param int $marker The marker byte.
 	 * @param string $payload The segment payload.
+	 * @throws TIOException When the payload is longer than a segment's sixteen-bit
+	 *   length can state: written anyway, the length would wrap and every byte after it
+	 *   would be read as something else.
 	 * @return string The segment bytes.
 	 */
 	protected function segmentBytes(int $marker, string $payload): string
 	{
+		if (strlen($payload) > self::MaxSegmentPayload) {
+			throw new TIOException('jpeg_segment_too_long', self::MaxSegmentPayload, strlen($payload));
+		}
 		return $this->markerBytes($marker) . pack('n', strlen($payload) + 2) . $payload;
 	}
 

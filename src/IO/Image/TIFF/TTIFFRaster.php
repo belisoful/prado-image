@@ -128,6 +128,13 @@ class TTIFFRaster
 		if ($geometry === null) {
 			return null;
 		}
+		// The ceiling counts samples as well as pixels: sixty thousand samples a pixel, or
+		// a tile far larger than the picture, sizes a buffer just as a huge picture does.
+		$sampleBytes = $geometry['samples'] * max(1, intdiv($geometry['bits'], 8));
+		static::GraphicsClass::assertSampleCount($width, $height, $sampleBytes);
+		if ($geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0) {
+			static::GraphicsClass::assertSampleCount($geometry['tileWidth'], $geometry['tileLength'], $sampleBytes);
+		}
 
 		if ($geometry['photometric'] === self::YCbCr && $geometry['subsampling'] !== [1, 1]) {
 			return static::decodeSubsampledYCbCr($ifd, $geometry, $width, $height);
@@ -242,6 +249,11 @@ class TTIFFRaster
 	/**
 	 * Decodes every block into one interleaved buffer of samples, one byte per sample
 	 * (wider samples are reduced to their most significant byte).
+	 *
+	 * Blocks as wide as the picture — strips, and tiles one across — arrive in row order,
+	 * so their rows are appended; narrower tiles are written into place.  Neither copies
+	 * the buffer to add to it, which a replacement in the middle of a string would do once
+	 * for every row.
 	 * @param TTIFFIfd $ifd The image IFD.
 	 * @param array $geometry The {@see readGeometry()} geometry.
 	 * @param int $width The image width.
@@ -257,16 +269,25 @@ class TTIFFRaster
 			return null;
 		}
 
-		$planeData = [];
-		foreach (range(0, $planes - 1) as $plane) {
-			$planeData[$plane] = str_repeat("\0", $width * $height * $perPlane);
-		}
+		$size = $width * $height * $perPlane;
+		$tiled = $geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0;
+		$inRows = !$tiled || $geometry['tileWidth'] >= $width;
+		$planeData = array_fill(0, $planes, $inRows ? '' : str_repeat("\0", $size));
 		foreach ($blocks as $block) {
 			$decoded = static::decodeBlock($block['data'], $geometry, $block['width'], $block['rows'], $perPlane, $block['plane']);
 			if ($decoded === null) {
 				return null;
 			}
-			static::blit($planeData[$block['plane']], $decoded, $block, $width, $height, $perPlane);
+			if ($inRows) {
+				static::appendRows($planeData[$block['plane']], $decoded, $block, $width, $height, $perPlane);
+			} else {
+				static::blit($planeData[$block['plane']], $decoded, $block, $width, $height, $perPlane);
+			}
+		}
+		if ($inRows) {
+			foreach ($planeData as $plane => $data) {
+				$planeData[$plane] = str_pad($data, $size, "\0");   // rows no block supplied
+			}
 		}
 		if ($planes === 1) {
 			return $planeData[0];
@@ -304,7 +325,7 @@ class TTIFFRaster
 			$across = (int) ceil($width / $tileWidth);
 			$down = (int) ceil($height / $tileLength);
 			$perPlaneCount = $across * $down;
-			foreach ($tiles as $index => $data) {
+			foreach (array_slice($tiles, 0, $perPlaneCount * $planes) as $index => $data) {   // no more than the picture has room for
 				$plane = $planes > 1 ? intdiv($index, $perPlaneCount) : 0;
 				$within = $planes > 1 ? $index % $perPlaneCount : $index;
 				$blocks[] = [
@@ -325,7 +346,7 @@ class TTIFFRaster
 		}
 		$rowsPerStrip = max(1, $geometry['rowsPerStrip']);
 		$perPlaneCount = (int) ceil($height / $rowsPerStrip);
-		foreach ($strips as $index => $data) {
+		foreach (array_slice($strips, 0, $perPlaneCount * $planes) as $index => $data) {   // no more than the picture has room for
 			$plane = $planes > 1 ? intdiv($index, $perPlaneCount) : 0;
 			$within = $planes > 1 ? $index % $perPlaneCount : $index;
 			$y = $within * $rowsPerStrip;
@@ -335,7 +356,7 @@ class TTIFFRaster
 				'x' => 0,
 				'y' => $y,
 				'width' => $width,
-				'rows' => min($rowsPerStrip, max(0, $height - $y)),
+				'rows' => min($rowsPerStrip, $height - $y),
 			];
 		}
 		return $blocks;
@@ -343,6 +364,10 @@ class TTIFFRaster
 
 	/**
 	 * Decompresses one block and normalizes it to one byte per sample.
+	 *
+	 * Decompression stops at the length the block's own rows come to, and the rows worked
+	 * on afterwards are the ones the data reaches: a block that decodes to more than it
+	 * has room for is cut off, and one holding a few bytes costs a few bytes.
 	 * @param string $data The block bytes.
 	 * @param array $geometry The geometry.
 	 * @param int $blockWidth The block width in pixels.
@@ -373,14 +398,15 @@ class TTIFFRaster
 				$data = (new (static::FaxCompressorClass)($blockWidth, $mode))->decode($data, $rows);
 				break;
 			case 5:
-				$data = TLZWCompressor::decompress($data);
+				$data = TLZWCompressor::decompress($data, $rowBytes * $rows);
 				break;
 			case 32773:
-				$data = TPackBitsCompressor::decompress($data);
+				$data = TPackBitsCompressor::decompress($data, $rowBytes * $rows);
 				break;
 			default:
 				return null;
 		}
+		$rows = min($rows, intdiv(strlen($data) + $rowBytes - 1, $rowBytes));
 
 		if ($geometry['fillOrder'] === 2) {
 			$data = static::reverseBits($data);
@@ -553,71 +579,107 @@ class TTIFFRaster
 	}
 
 	/**
-	 * Expands packed unsigned rows of a byte or less per sample to one byte per sample.
+	 * Expands packed samples of 8 bits or fewer to one byte per sample.  Samples
+	 * narrower than a byte are expanded a byte at a time through {@see sampleTable()},
+	 * each row cut to the samples it holds, since a row ends on a byte boundary.
 	 * @param string $data The packed rows.
-	 * @param int $bits The bits per sample: 1, 2, 4, or 8.
-	 * @param int $rowBytes The packed row stride.
+	 * @param int $bits The bits per sample (1, 2, 4, or 8).
+	 * @param int $rowBytes The bytes per packed row.
 	 * @param int $rows The row count.
 	 * @param int $perRow The samples per row.
-	 * @return ?string The sample bytes, or null when the data is short.
+	 * @return string The samples, one byte each.
 	 */
-	protected static function unpackSamples(string $data, int $bits, int $rowBytes, int $rows, int $perRow): ?string
+	protected static function unpackSamples(string $data, int $bits, int $rowBytes, int $rows, int $perRow): string
 	{
+		$data = str_pad(substr($data, 0, $rows * $rowBytes), $rows * $rowBytes, "\0");
 		if ($bits === 8) {
-			$out = '';
-			for ($y = 0; $y < $rows; $y++) {
-				$row = substr($data, $y * $rowBytes, $perRow);
-				$out .= str_pad($row, $perRow, "\0");
-			}
-			return $out;
+			return $data;
 		}
-		$perByte = intdiv(8, $bits);
-		$mask = (1 << $bits) - 1;
+		$expanded = strtr($data, static::sampleTable($bits));
+		$perByteRow = $rowBytes * intdiv(8, $bits);
+		if ($perByteRow === $perRow) {
+			return $expanded;
+		}
 		$out = '';
 		for ($y = 0; $y < $rows; $y++) {
-			for ($i = 0; $i < $perRow; $i++) {
-				$byte = ord($data[$y * $rowBytes + intdiv($i, $perByte)] ?? "\0");
-				$shift = 8 - $bits * (($i % $perByte) + 1);
-				$out .= chr(($byte >> $shift) & $mask);
-			}
+			$out .= substr($expanded, $y * $perByteRow, $perRow);
 		}
 		return $out;
 	}
 
 	/**
-	 * Copies a decoded block's rows into its place in the plane buffer, clipping the
-	 * padding of an edge tile.
-	 * @param string &$plane The plane buffer.
+	 * Returns the expansion of every byte of packed samples into its samples, most
+	 * significant first, one byte each.
+	 * @param int $bits The bits per sample (1, 2, or 4).
+	 * @return array<string, string> The byte-to-samples table.
+	 */
+	protected static function sampleTable(int $bits): array
+	{
+		static $tables = [];
+		if (!isset($tables[$bits])) {
+			$mask = (1 << $bits) - 1;
+			$table = [];
+			for ($byte = 0; $byte < 256; $byte++) {
+				$samples = '';
+				for ($shift = 8 - $bits; $shift >= 0; $shift -= $bits) {
+					$samples .= chr(($byte >> $shift) & $mask);
+				}
+				$table[chr($byte)] = $samples;
+			}
+			$tables[$bits] = $table;
+		}
+		return $tables[$bits];
+	}
+
+	/**
+	 * Appends a block's rows to a plane built in row order, padding over any rows an
+	 * earlier block left out.  A block wider than the picture is cut to it row by row.
+	 * @param string $plane The plane so far, by reference.
 	 * @param string $block The block's sample bytes.
-	 * @param array $position The block position and geometry.
+	 * @param array $position The block's placement (x, y, width, rows).
 	 * @param int $width The image width.
 	 * @param int $height The image height.
-	 * @param int $perPlane The samples per pixel in this plane.
+	 * @param int $perPlane The samples per pixel in the plane.
+	 */
+	protected static function appendRows(string &$plane, string $block, array $position, int $width, int $height, int $perPlane): void
+	{
+		$blockStride = $position['width'] * $perPlane;
+		$imageStride = $width * $perPlane;
+		$rows = min($height - $position['y'], intdiv(strlen($block), $blockStride));
+		$plane = str_pad($plane, $position['y'] * $imageStride, "\0");
+		if ($blockStride === $imageStride) {
+			$plane .= substr($block, 0, $rows * $imageStride);
+			return;
+		}
+		for ($row = 0; $row < $rows; $row++) {
+			$plane .= substr($block, $row * $blockStride, $imageStride);
+		}
+	}
+
+	/**
+	 * Copies a block narrower than the picture into the plane, clipped to the image
+	 * bounds.  The bytes are written into place one at a time: slower than a splice for
+	 * one row, but a splice copies the whole plane, and there is one for every row of
+	 * every tile.
+	 * @param string $plane The destination plane, by reference.
+	 * @param string $block The block's sample bytes.
+	 * @param array $position The block's placement (x, y, width, rows).
+	 * @param int $width The image width.
+	 * @param int $height The image height.
+	 * @param int $perPlane The samples per pixel in the plane.
 	 */
 	protected static function blit(string &$plane, string $block, array $position, int $width, int $height, int $perPlane): void
 	{
-		$copyWidth = min($position['width'], $width - $position['x']);
-		if ($copyWidth < 1) {
-			return;
-		}
-		$copyBytes = $copyWidth * $perPlane;
+		$copyBytes = min($position['width'], $width - $position['x']) * $perPlane;
 		$blockStride = $position['width'] * $perPlane;
 		$imageStride = $width * $perPlane;
-		for ($row = 0; $row < $position['rows']; $row++) {
-			$y = $position['y'] + $row;
-			if ($y >= $height) {
-				break;
+		$rows = min($height - $position['y'], intdiv(strlen($block), $blockStride));
+		for ($row = 0; $row < $rows; $row++) {
+			$from = $row * $blockStride;
+			$to = ($position['y'] + $row) * $imageStride + $position['x'] * $perPlane;
+			for ($i = 0; $i < $copyBytes; $i++) {
+				$plane[$to + $i] = $block[$from + $i];
 			}
-			$source = substr($block, $row * $blockStride, $copyBytes);
-			if ($source === '') {
-				break;
-			}
-			$plane = substr_replace(
-				$plane,
-				str_pad($source, $copyBytes, "\0"),
-				$y * $imageStride + $position['x'] * $perPlane,
-				$copyBytes,
-			);
 		}
 	}
 
@@ -634,45 +696,39 @@ class TTIFFRaster
 	{
 		$count = $width * $height;
 		$perPixel = $geometry['samples'];
-		$max = max(1, $geometry['maxValue']);
 		$photometric = $geometry['photometric'];
 		$rgb = '';
 
-		if ($photometric === self::Palette) {
-			$map = $ifd->getTag(320)?->getValues();
-			if (!is_array($map) || $map === []) {
-				return null;
+		// A pixel that is one sample — a gray level or a palette index — is looked up, the
+		// whole buffer at once when the sample is all a pixel holds.
+		$table = static::sampleColors($geometry, $ifd);
+		if ($table === []) {
+			return null;
+		}
+		if ($table !== null) {
+			if ($perPixel === 1) {
+				return strtr($samples, $table);
 			}
-			$third = intdiv(count($map), 3);
 			for ($i = 0; $i < $count; $i++) {
-				$index = ord($samples[$i * $perPixel] ?? "\0");
-				$rgb .= chr((int) (($map[$index] ?? 0) >> 8))
-					. chr((int) (($map[$third + $index] ?? 0) >> 8))
-					. chr((int) (($map[2 * $third + $index] ?? 0) >> 8));
+				$rgb .= $table[$samples[$i * $perPixel]];
 			}
 			return $rgb;
+		}
+		if ($photometric === self::Rgb && $perPixel === 3) {
+			return $samples;   // already the bytes asked for
 		}
 
 		for ($i = 0; $i < $count; $i++) {
 			$base = $i * $perPixel;
 			switch ($photometric) {
-				case self::WhiteIsZero:
-				case self::Mask:
-					$value = (int) round((1 - ord($samples[$base] ?? "\0") / $max) * 255);
-					$rgb .= chr($value) . chr($value) . chr($value);
-					break;
-				case self::BlackIsZero:
-					$value = (int) round(ord($samples[$base] ?? "\0") / $max * 255);
-					$rgb .= chr($value) . chr($value) . chr($value);
-					break;
 				case self::Rgb:
 				case self::YCbCr:
 					if ($perPixel < 3) {
 						return null;
 					}
-					$a = ord($samples[$base] ?? "\0");
-					$b = ord($samples[$base + 1] ?? "\0");
-					$c = ord($samples[$base + 2] ?? "\0");
+					$a = ord($samples[$base]);
+					$b = ord($samples[$base + 1]);
+					$c = ord($samples[$base + 2]);
 					$rgb .= $photometric === self::Rgb
 						? chr($a) . chr($b) . chr($c)
 						: static::yCbCrToRgb($a, $b, $c);
@@ -681,19 +737,19 @@ class TTIFFRaster
 					if ($perPixel < 4) {
 						return null;
 					}
-					$k = ord($samples[$base + 3] ?? "\0");
-					$rgb .= chr((int) ((255 - ord($samples[$base] ?? "\0")) * (255 - $k) / 255))
-						. chr((int) ((255 - ord($samples[$base + 1] ?? "\0")) * (255 - $k) / 255))
-						. chr((int) ((255 - ord($samples[$base + 2] ?? "\0")) * (255 - $k) / 255));
+					$k = ord($samples[$base + 3]);
+					$rgb .= chr((int) ((255 - ord($samples[$base])) * (255 - $k) / 255))
+						. chr((int) ((255 - ord($samples[$base + 1])) * (255 - $k) / 255))
+						. chr((int) ((255 - ord($samples[$base + 2])) * (255 - $k) / 255));
 					break;
 				case self::CieLab:
 				case self::ICCLab:
 					if ($perPixel < 3) {
 						return null;
 					}
-					$lightness = ord($samples[$base] ?? "\0") * 100 / 255;
-					$aStar = ord($samples[$base + 1] ?? "\0");
-					$bStar = ord($samples[$base + 2] ?? "\0");
+					$lightness = ord($samples[$base]) * 100 / 255;
+					$aStar = ord($samples[$base + 1]);
+					$bStar = ord($samples[$base + 2]);
 					$rgb .= static::labToRgb(
 						$lightness,
 						$photometric === self::CieLab ? ($aStar > 127 ? $aStar - 256 : $aStar) : $aStar - 128,
@@ -705,6 +761,41 @@ class TTIFFRaster
 			}
 		}
 		return $rgb;
+	}
+
+	/**
+	 * Returns the color of every value a one-sample pixel can take: a gray level for the
+	 * bilevel and grayscale photometrics, the color map's entry for a palette.
+	 * @param array $geometry The geometry.
+	 * @param TTIFFIfd $ifd The image IFD (for the palette).
+	 * @return ?array<string, string> The sample-to-RGB table; null when the photometric
+	 *   takes more than one sample, and empty when a palette has no usable color map.
+	 */
+	protected static function sampleColors(array $geometry, TTIFFIfd $ifd): ?array
+	{
+		$photometric = $geometry['photometric'];
+		$table = [];
+		if ($photometric === self::Palette) {
+			$tag = $ifd->getTag(320);
+			$map = $tag?->getType() === TTIFFDataType::UShort ? array_values((array) $tag->getValues()) : [];
+			$third = intdiv(count($map), 3);
+			for ($index = 0; $index < 256 && $third > 0; $index++) {
+				$table[chr($index)] = chr(($map[$index] ?? 0) >> 8)
+					. chr(($map[$third + $index] ?? 0) >> 8)
+					. chr(($map[2 * $third + $index] ?? 0) >> 8);
+			}
+			return $table;
+		}
+		if ($photometric !== self::WhiteIsZero && $photometric !== self::Mask && $photometric !== self::BlackIsZero) {
+			return null;
+		}
+		$max = max(1, $geometry['maxValue']);
+		for ($sample = 0; $sample < 256; $sample++) {
+			$level = min(1.0, $sample / $max);
+			$value = chr((int) round(($photometric === self::BlackIsZero ? $level : 1 - $level) * 255));
+			$table[chr($sample)] = $value . $value . $value;
+		}
+		return $table;
 	}
 
 	/**
@@ -777,12 +868,21 @@ class TTIFFRaster
 		if ($strips === null) {
 			return null;
 		}
+		$unitLuma = $hSub * $vSub;
+		$unitSize = $unitLuma + 2;
+		$unitsAcross = (int) ceil($width / $hSub);
+		$unitsDown = (int) ceil($height / $vSub);
+		$needed = $unitsAcross * $unitsDown * $unitSize;
 		$data = '';
 		foreach ($strips as $strip) {
+			$room = $needed - strlen($data);   // decoding stops at what the raster has room for
+			if ($room < 1) {
+				break;
+			}
 			$decoded = match ($geometry['compression']) {
 				1 => $strip,
-				5 => TLZWCompressor::decompress($strip),
-				32773 => TPackBitsCompressor::decompress($strip),
+				5 => TLZWCompressor::decompress($strip, $room),
+				32773 => TPackBitsCompressor::decompress($strip, $room),
 				default => null,
 			};
 			if ($decoded === null) {
@@ -794,10 +894,6 @@ class TTIFFRaster
 			$data = static::reverseBits($data);
 		}
 
-		$unitLuma = $hSub * $vSub;
-		$unitSize = $unitLuma + 2;
-		$unitsAcross = (int) ceil($width / $hSub);
-		$unitsDown = (int) ceil($height / $vSub);
 		$rgb = str_repeat("\0", $width * $height * 3);
 		for ($unitY = 0; $unitY < $unitsDown; $unitY++) {
 			for ($unitX = 0; $unitX < $unitsAcross; $unitX++) {
@@ -813,7 +909,12 @@ class TTIFFRaster
 					if ($x >= $width || $y >= $height) {
 						continue;
 					}
-					$rgb = substr_replace($rgb, static::yCbCrToRgb(ord($data[$offset + $sub]), $cb, $cr), ($y * $width + $x) * 3, 3);
+					// Written into place: a splice here would copy the whole raster for each pixel.
+					$pixel = static::yCbCrToRgb(ord($data[$offset + $sub]), $cb, $cr);
+					$at = ($y * $width + $x) * 3;
+					$rgb[$at] = $pixel[0];
+					$rgb[$at + 1] = $pixel[1];
+					$rgb[$at + 2] = $pixel[2];
 				}
 			}
 		}

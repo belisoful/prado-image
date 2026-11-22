@@ -929,6 +929,17 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	];
 
 	/**
+	 * Reports nothing: a packet is read whole, so there is no part of one a scrub cannot
+	 * look inside.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report.
+	 * @return array<string, string> Always empty.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		return [];
+	}
+
+	/**
 	 * Removes identifying information from the packet by category: the XMP homes of the
 	 * same facts the EXIF and IPTC scrubs remove — location, authorship and rights,
 	 * descriptive text, camera and lens identity, serial and document identifiers,

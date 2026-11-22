@@ -125,6 +125,12 @@ class TAVI extends TImageFile
 		TPrivacyCategory::Software => [self::InfoSoftware],
 	];
 
+	/** @var string[] The top-level chunks read as carriers, the first of each: the `INFO` list, the XMP packet and the digitization time. */
+	public const ReadOnceChunks = [TRIFFChunkType::RiffList . ':' . TRIFFChunkType::InfoList, TRIFFChunkType::XmpRiff, TRIFFChunkType::DigitizationTime];
+
+	/** @var string[] The top-level chunks this class knows besides those: lists, padding, the indexes and the size table of a 64-bit container. */
+	public const KnownChunks = [TRIFFChunkType::RiffList, TRIFFChunkType::Junk, TRIFFChunkType::Index, TRIFFChunkType::OpenDmlIndex, TRIFFChunkType::DataSize64];
+
 	/** @var ?TRIFF The underlying RIFF container, or null before a parse. */
 	private ?TRIFF $_riff = null;
 
@@ -738,6 +744,62 @@ class TAVI extends TImageFile
 			$removed++;
 		}
 		return $removed;
+	}
+
+	/**
+	 * Finds what an AVI holds that this class does not read
+	 * ({@see classifyUnreadChunks()}).  Each is removed the way any chunk here is: where
+	 * the media or an index would move, its place is left as padding.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$chunks = $this->getRIFF()->getChunks();
+		$kinds = [];
+		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
+			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name][2]++;
+			$kinds[$name][3] += $chunks[$index]->getSize();
+		}
+		$found = [];
+		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
+			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
+				// One at a time, found afresh: leaving padding behind moves the others.
+				$next = fn (): ?int => array_key_first(array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name));
+				while (($index = $next()) !== null) {
+					$this->placeChunk($index, null);
+				}
+			}];
+		}
+		return $found;
+	}
+
+	/**
+	 * Says which top-level chunks a scrub should know of.  An `INFO` list, an XMP chunk
+	 * or a digitization time after the first is an unread carrier, since only the first
+	 * of each is read; a chunk that is not a list, padding, an index or one of those is a
+	 * block of unknown purpose.
+	 * @return array<int, array{0: string, 1: int, 2: string}> By the chunk's place in the
+	 *   file: the name of its kind, the {@see TPrivacyCategory::Unread} flag, and what it is.
+	 */
+	protected function classifyUnreadChunks(): array
+	{
+		$unread = [];
+		$seen = [];
+		foreach ($this->getRIFF()->getChunks() as $index => $chunk) {
+			$type = $chunk->getType();
+			$key = $chunk instanceof TRIFFList ? $type . ':' . $chunk->getListType() : $type;
+			if (in_array($key, self::ReadOnceChunks, true)) {
+				if (isset($seen[$key])) {
+					$unread[$index] = ['metadata chunks not read', TPrivacyCategory::UnreadCarrier, 'a second copy, where only the first is read'];
+				}
+				$seen[$key] = true;
+			} elseif (!in_array($type, self::KnownChunks, true)) {
+				$unread[$index] = ['chunks of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a chunk this library knows'];
+			}
+		}
+		return $unread;
 	}
 
 	/**

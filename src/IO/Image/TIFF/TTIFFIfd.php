@@ -35,6 +35,9 @@ class TTIFFIfd extends TComponent implements \IteratorAggregate, \Countable
 	/** @var array<int, TTIFFTag> The fields, keyed by tag id. */
 	private array $_tags = [];
 
+	/** @var bool Whether the fields are held in the order of their ids. */
+	private bool $_sorted = true;
+
 	/**
 	 * Returns a field by tag id.
 	 * @param int $id The tag id.
@@ -61,8 +64,12 @@ class TTIFFIfd extends TComponent implements \IteratorAggregate, \Countable
 	 */
 	public function setTag(TTIFFTag $tag): void
 	{
-		$this->_tags[$tag->getId()] = $tag;
-		ksort($this->_tags);
+		$id = $tag->getId();
+		// A field replacing one, or with an id above every other, leaves the order as it
+		// is; anything else is put in order when the fields are next asked for.  Sorting
+		// here instead sorts the whole directory once for every field it is given.
+		$this->_sorted = $this->_sorted && (isset($this->_tags[$id]) || $this->_tags === [] || $id > array_key_last($this->_tags));
+		$this->_tags[$id] = $tag;
 	}
 
 	/**
@@ -107,6 +114,10 @@ class TTIFFIfd extends TComponent implements \IteratorAggregate, \Countable
 	 */
 	public function getTags(): array
 	{
+		if (!$this->_sorted) {
+			ksort($this->_tags);
+			$this->_sorted = true;
+		}
 		return $this->_tags;
 	}
 
@@ -125,6 +136,6 @@ class TTIFFIfd extends TComponent implements \IteratorAggregate, \Countable
 	 */
 	public function getIterator(): \Iterator
 	{
-		return new \ArrayIterator($this->_tags);
+		return new \ArrayIterator($this->getTags());
 	}
 }

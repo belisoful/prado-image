@@ -23,12 +23,31 @@ namespace Prado\IO\Compression;
  * recoverable byte of a truncated stream.  The whole-string {@see TPackBitsCompressor} and
  * the streaming {@see TPackBitsFilter} both drive it.
  *
+ * A decoder made with a length decodes no further than that many bytes, so a run of
+ * repeat packets cannot be made to produce more than the caller's format said it holds.
+ *
  * @author Brad Anderson <belisoful@icloud.com>
  */
 class TPackBitsDecoder implements IStreamCodec
 {
 	/** @var string The buffered partial packet awaiting more input. */
 	private string $_pending = '';
+
+	/** @var ?int The most bytes to decode, or null for no limit. */
+	private ?int $_maxLength;
+
+	/** @var int The bytes decoded so far. */
+	private int $_decoded = 0;
+
+	/**
+	 * Makes a decoder.
+	 * @param ?int $maxLength The most bytes to decode, after which the data counts as
+	 *   ended; null for no limit. Default null.
+	 */
+	public function __construct(?int $maxLength = null)
+	{
+		$this->_maxLength = $maxLength;
+	}
 
 	/**
 	 * Decodes whole packets from the carry buffer, retaining any partial tail.
@@ -37,11 +56,15 @@ class TPackBitsDecoder implements IStreamCodec
 	 */
 	public function add(string $data): string
 	{
+		$limit = $this->_maxLength === null ? PHP_INT_MAX : $this->_maxLength - $this->_decoded;
+		if ($limit < 1) {
+			return '';   // everything asked for has been decoded; the rest is not looked at
+		}
 		$this->_pending .= $data;
 		$out = '';
 		$i = 0;
 		$len = strlen($this->_pending);
-		while ($i < $len) {
+		while ($i < $len && strlen($out) < $limit) {
 			$n = ord($this->_pending[$i]);
 			if ($n === 128) {
 				$i++;
@@ -63,6 +86,11 @@ class TPackBitsDecoder implements IStreamCodec
 			}
 		}
 		$this->_pending = substr($this->_pending, $i);
+		if (strlen($out) >= $limit) {
+			$out = substr($out, 0, $limit);
+			$this->_pending = '';
+		}
+		$this->_decoded += strlen($out);
 		return $out;
 	}
 
@@ -80,6 +108,10 @@ class TPackBitsDecoder implements IStreamCodec
 		$n = ord($this->_pending[0]);
 		$literal = $n < 128 ? substr($this->_pending, 1) : '';   // a partial repeat (>=129) has no run byte to expand
 		$this->_pending = '';
+		if ($this->_maxLength !== null) {
+			$literal = substr($literal, 0, $this->_maxLength - $this->_decoded);
+		}
+		$this->_decoded += strlen($literal);
 		return $literal;
 	}
 }

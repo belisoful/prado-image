@@ -100,6 +100,12 @@ class TBMFF extends TImageFile
 	/** The free-space box, which the writer pads a vacated slot with. */
 	public const FreeBox = 'free';
 
+	/** The track box of a movie. */
+	public const TrackBox = 'trak';
+
+	/** The atom QuickTime keeps an XMP packet in, under the movie's user data. */
+	public const QuickTimeXmpAtom = 'XMP_';
+
 	/** The item properties box, holding the property container and its associations. */
 	public const ItemPropertiesBox = 'iprp';
 
@@ -358,11 +364,18 @@ class TBMFF extends TImageFile
 	{
 		$meta = $this->getMetaBox();
 		$iloc = $meta?->getChild(self::ItemLocationBox);
+		$idat = $meta?->getChild(self::ItemDataBox);
+		$was = $item->getLength();
+		if ($item->getConstructionMethod() === TBMFFItem::IdatConstruction && $idat !== null && strlen($data) <= $was) {
+			// Bytes in the item data box are written over where they lie, the rest of the
+			// slot zeroed: the box keeps its length, so nothing in `meta` moves.
+			$idat->setPayload(substr_replace($idat->getPayload(), str_pad($data, $was, "\0"), $item->getOffset(), $was));
+			return;
+		}
 		if ($meta === null || $iloc === null || !$item->getIsWritable()) {
 			throw new TIOException('bmff_item_not_writable', $item->getType());
 		}
 		$home = $this->isExtentShared($item, $iloc->getPayload()) ? null : $this->findExtentHome($item);
-		$was = $item->getLength();
 		if ($home !== null && strlen($data) <= $was) {
 			// Written where the old bytes were: the slot keeps its size, so nothing moves.
 			[$box, $at] = $home;
@@ -474,6 +487,12 @@ class TBMFF extends TImageFile
 	 */
 	public function setXmpText(?string $xmp): void
 	{
+		foreach ($this->_boxes as $box) {
+			if ($box->getUserType() === self::XmpUuid) {
+				$this->setUuidBox(self::XmpUuid, $xmp);   // the packet that is read is the one written
+				return;
+			}
+		}
 		foreach ($this->getItems() as $item) {
 			if ($item->getIsXmp()) {
 				$this->setItemData($item, (string) $xmp);
@@ -533,6 +552,7 @@ class TBMFF extends TImageFile
 			return null;
 		}
 		$exif->setSignature('');
+		$exif->setIsTiffFile(false);   // a block inside the file, whatever its first directory holds
 		return $exif;
 	}
 
@@ -1181,7 +1201,7 @@ class TBMFF extends TImageFile
 	 */
 	private function readCString(string $bytes, int &$pos): string
 	{
-		$end = strpos($bytes, "\0", $pos);
+		$end = $pos < strlen($bytes) ? strpos($bytes, "\0", $pos) : false;   // a position past the bytes holds no string
 		if ($end === false) {
 			$value = substr($bytes, $pos);
 			$pos = strlen($bytes);
@@ -1214,6 +1234,124 @@ class TBMFF extends TImageFile
 			}
 		}
 		return $removed;
+	}
+
+	/**
+	 * Finds what the file holds that this class does not read: metadata items beyond the
+	 * one of each kind that is read ({@see findUnreadItems()}), the metadata of a movie
+	 * outside its own user data ({@see findUnreadMovieBoxes()}), and `uuid` boxes of
+	 * anyone's but Adobe's XMP.  Nothing here is taken out of the file, since everything
+	 * after it would move: an item's bytes are zeroed where they lie, and a box becomes
+	 * free space of the same length.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$found = [];
+		$items = $this->findUnreadItems();
+		if ($items !== []) {
+			$bytes = array_sum(array_map(static fn (TBMFFItem $item): int => $item->getLength(), $items));
+			$found['metadata items not read'] = [
+				TPrivacyCategory::UnreadCarrier,
+				self::describeUnread(count($items), 'item', $bytes, 'a second copy, one that did not parse, or the copy that is not the one read'),
+				function (): void {
+					foreach ($this->findUnreadItems() as $item) {
+						$this->setItemData($item, '');
+					}
+				},
+			];
+		}
+		$size = static fn (array $boxes): int => array_sum(array_map(static fn (TBMFFBox $box): int => strlen($box->toBinary()), $boxes));
+		$movie = $this->findUnreadMovieBoxes();
+		if ($movie !== []) {
+			$found['movie metadata not read'] = [
+				TPrivacyCategory::UnreadCarrier,
+				self::describeUnread(count($movie), 'box', $size($movie), 'the metadata of a track, keyed metadata, or a QuickTime XMP packet'),
+				fn () => array_map([$this, 'blankBox'], $this->findUnreadMovieBoxes()),
+			];
+		}
+		$foreign = fn (): array => array_values(array_filter(
+			$this->_boxes,
+			static fn (TBMFFBox $box): bool => $box->getUserType() !== null && $box->getUserType() !== self::XmpUuid,
+		));
+		if ($foreign() !== []) {
+			$found['uuid boxes of unknown purpose'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($foreign()), 'box', $size($foreign()), 'not a box this library knows'),
+				fn () => array_map([$this, 'blankBox'], $foreign()),
+			];
+		}
+		return $found;
+	}
+
+	/**
+	 * Finds the metadata items that are not read: an Exif item after the first, an XMP
+	 * item after the first or beside the `uuid` box that is read in its place, and a
+	 * first Exif item that does not parse.  An item that holds nothing, or nothing but
+	 * zeros, is one already removed.
+	 * @return TBMFFItem[] The items.
+	 */
+	protected function findUnreadItems(): array
+	{
+		$unread = [];
+		$exif = false;
+		$xmp = array_filter($this->_boxes, static fn (TBMFFBox $box): bool => $box->getUserType() === self::XmpUuid) !== [];
+		foreach ($this->getItems() as $item) {
+			$second = $item->getIsXmp() ? $xmp : $exif;
+			if ($item->getType() === TBMFFItem::ExifType) {
+				$second = $exif || $this->getEXIF() === null;
+				$exif = true;
+			} elseif ($item->getIsXmp()) {
+				$xmp = true;
+			} else {
+				continue;
+			}
+			if ($second && trim((string) $this->getItemData($item), "\0") !== '') {
+				$unread[] = $item;
+			}
+		}
+		return $unread;
+	}
+
+	/**
+	 * Finds the boxes of a movie that hold metadata this class does not read.  It reads
+	 * the movie's own user data; a track's user data and metadata, the metadata box
+	 * beside the user data (where Apple keeps keyed values, the place a phone records
+	 * where a video was taken) and a QuickTime XMP atom are not read.
+	 * @return TBMFFBox[] The boxes.
+	 */
+	protected function findUnreadMovieBoxes(): array
+	{
+		$boxes = [];
+		foreach ($this->getBox(self::MovieBox)?->getChildren() ?? [] as $child) {
+			if ($child->getType() === self::MetaBox) {
+				$boxes[] = $child;
+			}
+			foreach ($child->getType() === self::TrackBox ? $child->getChildren() : [] as $inner) {
+				if ($inner->getType() === self::UserDataBox || $inner->getType() === self::MetaBox) {
+					$boxes[] = $inner;
+				}
+			}
+		}
+		foreach ($this->getUserDataBox()?->getChildren() ?? [] as $atom) {
+			if ($atom->getType() === self::QuickTimeXmpAtom) {
+				$boxes[] = $atom;
+			}
+		}
+		return $boxes;
+	}
+
+	/**
+	 * Turns a box into free space of the same length, so that what it held is gone from
+	 * the file and nothing after it has moved.
+	 * @param TBMFFBox $box The box.
+	 */
+	protected function blankBox(TBMFFBox $box): void
+	{
+		$length = strlen($box->toBinary()) - ($box->getUsesLargeSize() ? 16 : 8);
+		$box->setType(self::FreeBox);
+		$box->setPayload(str_repeat("\0", $length));
 	}
 
 	/**
@@ -1299,7 +1437,16 @@ class TBMFF extends TImageFile
 			$this->_items = null;
 			return;
 		}
-		if (!$this->holdMediaInPlace($delta)) {
+		$held = $this->holdMediaInPlace($delta);
+		if (!$held && $moov !== null && $delta <= -self::MinimumBox) {
+			// Nothing outside the movie box can take up what it lost, so it keeps its
+			// length: the bytes given up become free space inside it, and the media after
+			// it stays where every offset says it is.
+			$moov->addChild($this->freeBox(-$delta - self::MinimumBox));
+			$this->_items = null;
+			return;
+		}
+		if (!$held) {
 			$this->setBoxes(static::BoxClass::parseBoxes($before));   // undo rather than corrupt
 			throw new TIOException('bmff_movie_resize_unabsorbable', $delta);
 		}
@@ -1383,9 +1530,10 @@ class TBMFF extends TImageFile
 		if ($pitm === null || strlen($pitm) < 6) {
 			return null;
 		}
-		return ord($pitm[0]) === 0
-			? (int) unpack('n', substr($pitm, 4, 2))[1]
-			: (int) unpack('N', substr($pitm, 4, 4))[1];
+		if (ord($pitm[0]) === 0) {
+			return (int) unpack('n', substr($pitm, 4, 2))[1];
+		}
+		return strlen($pitm) < 8 ? null : (int) unpack('N', substr($pitm, 4, 4))[1];   // a later version states the id in four bytes
 	}
 
 	/**

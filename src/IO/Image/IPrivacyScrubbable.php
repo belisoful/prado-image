@@ -31,7 +31,11 @@ namespace Prado\IO\Image;
  * Implementations remove only what identifies a person, place, time, or device; the fields
  * that describe the picture itself (exposure, colour, dimensions, rendering) are left, so
  * a scrubbed file stays well-formed and useful.  A category the carrier has no field for
- * is simply skipped, and the method never fails.
+ * is simply skipped.
+ *
+ * What an implementation does not read it cannot clean, and says so:
+ * {@see getUnreadData()} lists it, and {@see clearPrivateData()} removes it whole when
+ * asked to with a {@see TPrivacyCategory::Unread} flag.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  */
@@ -43,4 +47,16 @@ interface IPrivacyScrubbable
 	 * @return int The number of fields, records, or directories removed.
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int;
+
+	/**
+	 * Reports what this holds that the library does not read, and so cannot clean by
+	 * category: nothing is changed.  Each is something {@see clearPrivateData()} removes
+	 * whole when its flag is among those asked for, and leaves as it is otherwise.
+	 * @param int $types The kinds to report: {@see TPrivacyCategory::TrailingData},
+	 *   {@see TPrivacyCategory::UnreadCarrier}, {@see TPrivacyCategory::UnknownBlock}.
+	 *   Default all three.
+	 * @return array<string, string> What is unread, by name, each with what it is and how
+	 *   much of it there is; empty when everything was read.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array;
 }

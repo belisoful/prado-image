@@ -236,6 +236,52 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertNull($exif->getThumbnailIfd(), 'IFD1 itself is removed, not just the pointer pair');
 	}
 
+	public function testTheOtherPagesOfATiffAreNotThumbnails()
+	{
+		// Three pages, each a picture of one pixel with its strip after its directory.  In
+		// an Exif block the second directory is the thumbnail; in a TIFF file it is page 2.
+		$pages = function (array $extra = []): string {
+			$out = "II*\0" . pack('V', 8);
+			for ($page = 0; $page < 3; $page++) {
+				$fields = [[256, 4, 1, 1], [257, 4, 1, 1], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 1], [273, 4, 1, 0], [279, 4, 1, 1]];
+				$fields = array_merge($extra[$page] ?? [], $fields);
+				sort($fields);
+				$at = strlen($out);
+				$length = 2 + 12 * count($fields) + 4;
+				$out .= pack('v', count($fields));
+				foreach ($fields as [$id, $type, $count, $value]) {
+					$out .= pack('vvVV', $id, $type, $count, $id === 273 ? $at + $length : $value);
+				}
+				$out .= pack('V', $page < 2 ? $at + $length + 2 : 0) . chr(0x41 + $page) . "\0";
+			}
+			return $out;
+		};
+		$tiff = \Prado\IO\Image\TTIFF::fromString($pages());
+		self::assertSame(0, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail));
+		self::assertCount(3, $tiff->getEXIF()->getTiff()->getIfds());
+
+		// A page that says it is a reduced version of another is a thumbnail, by either tag.
+		$tiff = \Prado\IO\Image\TTIFF::fromString($pages([1 => [[TEXIF::NewSubfileTypeTag, 4, 1, 1]], 2 => [[TEXIF::SubfileTypeTag, 3, 1, 2]]]));
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail));
+		self::assertCount(1, $tiff->getEXIF()->getTiff()->getIfds());
+		$tiff = \Prado\IO\Image\TTIFF::fromString($pages([2 => [[TEXIF::NewSubfileTypeTag, 4, 1, 3]]]));
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail));
+		$ifds = \Prado\IO\Image\TTIFF::fromString($tiff->toBinary())->getEXIF()->getTiff()->getIfds();
+		self::assertCount(2, $ifds);
+		self::assertSame(['B'], $ifds[1]->getTag(273)->getExternalData());
+
+		// A page marked as a page of a document, or with the tag in a type it does not take, is a page.
+		$tiff = \Prado\IO\Image\TTIFF::fromString($pages([1 => [[TEXIF::NewSubfileTypeTag, 4, 1, 2]], 2 => [[TEXIF::NewSubfileTypeTag, 5, 1, 0]]]));
+		self::assertSame(0, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail));
+
+		// A thumbnail set on an Exif block and not yet given its directory is removed all the same.
+		$exif = new TEXIF();
+		$exif->setThumbnail("\xFF\xD8\xFF\xD9");
+		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::Thumbnail));
+		self::assertNull($exif->getThumbnail());
+		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::Thumbnail));
+	}
+
 	public function testMakerNoteRemovalLeavesTheExifIfdIntact()
 	{
 		$exif = $this->scrubbed(TPrivacyCategory::MakerNote);

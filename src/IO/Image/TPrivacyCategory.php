@@ -46,6 +46,23 @@ use Prado\TEnumerable;
  * | {@see Thumbnail} | a copy of the image that survives cropping — a redaction leak | EXIF: IFD1 · XMP: `xmp:Thumbnails` · IPTC: Object Preview data, Rasterized Caption · IRB: both Thumbnail resources · JFIF/JFXX thumbnails |
  * | {@see Interoperability} | little alone; part of a complete scrub | EXIF: the Interoperability IFD |
  *
+ * The last three flags are of another kind.  A category above names a kind of fact, and
+ * is removed from everything the library reads.  {@see TrailingData},
+ * {@see UnreadCarrier} and {@see UnknownBlock} — together {@see Unread} — name what it
+ * does **not** read, where it cannot tell one fact from another and can only remove the
+ * whole: a second image appended to the file, a carrier that would not parse, a vendor's
+ * block.  A scrub removes those only when asked, so that asking for `Location` does not
+ * cost a motion photo its video; `All` asks.  A scrub of fewer categories therefore
+ * promises less than it seems to: it removes the location from what the library reads,
+ * and {@see IPrivacyScrubbable::getUnreadData()} lists what it did not look
+ * inside.
+ *
+ * ```php
+ * $jpeg->clearPrivateData(TPrivacyCategory::Location);                                 // leaves what it cannot read
+ * $jpeg->getUnreadData();                                                             // and this says what that is
+ * $jpeg->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier);   // a second Exif block goes too
+ * ```
+ *
  * {@see Identity} groups the person-linked flags (Author, SerialNumber, MakerNote) and
  * {@see Provenance} the where/when/how (Location, Timestamp, Software).  What is
  * deliberately **not** covered anywhere: exposure, colour, dimensions, and rendering
@@ -91,6 +108,33 @@ class TPrivacyCategory extends TEnumerable
 
 	/** The where/when/how flags: {@see Location} | {@see Timestamp} | {@see Software}. */
 	public const Provenance = self::Location | self::Timestamp | self::Software;
+
+	/**
+	 * What follows the end of the picture, where a decoder of it does not look: the
+	 * secondary images of a Multi-Picture file, a motion photo's video, anything appended.
+	 * Each may be a whole second file with metadata of its own.
+	 */
+	public const TrailingData = 1 << 10;
+
+	/**
+	 * A metadata carrier this library recognizes and did not read: a second copy where it
+	 * models one, one that did not parse, one stored compressed or in another tool's
+	 * form.  It may hold anything its kind of carrier holds.
+	 */
+	public const UnreadCarrier = 1 << 11;
+
+	/**
+	 * A block whose purpose this library does not know: a vendor's application segment, a
+	 * private chunk, an extension or dataset with no definition here.
+	 */
+	public const UnknownBlock = 1 << 12;
+
+	/**
+	 * Everything in a file this library does not read: {@see TrailingData} |
+	 * {@see UnreadCarrier} | {@see UnknownBlock}.  It cannot be cleaned by category, only
+	 * removed whole, so a scrub removes it only when one of these is asked for.
+	 */
+	public const Unread = self::TrailingData | self::UnreadCarrier | self::UnknownBlock;
 
 	/** Every category (all bits set): the default, and the right choice for an image leaving a user's control. */
 	public const All = -1;

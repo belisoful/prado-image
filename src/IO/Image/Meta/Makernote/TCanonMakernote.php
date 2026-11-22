@@ -54,9 +54,10 @@ class TCanonMakernote extends TMakernote
 	public function getCustomFunctions(): array
 	{
 		$tag = $this->getIfd()?->getTag(self::CustomFunctionsTag);
-		if ($tag === null || !is_array($values = $tag->getValues())) {
+		if ($tag === null || !is_array($tag->getValues())) {
 			return [];
 		}
+		$values = $tag->getIntegers();   // a block stored as rationals or floats holds no settings
 		$functions = [];
 		foreach (array_slice($values, 1) as $value) {
 			$number = ($value >> 8) & 0xFF;
@@ -80,9 +81,10 @@ class TCanonMakernote extends TMakernote
 	protected function decodeBlock(int $tagId, array $table): array
 	{
 		$tag = $this->getIfd()?->getTag($tagId);
-		if ($tag === null || !is_array($values = $tag->getValues())) {
+		if ($tag === null || !is_array($tag->getValues())) {
 			return [];
 		}
+		$values = $tag->getIntegers();   // a block stored as rationals or floats holds no settings
 		$settings = [];
 		foreach ($values as $index => $value) {
 			$def = $table[$index] ?? null;

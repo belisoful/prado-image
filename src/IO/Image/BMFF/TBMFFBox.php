@@ -156,18 +156,35 @@ class TBMFFBox extends TComponent
 	 */
 	public static function parseSequence(string $bytes, int $depth = 0, int &$count = 0, ?int $total = null): array
 	{
+		return static::parseRange($bytes, 0, strlen($bytes), $depth, $count, $total ?? strlen($bytes));
+	}
+
+	/**
+	 * Walks the box sequence held between two offsets of the data.  A container's
+	 * children are walked where they lie, between the offsets of its payload, so nesting
+	 * copies nothing: only a box that holds bytes of its own takes a copy of them, and
+	 * every byte of the data belongs to one such box at most.  Walked on a copy of each
+	 * payload instead, a file nested sixteen deep is held sixteen times over at once.
+	 * @param string $bytes The data the walk started on.
+	 * @param int $pos The offset the sequence starts at.
+	 * @param int $end The offset the sequence ends before.
+	 * @param int $depth The nesting depth of the sequence.
+	 * @param int $count The boxes counted so far in the walk, by reference.
+	 * @param int $total The length of the data the walk started on.
+	 * @throws TIOException When the walk meets more boxes than its ceiling and length allow.
+	 * @return array{0: array<int, static>, 1: string} The boxes and the trailing remainder.
+	 */
+	protected static function parseRange(string $bytes, int $pos, int $end, int $depth, int &$count, int $total): array
+	{
 		$boxes = [];
-		$len = strlen($bytes);
-		$total ??= $len;
-		$pos = 0;
-		while ($pos + 8 <= $len) {
+		while ($pos + 8 <= $end) {
 			$boxLength = unpack('N', substr($bytes, $pos, 4))[1];
 			$type = substr($bytes, $pos + 4, 4);
 			$headerSize = 8;
 			$usesLargeSize = false;
 			$isSizeToEnd = false;
 			if ($boxLength === 1) {
-				if ($pos + 16 > $len) {
+				if ($pos + 16 > $end) {
 					break;   // no room for the 64-bit length
 				}
 				$high = unpack('N', substr($bytes, $pos + 8, 4))[1];
@@ -176,29 +193,29 @@ class TBMFFBox extends TComponent
 				$headerSize = 16;
 				$usesLargeSize = true;
 			} elseif ($boxLength === 0) {
-				$boxLength = $len - $pos;   // to the end of the data
+				$boxLength = $end - $pos;   // to the end of the data
 				$isSizeToEnd = true;
 			}
-			if ($boxLength < $headerSize || $pos + $boxLength > $len) {
+			if ($boxLength < $headerSize || $pos + $boxLength > $end) {
 				break;
 			}
 			TImageFile::assertPartCount(++$count, $total);
-			$payload = substr($bytes, $pos + $headerSize, $boxLength - $headerSize);
 			$box = new static($type);
 			$box->_usesLargeSize = $usesLargeSize;
 			$box->_isSizeToEnd = $isSizeToEnd;
+			$payloadAt = $pos + $headerSize;
+			$prefix = static::fullBoxHeaderLength($type);
 			if (static::isContainerType($type) && $depth < static::MaxDepth) {
-				$prefix = static::fullBoxHeaderLength($type);
-				$box->_fullBoxHeader = substr($payload, 0, $prefix);
-				[$box->_children, $box->_remainder] = static::parseSequence(substr($payload, $prefix), $depth + 1, $count, $total);
+				$box->_fullBoxHeader = substr($bytes, $payloadAt, min($prefix, $boxLength - $headerSize));
+				[$box->_children, $box->_remainder] = static::parseRange($bytes, min($payloadAt + $prefix, $pos + $boxLength), $pos + $boxLength, $depth + 1, $count, $total);
 			} else {
-				$box->_payload = $payload;
+				$box->_payload = substr($bytes, $payloadAt, $boxLength - $headerSize);
 				$box->_isOpaque = true;   // including a container stopped by the depth cap
 			}
 			$boxes[] = $box;
 			$pos += $boxLength;
 		}
-		return [$boxes, substr($bytes, $pos)];
+		return [$boxes, substr($bytes, $pos, $end - $pos)];
 	}
 
 	/**

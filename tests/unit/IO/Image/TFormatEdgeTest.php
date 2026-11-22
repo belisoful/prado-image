@@ -361,19 +361,23 @@ class TFormatEdgeTest extends PHPUnit\Framework\TestCase
 		self::assertSame(10, $reloaded->getWidth());
 	}
 
-	public function testScrubCountsRecordsAContainerRefusesToWriteBack()
+	public function testScrubDoesNotCountRecordsAContainerRefusesToWriteBack()
 	{
 		$iptc = new TIPTC();
 		$iptc[TIPTCTags::ByLine] = 'Jane Photographer';
 		$iptc[TIPTCTags::City] = 'Reykjavik';
 
-		// A container that reads IPTC but has no carrier to write it back to: the
-		// refusal is absorbed and the scrubbed fields still count as removed.
+		// A container that reads IPTC but has no carrier to write it back to: the file
+		// still holds what was to be removed, so the refusal is the caller's to see and
+		// nothing is reported as removed.
 		$webp = TReadOnlyIptcWebP::fromString($this->webpBytes());
 		$webp->loadIPTC($iptc);
-		self::assertSame(2, $webp->clearPrivateData(TPrivacyCategory::Author | TPrivacyCategory::Location));
-		self::assertFalse($iptc->contains(TIPTCTags::ByLine));
-		self::assertFalse($iptc->contains(TIPTCTags::City));
+		try {
+			$webp->clearPrivateData(TPrivacyCategory::Author | TPrivacyCategory::Location);
+			self::fail('the scrub reported records it could not write back');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('no IPTC carrier', $e->getMessage());
+		}
 	}
 
 	public function testWebpEmptyIccChunkReadsAsNoProfile()

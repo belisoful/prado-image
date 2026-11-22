@@ -64,6 +64,12 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	/** The maximum resource bytes per APP13 segment chunk. */
 	public const ChunkSize = 32000;
 
+	/**
+	 * @var int[] The resources that hold a copy of another carrier: the Exif block in two
+	 *   parts (0x0422, 0x0423) and the XMP packet (0x0424).
+	 */
+	public const CarrierCopyResources = [0x0422, 0x0423, 0x0424];
+
 	/** @var TPhotoshopResource[] The resources, in file order. */
 	private array $_resources = [];
 
@@ -78,6 +84,23 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	}
 
 	/**
+	 * Joins the payloads of the segments a resource block was spread over into the block
+	 * itself.  Each segment repeats the signature, and it is taken off the front of each:
+	 * removed wherever it occurs instead, a caption that happens to contain those bytes
+	 * loses them.
+	 * @param string[] $segments The segment payloads, in file order.
+	 * @return string The resource block, without a signature.
+	 */
+	public static function joinSegments(array $segments): string
+	{
+		$data = '';
+		foreach ($segments as $segment) {
+			$data .= str_starts_with($segment, self::Signature) ? substr($segment, strlen(self::Signature)) : $segment;
+		}
+		return $data;
+	}
+
+	/**
 	 * Parses an APP13 payload (or bare 8BIM data), resynchronizing on the 8BIM
 	 * signature to tolerate the padding deviations Photoshop itself writes.
 	 * @param string $data The payload; multiple concatenated APP13 payloads are handled.
@@ -86,8 +109,12 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	 */
 	public static function parse(string $data): false|static
 	{
-		// Strip every embedded segment signature (each APP13 chunk repeats it).
-		$data = str_replace(self::Signature, '', $data);
+		// Only the signature the block opens with is not part of it: the same bytes further
+		// in are somebody's text.  A block spread over several segments has the signature
+		// of each taken off before they are joined ({@see joinSegments()}).
+		if (str_starts_with($data, self::Signature)) {
+			$data = substr($data, strlen(self::Signature));
+		}
 		$irb = Prado::createComponent(static::class);
 		$len = strlen($data);
 		$pos = strpos($data, self::ResourceSignature);
@@ -279,6 +306,64 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	];
 
 	/**
+	 * Reports the resources a scrub does not look inside ({@see findUnreadResources()}),
+	 * and what the embedded IPTC record set reports of its own.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$unread = [];
+		foreach ($this->findUnreadResources() as $name => [$category, $what]) {
+			if ($types & $category) {
+				$unread[$name] = $what;
+			}
+		}
+		foreach ($this->getIPTC()?->getUnreadData($types) ?? [] as $name => $what) {
+			$unread["IPTC $name"] = $what;
+		}
+		return $unread;
+	}
+
+	/**
+	 * Finds the resources this class does not read: the copies of the Exif block and the
+	 * XMP packet that Photoshop keeps here, which their own classes are not asked to
+	 * clean; a resource that repeats the id of an earlier one, where only the first is
+	 * ever read; and a resource with an id this library has no name for.
+	 * @return array<string, array{0: int, 1: string, 2: int[]}> By name: the
+	 *   {@see TPrivacyCategory::Unread} flag, what it is and how much, and the places of
+	 *   the resources in the list.
+	 */
+	protected function findUnreadResources(): array
+	{
+		$kinds = [
+			'copies of Exif and XMP' => [TPrivacyCategory::UnreadCarrier, 'a carrier held a second time, which is not cleaned by category', []],
+			'resources that repeat an id' => [TPrivacyCategory::UnreadCarrier, 'only the first of an id is read', []],
+			'resources with no known purpose' => [TPrivacyCategory::UnknownBlock, 'an id this library has no name for', []],
+		];
+		$seen = [];
+		foreach ($this->_resources as $index => $resource) {
+			$id = $resource->getId();
+			if (isset($seen[$id])) {
+				$kinds['resources that repeat an id'][2][] = $index;
+			} elseif (in_array($id, self::CarrierCopyResources, true)) {
+				$kinds['copies of Exif and XMP'][2][] = $index;
+			} elseif (TPhotoshopResourceNames::nameOf($id) === null) {
+				$kinds['resources with no known purpose'][2][] = $index;
+			}
+			$seen[$id] = true;
+		}
+		$found = [];
+		foreach ($kinds as $name => [$category, $what, $indexes]) {
+			if ($indexes !== []) {
+				$bytes = array_sum(array_map(fn (int $index): int => strlen($this->_resources[$index]->getData()), $indexes));
+				$found[$name] = [$category, sprintf('%d of them, %d bytes: %s', count($indexes), $bytes, $what), $indexes];
+			}
+		}
+		return $found;
+	}
+
+	/**
 	 * Removes identifying information from the resource block by category: the caption,
 	 * copyright and URL resources, the version info, and the embedded thumbnails — and
 	 * scrubs the embedded IPTC record set with the same flags, so it is redacted rather
@@ -289,6 +374,14 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = 0;
+		$unread = [];
+		foreach ($this->findUnreadResources() as [$category, , $indexes]) {
+			if ($types & $category) {
+				$unread += array_flip($indexes);
+				$removed++;
+			}
+		}
+		$this->_resources = array_values(array_diff_key($this->_resources, $unread));
 		foreach (self::PrivacyResources as $flag => $ids) {
 			if (($types & $flag) === 0) {
 				continue;

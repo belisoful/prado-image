@@ -130,6 +130,18 @@ class TJXL extends TImageFile
 	/** The boxes that carry the codestream; new metadata is placed before the first of them. */
 	public const CodestreamBoxes = [self::CodestreamBox, self::PartialCodestreamBox];
 
+	/** @var string[] The boxes read as carriers, the first of each. */
+	public const ReadOnceBoxes = [self::ExifBox, self::XmlBox];
+
+	/**
+	 * @var string[] The boxes this class knows besides those: the signature and file
+	 *   type, the level, the codestream and its index, JUMBF, and free space.
+	 */
+	public const KnownBoxes = [
+		self::SignatureBoxType, self::FileTypeBox, self::LevelBox, self::CodestreamBox, self::PartialCodestreamBox,
+		self::FrameIndexBox, self::JumbfBox, 'free', 'skip',
+	];
+
 	/** @var array<int, TBMFFBox> The boxes of a container file, in file order. */
 	private array $_boxes = [];
 
@@ -327,6 +339,7 @@ class TJXL extends TImageFile
 			return null;
 		}
 		$exif->setSignature('');
+		$exif->setIsTiffFile(false);   // a block inside the file, whatever its first directory holds
 		return $exif;
 	}
 
@@ -558,5 +571,56 @@ class TJXL extends TImageFile
 			$this->setWidthDirect($header->getWidth());
 			$this->setHeightDirect($header->getHeight());
 		}
+	}
+
+	/**
+	 * Finds what the container holds that this class does not read
+	 * ({@see classifyUnreadBoxes()}).
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$kinds = [];
+		foreach ($this->classifyUnreadBoxes() as $index => [$name, $category, $what]) {
+			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name][2]++;
+			$kinds[$name][3] += strlen($this->_boxes[$index]->getPayload());
+		}
+		$found = [];
+		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
+			$found[$name] = [$category, self::describeUnread($count, 'box', $bytes, $what), function () use ($name): void {
+				$unread = array_filter($this->classifyUnreadBoxes(), static fn (array $kind): bool => $kind[0] === $name);
+				$this->_boxes = array_values(array_diff_key($this->_boxes, $unread));
+			}];
+		}
+		return $found;
+	}
+
+	/**
+	 * Says which boxes a scrub should know of.  A Brotli-compressed box is a carrier
+	 * this library cannot open, and the JPEG reconstruction box holds the segments of
+	 * the JPEG the picture was made from, its Exif, IPTC and comments among them: both
+	 * are unread carriers, as is an `Exif` or `xml ` box after the first.  A box of any
+	 * other type this class does not know is a block of unknown purpose.
+	 * @return array<int, array{0: string, 1: int, 2: string}> By the box's place in the
+	 *   file: the name of its kind, the {@see TPrivacyCategory::Unread} flag, and what it is.
+	 */
+	protected function classifyUnreadBoxes(): array
+	{
+		$unread = [];
+		$seen = [];
+		foreach ($this->_boxes as $index => $box) {
+			$type = $box->getType();
+			if ($type === self::BrotliBox || $type === self::JpegReconstructionBox || isset($seen[$type])) {
+				$unread[$index] = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'compressed, a second copy, or the segments of the JPEG the picture came from'];
+			} elseif (!in_array($type, self::ReadOnceBoxes, true) && !in_array($type, self::KnownBoxes, true)) {
+				$unread[$index] = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows'];
+			}
+			if (in_array($type, self::ReadOnceBoxes, true)) {
+				$seen[$type] = true;
+			}
+		}
+		return $unread;
 	}
 }

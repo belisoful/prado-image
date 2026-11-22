@@ -776,7 +776,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 *
 	 * Each carrier is scrubbed in place and written back through its setter, so what
 	 * survives is exactly what a re-read of the saved file will show.  A carrier the
-	 * container does not have is skipped; the method never fails.  Subclasses extend the
+	 * container does not have is skipped.  A carrier that was cleaned and then cannot be
+	 * written back is not skipped: the container's refusal is thrown, since the file
+	 * still holds what the caller asked to have removed.  Subclasses extend the
 	 * reach through {@see clearFormatPrivateData()} for the fields only their format has.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
 	 * @return int The number of fields, records, resources, and directories removed across every carrier.
@@ -784,6 +786,15 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = 0;
+
+		// What the container does not read goes first, while it is still what was found:
+		// once the first of two copies is cleaned away, the second is no longer a second.
+		foreach ($this->findUnreadData() as [$category, , $remove]) {
+			if ($types & $category) {
+				$remove();
+				$removed++;
+			}
+		}
 
 		// The carriers most containers share, reached through their own accessors so a
 		// container's overrides (PNG's 8BIM text chunk, WebP's RIFF chunk) are honored.
@@ -797,12 +808,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			if ($value instanceof IPrivacyScrubbable) {
 				$count = $value->clearPrivateData($types);
 				if ($count > 0) {
-					try {
-						call_user_func([$this, $setter], $value);
-					} catch (TIOException $e) {
-						// A container that reads a carrier but refuses to write it back (none
-						// built in does) keeps the scrub only where the value was its live object.
-					}
+					// A carrier that cannot be written back is not counted as cleaned: the
+					// refusal is the caller's to see, since the file still holds the data.
+					call_user_func([$this, $setter], $value);
 					$removed += $count;
 				}
 			}
@@ -813,17 +821,66 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 		if ($iptc !== null) {
 			$count = $iptc->clearPrivateData($types);
 			if ($count > 0) {
-				try {
-					$this->setIPTC($iptc);
-				} catch (TIOException $e) {
-					// A container with no IPTC carrier can only have answered null above,
-					// so this cannot occur; guarded for a subclass that reads but refuses writes.
-				}
+				$this->setIPTC($iptc);
 				$removed += $count;
 			}
 		}
 
 		return $removed + $this->clearFormatPrivateData($types);
+	}
+
+	/**
+	 * Reports what the file holds that the library does not read: in the container
+	 * itself, and in each carrier it holds, named after the carrier.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name, with what it is and its size.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$unread = [];
+		foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB', 'IPTC'] as $carrier) {
+			$getter = 'get' . $carrier;
+			$value = method_exists($this, $getter) ? call_user_func([$this, $getter]) : null;
+			if ($value instanceof IPrivacyScrubbable) {
+				foreach ($value->getUnreadData($types) as $name => $what) {
+					// The record set inside a resource block is the file's IPTC, under one name.
+					$unread[str_starts_with($name, 'IPTC ') ? $name : "$carrier $name"] = $what;
+				}
+			}
+		}
+		foreach ($this->findUnreadData() as $name => [$category, $what]) {
+			if ($types & $category) {
+				$unread[$name] = $what;
+			}
+		}
+		return $unread;
+	}
+
+	/**
+	 * Finds what the container itself holds and does not read — not what its carriers
+	 * hold, which they answer for.  A container lists each kind once, however many parts
+	 * are of it, with the means of removing them all.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the
+	 *   {@see TPrivacyCategory::Unread} flag it falls under, what it is and how much, and
+	 *   a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		return [];
+	}
+
+	/**
+	 * Words a count and a size for a report of unread data.
+	 * @param int $count How many parts there are.
+	 * @param string $noun What one of them is called.
+	 * @param int $bytes Their length together.
+	 * @param string $what What they are or may hold.
+	 * @return string The description.
+	 */
+	protected static function describeUnread(int $count, string $noun, int $bytes, string $what): string
+	{
+		$plural = $noun . (str_ends_with($noun, 'x') ? 'es' : 's');
+		return sprintf('%d %s, %d bytes: %s', $count, $count === 1 ? $noun : $plural, $bytes, $what);
 	}
 
 	//

@@ -629,7 +629,7 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 
 	public function testJpegScrubDropsTheImagesAfterTheEndOfImage()
 	{
-		foreach ([TPrivacyCategory::All, TPrivacyCategory::Location, TPrivacyCategory::Thumbnail] as $types) {
+		foreach ([TPrivacyCategory::All, TPrivacyCategory::Location | TPrivacyCategory::TrailingData, TPrivacyCategory::TrailingData] as $types) {
 			$jpeg = TJPEG::fromString($this->jpegWithTrailingGpsImage());
 			$trailing = $jpeg->getTrailingData();
 			self::assertTrue(TJPEG::isJPEG($trailing));
@@ -643,6 +643,26 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 			self::assertStringEndsWith("\xFF\xD9", $round->toBinary());
 			self::assertSame([6, 4], [$round->getWidth(), $round->getHeight()]);
 			self::assertNotFalse($round->getImage(), 'the primary image still decodes');
+			self::assertSame([], $round->getUnreadData());
+		}
+	}
+
+	public function testAScrubOfFewerCategoriesLeavesTheTrailingImagesAndSaysSo()
+	{
+		// The images after the end of the picture cannot be cleaned by category, only
+		// removed: asking for the location does not cost the file its other pictures.
+		foreach ([TPrivacyCategory::Location, TPrivacyCategory::Thumbnail, TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock] as $types) {
+			$jpeg = TJPEG::fromString($this->jpegWithTrailingGpsImage());
+			$trailing = $jpeg->getTrailingData();
+			$jpeg->clearPrivateData($types);
+			$round = TJPEG::fromString($jpeg->toBinary());
+			self::assertSame($trailing, $round->getTrailingData(), "category $types leaves the trailing image");
+			self::assertStringContainsString(TJPEG::MPF_IDENTIFIER, $round->toBinary());
+			$unread = $round->getUnreadData();
+			self::assertSame(['data after the end of the image'], array_keys($unread));
+			self::assertStringContainsString(strlen($trailing) . ' bytes and 1 index segment:', $unread['data after the end of the image']);
+			self::assertSame($unread, $round->getUnreadData(TPrivacyCategory::TrailingData));
+			self::assertSame([], $round->getUnreadData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock));
 		}
 	}
 
@@ -650,13 +670,18 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 	{
 		$gif = TGIF::fromString($this->encoded('imagegif') . 'appended secret');
 		self::assertSame('appended secret', $gif->getTrailingData());
-		self::assertSame(1, $gif->clearPrivateData(TPrivacyCategory::Location));
+		// A scrub of other categories leaves what it cannot read, and says what that is.
+		self::assertSame(0, $gif->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame(['data after the trailer' => '15 bytes where no decoder of the picture looks'], $gif->getUnreadData());
+		self::assertSame([], $gif->getUnreadData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame(1, $gif->clearPrivateData(TPrivacyCategory::TrailingData));
 		self::assertSame('', TGIF::fromString($gif->toBinary())->getTrailingData());
 		self::assertSame(0, $gif->clearPrivateData(), 'and nothing is left');
+		self::assertSame(1, TGIF::fromString($this->encoded('imagegif') . 'x')->clearPrivateData(), 'every category takes it too');
 		self::assertSame(0, TGIF::fromString($this->encoded('imagegif') . 'x')->clearPrivateData(0), 'no category, nothing removed');
 	}
 
-	public function testAContainerThatRefusesAWriteBackStillReportsTheScrub()
+	public function testAContainerThatRefusesAWriteBackDoesNotReportTheScrub()
 	{
 		$png = new class () extends TPNG {
 			public ?TXMP $live = null;
@@ -672,7 +697,8 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 			}
 		};
 		$png->live = $this->loadedContainerXmp();
-		self::assertSame(1, $png->clearPrivateData(TPrivacyCategory::Author));
-		self::assertNull($png->live->getProperty(TXMP::NS_DC, 'creator'), 'the live object was scrubbed');
+		$this->expectException(\Prado\Exceptions\TIOException::class);
+		$this->expectExceptionMessage('no writable EXIF carrier');
+		$png->clearPrivateData(TPrivacyCategory::Author);
 	}
 }

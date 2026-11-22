@@ -43,10 +43,12 @@ class TKonicaMinoltaMakernote extends TMakernote
 			return [];
 		}
 		$values = $tag->getValues();
-		if (is_string($values)) {
-			// Some models store the block as Undefined bytes: 4-byte big-endian words.
-			$values = array_values(unpack('N*', substr($values, 0, strlen($values) - (strlen($values) % 4))) ?: []);
-		}
+		// Some models store the block as Undefined bytes: 4-byte big-endian words.  Any
+		// other block is read as whole numbers, which one stored as rationals or floats
+		// does not hold.
+		$values = is_string($values)
+			? array_values(unpack('N*', substr($values, 0, strlen($values) - (strlen($values) % 4))))
+			: $tag->getIntegers();
 		$settings = [];
 		foreach ($values as $index => $value) {
 			$def = TMakernoteTables::MinoltaCameraSettings[$index] ?? null;

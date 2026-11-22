@@ -1604,15 +1604,14 @@ class TEXIFTags
 		switch ($decoder) {
 			case 'ComponentsConfiguration':
 				$names = [0 => '-', 1 => 'Y', 2 => 'Cb', 3 => 'Cr', 4 => 'R', 5 => 'G', 6 => 'B'];
-				$bytes = is_array($values) ? $values : array_map('ord', str_split($values));
-				return implode(' ', array_map(fn ($v) => $names[$v] ?? "?$v", $bytes));
+				return implode(' ', array_map(fn ($v) => $names[$v] ?? "?$v", $tag->getIntegers()));
 			case 'YCbCrSubSampling':
-				$pair = is_array($values) ? $values : [];
+				$pair = is_array($values) ? $tag->getIntegers() : [];
 				$known = ['1,1' => 'YCbCr 4:4:4', '2,1' => 'YCbCr 4:2:2', '2,2' => 'YCbCr 4:2:0', '4,1' => 'YCbCr 4:1:1', '4,2' => 'YCbCr 4:1:0'];
 				$key = implode(',', $pair);
 				return $known[$key] ?? $key;
 			case 'CFAPattern':
-				$data = is_array($values) ? implode('', array_map('chr', $values)) : (string) $values;
+				$data = $tag->getBytes();
 				if (strlen($data) < 4) {
 					return null;
 				}

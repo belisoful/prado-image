@@ -81,6 +81,18 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	private ?string $_raw = null;
 
+	/** The first of the records the Information Interchange Model defines. */
+	public const FirstRecord = 1;
+
+	/** The last of the records the Information Interchange Model defines. */
+	public const LastRecord = 9;
+
+	/**
+	 * @var array<int, array{0: ?string, 1: string}> The datasets read with no definition
+	 *   here: the id of the dataset each followed (null for none), and its bytes.
+	 */
+	private array $_unknown = [];
+
 	public const TAGID_REGEX = '/^(240|[123789])#((?:0?|1)(?:0?|[1-9])\d|2(?:[0-4]\d|5[0-5]))$/';
 	public const DATEVALUE_REGEX = '/^\d{4}(?:0[\d]|1[012])(?:[012]\d|3[01])$/i'; // "CCYYMMDD"
 	/**
@@ -528,6 +540,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		// quadratic in a block that repeats one dataset thousands of times.
 		$repeated = [];
 		$count = 0;
+		$last = null;
 		while ($position < $end) {
 			if ($read(1) !== self::IPTC_TAG_MARKER) {
 				if ($first) {
@@ -536,11 +549,14 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				break; // trailing even-length padding after the last dataset
 			}
 			$first = false;
-			$record = ord((string) $read(1));
-			$tagid = ord((string) $read(1));
-			if (($data = $read(2)) === false || strlen($data) !== 2) {
+			// The record, the dataset and the two bytes of its length: four bytes, and a
+			// block that ends before them holds no dataset here.
+			if (($header = $read(4)) === false || strlen($header) !== 4) {
 				return false;
 			}
+			$record = ord($header[0]);
+			$tagid = ord($header[1]);
+			$data = substr($header, 2);
 			$len = unpack('n', $data)[1];
 			if ($len === 0x8004) {
 				if (($data = $read(4)) === false || strlen($data) !== 4) {
@@ -554,9 +570,20 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			}
 
 			$tag = self::formatTag($record, $tagid);
-			if (!array_key_exists($tag, self::TAG_MAP) || !TImageFile::allowsPartCount(++$count, $length)) {
+			if (!TImageFile::allowsPartCount(++$count, $length)) {
 				return false;
 			}
+			if (!array_key_exists($tag, self::TAG_MAP)) {
+				if ($record < self::FirstRecord || $record > self::LastRecord) {
+					return false;   // no such record: these are not datasets
+				}
+				// A dataset this class has no definition for is kept as the bytes it is,
+				// after the dataset it followed: one of them does not make the block
+				// unreadable, and a block that reads as absent is a block that is dropped.
+				$this->_unknown[] = [$last, self::datasetBinary($record, $tagid, (string) $value)];
+				continue;
+			}
+			$last = $tag;
 			$value = $this->decodeValue($tag, $value, $record, $tagid, $charset);
 
 			if (self::TAG_MAP[$tag][self::PROPERTY_KEY] & self::PROP_REPEATABLE) {
@@ -728,7 +755,14 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$this->conform(TConformanceCategory::All);
 		}
 
-		$result = '';
+		// The datasets read with no definition go back where they stood: after the dataset
+		// each followed, or at the end when that one has since been removed.
+		$unknown = ['' => '', "\0" => ''];
+		foreach ($this->_unknown as [$after, $dataset]) {
+			$slot = $after === null ? '' : (isset($this->_d[$after]) ? $after : "\0");
+			$unknown[$slot] = ($unknown[$slot] ?? '') . $dataset;
+		}
+		$result = $unknown[''];
 		foreach ($this->toArray() as $id => $values) {
 			$singleValue = (self::TAG_MAP[$id][self::PROPERTY_KEY] & self::PROP_REPEATABLE) === 0;
 			foreach (is_array($values) ? $values : [$values] as $value) {
@@ -744,7 +778,9 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 					break;
 				}
 			}
+			$result .= $unknown[$id] ?? '';
 		}
+		$result .= $unknown["\0"];
 		return $photoshopEncode ? TPhotoshop8BIM::iptcEncode($result) : $result;
 	}
 
@@ -782,11 +818,49 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		} elseif ($record !== '1') {
 			$value = static::hasIconv() ? @TUtf8Converter::fromUTF8((string) $value, $charset) : (string) $value;
 		}
-		$len = strlen((string) $value);
-		if ($len < 0x8000) {
-			return self::IPTC_TAG_MARKER . chr((int) $record) . chr((int) $tagid) . pack('n', $len) . $value;
+		return self::datasetBinary((int) $record, (int) $tagid, (string) $value);
+	}
+
+	/**
+	 * Builds a dataset from its record, its number and the bytes of its value, with the
+	 * extended length a value of 32768 bytes or more takes.
+	 * @param int $record The record number.
+	 * @param int $tagid The dataset number.
+	 * @param string $value The value bytes.
+	 * @return string The dataset.
+	 */
+	protected static function datasetBinary(int $record, int $tagid, string $value): string
+	{
+		$len = strlen($value);
+		$length = $len < 0x8000 ? pack('n', $len) : pack('nN', 0x8004, $len);
+		return self::IPTC_TAG_MARKER . chr($record) . chr($tagid) . $length . $value;
+	}
+
+	/**
+	 * Reports the datasets read with no definition in this class: what a scrub cannot
+	 * tell the meaning of, and removes only when asked to with
+	 * {@see TPrivacyCategory::UnknownBlock}.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		if (($types & TPrivacyCategory::UnknownBlock) === 0 || $this->_unknown === []) {
+			return [];
 		}
-		return self::IPTC_TAG_MARKER . chr((int) $record) . chr((int) $tagid) . pack('nN', 0x8004, $len) . $value;
+		$bytes = array_sum(array_map('strlen', $this->getUnknownDatasets()));
+		return ['datasets with no definition' => sprintf('%d of them, %d bytes, kept as read and not interpreted', count($this->_unknown), $bytes)];
+	}
+
+	/**
+	 * Returns the datasets that were read with no definition in this class, each as the
+	 * bytes it was read as.  They are written back with the rest; nothing here interprets
+	 * them.
+	 * @return string[] The datasets, in the order of the file.
+	 */
+	public function getUnknownDatasets(): array
+	{
+		return array_column($this->_unknown, 1);
 	}
 
 	/**
@@ -1017,6 +1091,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		parent::clear();
 		$this->_asRead = false;
 		$this->_raw = null;
+		$this->_unknown = [];
 	}
 
 	/**
@@ -1108,6 +1183,11 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = 0;
+		if (($types & TPrivacyCategory::UnknownBlock) && $this->_unknown !== []) {
+			$this->_unknown = [];
+			$this->_raw = null;
+			$removed++;
+		}
 		foreach (self::PrivacyDatasets as $flag => $datasets) {
 			if (($types & $flag) === 0) {
 				continue;

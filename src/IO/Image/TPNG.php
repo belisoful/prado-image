@@ -81,6 +81,31 @@ class TPNG extends TImageFile
 	/** @var string The text-chunk keyword of a bare IIM block, read for interoperability. */
 	public const IptcKeyword = 'Raw profile type iptc';
 
+	/** @var string The opening of the keyword of every text chunk that holds a profile as hexadecimal text. */
+	public const RawProfilePrefix = 'Raw profile type';
+
+	/**
+	 * @var string[] The raw profile keywords that are read, or are the picture's: the
+	 *   Photoshop resource block, the IPTC record set, and the color profile under
+	 *   either of its names.
+	 */
+	public const RawProfileKeywords = [self::IrbKeyword, self::IptcKeyword, 'Raw profile type icc', 'Raw profile type icm'];
+
+	/**
+	 * @var string[] The chunk types this class knows: the standard's, the animation's,
+	 *   and the few others in wide use that describe the picture and nobody else.
+	 */
+	public const KnownChunks = [
+		TPNGChunkType::Header, TPNGChunkType::Palette, TPNGChunkType::ImageData, TPNGChunkType::End,
+		TPNGChunkType::Chromaticities, TPNGChunkType::Gamma, TPNGChunkType::ICCProfile, TPNGChunkType::SignificantBits,
+		TPNGChunkType::StandardRgb, TPNGChunkType::CodingIndependentCodePoints, TPNGChunkType::MasteringDisplayColorVolume,
+		TPNGChunkType::ContentLightLevel, TPNGChunkType::BackgroundColor, TPNGChunkType::Histogram,
+		TPNGChunkType::Transparency, TPNGChunkType::PhysicalDimensions, TPNGChunkType::SuggestedPalette,
+		TPNGChunkType::ModificationTime, TPNGChunkType::Text, TPNGChunkType::CompressedText,
+		TPNGChunkType::InternationalText, TPNGChunkType::Exif, TPNGChunkType::AnimationControl,
+		TPNGChunkType::FrameControl, TPNGChunkType::FrameData, 'oFFs', 'pCAL', 'sCAL', 'sTER',
+	];
+
 	/**
 	 * @var int The most bytes a compressed chunk (`iCCP`, `zTXt`, a compressed `iTXt`) may
 	 *   inflate to: 16 MiB.  Deflate reaches ratios near 1000:1, so without a ceiling a
@@ -344,6 +369,7 @@ class TPNG extends TImageFile
 			return null;
 		}
 		$exif->setSignature('');
+		$exif->setIsTiffFile(false);   // a block inside a PNG, whatever its first directory holds
 		return $exif;
 	}
 
@@ -619,6 +645,71 @@ class TPNG extends TImageFile
 		}
 		$this->_chunks = array_values($this->_chunks);
 		return $removed;
+	}
+
+	/**
+	 * Finds what a PNG holds that this class does not read
+	 * ({@see classifyUnreadChunks()}).
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$kinds = [];
+		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
+			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name][2]++;
+			$kinds[$name][3] += $this->_chunks[$index]->getSize();
+		}
+		$found = [];
+		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
+			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
+				$unread = array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name);
+				$this->_chunks = array_values(array_diff_key($this->_chunks, $unread));
+			}];
+		}
+		return $found;
+	}
+
+	/**
+	 * Says which chunks a scrub should know of.  An `eXIf` chunk or an XMP text chunk
+	 * after the first, an `eXIf` chunk that does not parse, and a `Raw profile type`
+	 * text chunk other than the ones read here (ImageMagick writes Exif and XMP that way
+	 * too) are unread carriers.  A chunk of a type this class does not know is a block of
+	 * unknown purpose when the file says a decoder may ignore it, by the lower-case first
+	 * letter of its type; one a decoder must understand is part of the picture.
+	 * @return array<int, array{0: string, 1: int, 2: string}> By the chunk's place in the
+	 *   file: the name of its kind, the {@see TPrivacyCategory::Unread} flag, and what it is.
+	 */
+	protected function classifyUnreadChunks(): array
+	{
+		$carrier = ['metadata chunks not read', TPrivacyCategory::UnreadCarrier, 'a second copy, one that did not parse, or another tool\'s own form of a carrier'];
+		$unread = [];
+		$seen = [];
+		foreach ($this->_chunks as $index => $chunk) {
+			$type = $chunk->getType();
+			$key = $type;
+			if (in_array($type, self::TextChunks, true)) {
+				$keyword = (string) strstr($chunk->getData(), "\0", true);
+				$key = $keyword;
+				if (str_starts_with($keyword, self::RawProfilePrefix) && !in_array($keyword, self::RawProfileKeywords, true)) {
+					$unread[$index] = $carrier;
+				}
+				if ($keyword !== self::XmpKeyword && !in_array($keyword, self::RawProfileKeywords, true)) {
+					continue;   // ordinary text, which is read and scrubbed by its keyword
+				}
+			} elseif ($type !== TPNGChunkType::Exif) {
+				if (!in_array($type, self::KnownChunks, true) && ctype_lower($type[0] ?? 'A')) {
+					$unread[$index] = ['chunks of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a chunk this library knows'];
+				}
+				continue;
+			}
+			if (isset($seen[$key]) || ($type === TPNGChunkType::Exif && $chunk->getData() !== '' && $this->getEXIF() === null)) {
+				$unread[$index] = $carrier;
+			}
+			$seen[$key] = true;
+		}
+		return $unread;
 	}
 
 	/**

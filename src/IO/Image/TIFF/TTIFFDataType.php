@@ -65,6 +65,18 @@ class TTIFFDataType extends TEnumerable
 	];
 
 	/**
+	 * @var int The memory one unpacked number takes: an array slot, measured at 21 bytes a
+	 *   value and counted as the 32 an array costs just after it has grown.
+	 */
+	public const UnpackedValueSize = 32;
+
+	/**
+	 * @var int The memory one unpacked rational takes — an array of two numbers inside
+	 *   the array of values — measured at 237 bytes.
+	 */
+	public const UnpackedRationalSize = 256;
+
+	/**
 	 * Returns the per-element byte size of a data type.
 	 * @param int $type The data type.
 	 * @throws TInvalidDataValueException When the type is not a TIFF data type.
@@ -76,6 +88,32 @@ class TTIFFDataType extends TEnumerable
 			throw new TInvalidDataValueException('tiff_datatype_invalid', $type);
 		}
 		return self::Sizes[$type];
+	}
+
+	/**
+	 * Returns what one value of a data type takes in memory once {@see unpack() unpacked}:
+	 * nothing more than its bytes for the string types, which stay a string, and a slot of
+	 * an array — or a whole array, for a rational — for the others.
+	 * @param int $type The data type.
+	 * @return int The bytes one unpacked value takes beyond the bytes it was read from.
+	 */
+	public static function getUnpackedSize(int $type): int
+	{
+		if ($type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
+			return 0;
+		}
+		return $type === self::URational || $type === self::SRational ? self::UnpackedRationalSize : self::UnpackedValueSize;
+	}
+
+	/**
+	 * Indicates whether a data type holds whole numbers: the byte, short and long types,
+	 * signed or not.
+	 * @param int $type The data type.
+	 * @return bool Whether the type's values are integers.
+	 */
+	public static function isInteger(int $type): bool
+	{
+		return in_array($type, [self::UByte, self::SByte, self::UShort, self::SShort, self::ULong, self::SLong], true);
 	}
 
 	/**

@@ -481,13 +481,9 @@ class TGIFFrame extends TComponent
 	public function getPixels(): string
 	{
 		static::GraphicsClass::assertPixelCount($this->_width, $this->_height);   // short data is padded to them
-		$pixels = TGIFLZWCompressor::decompress($this->getLzwData(), $this->_minCodeSize);
 		$expected = $this->_width * $this->_height;
-		if (strlen($pixels) > $expected) {
-			$pixels = substr($pixels, 0, $expected);
-		} elseif (strlen($pixels) < $expected) {
-			$pixels = str_pad($pixels, $expected, "\0");
-		}
+		// Decoding stops at the frame's own size: data that would decode to more is never held.
+		$pixels = str_pad(TGIFLZWCompressor::decompress($this->getLzwData(), $this->_minCodeSize, $expected), $expected, "\0");
 		return $this->_interlaced ? static::deinterlace($pixels, $this->_width, $this->_height) : $pixels;
 	}
 

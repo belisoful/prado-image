@@ -58,11 +58,12 @@ class TLZWCompressor implements ICompressor
 
 	/**
 	 * Returns a fresh incremental decoder context (like {@see inflate_init()}).
+	 * @param ?int $maxLength The most bytes to decode; null for no limit. Default null.
 	 * @return TLZWDecoder The decoder engine.
 	 */
-	public static function decoder(): TLZWDecoder
+	public static function decoder(?int $maxLength = null): TLZWDecoder
 	{
-		return new TLZWDecoder();
+		return new TLZWDecoder($maxLength);
 	}
 
 	/**
@@ -79,12 +80,15 @@ class TLZWCompressor implements ICompressor
 	/**
 	 * Decompresses an LZW byte string produced by {@see compress()}.
 	 * @param string $data The LZW-encoded bytes.
+	 * @param ?int $maxLength The most bytes to decode, for a caller whose format states how
+	 *   long the data is: decoding stops there, so data that would decode to more is cut
+	 *   off instead of held.  Null for no limit. Default null.
 	 * @throws \Prado\Exceptions\TIOException When the data contains a code beyond the dictionary (corrupt input).
 	 * @return string The decoded bytes.
 	 */
-	public static function decompress(string $data): string
+	public static function decompress(string $data, ?int $maxLength = null): string
 	{
-		$decoder = new TLZWDecoder();
+		$decoder = new TLZWDecoder($maxLength);
 		return $decoder->add($data) . $decoder->finish();
 	}
 }

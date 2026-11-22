@@ -88,6 +88,18 @@ class TGIF extends TImageFile
 	/** @var string The application identity carrying an ICC profile. */
 	public const ICCIdentity = 'ICCRGBG1012';
 
+	/** @var string[] The application identities read as carriers, the first of each. */
+	public const ReadIdentities = [self::XmpIdentity, self::ICCIdentity];
+
+	/** @var string[] The identities that state how an animation loops, which are the picture's. */
+	public const AnimationIdentities = [self::NetscapeIdentity, 'ANIMEXTS1.0'];
+
+	/**
+	 * @var string[] The identities ImageMagick writes an IPTC record set and a Photoshop
+	 *   resource block under: carriers, in a form this class does not read.
+	 */
+	public const ForeignCarrierIdentities = ['MGKIPTC0000', 'MGK8BIM0000'];
+
 	/** @var string The version signature. */
 	private string $_version = self::Signature89a;
 
@@ -117,6 +129,9 @@ class TGIF extends TImageFile
 
 	/** @var int The length of the data the parse has walked, for the part ceiling. */
 	private int $_partBytes = 0;
+
+	/** @var null|false|int Where the parse in progress last found an XMP packet's trailer; false when there is none ahead, null before it has looked. */
+	private null|false|int $_xmpTrailer = null;
 
 	/**
 	 * Returns the format name.
@@ -398,8 +413,8 @@ class TGIF extends TImageFile
 
 	/**
 	 * Removes the bytes after the trailer ({@see getTrailingData()}).
-	 * {@see clearPrivateData()} does this for every category, since no carrier reaches
-	 * what they hold.
+	 * {@see clearPrivateData()} does this when {@see TPrivacyCategory::TrailingData} is
+	 * asked for, as it is by default, since no carrier reaches what they hold.
 	 * @return bool Whether anything was removed.
 	 */
 	public function removeTrailingData(): bool
@@ -412,18 +427,18 @@ class TGIF extends TImageFile
 	/**
 	 * Extends {@see clearPrivateData()} to the carriers only a GIF has: the comment
 	 * extensions, free text that often names people and places
-	 * ({@see TPrivacyCategory::Description}), and, for any category, the data after the
-	 * trailer ({@see removeTrailingData()}).  The XMP and ICC application extensions are
+	 * ({@see TPrivacyCategory::Description}).  The XMP and ICC application extensions are
 	 * reached through the shared carriers; the loop count and graphic controls describe the
-	 * animation, not a person, and stay.
+	 * animation, not a person, and stay.  What the file holds and this class does not read
+	 * is removed by its own flags ({@see findUnreadData()}).
 	 * @param int $types The {@see TPrivacyCategory} flags to remove.
-	 * @return int The number of comment extensions removed, plus one for trailing data.
+	 * @return int The number of comment extensions removed.
 	 */
 	protected function clearFormatPrivateData(int $types): int
 	{
-		$removed = $types !== 0 && $this->removeTrailingData() ? 1 : 0;
+		$removed = 0;
 		if (($types & TPrivacyCategory::Description) === 0) {
-			return $removed;
+			return 0;
 		}
 		$kept = [];
 		foreach ($this->_blocks as $block) {
@@ -435,6 +450,72 @@ class TGIF extends TImageFile
 		}
 		$this->_blocks = $kept;
 		return $removed;
+	}
+
+	/**
+	 * Finds what a GIF holds that this class does not read: the bytes after the trailer,
+	 * and the application extensions that are, or may be, metadata
+	 * ({@see classifyUnreadExtension()}).
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$found = [];
+		$trailing = strlen($this->getTrailingData());
+		if ($trailing > 0) {
+			$found['data after the trailer'] = [
+				TPrivacyCategory::TrailingData,
+				sprintf('%d bytes where no decoder of the picture looks', $trailing),
+				fn () => $this->removeTrailingData(),
+			];
+		}
+		$kinds = [];
+		foreach ($this->classifyUnreadBlocks() as $index => [$name, $category, $what]) {
+			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name][2]++;
+			$kinds[$name][3] += strlen($this->_blocks[$index]->getData());
+		}
+		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
+			$found[$name] = [$category, self::describeUnread($count, 'extension', $bytes, $what), function () use ($name): void {
+				$unread = array_filter($this->classifyUnreadBlocks(), static fn (array $kind): bool => $kind[0] === $name);
+				$this->_blocks = array_values(array_diff_key($this->_blocks, $unread));
+			}];
+		}
+		return $found;
+	}
+
+	/**
+	 * Says which blocks are application extensions a scrub should know of.  The first
+	 * XMP packet and the first color profile are read, and the loop count is the
+	 * animation's: an extension after the first of an identity read only once is an
+	 * unread carrier, as are the record sets ImageMagick writes in extensions of its own;
+	 * any other application's extension is a block of unknown purpose.
+	 * @return array<int, array{0: string, 1: int, 2: string}> By the block's place in the
+	 *   stream: the name of its kind, the {@see TPrivacyCategory::Unread} flag, and what
+	 *   it is.
+	 */
+	protected function classifyUnreadBlocks(): array
+	{
+		$unread = [];
+		$seen = [];
+		foreach ($this->_blocks as $index => $block) {
+			$identity = $block instanceof TGIFExtension ? $block->getApplicationIdentifier() : null;
+			if ($identity === null) {
+				continue;
+			}
+			if (in_array($identity, self::ReadIdentities, true)) {
+				if (isset($seen[$identity])) {
+					$unread[$index] = ['metadata extensions not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or another tool\'s own form of a carrier'];
+				}
+				$seen[$identity] = true;
+			} elseif (in_array($identity, self::ForeignCarrierIdentities, true)) {
+				$unread[$index] = ['metadata extensions not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or another tool\'s own form of a carrier'];
+			} elseif (!in_array($identity, self::AnimationIdentities, true)) {
+				$unread[$index] = ['application extensions of unknown purpose', TPrivacyCategory::UnknownBlock, 'not an application this library knows'];
+			}
+		}
+		return $unread;
 	}
 
 	/**
@@ -739,6 +820,7 @@ class TGIF extends TImageFile
 		}
 		$this->_partCount = 0;
 		$this->_partBytes = $len;
+		$this->_xmpTrailer = null;
 		$this->_version = substr($bytes, 0, 6);
 		$this->setWidthDirect(unpack('v', substr($bytes, 6, 2))[1]);
 		$this->setHeightDirect(unpack('v', substr($bytes, 8, 2))[1]);
@@ -876,13 +958,6 @@ class TGIF extends TImageFile
 	}
 
 	/**
-	 * Reads a chain of data sub-blocks, preserving the framing.
-	 * @param string $bytes The GIF bytes.
-	 * @param int $i The offset of the first length byte, advanced past the terminator.
-	 * @throws TIOException When the chain runs past the end of the data.
-	 * @return array<int, string> The sub-block payloads.
-	 */
-	/**
 	 * Reads an application extension whose payload is stored verbatim and ended by the
 	 * magic trailer instead of in data sub-blocks — how the XMP packet of the
 	 * `XMP DataXMP` extension is written, since the trailer lets a reader that knows
@@ -906,7 +981,13 @@ class TGIF extends TImageFile
 			return null;
 		}
 		$start = $i + 12;
-		$trailer = strpos($bytes, TGIFExtension::MagicTrailer, $start);
+		// The trailer found for an earlier packet answers for this one while it lies ahead,
+		// and none found means none anywhere after: looking again from each packet would
+		// read the rest of the file once for every packet in it.
+		if ($this->_xmpTrailer === null || ($this->_xmpTrailer !== false && $this->_xmpTrailer < $start)) {
+			$this->_xmpTrailer = strpos($bytes, TGIFExtension::MagicTrailer, $start);
+		}
+		$trailer = $this->_xmpTrailer;
 		if ($trailer === false) {
 			return null;
 		}
@@ -915,6 +996,13 @@ class TGIF extends TImageFile
 		return $extension;
 	}
 
+	/**
+	 * Reads a chain of data sub-blocks, preserving the framing.
+	 * @param string $bytes The GIF bytes.
+	 * @param int $i The offset of the first length byte, advanced past the terminator.
+	 * @throws TIOException When the chain runs past the end of the data.
+	 * @return array<int, string> The sub-block payloads.
+	 */
 	private function readSubBlocks(string $bytes, int &$i): array
 	{
 		$len = strlen($bytes);

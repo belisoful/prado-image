@@ -113,6 +113,12 @@ class TICCProfile
 		if ($count > 0xFFFF || strlen($bytes) < self::HeaderSize + 4 + $count * 12) {
 			return null;
 		}
+		// Tags that name the same bytes share one copy of them, as a profile's three tone
+		// curves usually do; the copies together may not be longer than the profile, since
+		// a table of entries twelve bytes each could otherwise have it held thousands of
+		// times, each entry naming all of it but for a byte.
+		$ranges = [];
+		$held = 0;
 		for ($i = 0; $i < $count; $i++) {
 			$entry = substr($bytes, self::HeaderSize + 4 + $i * 12, 12);
 			$signature = substr($entry, 0, 4);
@@ -121,7 +127,14 @@ class TICCProfile
 			if ($offset + $size > strlen($bytes)) {
 				continue;   // a truncated tag is dropped rather than failing the profile
 			}
-			$profile->_tags[$signature] = substr($bytes, $offset, $size);
+			if (!isset($ranges["$offset:$size"])) {
+				$held += $size;
+				if ($held > strlen($bytes)) {
+					return null;
+				}
+				$ranges["$offset:$size"] = substr($bytes, $offset, $size);
+			}
+			$profile->_tags[$signature] = $ranges["$offset:$size"];
 		}
 		return $profile;
 	}

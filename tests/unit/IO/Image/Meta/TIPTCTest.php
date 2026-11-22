@@ -882,9 +882,48 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$block = ["\x1C\x02\x05\x00\x04", 100, 0];
 		self::assertFalse($this->obj->read($block));
 
-		// Record 9 dataset 99 is not an IIM dataset.
-		$block = "\x1C\x09\x63\x00\x00";
+		// Record 12 is not a record of the model at all.
+		$block = "\x1C\x0C\x63\x00\x00";
 		self::assertFalse($this->obj->read($block));
+		$block = "\x1C\x00\x63\x00\x00";
+		self::assertFalse($this->obj->read($block));
+	}
+
+	public function testADatasetWithNoDefinitionIsKeptAsItsBytes()
+	{
+		// One dataset this class does not define used to make the whole block read as
+		// absent, and a container then dropped the block: the byline and the copyright
+		// notice with it.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(2, 80, 'Photographer') . $dataset(2, 99, 'x') . $dataset(2, 116, '(c) Holder') . $dataset(9, 99, 'yz');
+		$iptc = TIPTC::parse($block);
+		self::assertNotFalse($iptc);
+		self::assertSame(['Photographer'], $iptc[TIPTCTags::ByLine]);
+		self::assertSame('(c) Holder', $iptc[TIPTCTags::CopyrightNotice]);
+		self::assertSame([$dataset(2, 99, 'x'), $dataset(9, 99, 'yz')], $iptc->getUnknownDatasets());
+		self::assertSame($block, $iptc->toBinary(null, false));
+
+		// Edited, the block is written again with each where it stood.
+		$iptc[TIPTCTags::CopyrightNotice] = '(c) Another';
+		self::assertSame(
+			$dataset(2, 80, 'Photographer') . $dataset(2, 99, 'x') . $dataset(2, 116, '(c) Another') . $dataset(9, 99, 'yz'),
+			$iptc->toBinary('UTF-8', false),
+		);
+
+		// One that stood first stays first, and one whose neighbour is removed goes last.
+		$block = $dataset(2, 99, 'first') . $dataset(2, 80, 'Photographer') . $dataset(2, 98, 'after') . $dataset(2, 116, '(c) Holder');
+		$iptc = TIPTC::parse($block);
+		unset($iptc[TIPTCTags::ByLine]);
+		self::assertSame($dataset(2, 99, 'first') . $dataset(2, 116, '(c) Holder') . $dataset(2, 98, 'after'), $iptc->toBinary('UTF-8', false));
+
+		// A value of 32768 bytes or more keeps its extended length.
+		$long = "\x1C\x02\x63" . pack('nN', 0x8004, 40000) . str_repeat('v', 40000);
+		$iptc = TIPTC::parse($long);
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertStringStartsWith($long, $iptc->toBinary('UTF-8', false));
+
+		$iptc->clear();
+		self::assertSame([], $iptc->getUnknownDatasets());
 	}
 
 	public function testUnknownTagKeysAreRefused()
