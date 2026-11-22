@@ -51,6 +51,22 @@ so.
   any appended file — and removing it also drops the APP2 `MPF` index that addressed it. A
   lazily read JPEG shortens its deferred scan window rather than loading it (php-image does this
   through a new `SourceRange::withLength()`).
+- **Unread data**: three `TPrivacyCategory` flags for what the library does not read and so cannot
+  clean by category — `TrailingData` (what follows the end of the picture), `UnreadCarrier` (a
+  carrier it recognizes and did not read: a second copy, one that did not parse, one compressed
+  or in another tool's form) and `UnknownBlock` (a vendor's segment, a private chunk, a
+  resource or dataset with no definition), together `Unread`. `clearPrivateData()` removes
+  each whole when its flag is asked for, as `All` asks, and `getUnreadData()` — new on
+  `IPrivacyScrubbable`, so on every carrier and container — reports each kind by name with its count and
+  size and changes nothing. In ISO BMFF and AVI the removal moves nothing: bytes are zeroed
+  where they lie, a box becomes free space of its own length, a chunk's place becomes padding.
+- **A limit on what a decoder may produce**: `TLZWCompressor::decompress()`,
+  `TPackBitsCompressor::decompress()` and `TGIFLZWCompressor::decompress()` take a `$maxLength`, and
+  the incremental decoders take one when made. `TTIFFTag::getIntegers()` and `getBytes()` read a
+  field as whole numbers or bytes whatever type it was stored in, `TImageGraphics::assertSampleCount()`
+  counts a raster's samples against the pixel ceiling, `TIPTC::getUnknownDatasets()` returns
+  the datasets kept with no definition, and `TPhotoshopIRB::joinSegments()` joins the APP13 segments a
+  resource block was spread over.
 - **TIFF `SampleFormat`** in `TTIFF::getImage()`: signed integer samples at 8, 16 and 32 bits;
   IEEE floating point at 16 (half), 24, 32 and 64 bits, scaled from `SMinSampleValue`–
   `SMaxSampleValue` or 0.0–1.0; unsigned at 32 bits; and the floating-point predictor.
@@ -143,6 +159,45 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - **IPTC parsing was quadratic in a repeated dataset**: each keyword read filtered and copied
   every earlier one again, so 7 MB of JPEG `APP13` segments took twenty seconds to open and a
   60 KB PNG with one compressed chunk took minutes. They are gathered and added once.
+- **Many fields naming the same bytes were each given a copy** (also in v0.1.0). A JPEG of
+  64 KB whose Exif fields all pointed at one value, a TIFF whose strips all named the whole
+  file, and an ICC profile whose tags did the same each exhausted a 128 MB limit. A TIFF's
+  out-of-line values and strips may now claim twice the length of its data and no more,
+  numbers unpacked into arrays count against the part ceiling, and ICC tags at the same bytes
+  share one copy. A lazily read TIFF whose strips overlapped was written out at 6.9 GB from
+  360 KB; it is refused the same way.
+- **A JPEG segment stating a length of 0 or 1 was given the rest of the file** (also in
+  v0.1.0), once for every such marker: 80 KB was enough. No such segment exists, and the
+  file is refused with `TIOException`.
+- **The LZW, PackBits and GIF LZW decoders had no limit on their output** (also in v0.1.0),
+  so a strip or a one-pixel frame of 110 KB decoded to more than the memory limit before it
+  was cut to size. Each decodes no further than the rows or pixels it is for, and a full LZW
+  dictionary takes no more entries.
+- **The pixel ceiling counted pixels and nothing else** (also in v0.1.0). A TIFF of 135 bytes
+  stating sixty thousand samples a pixel, or a tile of two billion pixels in a picture of
+  one, sized its buffers past the limit. Samples and tiles are counted.
+- **A lazy read allocated whatever length a chunk stated** (php-image only): a PNG or WebP
+  of a hundred bytes claiming a chunk of two gigabytes ended `fromStreamLazy()` in a fatal
+  error. The reader takes a megabyte at a time and meets the end of the stream instead.
+- **Nested ISO boxes were copied once for each level**, so a 7 MB file nested sixteen deep
+  was held thirty-two times. They are walked where they lie.
+- **Small files took seconds to minutes of CPU** (the first five also in v0.1.0): 32,000 JPEG
+  segments, each looked up among all before it; a TIFF directory sorted again for every field
+  it was given; subsampled YCbCr pixels and TIFF rows each spliced into a copy of the whole
+  raster; a strip of one byte decoded as if it held the picture; a GIF searched to its end for
+  an XMP trailer once for each packet; a 64-bit RIFF's size table copied for each of its
+  entries. Each is now linear in the file.
+- **`clearPrivateData()` left what it did not read**, and reported success (the JPEG, PNG,
+  GIF and WebP cases also in v0.1.0): a second Exif or XMP segment, chunk or item; an Exif
+  chunk that did not parse; the copies of Exif and XMP inside a Photoshop block, and the
+  XMP, IPTC and Photoshop fields inside a JPEG's Exif block; ImageMagick's raw profiles in a
+  PNG and its extensions in a GIF; a JPEG XL file's Brotli-compressed boxes and its JPEG
+  reconstruction data; a movie track's user data, Apple's keyed metadata and a QuickTime XMP
+  atom, which is where a phone records where a video was taken. All of it is now reported by
+  `getUnreadData()` and removed by the default scrub; see Unread data under Added.
+- **A scrub that could not write a carrier back counted it as removed.** An Exif item stored
+  in a HEIF's item data box was cleaned in memory, refused on write, and reported gone. It is
+  now written where it lies, and a write-back that does fail throws.
 
 ### Fixed
 
@@ -194,8 +249,9 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   digests of something else.
 - A privacy scrub left identifying data in place. XMP face regions (`mwg-rs:Regions` and
   Microsoft's `MP:RegionInfo`, which name the people pictured) are now removed under `Author`;
-  and `clearPrivateData()` on a JPEG or GIF drops the trailing data for any category, since an
-  MPF secondary image carries its own EXIF, GPS included, that no carrier scrub reached.
+  and `clearPrivateData()` on a JPEG or GIF drops the trailing data, since an MPF secondary
+  image carries its own EXIF, GPS included, that no carrier scrub reached (by default, and
+  whenever `TrailingData` is among the categories; see Changed).
 - Malformed metadata raised PHP errors where it should have read as absent, each found by
   mutating valid files:
   - `TXMP::parse('')` threw a `\ValueError`, so an empty carrier (a zero-length WebP `XMP `
@@ -236,9 +292,37 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - A Float field's text showed its widening to a double (`0.10000000149011612` for a stored
   0.1). `TEXIFTags::textValue()` now renders the shortest decimal that packs to the same four
   bytes.
+- One IPTC dataset with no definition made the whole block read as absent, and a rewrite of
+  the file then dropped it: byline, copyright and all. A dataset in records 1 to 9 that
+  `TIPTC` does not define is kept as its bytes and written back where it stood.
+- A thumbnail scrub of a multipage TIFF removed its second page. The second directory is the
+  thumbnail in an Exif block; in a TIFF file the later directories are pages, and one is
+  removed only when it marks itself a reduced-resolution image.
+- A Photoshop caption that contained the bytes of the block's own signature lost them on a
+  rewrite. The signature is taken off the front of each segment, not out of the block.
+- A field stored in a type its tag does not take raised a `\TypeError` or `\ValueError`:
+  an ICC profile tag, ComponentsConfiguration, CFAPattern, YCbCrSubSampling or a color map
+  stored as rationals; Canon and Minolta maker-note blocks likewise; an `infe` entry or a
+  `pitm` box cut short; an IPTC block ending inside a dataset header. Each reads as absent.
+- An Exif block too long for a JPEG segment was written with a length that wrapped, leaving
+  a file with no readable picture. A payload over 65,533 bytes now throws `TIOException`.
+- A HEIF holding XMP both in a `uuid` box and in an item read one and wrote the other. The
+  packet that is read is the one written.
+- Removing a value from a movie whose `moov` box sits ahead of its media with no free space
+  between threw, although the box only had to shrink. It keeps its length by gaining free
+  space of its own, when at least the eight bytes of a box are given up.
 
 ### Changed
 
+- **A scrub of fewer categories no longer removes what it cannot read.** `clearPrivateData()`
+  with any category used to drop a JPEG's or GIF's trailing data; it now does so only for
+  `TPrivacyCategory::TrailingData`, which `All` — the default — includes. Asking for `Location` no
+  longer costs a motion photo its video, and `getUnreadData()` says what was left unexamined.
+- **`clearPrivateData()` can throw.** A carrier that was cleaned and cannot be written back
+  is no longer skipped in silence and counted.
+- A JPEG with a segment whose length is under two bytes no longer opens.
+- Decoding a TIFF is several times faster for bilevel, grayscale, palette and plain RGB
+  pictures, which are converted a buffer at a time instead of a pixel at a time.
 - **`TIPTC::validate()` reports; it no longer changes the set.** Completing the envelope and
   the record versions, which it used to do, is `TIPTC::conform()`; `toBinary()` still does it
   for a set built from nothing. `TXMP::validate()` takes the same category flags as the rest.

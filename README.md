@@ -84,7 +84,9 @@ keeps its ICC profile inside the codestream, so those setters throw too.
 **Privacy scrubbing.** `clearPrivateData()` removes identifying information — location,
 authorship, camera identity, serial numbers, timestamps, software, maker notes, thumbnails —
 from every carrier a file holds, in a single call, by category. It leaves everything that
-describes the picture itself, so what you get back is still a useful photo.
+describes the picture itself, so what you get back is still a useful photo. What it cannot
+read — a second image appended to the file, a carrier that will not parse, a vendor's block —
+it removes whole by default, and `getUnreadData()` lists it for a caller who asks for less.
 
 **Private spaces.** The maker notes an EXIF rewrite must not disturb are exposed as byte
 ranges and bridged to the framework's reserved-space streams, so a consumer can edit around
@@ -104,6 +106,11 @@ moves it): reading one and writing it back holds three to four times its length,
 `fromFile()` and `fromStream()` stop a byte past the ceiling and throw, where the alternative
 is running out of memory, which no caller can catch. A longer file is opened with a lazy reader
 (`fromStreamLazy()`), which leaves the payloads where they are.
+
+The ceilings count what a file can multiply as well as what it states: a raster's samples
+and tiles, not only its pixels; the bytes a TIFF's fields and strips claim, since a thousand
+of them may name the same ones; and what a decoder may produce, which is what its strip or
+frame has room for and no more.
 
 All four are sized from one number, the memory budget, which is half of PHP's `memory_limit`
 unless one is set: under the stock 128M that is a file of 16 MiB, 32,768 parts, 8 MiB inflated
@@ -211,9 +218,9 @@ ignores them in a dependency:
 | `TCCITTFaxCompressor` | The CCITT bilevel fax codec, encode and decode: Modified Huffman, Group 3 (1D and 2D), Group 4 |
 | `TTIFFRaster` | The TIFF raster decoder behind `TTIFF::getImage()`: strips and tiles, chunky and planar, either byte order and fill order, unsigned, signed and floating-point samples of 1 to 64 bits with either predictor, and the bilevel/grayscale/palette/RGB/CMYK/YCbCr/L\*a\*b\* photometrics, normalized to 8-bit RGB |
 | `TTIFFDocument` / `TTIFFIfd` / `TTIFFTag` / `TTIFFDataType` | The TIFF 6.0 engine: tolerant parsing (warnings, not failures), offset-recomputing composition with pinned value areas, and all twelve data types |
-| `IPrivacyScrubbable` | The privacy contract: `clearPrivateData(int $types = TPrivacyCategory::All): int` on every metadata carrier and every image container |
+| `IPrivacyScrubbable` | The privacy contract on every metadata carrier and every image container: `clearPrivateData(int $types = TPrivacyCategory::All): int` removes by category, and `getUnreadData()` reports what a scrub by category could not look inside |
 | `IConformable` / `TConformanceCategory` | The conformance contract: `validate()` reports where metadata departs from its specification, `conform()` corrects it by category, on every metadata carrier and every image container |
-| `TPrivacyCategory` | The identifying-information categories `clearPrivateData()` removes, one bit each (Location, Author, Description, CameraModel, SerialNumber, Timestamp, Software, MakerNote, Thumbnail, Interoperability) with the `Identity`/`Provenance` presets and `All` (-1); its docblock tabulates what each flag removes in each carrier |
+| `TPrivacyCategory` | The identifying-information categories `clearPrivateData()` removes, one bit each (Location, Author, Description, CameraModel, SerialNumber, Timestamp, Software, MakerNote, Thumbnail, Interoperability), the three kinds of data the library does not read (TrailingData, UnreadCarrier, UnknownBlock; together `Unread`), the `Identity`/`Provenance` presets and `All` (-1); its docblock tabulates what each flag removes in each carrier |
 | `TEXIF` | The EXIF model: named IFDs, tag access by name (`getValueByName('FNumber')`), interpreted text (`getTextByName`), the IFD1 thumbnail, the embedded IPTC/XMP/IRB/PIM/makernote bridges, the private-space stream views that protect the maker notes on write, and `clearPrivateData()` for privacy scrubbing by category |
 | `TEXIFTags` | The EXIF-family tag knowledge base: TIFF/EXIF/GPS/Interoperability/Kodak groups with names, lookups, units, and special decoders |
 | `TMakernote` (+ `TCanonMakernote`, `TKonicaMinoltaMakernote`) | The camera-makernote decoder, driven by the maker facts in `TMakernoteTags::Headers`, with a registerable per-maker class map |
@@ -366,6 +373,39 @@ value is the number of items removed, and a second call removes nothing. IIM mak
 IPTC envelope's date and number mandatory, so the scrub replaces an existing envelope
 date with a fixed synthetic sentinel (`TIPTC::ScrubbedDate`) and re-derives the number
 from it, instead of letting the next write stamp today's date back in.
+
+#### What a scrub cannot read
+
+A category names a kind of fact, and is removed from everything the library reads. Some of
+a file it does not read, and there it cannot tell a location from an exposure time: it can
+only remove the whole. Three more flags name those, and `All` includes them, so the default
+call leaves nothing in the file unexamined:
+
+| Flag | What it is | For example |
+|---|---|---|
+| `TrailingData` | What follows the end of the picture, where a decoder of it does not look | The further images of a Multi-Picture JPEG, a motion photo's video, anything appended |
+| `UnreadCarrier` | A metadata carrier the library recognizes and did not read | A second Exif segment, an Exif chunk that does not parse, ImageMagick's raw profiles, a Brotli-compressed JPEG XL box, a movie track's user data |
+| `UnknownBlock` | A block whose purpose it does not know | A vendor's application segment, a private PNG chunk, an IPTC dataset with no definition |
+
+A scrub of fewer categories leaves all of that alone — asking for `Location` does not cost a
+motion photo its video — and so promises less than it seems to: the location is gone from
+what the library reads, and may remain in what it does not. `getUnreadData()` says what that
+is, without changing anything:
+
+```php
+$jpeg->clearPrivateData(TPrivacyCategory::Location);
+foreach ($jpeg->getUnreadData() as $name => $what) {
+    echo "$name: $what\n";   // Exif segments not read: 1 segment, 2114 bytes: a second copy, or one that did not parse
+}
+$jpeg->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier);   // the location, and every carrier that was not read
+$jpeg->getUnreadData(TPrivacyCategory::TrailingData);                           // only what follows the picture
+```
+
+Removing what is unread never moves anything a file addresses by offset: in HEIF, AVIF and
+movies an item's bytes are zeroed where they lie and a box becomes free space of the same
+length, and in AVI the place is left as padding. If a carrier is cleaned and the container
+then cannot write it back, `clearPrivateData()` throws rather than report a removal the file
+does not show.
 
 ### Checking and correcting metadata
 
