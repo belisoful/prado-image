@@ -57,7 +57,6 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor($w, $h);
 		ob_start();
 		imagejpeg($im);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -530,7 +529,6 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(8, 6);
 		ob_start();
 		imagepng($im);
-		imagedestroy($im);
 		$png = TPNG::fromString(ob_get_clean());
 		self::assertNull($png->getXmpText());
 
@@ -562,7 +560,6 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(16, 10);
 		ob_start();
 		imagewebp($im);
-		imagedestroy($im);
 		$webp = TWebP::fromString(ob_get_clean());
 		self::assertNull($webp->getXmpText());
 		self::assertNull($webp->getRIFF()->getChunk(TRIFFChunkType::Vp8Extended));

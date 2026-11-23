@@ -361,7 +361,6 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 				$data .= imagecolorat($mono, $x, $y) === $blackIndex ? "\x00" : "\x01";
 			}
 		}
-		imagedestroy($mono);
 		return $data;
 	}
 
@@ -392,7 +391,6 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 				$pixels .= chr(imagecolorat($quantized, $x, $y) & 0xFF);
 			}
 		}
-		imagedestroy($quantized);
 		return [$palette, $pixels];
 	}
 }

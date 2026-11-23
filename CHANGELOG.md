@@ -319,6 +319,10 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   renamed over like any other. The docblock and the README say what a save does not do: flush
   to the disk, keep the owner or hard links, or hide the path in its messages.
   ([php-image#5](https://github.com/belisoful/php-image/issues/5))
+- PHP 8.5 deprecates `imagedestroy()`, which has done nothing since 8.0, and `ord()` of a
+  string that is not one byte long. The GD library called the first after quantizing a
+  picture and the HEIF writer the second when it added an item reference; a GIF color table
+  cut short mid-color reached the second as well, and now reads its missing bytes as zero. In a PRADO application, where a deprecation is an exception, each was a failure.
 - One IPTC dataset with no definition made the whole block read as absent, and a rewrite of
   the file then dropped it: byline, copyright and all. A dataset in records 1 to 9 that
   `TIPTC` does not define is kept as its bytes and written back where it stood.

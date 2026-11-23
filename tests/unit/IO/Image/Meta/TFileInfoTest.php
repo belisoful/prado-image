@@ -16,7 +16,6 @@ class TFileInfoTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(16, 12);
 		ob_start();
 		imagejpeg($im);
-		imagedestroy($im);
 		return TJPEG::fromString(ob_get_clean());
 	}
 

@@ -28,7 +28,6 @@ class TWebPStreamingTest extends PHPUnit\Framework\TestCase
 		ob_start();
 		imagewebp($gd);
 		$bytes = (string) ob_get_clean();
-		imagedestroy($gd);
 		return $bytes;
 	}
 

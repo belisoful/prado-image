@@ -55,7 +55,6 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$im = $this->gdImage($w, $h);
 		ob_start();
 		imagejpeg($im, null, 90);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -244,7 +243,6 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$jfxx = new TJFXX();
 		$thumb = $this->gdImage(8, 8);
 		$jfxx->setImage($thumb, TJFXX::COLOR_THUMB);
-		imagedestroy($thumb);
 
 		$jpeg = TJPEG::fromString($this->jpegBytes());
 		$jpeg->setJFXX($jfxx);                             // injected: no jfxx segment yet

@@ -65,7 +65,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$jfif = new TJFIF();
 		$image = $this->image();
 		$jfif->setImage($image);
-		imagedestroy($image);
 		self::assertTrue($jfif->hasImage());
 		$withThumbnail = strlen($jfif->toBinary());
 
@@ -115,7 +114,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$jfif->setYDensity(200);
 		$image = $this->image(4, 3);
 		$jfif->setImage($image);
-		imagedestroy($image);
 		$binary = $jfif->toBinary();
 
 		// The stream is read to its end and parsed like the equivalent string.
@@ -200,7 +198,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$jfxx = new TJFXX();
 		$image = $this->image(8, 6);
 		self::assertTrue($jfxx->setImage($image, TJFXX::PALETTE_THUMB));
-		imagedestroy($image);
 		self::assertNotNull($jfxx->getPalette());
 
 		self::assertTrue($jfxx->setImage(null));
@@ -222,7 +219,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$jfxx = new TJFXX();
 		$image = $this->image();
 		self::assertFalse($jfxx->setImage($image, 0x99));
-		imagedestroy($image);
 
 		// Nothing was stored, so the caller cannot mistake the refusal for a thumbnail.
 		self::assertSame(0, $jfxx->getXThumbnail());
@@ -245,7 +241,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$jfxx = new TJFXX();
 		$image = $this->image();
 		$jfxx->setImage($image, TJFXX::COLOR_THUMB);
-		imagedestroy($image);
 		self::assertIsString($jfxx->toBinary());
 
 		// An encoding no reader knows is refused rather than written with a JFXX header.
@@ -258,7 +253,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$jfxx = new TJFXX();
 		$image = $this->image(4, 3);
 		$jfxx->setImage($image, TJFXX::COLOR_THUMB);
-		imagedestroy($image);
 		$binary = (string) $jfxx->toBinary();
 
 		$parsed = TJFXX::parse(TStream::fromString($binary));
@@ -293,7 +287,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$image = $this->noise(32, 32);
 		$jfxx = new TJFXX();
 		self::assertTrue($jfxx->setImage($image, TJFXX::EFFICIENCY_THUMB, 100));
-		imagedestroy($image);
 
 		self::assertSame(TJFXX::PALETTE_THUMB, $jfxx->getFormat());
 		self::assertSame(768, strlen((string) $jfxx->getPalette()));
@@ -314,7 +307,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$image = $this->image(8, 8);
 		$jfxx = new TJFXX();
 		self::assertTrue($jfxx->setImage($image, TJFXX::EFFICIENCY_THUMB));
-		imagedestroy($image);
 
 		self::assertSame(TJFXX::COLOR_THUMB, $jfxx->getFormat());
 		self::assertNull($jfxx->getPalette());
@@ -324,7 +316,6 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		$large = $this->image(64, 64);
 		$jpeg = new TJFXX();
 		self::assertTrue($jpeg->setImage($large, TJFXX::EFFICIENCY_THUMB));
-		imagedestroy($large);
 		self::assertSame(TJFXX::JPEG_THUMB, $jpeg->getFormat());
 		self::assertLessThan(64 * 64 + 768, strlen((string) $jpeg->getThumbnail()));
 	}

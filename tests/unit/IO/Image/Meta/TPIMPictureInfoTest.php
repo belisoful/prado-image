@@ -133,7 +133,6 @@ class TPIMPictureInfoTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(8, 8);
 		ob_start();
 		imagejpeg($im);
-		imagedestroy($im);
 		$jpeg = TJPEG::fromString(ob_get_clean());
 
 		$info = new TPictureInfo();

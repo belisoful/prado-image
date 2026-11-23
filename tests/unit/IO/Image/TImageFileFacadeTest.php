@@ -36,7 +36,6 @@ class TImageFileFacadeTest extends PHPUnit\Framework\TestCase
 			'WEBP' => imagewebp($gd),
 		};
 		$bytes = (string) ob_get_clean();
-		imagedestroy($gd);
 		return $bytes;
 	}
 

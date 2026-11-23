@@ -332,8 +332,6 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 				self::assertSame($expected, imagecolorat($image, $x, $y));
 			}
 		}
-		imageDestroy($refImage);
-		imageDestroy($image);
 	}
 
 	public function testConformCompletesTheEnvelopeAndTheRecordVersions()
@@ -1043,7 +1041,6 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 	private function withGraphicsLibrary(IImageGraphicsLibrary $library, callable $callback): void
 	{
 		$property = new ReflectionProperty(TImageGraphics::class, '_libraries');
-		$property->setAccessible(true);
 		$saved = $property->getValue();
 		$property->setValue(null, [TImageGraphics::GdLibraryClass => $library] + $saved);
 		try {
@@ -1072,7 +1069,6 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		});
 		self::assertFalse($this->obj->contains(TIPTCTags::RasterizedCaption));
 
-		imagedestroy($source);
 	}
 
 	public function testReadFromANonSeekableStream()

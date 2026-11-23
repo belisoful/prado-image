@@ -540,7 +540,7 @@ class TGIFFrame extends TComponent
 		for ($i = 0, $n = strlen($indexes); $i < $n; $i++) {
 			$index = ord($indexes[$i]);
 			$offset = ($index < $colors ? $index : 0) * 3;
-			$rgb .= substr($palette, $offset, 3);
+			$rgb .= str_pad(substr($palette, $offset, 3), 3, "\0");   // a table cut short mid-color gives what it has
 		}
 		$image = static::GraphicsClass::fromRgbPixels($rgb, $this->_width, $this->_height, $mode);
 		if ($image === false) {

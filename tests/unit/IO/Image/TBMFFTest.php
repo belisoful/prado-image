@@ -717,7 +717,7 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		$bmff->addItem('mime', 'x', 'n', 'text/plain');
 		$round = TBMFF::fromString($bmff->toBinary());
 		self::assertCount(2, $round->getItems());
-		self::assertSame(1, ord((string) $round->getBox('meta')?->getChild('iinf')?->getPayload()), 'the version is unchanged');
+		self::assertSame(1, ord(substr((string) $round->getBox('meta')?->getChild('iinf')?->getPayload(), 0, 1)), 'the version is unchanged');
 		self::assertSame($data, $round->getItemData($round->getItemById(1)));
 	}
 
@@ -1632,7 +1632,6 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 
 		[, , $entries] = (function (TBMFF $b) {
 			$read = new ReflectionMethod($b, 'readAssociations');
-			$read->setAccessible(true);
 			$ipma = $b->getBox('meta')?->getChild('iprp')?->getChild('ipma');
 			return $read->invoke($b, (string) $ipma?->getPayload());
 		})(TBMFF::fromString($bmff->toBinary()));

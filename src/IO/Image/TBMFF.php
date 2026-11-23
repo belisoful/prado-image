@@ -1988,7 +1988,7 @@ class TBMFF extends TImageFile
 			$iref->setChildren([]);
 			$meta->addChild($iref);
 		}
-		$wide = ord(str_pad($iref->getFullBoxHeader(), 1, "\0")) >= 1;   // version 1 widens the ids
+		$wide = ord($iref->getFullBoxHeader()[0] ?? "\0") >= 1;   // version 1 widens the ids
 		$body = ($wide ? pack('N', $from) : pack('n', $from)) . pack('n', 1) . ($wide ? pack('N', $to) : pack('n', $to));
 		$iref->addChild(new (static::BoxClass)(self::ContentDescribes, $body));
 	}
