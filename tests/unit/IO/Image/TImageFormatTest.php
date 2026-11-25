@@ -513,11 +513,25 @@ class TImageFormatTest extends PHPUnit\Framework\TestCase
 		return "\x1C\x02" . chr($dataset) . pack('n', strlen($value)) . $value;
 	}
 
+	/** @var string[] The temporary files a test wrote, removed when it ends. */
+	private array $_tempFiles = [];
+
+	protected function tearDown(): void
+	{
+		foreach ($this->_tempFiles as $path) {
+			if (is_file($path)) {
+				unlink($path);
+			}
+		}
+		$this->_tempFiles = [];
+	}
+
 	/** Writes bytes to a temp file iptcembed can read, returns its path. */
 	private function tempFile(string $bytes): string
 	{
 		$path = tempnam(sys_get_temp_dir(), 'iptc');
 		file_put_contents($path, $bytes);
+		$this->_tempFiles[] = $path;
 		return $path;
 	}
 }
