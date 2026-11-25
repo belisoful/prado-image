@@ -190,7 +190,8 @@ class TWebP extends TImageFile
 			return null;
 		}
 		try {
-			$exif = static::ExifClass::fromTiffString($data);
+			// Some writers put the signature of a JPEG segment before the TIFF structure.
+			$exif = static::ExifClass::fromSegment($data) ?: static::ExifClass::fromTiffString($data);
 		} catch (TIOException $e) {
 			return null;
 		}

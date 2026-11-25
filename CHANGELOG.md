@@ -196,8 +196,11 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   PNG and its extensions in a GIF; a JPEG XL file's Brotli-compressed boxes and its JPEG
   reconstruction data; a movie track's user data, Apple's keyed metadata and a QuickTime XMP
   atom, which is where a phone records where a video was taken. A second copy of
-  the Exif block or the XMP packet is now read and cleaned by category where it lies, and so
-  is a carrier held inside another — the fields of an Exif block, the copies in a Photoshop
+  the Exif block or the XMP packet is now read and cleaned by category where it lies; so is
+  a carrier in the form another tool gives it — ImageMagick's `exif`, `APP1` and `xmp` raw
+  profiles in a PNG, which `getEXIF()` and `getXMP()` now read where the file has no chunk of
+  the standard's own, its IPTC and Photoshop extensions in a GIF, a PNG or WebP Exif chunk
+  behind the signature of a JPEG segment — and so is a carrier held inside another — the fields of an Exif block, the copies in a Photoshop
   block — down to the second level of nesting. The rest is reported by
   `getUnreadData()` and removed by the default scrub; see Unread data under Added.
 - **A scrub that could not write a carrier back counted it as removed.** An Exif item stored

@@ -95,10 +95,12 @@ class TGIF extends TImageFile
 	public const AnimationIdentities = [self::NetscapeIdentity, 'ANIMEXTS1.0'];
 
 	/**
-	 * @var string[] The identities ImageMagick writes an IPTC record set and a Photoshop
-	 *   resource block under: carriers, in a form this class does not read.
+	 * @var array<string, string> The identities ImageMagick writes an IPTC record set and
+	 *   a Photoshop resource block under, each with the kind of carrier it holds.  The
+	 *   format has no place of its own for either, so neither has an accessor; a scrub
+	 *   reads and cleans them where they lie.
 	 */
-	public const ForeignCarrierIdentities = ['MGKIPTC0000', 'MGK8BIM0000'];
+	public const ForeignCarrierIdentities = ['MGKIPTC0000' => 'IPTC', 'MGK8BIM0000' => 'Photoshop'];
 
 	/** @var string The version signature. */
 	private string $_version = self::Signature89a;
@@ -495,7 +497,13 @@ class TGIF extends TImageFile
 		$copies = [];
 		$seen = false;
 		foreach ($this->_blocks as $index => $block) {
-			if (!$block instanceof TGIFExtension || $block->getApplicationIdentifier() !== self::XmpIdentity) {
+			$identity = $block instanceof TGIFExtension ? (string) $block->getApplicationIdentifier() : '';
+			if (isset(self::ForeignCarrierIdentities[$identity])) {
+				$copies[$index] = [self::ForeignCarrierIdentities[$identity], $block->getApplicationData(), function (string $bytes) use ($index, $identity): void {
+					$this->_blocks[$index] = static::ExtensionClass::application($identity, $bytes);
+				}];
+			}
+			if ($identity !== self::XmpIdentity) {
 				continue;
 			}
 			if ($seen) {
@@ -534,8 +542,10 @@ class TGIF extends TImageFile
 					$unread[$index] = ['metadata extensions not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or another tool\'s own form of a carrier'];
 				}
 				$seen[$identity] = true;
-			} elseif (in_array($identity, self::ForeignCarrierIdentities, true)) {
-				$unread[$index] = ['metadata extensions not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or another tool\'s own form of a carrier'];
+			} elseif (isset(self::ForeignCarrierIdentities[$identity])) {
+				if (!isset($further[$index])) {
+					$unread[$index] = ['metadata extensions not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or another tool\'s own form of a carrier'];
+				}
 			} elseif (!in_array($identity, self::AnimationIdentities, true)) {
 				$unread[$index] = ['application extensions of unknown purpose', TPrivacyCategory::UnknownBlock, 'not an application this library knows'];
 			}
