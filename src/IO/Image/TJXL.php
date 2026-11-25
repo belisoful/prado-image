@@ -598,6 +598,33 @@ class TJXL extends TImageFile
 	}
 
 	/**
+	 * Lists the copies of the Exif block and the XMP packet after the first of each.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 *   of each, as {@see TImageFile::findFurtherCopies()} gives them.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		$copies = [];
+		$seen = [];
+		foreach ($this->_boxes as $index => $box) {
+			$type = $box->getType();
+			if (!in_array($type, self::ReadOnceBoxes, true)) {
+				continue;
+			}
+			if (isset($seen[$type])) {
+				$payload = $box->getPayload();
+				// An Exif box opens with the four-byte offset of its TIFF header.
+				$skip = $type === self::ExifBox ? 4 + (int) (unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]) : 0;
+				$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', substr($payload, $skip), function (string $bytes) use ($box, $type): void {
+					$box->setPayload(($type === self::ExifBox ? pack('N', 0) : '') . $bytes);
+				}];
+			}
+			$seen[$type] = true;
+		}
+		return $copies;
+	}
+
+	/**
 	 * Says which boxes a scrub should know of.  A Brotli-compressed box is a carrier
 	 * this library cannot open, and the JPEG reconstruction box holds the segments of
 	 * the JPEG the picture was made from, its Exif, IPTC and comments among them: both
@@ -610,9 +637,11 @@ class TJXL extends TImageFile
 	{
 		$unread = [];
 		$seen = [];
+		// The second copies that read are cleaned by category, and are not unread.
+		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
 		foreach ($this->_boxes as $index => $box) {
 			$type = $box->getType();
-			if ($type === self::BrotliBox || $type === self::JpegReconstructionBox || isset($seen[$type])) {
+			if ($type === self::BrotliBox || $type === self::JpegReconstructionBox || (isset($seen[$type]) && !isset($further[$index]))) {
 				$unread[$index] = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'compressed, a second copy, or the segments of the JPEG the picture came from'];
 			} elseif (!in_array($type, self::ReadOnceBoxes, true) && !in_array($type, self::KnownBoxes, true)) {
 				$unread[$index] = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows'];

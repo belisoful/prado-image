@@ -60,7 +60,7 @@ use Prado\TEnumerable;
  * ```php
  * $jpeg->clearPrivateData(TPrivacyCategory::Location);                                 // leaves what it cannot read
  * $jpeg->getUnreadData();                                                             // and this says what that is
- * $jpeg->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier);   // a second Exif block goes too
+ * $jpeg->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier);   // a carrier that did not parse goes too
  * ```
  *
  * {@see Identity} groups the person-linked flags (Author, SerialNumber, MakerNote) and
@@ -117,9 +117,9 @@ class TPrivacyCategory extends TEnumerable
 	public const TrailingData = 1 << 10;
 
 	/**
-	 * A metadata carrier this library recognizes and did not read: a second copy where it
-	 * models one, one that did not parse, one stored compressed or in another tool's
-	 * form.  It may hold anything its kind of carrier holds.
+	 * A metadata carrier this library recognizes and did not read: one that did not
+	 * parse, one stored compressed or in another tool's form, a second copy of a kind
+	 * it reads only once.  It may hold anything its kind of carrier holds.
 	 */
 	public const UnreadCarrier = 1 << 11;
 

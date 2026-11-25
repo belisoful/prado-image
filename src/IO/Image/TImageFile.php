@@ -806,6 +806,16 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			}
 		}
 
+		// A further copy of a carrier is cleaned like the one that is read, and written
+		// back in the place it was found.
+		foreach ($this->findFurtherCarriers() as [, $carrier, $write]) {
+			$count = $carrier->clearPrivateData($types);
+			if ($count > 0) {
+				$write($carrier instanceof TXMP ? $carrier->toPacketText(false) : $carrier->toBinary());
+				$removed += $count;
+			}
+		}
+
 		// The carriers most containers share, reached through their own accessors so a
 		// container's overrides (PNG's 8BIM text chunk, WebP's RIFF chunk) are honored.
 		foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB'] as $carrier) {
@@ -858,12 +868,70 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 				}
 			}
 		}
+		foreach ($this->findFurtherCarriers() as [$name, $carrier]) {
+			foreach ($carrier->getUnreadData($types) as $inner => $what) {
+				$unread["$name: $inner"] = $what;
+			}
+		}
 		foreach ($this->findUnreadPacket() + $this->findUnreadData() as $name => [$category, $what]) {
 			if ($types & $category) {
 				$unread[$name] = $what;
 			}
 		}
 		return $unread;
+	}
+
+	/**
+	 * Finds the copies of the Exif block and the XMP packet the container holds beside
+	 * the one each accessor reads: a second segment, chunk, box or item of the same kind.
+	 * A container lists each with its bytes as they lie and the means of writing new
+	 * bytes in that same place; whether the bytes read as a carrier is not its concern.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> For each copy: `Exif`
+	 *   or `XMP`, its bytes, and a function that takes the bytes to put in their place.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		return [];
+	}
+
+	/**
+	 * Reads a further copy of a carrier from its bytes.
+	 * @param string $kind `Exif` for a TIFF structure, with or without the signature a
+	 *   segment gives it, or `XMP` for a packet.
+	 * @param string $bytes The bytes.
+	 * @return null|TEXIF|TXMP The carrier, or null when the bytes do not read as one.
+	 */
+	protected function readFurtherCarrier(string $kind, string $bytes): null|TEXIF|TXMP
+	{
+		if ($kind === 'XMP') {
+			$xmp = static::XmpClass::parse($bytes);
+			return $xmp === false ? null : $xmp;
+		}
+		try {
+			$exif = static::ExifClass::fromSegment($bytes) ?: static::ExifClass::fromTiffString($bytes);
+		} catch (TIOException $e) {
+			return null;
+		}
+		$exif->setIsTiffFile(false);
+		return $exif;
+	}
+
+	/**
+	 * Reads the {@see findFurtherCopies() further copies} that read as what they are.
+	 * One that does not is an unread carrier, which the container reports as such.
+	 * @return array<int, array{0: string, 1: TEXIF|TXMP, 2: \Closure}> For each: its name in
+	 *   a report, the carrier, and the function that writes its bytes back.
+	 */
+	protected function findFurtherCarriers(): array
+	{
+		$carriers = [];
+		foreach ($this->findFurtherCopies() as [$kind, $bytes, $write]) {
+			$carrier = $this->readFurtherCarrier($kind, $bytes);
+			if ($carrier !== null) {
+				$carriers[] = ['further copy of ' . $kind, $carrier, $write];
+			}
+		}
+		return $carriers;
 	}
 
 	/**

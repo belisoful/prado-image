@@ -486,6 +486,29 @@ class TGIF extends TImageFile
 	}
 
 	/**
+	 * Lists the copies of the Exif block and the XMP packet after the first of each.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 *   of each, as {@see TImageFile::findFurtherCopies()} gives them.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		$copies = [];
+		$seen = false;
+		foreach ($this->_blocks as $index => $block) {
+			if (!$block instanceof TGIFExtension || $block->getApplicationIdentifier() !== self::XmpIdentity) {
+				continue;
+			}
+			if ($seen) {
+				$copies[$index] = ['XMP', $block->getApplicationData(), function (string $bytes) use ($index): void {
+					$this->_blocks[$index] = static::ExtensionClass::rawApplication(self::XmpIdentity, $bytes);
+				}];
+			}
+			$seen = true;
+		}
+		return $copies;
+	}
+
+	/**
 	 * Says which blocks are application extensions a scrub should know of.  The first
 	 * XMP packet and the first color profile are read, and the loop count is the
 	 * animation's: an extension after the first of an identity read only once is an
@@ -499,13 +522,15 @@ class TGIF extends TImageFile
 	{
 		$unread = [];
 		$seen = [];
+		// The second copies that read are cleaned by category, and are not unread.
+		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
 		foreach ($this->_blocks as $index => $block) {
 			$identity = $block instanceof TGIFExtension ? $block->getApplicationIdentifier() : null;
 			if ($identity === null) {
 				continue;
 			}
 			if (in_array($identity, self::ReadIdentities, true)) {
-				if (isset($seen[$identity])) {
+				if (isset($seen[$identity]) && !isset($further[$index])) {
 					$unread[$index] = ['metadata extensions not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or another tool\'s own form of a carrier'];
 				}
 				$seen[$identity] = true;

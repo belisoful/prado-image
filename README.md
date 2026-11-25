@@ -401,7 +401,7 @@ call leaves nothing in the file unexamined:
 | Flag | What it is | For example |
 |---|---|---|
 | `TrailingData` | What follows the end of the picture, where a decoder of it does not look | The further images of a Multi-Picture JPEG, a motion photo's video, anything appended |
-| `UnreadCarrier` | A metadata carrier the library recognizes and did not read | A second Exif segment, an Exif chunk that does not parse, ImageMagick's raw profiles, a Brotli-compressed JPEG XL box, a movie track's user data |
+| `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, ImageMagick's raw profiles, a Brotli-compressed JPEG XL box, a movie track's user data |
 | `UnknownBlock` | A block whose purpose it does not know | A vendor's application segment, a private PNG chunk, an IPTC dataset with no definition |
 
 A scrub of fewer categories leaves all of that alone — asking for `Location` does not cost a
@@ -412,7 +412,7 @@ is, without changing anything:
 ```php
 $jpeg->clearPrivateData(TPrivacyCategory::Location);
 foreach ($jpeg->getUnreadData() as $name => $what) {
-    echo "$name: $what\n";   // Exif segments not read: 1 segment, 2114 bytes: a second copy, or one that did not parse
+    echo "$name: $what\n";   // Exif segments not read: 1 segment, 2114 bytes: a second copy that did not parse, or one the library does not read twice
 }
 $jpeg->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier);   // the location, and every carrier that was not read
 $jpeg->getUnreadData(TPrivacyCategory::TrailingData);                           // only what follows the picture
