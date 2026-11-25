@@ -200,7 +200,9 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   a carrier in the form another tool gives it — ImageMagick's `exif`, `APP1` and `xmp` raw
   profiles in a PNG, which `getEXIF()` and `getXMP()` now read where the file has no chunk of
   the standard's own, its IPTC and Photoshop extensions in a GIF, a PNG or WebP Exif chunk
-  behind the signature of a JPEG segment — so is a movie's metadata outside its
+  behind the signature of a JPEG segment — so are the further
+  images of a Multi-Picture JPEG, each cleaned as the JPEG it is and kept, where the index
+  accounts for them all; so is a movie's metadata outside its
   own user data — Apple's keyed metadata by key (`TBMFF::getKeyedMetadata()` reads the
   movie's), a track's user data by atom, a QuickTime XMP atom as a packet — and so is a
   carrier held inside another — the fields of an Exif block, the copies in a Photoshop
@@ -260,7 +262,7 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   digests of something else.
 - A privacy scrub left identifying data in place. XMP face regions (`mwg-rs:Regions` and
   Microsoft's `MP:RegionInfo`, which name the people pictured) are now removed under `Author`;
-  and `clearPrivateData()` on a JPEG or GIF drops the trailing data, since an MPF secondary
+  and `clearPrivateData()` on a JPEG or GIF drops the trailing data it does not read, since an MPF secondary
   image carries its own EXIF, GPS included, that no carrier scrub reached (by default, and
   whenever `TrailingData` is among the categories; see Changed).
 - Malformed metadata raised PHP errors where it should have read as absent, each found by

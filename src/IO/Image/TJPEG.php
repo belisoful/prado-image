@@ -246,6 +246,17 @@ class TJPEG extends TImageFile
 	/** @var int The length of the deferred scan in bytes. */
 	private int $_scanLength = 0;
 
+	/**
+	 * @var ?int How far the scan began after the header of the Multi-Picture index in the
+	 *   bytes that were read, or null when the file has no index or was not read whole.
+	 *   The index gives each further image's place from its own header, so this is what
+	 *   turns that into a place in the scan.
+	 */
+	private ?int $_mpOrigin = null;
+
+	/** @var int The length of the first image in the bytes that were read, which its entry in the index states. */
+	private int $_mpFirstLength = 0;
+
 	/** @var ?TJFIF The parsed JFIF (APP0), or null when absent. */
 	private ?TJFIF $_jfif = null;
 
@@ -864,7 +875,7 @@ class TJPEG extends TImageFile
 			$this->setPictureInfo(null);
 			$removed++;
 		}
-		return $removed;
+		return $removed + $this->clearMultiPictureImages($types);
 	}
 
 	/**
@@ -880,12 +891,26 @@ class TJPEG extends TImageFile
 		$trailing = strlen($this->getTrailingData());
 		$kinds = [];
 		$indexes = 0;
+		// The further images an index accounts for are read, and cleaned by category:
+		// what is left of the trailing data is what lies around them.
+		$pictures = $this->findMultiPictureImages();
+		if ($pictures !== null) {
+			$around = $trailing - array_sum(array_column($pictures['images'], 1));
+			if ($around > 0) {
+				$found['data after the end of the image'] = [
+					TPrivacyCategory::TrailingData,
+					sprintf('%d bytes around the further images: video, or anything appended', $around),
+					fn () => $this->writeMultiPictureImages($pictures, [], false),
+				];
+			}
+			$trailing = 0;
+		}
 		foreach ($this->getSegmentsDirect() as $segment) {
 			if ($segment['kind'] !== 'raw') {
 				continue;
 			}
 			if ($segment['marker'] === self::APP2 && str_starts_with($segment['payload'], self::MPF_IDENTIFIER)) {
-				$indexes++;
+				$indexes += $pictures === null ? 1 : 0;
 				continue;
 			}
 			$kind = $this->classifyUnreadSegment($segment['marker'], $segment['payload']);
@@ -1007,6 +1032,7 @@ class TJPEG extends TImageFile
 
 		$chunks = ['icc' => [], 'irb' => [], 'jumbf' => [], 'xmpext' => []];
 		$parts = 0;
+		$index = null;
 		$i = 2;
 		while ($i + 1 < $len) {
 			if (ord($bytes[$i]) !== self::MARKER_PREFIX) {
@@ -1016,6 +1042,10 @@ class TJPEG extends TImageFile
 			$marker = ord($bytes[$i + 1]);
 			if ($marker === self::EOI || $marker === self::SOS) { // keep the rest as the scan
 				$this->setScanDirect(substr($bytes, $i));
+				if ($index !== null) {
+					$this->_mpOrigin = $i - $index;
+					$this->_mpFirstLength = $i + $this->endOfImage($this->getScanDirect());
+				}
 				break;
 			}
 			if (!self::markerHasLength($marker)) {
@@ -1029,6 +1059,9 @@ class TJPEG extends TImageFile
 			self::assertSegmentLength($segLen);
 			$payload = substr($bytes, $i + 4, $segLen - 2);
 			self::assertPartCount(++$parts, $len);
+			if ($marker === self::APP2 && $index === null && str_starts_with($payload, self::MPF_IDENTIFIER)) {
+				$index = $i + 4 + strlen(self::MPF_IDENTIFIER);   // where the header of the index begins
+			}
 			$this->ingestSegment($marker, $payload, $chunks);
 			$i += 2 + $segLen;
 		}
@@ -1499,10 +1532,226 @@ class TJPEG extends TImageFile
 		$out = $this->markerBytes(self::SOI);
 		$out .= $this->composeInjectedHead();
 		$iccEmitted = false;
+		$index = null;
 		foreach ($this->getSegments() as $segment) {
+			if ($index === null && $this->_mpOrigin !== null && $this->isMultiPictureIndex($segment)) {
+				$index = strlen($out) + 4;   // past the marker and the length, where the payload begins
+			}
 			$out .= $this->composeSegment($segment, $iccEmitted);
 		}
-		return $out . $this->getScanDirect();
+		$scan = $this->getScanDirect();
+		if ($index !== null) {
+			// The index states where each further image lies from its own header, and how
+			// long the first image is: both move when a segment before the scan changes.
+			$length = (int) (unpack('n', substr($out, $index - 2, 2))[1]) - 2;
+			$moved = (strlen($out) - $index - strlen(self::MPF_IDENTIFIER)) - $this->_mpOrigin;
+			$grown = strlen($out) + $this->endOfImage($scan) - $this->_mpFirstLength;
+			$out = substr_replace($out, $this->shiftMultiPictureIndex(substr($out, $index, $length), $moved, $grown), $index, $length);
+		}
+		return $out . $scan;
+	}
+
+	//
+	// ─── The further images of a Multi-Picture file ──────────────────────────
+	//
+
+	/**
+	 * Indicates whether a segment is the index of a Multi-Picture file: the APP2 segment
+	 * that lists the images after the first.
+	 * @param array{marker: int, kind: string, payload: string} $segment The segment.
+	 * @return bool Whether it is one.
+	 */
+	protected function isMultiPictureIndex(array $segment): bool
+	{
+		return $segment['marker'] === self::APP2 && $segment['kind'] === 'raw' && str_starts_with($segment['payload'], self::MPF_IDENTIFIER);
+	}
+
+	/**
+	 * Reads the entries of a Multi-Picture index: for each image its length and how far
+	 * it lies after the header of the index, which is none for the first.
+	 * @param string $payload The payload of the index segment.
+	 * @return ?array{big: bool, table: int, entries: array<int, array{0: int, 1: int}>} The
+	 *   byte order, where the table of entries begins in the payload, and each entry's
+	 *   length and offset; null when the payload holds no table that reads.
+	 */
+	protected function readMultiPictureIndex(string $payload): ?array
+	{
+		$base = strlen(self::MPF_IDENTIFIER);
+		$header = substr($payload, $base, 4);
+		if ($header !== "II*\0" && $header !== "MM\0*") {
+			return null;
+		}
+		$big = $header === "MM\0*";
+		$long = $big ? 'N' : 'V';
+		$short = $big ? 'n' : 'v';
+		$number = static fn (string $format, int $at): int => (int) (unpack($format, str_pad(substr($payload, $at, 4), 4, "\0"))[1]);
+		$directory = $base + $number($long, $base + 4);
+		$count = $number($short, $directory);
+		for ($field = $directory + 2; $count > 0 && $field + 12 <= strlen($payload); $field += 12, $count--) {
+			if ($number($short, $field) !== 0xB002) {
+				continue;
+			}
+			$table = $base + $number($long, $field + 8);
+			$images = intdiv($number($long, $field + 4), 16);
+			if ($images < 1 || $table + 16 * $images > strlen($payload)) {
+				return null;
+			}
+			$entries = [];
+			for ($image = 0; $image < $images; $image++) {
+				$entries[] = [$number($long, $table + 16 * $image + 4), $number($long, $table + 16 * $image + 8)];
+			}
+			return ['big' => $big, 'table' => $table, 'entries' => $entries];
+		}
+		return null;
+	}
+
+	/**
+	 * Writes the entries of a Multi-Picture index back into its payload.
+	 * @param string $payload The payload of the index segment.
+	 * @param array{big: bool, table: int, entries: array<int, array{0: int, 1: int}>} $index The index, as read.
+	 * @return string The payload, each entry's length and offset replaced.
+	 */
+	protected function writeMultiPictureIndex(string $payload, array $index): string
+	{
+		foreach ($index['entries'] as $image => [$length, $offset]) {
+			$payload = substr_replace($payload, pack($index['big'] ? 'NN' : 'VV', $length, $offset), $index['table'] + 16 * $image + 4, 8);
+		}
+		return $payload;
+	}
+
+	/**
+	 * Corrects a Multi-Picture index for a first image that is written differently from
+	 * the way it was read.
+	 * @param string $payload The payload of the index segment.
+	 * @param int $moved How much further after the header of the index the scan begins.
+	 * @param int $grown How much longer the first image is.
+	 * @return string The payload: the same bytes when neither changed, or it holds no table.
+	 */
+	protected function shiftMultiPictureIndex(string $payload, int $moved, int $grown): string
+	{
+		$index = $this->readMultiPictureIndex($payload);
+		if ($index === null || ($moved === 0 && $grown === 0)) {
+			return $payload;
+		}
+		foreach ($index['entries'] as $image => [$length, $offset]) {
+			$index['entries'][$image] = $offset === 0 ? [$length + $grown, 0] : [$length, $offset + $moved];
+		}
+		return $this->writeMultiPictureIndex($payload, $index);
+	}
+
+	/**
+	 * Finds the images a Multi-Picture file keeps after its first, each a whole JPEG with
+	 * metadata of its own, and reads each.  They are read only where the index accounts
+	 * for all of them: every entry lies after the end of the first image, within the
+	 * file, and reads as a JPEG.  An index that does not is left alone, and what follows
+	 * the first image is then data that is not read.
+	 * @return ?array{segment: int, index: array{big: bool, table: int, entries: array<int, array{0: int, 1: int}>}, images: array<int, array{0: int, 1: int, 2: static}>}
+	 *   The place of the index among the segments, the index, and for each further image,
+	 *   by its number in the index: where it begins in the scan, its length, and the image.
+	 *   Null when there is no index, or it does not account for its images.
+	 */
+	protected function findMultiPictureImages(): ?array
+	{
+		if ($this->_mpOrigin === null) {
+			return null;
+		}
+		foreach ($this->getSegmentsDirect() as $place => $segment) {
+			if (!$this->isMultiPictureIndex($segment)) {
+				continue;
+			}
+			$index = $this->readMultiPictureIndex($segment['payload']);
+			$scan = $this->getScanDirect();
+			$images = [];
+			foreach ($index['entries'] ?? [] as $image => [$length, $offset]) {
+				if ($offset === 0) {
+					continue;   // the first image, which is this one
+				}
+				$start = $offset - $this->_mpOrigin;
+				if ($start < $this->endOfImage($scan) || $length < 4 || $start + $length > strlen($scan)) {
+					return null;
+				}
+				try {
+					$picture = static::fromString(substr($scan, $start, $length));
+				} catch (TIOException $e) {
+					return null;
+				}
+				$picture->_mpOrigin = null;   // an image inside an image is not looked for
+				$images[$image] = [$start, $length, $picture];
+			}
+			return $images === [] ? null : ['segment' => $place, 'index' => $index, 'images' => $images];
+		}
+		return null;
+	}
+
+	/**
+	 * Puts the further images of a Multi-Picture file back after the first, in the order
+	 * they lay in, and makes the index say where each now is.
+	 * @param array{segment: int, index: array{big: bool, table: int, entries: array<int, array{0: int, 1: int}>}, images: array<int, array{0: int, 1: int, 2: static}>} $found
+	 *   The images, as {@see findMultiPictureImages()} gave them.
+	 * @param array<int, string> $bytes The bytes to write for an image, by its number;
+	 *   the others are written as they lie.
+	 * @param bool $between Whether to keep the bytes around the images that are none of them.
+	 */
+	protected function writeMultiPictureImages(array $found, array $bytes, bool $between): void
+	{
+		$scan = $this->getScanDirect();
+		$images = $found['images'];
+		uasort($images, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
+		$at = $this->endOfImage($scan);
+		$out = substr($scan, 0, $at);
+		foreach ($images as $image => [$start, $length]) {
+			$out .= $between ? substr($scan, $at, max(0, $start - $at)) : '';
+			$data = $bytes[$image] ?? substr($scan, $start, $length);
+			$found['index']['entries'][$image] = [strlen($data), strlen($out) + $this->_mpOrigin];
+			$out .= $data;
+			$at = max($at, $start + $length);
+		}
+		$out .= $between ? substr($scan, $at) : '';
+		$segments = $this->getSegmentsDirect();
+		$segments[$found['segment']]['payload'] = $this->writeMultiPictureIndex($segments[$found['segment']]['payload'], $found['index']);
+		$this->setSegmentsDirect($segments);
+		$this->setScanDirect($out);
+	}
+
+	/**
+	 * Removes identifying information from the further images of a Multi-Picture file,
+	 * each cleaned as the JPEG it is and written back where it lay.
+	 * @param int $types The {@see PrivacyCategory} flags to remove.
+	 * @return int What was removed from them, counted as each image counts it.
+	 */
+	protected function clearMultiPictureImages(int $types): int
+	{
+		$found = $this->findMultiPictureImages();
+		$removed = 0;
+		$bytes = [];
+		foreach ($found['images'] ?? [] as $image => [, , $picture]) {
+			$count = $picture->clearPrivateData($types);
+			if ($count > 0) {
+				$bytes[$image] = $picture->toBinary();
+				$removed += $count;
+			}
+		}
+		if ($found !== null && $bytes !== []) {
+			$this->writeMultiPictureImages($found, $bytes, true);
+		}
+		return $removed;
+	}
+
+	/**
+	 * Reports what the file holds unread, with what each further image of a
+	 * Multi-Picture file reports of its own, under the number the index gives it.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$unread = parent::getUnreadData($types);
+		foreach ($this->findMultiPictureImages()['images'] ?? [] as $image => [, , $picture]) {
+			foreach ($picture->getUnreadData($types) as $name => $what) {
+				$unread[sprintf('image %d: %s', $image + 1, $name)] = $what;
+			}
+		}
+		return $unread;
 	}
 
 	/**

@@ -905,6 +905,144 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['other IPTC: datasets with no definition'], array_keys(TGIF::fromString($gif)->getUnreadData()));
 	}
 
+	/**
+	 * Builds a Multi-Picture file: a first image whose index lists the images after it.
+	 * @param string $segments The segments of the first image, before its index.
+	 * @param string[] $others The further images.
+	 * @param string $tail Bytes after the last of them.
+	 * @param bool $big Whether the index is big-endian.
+	 * @param string $gap Bytes between the first image and the second.
+	 * @return string The file.
+	 */
+	private function multiPicture(string $segments, array $others, string $tail = '', bool $big = false, string $gap = ''): string
+	{
+		$long = $big ? 'N' : 'V';
+		$short = $big ? 'n' : 'v';
+		$count = count($others) + 1;
+		$index = static fn (array $entries): string => "MPF\0" . ($big ? "MM\0*" : "II*\0") . pack($long, 8)
+			. pack($short, 3)
+			. pack($short . $short . $long, 0xB000, 7, 4) . '0100'
+			. pack($short . $short . $long . $long, 0xB001, 4, 1, $count)
+			. pack($short . $short . $long . $long, 0xB002, 7, 16 * $count, 50)
+			. pack($long, 0)
+			. implode('', array_map(static fn (array $entry): string => pack($long . $long . $long, ...$entry) . "\0\0\0\0", $entries));
+		$first = strlen($this->jpeg($segments . $this->segment(0xE2, $index(array_fill(0, $count, [0, 0, 0])))));
+		$header = strlen("\xFF\xD8" . $segments) + 8;   // past the marker, the length and the identifier
+		$entries = [[0x030000, $first, 0]];
+		$at = $first + strlen($gap);
+		foreach ($others as $other) {
+			$entries[] = [0, strlen($other), $at - $header];
+			$at += strlen($other);
+		}
+		return $this->jpeg($segments . $this->segment(0xE2, $index($entries))) . $gap . implode('', $others) . $tail;
+	}
+
+	/**
+	 * Reads the further images of a Multi-Picture file by its index alone, the way any
+	 * other reader would, and checks the index against the file.
+	 * @param string $bytes The file.
+	 * @return string[] The images after the first.
+	 */
+	private function multiPictureImages(string $bytes): array
+	{
+		$header = (int) strpos($bytes, "MPF\0") + 4;
+		$long = substr($bytes, $header, 2) === 'MM' ? 'N' : 'V';
+		$count = unpack($long, substr($bytes, $header + 8 + 2 + 12 + 8, 4))[1];
+		$images = [];
+		for ($image = 0; $image < $count; $image++) {
+			[, $length, $offset] = unpack($long . '2', substr($bytes, $header + 50 + 16 * $image + 4, 8));
+			if ($image === 0) {
+				self::assertSame("\xFF\xD9", substr($bytes, $length - 2, 2), 'the first entry ends where the first image does');
+				continue;
+			}
+			$images[] = substr($bytes, $header + $offset, $length);
+			self::assertStringStartsWith("\xFF\xD8", end($images));
+			self::assertStringEndsWith("\xFF\xD9", end($images));
+		}
+		return $images;
+	}
+
+	public function testTheFurtherImagesOfAMultiPictureFileAreCleanedByCategory()
+	{
+		$second = $this->jpeg($this->segment(0xE1, $this->creditedExif('SECRET-second', TEXIF::ExifSignature)) . $this->segment(0xE6, "GoPro\0SECRET-vendor2"));
+		$third = $this->jpeg($this->segment(0xE1, TJPEG::XMP_IDENTIFIER . $this->creditedPacket('SECRET-third')->toPacketText()));
+		$first = $this->segment(0xE1, $this->exif('SECRET-first', true));
+		foreach ([false, true] as $big) {
+			$file = $this->multiPicture($first, [$second, $third], 'SECRET-video', $big, "\0\0\0\0");
+			self::assertSame([$second, $third], $this->multiPictureImages($file));
+			self::assertSame($file, TJPEG::fromString($file)->toBinary(), 'a file that is only read is written as it was');
+
+			$jpeg = TJPEG::fromString($file);
+			self::assertSame(['data after the end of the image', 'image 2: application segments of unknown purpose'], array_keys($jpeg->getUnreadData()));
+			self::assertSame('16 bytes around the further images: video, or anything appended', $jpeg->getUnreadData()['data after the end of the image']);
+
+			// A name is taken out of every image, and each is still where the index says.
+			self::assertSame(0, $jpeg->clearPrivateData(TPrivacyCategory::Location));
+			self::assertSame(3, $jpeg->clearPrivateData(TPrivacyCategory::Author));
+			$out = $jpeg->toBinary();
+			foreach (['SECRET-first', 'SECRET-second', 'SECRET-third'] as $gone) {
+				self::assertStringNotContainsString($gone, $out);
+			}
+			self::assertStringContainsString("\0\0\0\0\xFF\xD8", $out);
+			self::assertStringEndsWith('SECRET-video', $out);
+			$images = $this->multiPictureImages($out);
+			self::assertSame('KEEP-make', TJPEG::fromString($images[0])->getEXIF()->getValueByName('Make'));
+			self::assertNull(TJPEG::fromString($images[0])->getEXIF()->getValueByName('Artist'));
+			self::assertStringContainsString('SECRET-vendor2', $images[0]);
+			self::assertNull(TJPEG::fromString($images[1])->getXMP()->getProperty(TXMP::NS_DC, 'creator'));
+			self::assertSame('1', TJPEG::fromString($images[1])->getXMP()->getProperty(TXMP::NS_TIFF, 'Orientation'));
+
+			// A change to the first image that moves its scan moves what the index says with it.
+			$jpeg = TJPEG::fromString($file);
+			$jpeg->setXmpText($this->packet());
+			$jpeg->setComment('a comment as long as it likes');
+			self::assertSame([$second, $third], $this->multiPictureImages($jpeg->toBinary()));
+
+			// Everything: the images stay, clean, and what lay around them goes.
+			$round = $this->assertUnread($file, [
+				'data after the end of the image' => TPrivacyCategory::TrailingData,
+				'image 2: application segments of unknown purpose' => TPrivacyCategory::UnknownBlock,
+			]);
+			$images = $this->multiPictureImages($round->toBinary());
+			self::assertCount(2, $images);
+			self::assertStringEndsWith($images[0] . $images[1], $round->toBinary());
+		}
+	}
+
+	public function testAnIndexThatDoesNotAccountForItsImagesLeavesThemUnread()
+	{
+		$second = $this->jpeg($this->segment(0xE1, $this->creditedExif('SECRET-second', TEXIF::ExifSignature)));
+		$good = $this->multiPicture('', [$second]);
+		$entry = static fn (int $length, int $offset): string => pack('VVV', 0, $length, $offset);
+		$at = strlen($good) - strlen($second) - 10;   // how far after the header of the index the second image lies
+		self::assertStringContainsString($entry(strlen($second), $at), $good);
+		$broken = [
+			'an image that begins inside the first' => str_replace($entry(strlen($second), $at), $entry(strlen($second), 60), $good),
+			'an image too short to be one' => str_replace($entry(strlen($second), $at), $entry(2, $at), $good),
+			'an image that runs past the end' => str_replace($entry(strlen($second), $at), $entry(strlen($second) + 1, $at), $good),
+			'an image that is no JPEG' => $this->multiPicture('', ['SECRET-not a picture at all']),
+			'an index of another byte order mark' => str_replace("MPF\0II*\0", "MPF\0XX*\0", $good),
+			'a table that runs past the segment' => str_replace(pack('vvVV', 0xB002, 7, 32, 50), pack('vvVV', 0xB002, 7, 32, 500), $good),
+			'a table of no images' => str_replace(pack('vvVV', 0xB002, 7, 32, 50), pack('vvVV', 0xB002, 7, 0, 50), $good),
+			'an index with no table' => str_replace(pack('vvVV', 0xB002, 7, 32, 50), pack('vvVV', 0xB00F, 7, 32, 50), $good),
+			'an index of the first image alone' => str_replace($entry(strlen($second), $at), $entry(strlen($second), 0), $good),
+		];
+		foreach ($broken as $what => $file) {
+			self::assertNotSame($good, $file, $what);
+			self::assertSame($file, TJPEG::fromString($file)->toBinary(), $what);
+			$jpeg = TJPEG::fromString($file);
+			self::assertStringEndsWith(' and 1 index segment: further images or video, each with metadata of its own', $jpeg->getUnreadData()['data after the end of the image'], $what);
+			// A change to the first image is still written, with the index as it can be.
+			$jpeg->setComment('a comment');
+			self::assertStringContainsString('a comment', $jpeg->toBinary(), $what);
+			$this->assertUnread($file, ['data after the end of the image' => TPrivacyCategory::TrailingData]);
+		}
+		// The image that is read is not searched for images of its own.
+		$inner = $this->multiPicture('', [$second]);
+		$outer = TJPEG::fromString($this->multiPicture('', [$inner]));
+		self::assertSame(['image 2: data after the end of the image'], array_keys($outer->getUnreadData()));
+	}
+
 	public function testWhatASecondCopyHoldsUnreadIsReportedUnderItsName()
 	{
 		$second = new TEXIF();

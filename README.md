@@ -400,7 +400,7 @@ call leaves nothing in the file unexamined:
 
 | Flag | What it is | For example |
 |---|---|---|
-| `TrailingData` | What follows the end of the picture, where a decoder of it does not look | The further images of a Multi-Picture JPEG, a motion photo's video, anything appended |
+| `TrailingData` | What follows the end of the picture, where a decoder of it does not look | A motion photo's video, the images of a Multi-Picture JPEG whose index does not account for them, anything appended |
 | `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, a Brotli-compressed JPEG XL box, a movie's metadata in a form that is not Apple's keyed list |
 | `UnknownBlock` | A block whose purpose it does not know | A vendor's application segment, a private PNG chunk, an IPTC dataset with no definition |
 
