@@ -323,6 +323,13 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   That, and names and namespaces no XML can have, is refused with `TInvalidDataValueException`
   before anything is changed.
   ([php-image#4](https://github.com/belisoful/php-image/issues/4))
+- A JPEG that was read and saved with nothing changed had its Exif and Meta blocks, its
+  Photoshop block and its ICC profile laid out afresh: a field order, a gap or a cut of the
+  profile that was another writer's did not survive. A carrier that still composes to what
+  it composed to when read is now written as the bytes it was read from.
+- A Photoshop resource of odd length with no pad byte after it hid the resource that
+  followed, which was then dropped on a write. The next resource is looked for from the end
+  of the data.
 - IPTC text longer than its dataset allows was cut at the byte limit, wherever in a
   character that fell: a hundred characters of three bytes each, set as a headline of at most
   256 bytes, were written as 256 bytes that are no longer UTF-8. Text is now cut after the

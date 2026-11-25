@@ -520,4 +520,58 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertTrue($jpeg->removeTrailingData());
 		self::assertSame($this->minimalJpeg($other), $jpeg->toBinary());
 	}
+
+	public function testACarrierThatWasOnlyReadIsWrittenAsItWasRead()
+	{
+		// Each carrier here is valid and is not laid out the way this library lays one
+		// out: an Exif block whose value lies before its directory with a gap between, a
+		// Meta block whose fields are out of order, a Photoshop block whose first resource
+		// has no pad byte, and a colour profile cut into segments of forty bytes.
+		$value = "A. Photographer\0";
+		$tiff = "II*\0" . pack('V', 28) . $value . "\xAA\xBB\xCC\xDD"
+			. pack('v', 2) . pack('vvVV', 0x013B, 2, 16, 8) . pack('vvVV', 0x0112, 3, 1, 1) . pack('V', 0);
+		$meta = "II*\0" . pack('V', 8) . pack('v', 2) . pack('vvVV', 0x0112, 3, 1, 1) . pack('vvVV', 0x010F, 2, 4, 0x00585858) . pack('V', 0);
+		$block = '8BIM' . pack('n', 0x0404) . "\0\0" . pack('N', 7) . "\x1C\x02\x69\x00\x02hi"
+			. '8BIM' . pack('n', 0x03ED) . "\0\0" . pack('N', 16) . str_repeat("\0", 16);
+		$profile = str_repeat('0123456789', 10);
+		$icc = '';
+		foreach (str_split($profile, 40) as $index => $chunk) {
+			$icc .= $this->segment(0xE2, "ICC_PROFILE\0" . chr($index + 1) . chr(3) . $chunk);
+		}
+		$bytes = $this->minimalJpeg(
+			$this->segment(0xE1, TEXIF::ExifSignature . $tiff) . $this->segment(0xE3, TEXIF::MetaSignature . $meta)
+			. $this->segment(0xED, "Photoshop 3.0\0" . $block) . $icc,
+		);
+		$jpeg = TJPEG::fromString($bytes);
+		self::assertSame('A. Photographer', $jpeg->getEXIF()->getValueByName('Artist'));
+		self::assertCount(2, $jpeg->getPhotoshopIRB()->getResources(), 'a resource with no pad byte does not hide the one after it');
+		self::assertSame('hi', $jpeg->getIPTC()[TIPTCTags::Headline]);
+		self::assertSame($profile, $jpeg->getICCProfile());
+		self::assertSame($bytes, $jpeg->toBinary());
+
+		// Set to what it already is, a carrier still composes the same and is still written as read.
+		$jpeg->setEXIF($jpeg->getEXIF());
+		$jpeg->setPhotoshopIRB($jpeg->getPhotoshopIRB());
+		$jpeg->setICCProfile($profile);
+		self::assertSame($bytes, $jpeg->toBinary());
+
+		// One that is changed is written as it composes, and the others as they were read.
+		$jpeg->getEXIF()->setValueByName('Artist', 'Somebody Else');
+		$out = $jpeg->toBinary();
+		self::assertStringNotContainsString("\xAA\xBB\xCC\xDD", $out);
+		self::assertStringContainsString($this->segment(0xE3, TEXIF::MetaSignature . $meta) . $this->segment(0xED, "Photoshop 3.0\0" . $block) . $icc, $out);
+		self::assertSame('Somebody Else', TJPEG::fromString($out)->getEXIF()->getValueByName('Artist'));
+
+		$jpeg = TJPEG::fromString($bytes);
+		$jpeg->getMeta()->setValueByName('Make', 'YYY');
+		$iptc = $jpeg->getIPTC();
+		$iptc[TIPTCTags::Headline] = 'hello';
+		$jpeg->setIPTC($iptc);
+		$jpeg->setICCProfile($profile . '!');
+		$out = $jpeg->toBinary();
+		self::assertStringContainsString($this->segment(0xE1, TEXIF::ExifSignature . $tiff), $out);
+		$round = TJPEG::fromString($out);
+		self::assertSame(['YYY', 'hello', $profile . '!'], [$round->getMeta()->getValueByName('Make'), $round->getIPTC()[TIPTCTags::Headline], $round->getICCProfile()]);
+		self::assertCount(2, $round->getPhotoshopIRB()->getResources());
+	}
 }

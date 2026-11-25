@@ -151,8 +151,10 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 				return false;   // a block of nothing but empty resources: absent, like any other that does not parse
 			}
 			$irb->_resources[] = new (static::ResourceClass)($id, $payload, $name);
-			$next = min($len, max($sizeAt + 4 + $size + ($size & 1), $pos + 4));
-			// Resynchronize: Photoshop sometimes mispads, so trust the next signature.
+			$next = min($len, max($sizeAt + 4 + $size, $pos + 4));
+			// Resynchronize: Photoshop sometimes mispads, so trust the next signature.  It is
+			// looked for from the end of the data and not past the pad byte an odd length
+			// should have, since a block written without one begins right there.
 			$pos = strpos($data, self::ResourceSignature, $next);
 		}
 		return $irb->_resources === [] ? false : $irb;
