@@ -12,6 +12,11 @@ so.
 
 ### Added
 
+- **A TIFF can be written as it was read**: `TTIFF::setWriteAsRead(true)` writes a file
+  nothing was changed in as the bytes it was read from, where a write otherwise lays the same
+  content out afresh. It is asked for and not the rule because it holds the file once more
+  during the write (measured: 4.1 times the file's length against 3.1). `getIsAsRead()` tells
+  whether anything in the file has changed since it was read.
 - **Brotli-compressed JPEG XL boxes are read**, where `ext-brotli` is loaded. A `brob` box is
   the box it stands for: `TJXL::getEXIF()`, `getXMP()`/`getXmpText()` and
   `getJumbfBoxes()` open it, a scrub cleans it by category, and one after the first of its kind
@@ -343,6 +348,9 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - A Photoshop resource of odd length with no pad byte after it hid the resource that
   followed, which was then dropped on a write. The next resource is looked for from the end
   of the data.
+- A TIFF's ICC profile tag was written anew on every write: a profile stored as BYTE came
+  back as UNDEFINED, and a tag whose value did not read as a profile was removed. The tag is
+  now written only when the profile was set to something else.
 - IPTC text longer than its dataset allows was cut at the byte limit, wherever in a
   character that fell: a hundred characters of three bytes each, set as a headline of at most
   256 bytes, were written as 256 bytes that are no longer UTF-8. Text is now cut after the

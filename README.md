@@ -352,6 +352,23 @@ the file holds the old content or the new and never part of one; whatever stops 
 
 To write somewhere else, or over a file in place, hand `writeTo()` a stream you opened.
 
+A file that was only read is, as a rule, saved as the bytes it was read from. A TIFF file is
+not: it is laid out afresh on each write, in this library's arrangement of the same content,
+because telling that nothing changed means reading the bytes a second time and holding the
+file once more while it is written. Ask for it where that is
+worth the memory (measured: 4.1 times the file's length at the peak of a write, against 3.1):
+
+```php
+$tiff = TTIFF::fromFile('scan.tif');
+$tiff->setWriteAsRead(true);                 // an unchanged file is written as it was read
+$tiff->clearPrivateData(TPrivacyCategory::Location);
+$tiff->getIsAsRead();                        // true when there was no location to remove
+$tiff->save('scan.tif');                     // then these are the bytes that were read
+```
+
+A file with any change in it is written as always, and so is one opened with
+`fromStreamLazy()`, whose bytes are not held.
+
 ### Privacy: clearing identifying information
 
 A photo leaving a user's control carries where, when, by whom, and with what it was

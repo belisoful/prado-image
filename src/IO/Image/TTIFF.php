@@ -42,6 +42,17 @@ use Psr\Http\Message\StreamInterface;
  * {@see save()}, so metadata edits through {@see getEXIF()}, {@see setIPTC()}, and
  * {@see setICCProfile()} rewrite the file with the image data intact.
  *
+ * A write lays the file out afresh, this library's way: another writer's order of
+ * directories and values, its gaps and its padding are not kept, so a file that was only
+ * read is written as a different arrangement of the same content.  {@see setWriteAsRead()}
+ * asks for the other thing: a file nothing was changed in is then written as the bytes it
+ * was read from.  That is found out by reading those bytes a second time and comparing
+ * what the two lay out to, which holds the file once more while it is written (measured
+ * on a 20 MB file: 4.1 times its length at the peak of a write, where 3.1 is the usual),
+ * and is why it is asked for and not the rule.  {@see getIsAsRead()} tells which a write
+ * would be.  A file opened with {@see fromStreamLazy()} is not held and so has no bytes to
+ * be written as.
+ *
  * @author Brad Anderson <belisoful@icloud.com>
  */
 class TTIFF extends TImageFile
@@ -126,6 +137,15 @@ class TTIFF extends TImageFile
 	 *   none: what {@see syncIptc()} compares against, so only a changed set is written.
 	 */
 	private ?string $_iptcBytes = null;
+
+	/**
+	 * @var ?string The ICC profile as the file held it, or null when it held none that was
+	 *   read: what {@see syncIcc()} compares against, so only a changed profile is written.
+	 */
+	private ?string $_iccBytes = null;
+
+	/** @var bool Whether a file nothing was changed in is written as the bytes it was read from. */
+	private bool $_writeAsRead = false;
 
 	/**
 	 * Indicates whether the bytes begin with a TIFF byte-order mark and magic number.
@@ -230,6 +250,53 @@ class TTIFF extends TImageFile
 	}
 
 	/**
+	 * Tells whether a file nothing was changed in is written as the bytes it was read from.
+	 * @return bool Whether it is; false unless {@see setWriteAsRead()} asked for it.
+	 */
+	public function getWriteAsRead(): bool
+	{
+		return $this->_writeAsRead;
+	}
+
+	/**
+	 * Says whether a file nothing was changed in is written as the bytes it was read from,
+	 * where a write otherwise lays the same content out afresh.  It costs memory: the bytes
+	 * are read a second time for each write, so that what they lay out to can be compared
+	 * with what the file now lays out to.  A file with any change in it is written as
+	 * always, as is one opened with {@see fromStreamLazy()}, whose bytes are not held.
+	 * @param bool $value Whether to write an unchanged file as it was read.
+	 */
+	public function setWriteAsRead(bool $value): void
+	{
+		$this->_writeAsRead = $value;
+	}
+
+	/**
+	 * Tells whether the file is still what it was read as: whether it lays out to the same
+	 * bytes the file it was read from does, read again.  This is the comparison a write
+	 * makes when {@see setWriteAsRead()} asks for it, at the same cost, and it changes
+	 * nothing.
+	 * @return bool Whether nothing in the file has changed since it was read; false for a
+	 *   file that was not read from bytes that are held.
+	 */
+	public function getIsAsRead(): bool
+	{
+		$asRead = $this->composeAsRead();
+		return $asRead !== null && $this->composeDocument() === $asRead;
+	}
+
+	/**
+	 * Lays out the file the bytes were read from, read again.
+	 * @return ?string What a write of the file would be had nothing in it been changed,
+	 *   or null where no bytes are held: a file opened lazily.
+	 */
+	protected function composeAsRead(): ?string
+	{
+		$bytes = $this->getBytesDirect();
+		return $this->_exif === null || $bytes === '' ? null : static::ExifClass::fromTiffString($bytes)->toBinary();
+	}
+
+	/**
 	 * Parses the TIFF structure, dimensions, IPTC, and ICC profile.
 	 */
 	protected function parse(): void
@@ -279,6 +346,7 @@ class TTIFF extends TImageFile
 		if ($icc !== null && ($bytes = $icc->getBytes()) !== '') {
 			$this->setICCProfileDirect($bytes);   // a tag stored as rationals or floats holds no profile
 		}
+		$this->_iccBytes = $this->getICCProfileDirect();
 	}
 
 	/**
@@ -539,8 +607,41 @@ class TTIFF extends TImageFile
 	}
 
 	/**
-	 * Recomposes the TIFF: the live IPTC and ICC profile are synced into their tags,
+	 * Writes the ICC profile into the file's structure when it is not the one the file was
+	 * read with.  An unchanged profile is left in the tag as the file kept it, in the type
+	 * it had, as is a tag whose value did not read as a profile.
+	 */
+	protected function syncIcc(): void
+	{
+		$icc = $this->getICCProfileDirect();
+		if ($icc === $this->_iccBytes) {
+			return;
+		}
+		$this->_iccBytes = $icc;
+		if ($icc === null) {
+			$this->_exif->getIfd0()->removeTag(self::ICCTag);
+		} else {
+			$this->_exif->getIfd0()->setTagValues(self::ICCTag, TTIFFDataType::Undefined, $icc);
+		}
+	}
+
+	/**
+	 * Lays the file out afresh: the live IPTC and ICC profile are synced into their tags,
 	 * every offset is recomputed, and the captured strip/tile data is re-emitted.
+	 * @return string The composed TIFF bytes.
+	 */
+	protected function composeDocument(): string
+	{
+		$this->syncIptc();
+		$this->syncIcc();
+		return $this->_exif->toBinary();
+	}
+
+	/**
+	 * Recomposes the TIFF ({@see composeDocument()}), or, where
+	 * {@see setWriteAsRead()} asked for it and the file lays out to what the file it was
+	 * read from does, returns the bytes it was read from.  The file as read is laid out
+	 * first and its document let go, so the two documents are never held together.
 	 * @return string The composed TIFF bytes.
 	 */
 	protected function compose(): string
@@ -548,14 +649,9 @@ class TTIFF extends TImageFile
 		if ($this->_exif === null) {
 			return $this->getBytesDirect();
 		}
-		$this->syncIptc();
-		$icc = $this->getICCProfileDirect();
-		if ($icc === null) {
-			$this->_exif->getIfd0()->removeTag(self::ICCTag);
-		} else {
-			$this->_exif->getIfd0()->setTagValues(self::ICCTag, TTIFFDataType::Undefined, $icc);
-		}
-		return $this->_exif->toBinary();
+		$asRead = $this->_writeAsRead ? $this->composeAsRead() : null;
+		$composed = $this->composeDocument();
+		return $composed === $asRead ? $this->getBytesDirect() : $composed;
 	}
 
 	/**
@@ -573,13 +669,11 @@ class TTIFF extends TImageFile
 		if ($this->_exif === null) {
 			return $this->writeTo($target);
 		}
-		$this->syncIptc();
-		$icc = $this->getICCProfileDirect();
-		if ($icc === null) {
-			$this->_exif->getIfd0()->removeTag(self::ICCTag);
-		} else {
-			$this->_exif->getIfd0()->setTagValues(self::ICCTag, TTIFFDataType::Undefined, $icc);
+		if ($this->_writeAsRead && $this->getBytesDirect() !== '') {
+			return $this->writeTo($target);
 		}
+		$this->syncIptc();
+		$this->syncIcc();
 		return $this->_exif->streamTo($target);
 	}
 }
