@@ -444,6 +444,72 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($jpeg->toBinary()));
 	}
 
+	/** Builds an IPTC segment of the older form: a Photoshop 2.5 block that holds one caption. */
+	private function legacyIptc(string $caption): string
+	{
+		$block = TPhotoshop8BIM::iptcEncode($this->iimRecord(0x78, $caption));
+		return $this->segment(TJPEG::APP13, str_replace("Photoshop 3.0\x00", "Photoshop 2.5\x00", $block));
+	}
+
+	public function testASecondLegacyIptcSegmentIsKeptAsItIsThroughEveryRewrite()
+	{
+		$second = $this->legacyIptc('Other');
+		$jpeg = TJPEG::fromString($this->minimalJpeg($this->legacyIptc('First') . $second));
+		self::assertSame(['iptc', 'raw'], array_slice(array_column($jpeg->getSegments(), 'kind'), 0, 2));
+		self::assertSame('First', $jpeg->getIPTC()[TIPTCTags::CaptionAbstract]);
+
+		// The set that was read is written as a Photoshop block; the second segment is
+		// still the second, not promoted to the file's set by the first having changed form.
+		$once = $jpeg->toBinary();
+		self::assertSame(1, substr_count($once, $second));
+		$round = TJPEG::fromString($once);
+		self::assertSame(['irb', 'raw'], array_slice(array_column($round->getSegments(), 'kind'), 0, 2));
+		self::assertSame('First', $round->getIPTC()[TIPTCTags::CaptionAbstract]);
+		self::assertCount(1, $round->getPhotoshopIRB()->getResources());
+		self::assertSame(['IPTC segments not read'], array_keys($round->getUnreadData()));
+
+		// And a second rewrite changes nothing: neither set is lost, neither is written twice.
+		self::assertSame(bin2hex($once), bin2hex($round->toBinary()));
+		self::assertSame(1, substr_count($once, 'First'));
+		self::assertSame(1, substr_count($once, 'Other'));
+	}
+
+	public function testALegacyIptcSegmentBesideAPhotoshopBlockIsTheSecondCopy()
+	{
+		$legacy = $this->legacyIptc('Older');
+		$block = $this->segment(TJPEG::APP13, TPhotoshop8BIM::iptcEncode($this->iimRecord(0x78, 'Block')));
+
+		// Whichever comes first, the set the block holds is the file's.
+		foreach ([$legacy . $block, $block . $legacy] as $segments) {
+			$bytes = $this->minimalJpeg($segments);
+			$jpeg = TJPEG::fromString($bytes);
+			self::assertSame('Block', $jpeg->getIPTC()[TIPTCTags::CaptionAbstract]);
+			self::assertEqualsCanonicalizing(['irb', 'raw'], array_slice(array_column($jpeg->getSegments(), 'kind'), 0, 2));
+			self::assertSame(['IPTC segments not read'], array_keys($jpeg->getUnreadData()));
+			self::assertSame(bin2hex($bytes), bin2hex($jpeg->toBinary()), 'a file that was only read is written as it was');
+		}
+	}
+
+	public function testALegacyIptcSegmentIsTheFilesSetWhereThePhotoshopBlockHoldsNone()
+	{
+		// A resource block with the resolution and no record set, then the older form.
+		$block = "Photoshop 3.0\x00" . '8BIM' . pack('n', 0x03ED) . "\0\0" . pack('N', 16) . pack('nnnnnnnn', 72, 0, 1, 1, 72, 0, 1, 1);
+		$jpeg = TJPEG::fromString($this->minimalJpeg($this->segment(TJPEG::APP13, $block) . $this->legacyIptc('Older')));
+		self::assertSame('Older', $jpeg->getIPTC()[TIPTCTags::CaptionAbstract]);
+		self::assertSame(['irb', 'iptc'], array_slice(array_column($jpeg->getSegments(), 'kind'), 0, 2));
+		self::assertSame([], $jpeg->getUnreadData());
+
+		// Written, the block carries the set, once.
+		$out = $jpeg->toBinary();
+		self::assertSame(1, substr_count($out, 'Older'));
+		self::assertStringNotContainsString('Photoshop 2.5', $out);
+		$round = TJPEG::fromString($out);
+		self::assertSame('Older', $round->getIPTC()[TIPTCTags::CaptionAbstract]);
+		self::assertCount(2, $round->getPhotoshopIRB()->getResources());
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(bin2hex($out), bin2hex($round->toBinary()));
+	}
+
 	public function testKodakMetaSegmentIsRewrittenAndDroppable()
 	{
 		$meta = new TEXIF();

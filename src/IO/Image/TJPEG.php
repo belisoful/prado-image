@@ -449,7 +449,8 @@ class TJPEG extends TImageFile
 	 * Appends a segment to the list (for parse-time recording and subclass hooks).
 	 * @param int $marker The marker byte.
 	 * @param string $kind The segment kind (raw|jfif|jfxx|iptc|icc, or a subclass kind).
-	 * @param string $payload The payload (empty for metadata kinds regenerated on compose).
+	 * @param string $payload The payload (empty for metadata kinds regenerated on compose,
+	 *   but for an IPTC segment of the older form, which may yet prove a second copy).
 	 */
 	protected function addSegment(int $marker, string $kind, string $payload = ''): void
 	{
@@ -1090,8 +1091,17 @@ class TJPEG extends TImageFile
 			$irb = static::IrbClass::parse(static::IrbClass::joinSegments($chunks['irb']));
 			if ($irb !== false) {
 				$this->setPhotoshopIRB($irb);
-				$this->setIptcDirect($irb->getIPTC());
 				$this->_asRead['irb'] = $chunks['irb'];
+				// The record set the block holds is the file's.  A segment of the older
+				// form that was read as it went by is then a second copy, kept as the
+				// bytes it is; where the block holds none, that segment's set stands.
+				if ($irb->getIPTC() !== null) {
+					$this->setIptcDirect($irb->getIPTC());
+					$this->setSegmentsDirect(array_map(
+						static fn (array $segment): array => $segment['kind'] === 'iptc' ? array_replace($segment, ['kind' => 'raw']) : $segment,
+						$this->getSegmentsDirect(),
+					));
+				}
 			}
 		}
 		if ($chunks['jumbf'] !== []) {
@@ -1413,9 +1423,10 @@ class TJPEG extends TImageFile
 			}
 			return;
 		} elseif ($marker === self::APP13 && !$this->hasSegmentKind('iptc') && $this->isIptc($payload)) {
+			$segment = $payload;   // reading narrows the payload to the datasets
 			$iptc = static::IptcClass::parse($payload);
 			$this->setIptcDirect($iptc === false ? null : $iptc);
-			$this->addSegment($marker, 'iptc');
+			$this->addSegment($marker, 'iptc', $segment);   // kept, should a Photoshop block prove to hold the set
 			return;
 		} elseif ($marker === self::APP2 && strlen($payload) > 14 && str_starts_with($payload, static::ICC_IDENTIFIER)) {
 			$chunks['icc'][ord($payload[12])] = substr($payload, 14);
@@ -1792,7 +1803,9 @@ class TJPEG extends TImageFile
 				}
 				return '';
 			case 'iptc':
-				return $this->getIptcDirect() === null ? '' : $this->segmentBytes(self::APP13, $this->getIptcDirect()->toBinary(true));
+				// A Photoshop block carries the set where the file has one: written here
+				// as well, the two would read back as one block holding it twice.
+				return $this->getIptcDirect() === null || $this->getPhotoshopIRB() !== null ? '' : $this->segmentBytes(self::APP13, $this->getIptcDirect()->toBinary(true));
 			case 'irb':
 				return $this->composeIrb();
 			case 'icc':
