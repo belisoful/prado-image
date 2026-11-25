@@ -420,6 +420,8 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 
 ### Changed
 
+- `TImageFile` declares `getXmpText()` and `setXmpText()`, which every container already had, so
+  the base class asks for the packet text without first asking whether the method exists.
 - **A scrub of fewer categories no longer removes what it cannot read.** `clearPrivateData()`
   with any category used to drop a JPEG's or GIF's trailing data; it now does so only for
   `TPrivacyCategory::TrailingData`, which `All` — the default — includes. Asking for `Location` no

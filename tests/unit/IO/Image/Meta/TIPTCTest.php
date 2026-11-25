@@ -910,6 +910,9 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame('Łódź', TLatin2IPTC::parse($block)[TIPTCTags::Headline]);
 		$block = $dataset(105, "\xA3\xF3d\xBC");
 		self::assertSame('Łódź', $parse($block, 'ISO-8859-2')[TIPTCTags::Headline]);
+		// Where iconv is not loaded there is no conversion to ask for: as Latin-1.
+		$block = $dataset(105, "gr\xFC\xDF");
+		self::assertSame('grüß', TIPTCWithoutIconv::parse($block)[TIPTCTags::Headline]);
 		// A declaration in the block ends the guessing.
 		$declared = "\x1C\x01\x5A\x00\x03\x1B%G" . $dataset(105, "gr\xC3\xBC\xC3\x9F");
 		self::assertSame('grüß', $parse($declared)[TIPTCTags::Headline]);

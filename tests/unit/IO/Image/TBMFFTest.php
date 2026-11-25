@@ -163,6 +163,22 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		return $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', $data);
 	}
 
+	public function testAPrimaryItemBoxTooShortForItsVersionNamesNoItem()
+	{
+		// Version 1 states the id in four bytes: a box with room for two has stated none,
+		// so there is no picture for a profile to be given to.
+		$named = $this->fullBox('pitm', pack('n', 1));
+		$short = $this->fullBox('pitm', pack('n', 1), 1);
+		self::assertSame(strlen($named), strlen($short));
+		$bare = TBMFF::fromString(str_replace($named, $short, $this->heif()));
+		try {
+			$bare->setICCProfile(str_repeat('Q', 32));
+			self::fail('a profile was given to no item');
+		} catch (TIOException $e) {
+			self::assertSame('bmff_icc_no_primary_item', $e->getErrorCode());
+		}
+	}
+
 	/** A `colr` box of a colour type. */
 	private function colr(string $type, string $payload): string
 	{

@@ -703,6 +703,18 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	abstract public function setXMP(?TXMP $xmp): void;
 
 	/**
+	 * Returns the XMP packet as the text the file holds, whether or not it reads as one.
+	 * @return ?string The packet text, or null when absent.
+	 */
+	abstract public function getXmpText(): ?string;
+
+	/**
+	 * Sets (or clears, when null) the XMP packet from its text.
+	 * @param ?string $xmp The packet text, or null to drop it.
+	 */
+	abstract public function setXmpText(?string $xmp): void;
+
+	/**
 	 * Indicates whether the image carries IPTC metadata.
 	 * @return bool Whether an IPTC record set is present.
 	 */
@@ -951,14 +963,14 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	protected function findUnreadPacket(): array
 	{
-		$text = method_exists($this, 'getXmpText') ? call_user_func([$this, 'getXmpText']) : null;
+		$text = $this->getXmpText();
 		if ($text === null || $text === '' || $this->getXMP() !== null) {
 			return [];
 		}
 		return ['XMP packet not read' => [
 			TPrivacyCategory::UnreadCarrier,
 			sprintf('%d bytes that do not parse as a packet', strlen($text)),
-			fn () => call_user_func([$this, 'setXmpText'], null),
+			fn () => $this->setXmpText(null),
 		]];
 	}
 

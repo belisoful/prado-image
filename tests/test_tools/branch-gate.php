@@ -59,16 +59,38 @@ if (!is_file($path)) {
 $coverage = include $path;
 $root = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR;
 $total = 0;
+$closures = 0;
 $untaken = [];
 
 foreach ($coverage->getData()->functionCoverage() as $file => $functions) {
 	$relative = str_replace($root, '', $file);
-	foreach ($functions as $function) {
-		foreach (($function['branches'] ?? []) as $branch) {
-			$total++;
-			if ((int) $branch['hit'] === 0) {
-				$untaken[$relative][] = (int) $branch['line_start'];
-			}
+	// One branch can have two records.  Xdebug files a method called through a first-class
+	// callable (`$this->method(...)`) under its bare name, beside the record its direct
+	// calls have under the name of the class, and each holds only the calls made that
+	// way.  A branch is taken when any record of it is.
+	//
+	// And many closures can have one record.  Xdebug names a closure with its file and
+	// lines in braces, php-code-coverage strips a name's trailing braces (for the note
+	// Xdebug adds to a trait's method), and every closure of a file in a namespace is left
+	// under the name of the namespace alone, each test's last one over the others.  What
+	// that record holds is no one closure's branches, so it is not counted either way:
+	// the body of a closure is measured by the line gate.
+	$branches = [];
+	foreach ($functions as $name => $function) {
+		if (str_ends_with((string) $name, '\\')) {
+			$closures++;
+			continue;
+		}
+		$method = preg_replace('/^.*(?:->|::)/', '', (string) $name);
+		foreach (($function['branches'] ?? []) as $id => $branch) {
+			$key = $method . ' ' . $id . ' ' . $branch['line_start'] . ' ' . $branch['op_start'];
+			$branches[$key] = [max($branches[$key][0] ?? 0, (int) $branch['hit']), (int) $branch['line_start']];
+		}
+	}
+	foreach ($branches as [$hit, $line]) {
+		$total++;
+		if ($hit === 0) {
+			$untaken[$relative][] = $line;
 		}
 	}
 }
@@ -80,6 +102,9 @@ if ($total === 0) {
 
 $count = array_sum(array_map('count', $untaken));
 printf("Branches: %.2f%% taken (%d of %d), %d untaken\n", ($total - $count) / $total * 100, $total - $count, $total, $count);
+if ($closures > 0) {
+	printf("  note: the closures of %d file(s) share one record each and are not counted\n", $closures);
+}
 
 $failures = [];
 foreach ($untaken as $file => $lines) {

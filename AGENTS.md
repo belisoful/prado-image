@@ -146,7 +146,14 @@
   multi-catch rethrow in `TTIFFDocument::scanIfd()` and PHP 8.3 the identical one in
   `TEXIF::scanStream()`. A file under its maximum is reported, not failed. When you do have to
   chase one, the filtered `--path-coverage` recipe in CLAUDE.md finds them in seconds rather
-  than the hour the full run takes.
+  than the hour the full run takes. One branch can have two records in a
+  report: Xdebug files a method called through a first-class callable (`$this->method(...)`)
+  under its bare name, beside the record its direct calls have, and each holds only the calls
+  made that way. The gate counts the branch taken when either record has it. And the closures
+  of a file in a namespace share one record: php-code-coverage strips the braces Xdebug names
+  a closure with, so each overwrites the last and the record is no one closure's branches.
+  The gate leaves that record out and says how many files it did so for; the body of a
+  closure is held to the line gate, and a decision worth a branch test belongs in a method.
 - Line coverage of `src` is **99.96%** and is expected to stay there: a change that adds
   an uncovered line is a change that needs a test.  Exactly three lines are knowingly
   unreachable from a test, and each is unreachable for a stated reason — do not "cover"
