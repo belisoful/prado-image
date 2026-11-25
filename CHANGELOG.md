@@ -60,6 +60,8 @@ so.
   `IPrivacyScrubbable`, so on every carrier and container — reports each kind by name with its count and
   size and changes nothing. In ISO BMFF and AVI the removal moves nothing: bytes are zeroed
   where they lie, a box becomes free space of its own length, a chunk's place becomes padding.
+  `TPhotoshopIRB` gains `getEXIF()`/`setEXIF()` and `getXMP()`/`setXMP()` for the copies of
+  those carriers Photoshop keeps in it.
 - **A limit on what a decoder may produce**: `TLZWCompressor::decompress()`,
   `TPackBitsCompressor::decompress()` and `TGIFLZWCompressor::decompress()` take a `$maxLength`, and
   the incremental decoders take one when made. `TTIFFTag::getIntegers()` and `getBytes()` read a
@@ -193,7 +195,9 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   XMP, IPTC and Photoshop fields inside a JPEG's Exif block; ImageMagick's raw profiles in a
   PNG and its extensions in a GIF; a JPEG XL file's Brotli-compressed boxes and its JPEG
   reconstruction data; a movie track's user data, Apple's keyed metadata and a QuickTime XMP
-  atom, which is where a phone records where a video was taken. All of it is now reported by
+  atom, which is where a phone records where a video was taken. A carrier held inside another
+  — the fields of an Exif block, the copies in a Photoshop block — is now read and cleaned by
+  category like any other, down to the second level of nesting. The rest is reported by
   `getUnreadData()` and removed by the default scrub; see Unread data under Added.
 - **A scrub that could not write a carrier back counted it as removed.** An Exif item stored
   in a HEIF's item data box was cleaned in memory, refused on write, and reported gone. It is

@@ -61,6 +61,15 @@ class TPhotoshopResource extends TComponent
 	public const UrlList = 0x041E;
 	public const VersionInfo = 0x0421;
 
+	/** The copy of the Exif block: a TIFF structure, without the segment signature. */
+	public const ExifData = 0x0422;
+
+	/** The second Exif resource, which holds no TIFF structure and is not read. */
+	public const ExifData3 = 0x0423;
+
+	/** The copy of the XMP packet. */
+	public const XmpPacket = 0x0424;
+
 	/** @var int The resource id. */
 	private int $_id;
 

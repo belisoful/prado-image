@@ -117,6 +117,15 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public const DefaultMaxParts = 0x10000;
 
+	/**
+	 * @var int How deep one metadata carrier inside another is still read.  A Photoshop
+	 *   resource block can hold an Exif block and an Exif block a Photoshop resource
+	 *   block, so a file can nest them as far as its length allows; real files stop at
+	 *   the second.  A block deeper than this is not opened: it is reported as an unread
+	 *   carrier and removed whole when that is asked for.
+	 */
+	public const MaxCarrierDepth = 2;
+
 	/** @var int The bytes of file length that allow one part beyond the ceiling. */
 	public const BytesPerExtraPart = 256;
 
