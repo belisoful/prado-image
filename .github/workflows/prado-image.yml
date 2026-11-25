@@ -48,7 +48,7 @@ jobs:
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php-versions }}
-          extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'imagick, ' || '' }}intl, json, mbstring, pcre, spl
+          extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'brotli, imagick, ' || '' }}intl, json, mbstring, pcre, spl
           tools: php-cs-fixer:3, phpstan:2, cs2pr
           coverage: pcov
 

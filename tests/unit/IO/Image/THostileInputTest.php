@@ -11,6 +11,7 @@ use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TJPEG;
+use Prado\IO\Image\TJXL;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\Makernote\TCanonMakernote;
@@ -835,5 +836,41 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 			$cut = $whole . substr("\x1C\x02\x05\x00", 0, $extra);
 			self::assertFalse(TIPTC::parse($cut), "a header of $extra bytes");
 		}
+	}
+
+	public function testABrotliStreamThatStatesAQuarterOfAGigabyteIsNotOpened()
+	{
+		if (!extension_loaded('brotli')) {
+			self::markTestSkipped('The brotli extension is not loaded.');
+		}
+		$this->failOnAnyWarning();
+		// 421 bytes that hold 256 MiB of zeros, in a box that says it is an XMP packet.
+		$stream = (string) hex2bin(
+			'cbffff3ff82700e2b14020f7fe8fffff7ff04f00c4611180eefd1fffffffe09f0088c30200ddfb3ffeffffc13f0110870500'
+			. 'baf77ffcffff837f02200e0b0074effff8ffff07ff04401c1600e8defff1ffff0ffe0980382c00d0bdffe3ffff1ffc130071'
+			. '5800a07bffc7ffff3ff82700e2b00040f7fe8fffff7ff04f00c4610180eefd1fffffffe09f0088c30200ddfb3ffeffffc13f'
+			. '0110870500baf77ffcffff837f02200e0b0074effff8ffff07ff04401c1600e8defff1ffff0ffe0980382c00d0bdffe3ffff'
+			. '1ffc1300715800a07bffc7ffff3ff82700e2b00040f7fe8fffff7ff04f00c4610180eefd1fffffffe09f0088c30200ddfb3f'
+			. 'feffffc13f0110870500baf77ffcffff837f02200e0b0074effff8ffff07ff04401c1600e8defff1ffff0ffe0980382c00d0'
+			. 'bdffe3ffff1ffc1300715800a07bffc7ffff3ff82700e2b00040f7fe8fffff7ff04f00c4610180eefd1fffffffe09f0088c3'
+			. '0200ddfb3ffeffffc13f0110870500baf77ffcffff837f02200e0b0074effff8ffff07ff04401c1600e8defff1ffff0ffe09'
+			. '80382c00d0bdffcbffff3ffc1300715800a07bff07',
+		);
+		$jxl = TJXL::fromString(ContainerFixtures::jxl(ContainerFixtures::box('brob', 'xml ' . $stream)));
+		memory_reset_peak_usage();
+		$held = memory_get_usage();
+		self::assertNull($jxl->getXmpText(), 'more than the sixteen megabytes a compressed box may open to');
+		self::assertSame(['compressed boxes not opened' => '1 box, 425 bytes: ' . TJXL::BrotliOverCeiling], $jxl->getUnreadData());
+		// One step of the measuring holds one meta-block; the quarter gigabyte is never held.
+		self::assertLessThan(2 * TJXL::BrotliBurst, memory_get_peak_usage() - $held);
+
+		// A budget that could not hold what one byte may release does not begin.
+		TImageFile::setMemoryBudget(TJXL::BrotliBurst);
+		$small = TJXL::fromString(ContainerFixtures::jxl(ContainerFixtures::box('brob', 'xml ' . brotli_compress('<x:xmpmeta/>'))));
+		self::assertNull($small->getXmpText());
+		self::assertFalse($small->getCanOpenBrotli());
+		self::assertStringEndsWith(': ' . TJXL::BrotliNoBudget, $small->getUnreadData()['compressed boxes not opened']);
+		TImageFile::setMemoryBudget(null);
+		self::assertSame('<x:xmpmeta/>', $small->getXmpText());
 	}
 }

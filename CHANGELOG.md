@@ -12,6 +12,19 @@ so.
 
 ### Added
 
+- **Brotli-compressed JPEG XL boxes are read**, where `ext-brotli` is loaded. A `brob` box is
+  the box it stands for: `TJXL::getEXIF()`, `getXMP()`/`getXmpText()` and
+  `getJumbfBoxes()` open it, a scrub cleans it by category, and one after the first of its kind
+  is a second copy like any other. Nothing is written compressed: a carrier that is set takes
+  the place of the compressed box as a plain one. The extension reads a stream to whatever
+  length it has, so the stream is measured first, a byte at a time with nothing kept, against
+  the inflation ceiling (`TPNG::getMaxInflatedSize()`), and is not opened where the memory
+  budget is under 32 MiB, since one byte of Brotli can release 16 MiB. A box that is not
+  opened reads as absent, as it always has, and does not throw: `getCanOpenBrotli()` tells
+  whether compressed boxes are opened here at all, and the report of unread data names each
+  one that was not under `compressed boxes not opened`, with why — the extension is not
+  loaded, the budget is too small, the box holds more than the ceiling, or it is not a Brotli
+  stream.
 - **Conformance**: `validate()` and `conform()` on every metadata carrier (`TEXIF`, `TXMP`,
   `TIPTC`, `TPhotoshopIRB`) and every container, through `IConformable`. `validate()`
   reports where metadata departs from its specification and changes nothing; `conform()`

@@ -155,12 +155,15 @@ $exif->getThumbnail();
 | `ext-imagick` | suggested | Thumbnail/caption conversion as `\Imagick` (the alternate `TImageGraphics` library) |
 | `ext-dom` | suggested | The DOM behind `TXMP`; the framework requires it already |
 | `ext-zlib` | suggested | Deflate for the compressed PNG chunks (`iCCP`, `zTXt`, compressed `iTXt`) |
+| `ext-brotli` | suggested | Opens the Brotli-compressed (`brob`) metadata boxes of a JPEG XL container |
 | `ext-iconv` | suggested | Charset conversion of IPTC text, the EXIF `UserComment`, and Photoshop Unicode strings |
 
 Nothing fails as an undefined function when a suggested extension is missing. Without
 `ext-zlib` a compressed PNG chunk reads as absent and writing one throws; without `ext-iconv`
 text that needs converting is read unconverted (or empty, for UTF-16) and encoding a
-`UNICODE` or `JIS` comment throws.
+`UNICODE` or `JIS` comment throws. Without `ext-brotli` a compressed JPEG XL box reads as
+absent, `getHasBrotliCarrier()` says it is there, and a scrub reports it as an unread carrier,
+with the reason, and removes it whole when asked.
 
 ## Installation
 
@@ -401,7 +404,7 @@ call leaves nothing in the file unexamined:
 | Flag | What it is | For example |
 |---|---|---|
 | `TrailingData` | What follows the end of the picture, where a decoder of it does not look | A motion photo's video, the images of a Multi-Picture JPEG whose index does not account for them, anything appended |
-| `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, a Brotli-compressed JPEG XL box, a movie's metadata in a form that is not Apple's keyed list |
+| `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, a Brotli-compressed JPEG XL box where `ext-brotli` is not loaded, a movie's metadata in a form that is not Apple's keyed list |
 | `UnknownBlock` | A block whose purpose it does not know | A vendor's application segment, a private PNG chunk, an IPTC dataset with no definition |
 
 A scrub of fewer categories leaves all of that alone — asking for `Location` does not cost a
@@ -758,8 +761,31 @@ $jxl->setXMP($xmp);                                   // a bare codestream becom
 $jxl->setEXIF($exif);
 $jxl->save('image-out.jxl');
 
-$jxl->getHasBrotliCarrier(TJXL::ExifBox);             // a brob box: recognized, not decompressed
+$jxl->getHasBrotliCarrier(TJXL::ExifBox);             // a brob box stands for the Exif box
 ```
+
+A `brob` box is a Brotli-compressed box. Where `ext-brotli` is loaded it is read as the box it
+stands for: `getEXIF()`, `getXMP()` and `getJumbfBoxes()` open it, and a scrub cleans it by
+category. It is opened within the inflation ceiling (`TPNG::getMaxInflatedSize()`), and the
+stream is measured before it is read, since a few hundred bytes of Brotli can state gigabytes.
+Nothing is written compressed: a carrier that is set takes the place of the compressed box as
+a plain one.
+
+A box that is not opened reads as absent; it does not throw, so the file can still be read,
+reported on and scrubbed. `getCanOpenBrotli()` tells whether compressed boxes are opened
+here at all, and `getUnreadData()` says of each one that was not why it was not:
+
+```php
+$jxl->getCanOpenBrotli();     // false without ext-brotli, or with a memory budget under 32 MiB
+$jxl->getUnreadData();        // ['compressed boxes not opened' => '1 box, 425 bytes: more than a compressed box may open to']
+```
+
+| Reason | Constant | Whose it is |
+|---|---|---|
+| the brotli extension is not loaded | `TJXL::BrotliNoExtension` | the installation's |
+| the memory budget is under 32 MiB, which one step of reading Brotli can need | `TJXL::BrotliNoBudget` | the installation's: raise `memory_limit` or `TImageFile::setMemoryBudget()` |
+| more than a compressed box may open to | `TJXL::BrotliOverCeiling` | the file's, or `TPNG::setMaxInflatedSize()` to raise |
+| not a whole Brotli stream | `TJXL::BrotliNotAStream` | the file's |
 
 ### RIFF containers directly
 

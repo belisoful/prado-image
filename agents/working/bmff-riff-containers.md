@@ -41,7 +41,7 @@ four are already read-write here. The work is carrier plumbing, not metadata par
 | RIFF/WebP | Done (metadata carriers, and now nested). `src/IO/Image/TRIFF.php` has the grammar, deferred chunks (`fromStreamLazy()`/`streamTo()`), and the `ICCP`/`EXIF`/`XMP ` wiring. `parseChunks()` is one walker for the container body and every `LIST` payload, so a list reads as a `TRIFFList`; `RIFX` (every size big-endian) and RF64/BW64 (the `0xFFFFFFFF` sentinel resolved through `ds64`) are read and rewritten in the form they were found. |
 | AVI | Done (metadata carriers). `TAVI` reads and writes `LIST INFO`, `_PMX` (XMP), and `IDIT`; `LIST movi` stays deferred on the lazy path. Every write obeys the never-move rule of section 6 — own slot, then the file's padding pool, then append — except where `getCanRearrange()` proves a move safe. |
 | ISO BMFF | Done (`TBMFF`). `ftyp` brand dispatch, the `meta`/`iinf`/`iloc`/`idat` item machinery, the Adobe `uuid` XMP box, and item rewriting that moves nothing. QuickTime `udta` text atoms and the iTunes `ilst` form are both read and written, the `colr` ICC property lives in `iprp`/`ipco`, and items can be created, not only repointed. |
-| JXL | Done (`TJXL`). `Exif`, `xml `, and `jumb` read-write over the flat box grammar; a bare codestream is promoted to a container on the first write; pixel dimensions come from the codestream's bit-packed `SizeHeader` (`src/IO/Image/TJXLSizeHeader.php`). `brob` is recognized but not decompressed. |
+| JXL | Done (`TJXL`). `Exif`, `xml `, and `jumb` read-write over the flat box grammar; a bare codestream is promoted to a container on the first write; pixel dimensions come from the codestream's bit-packed `SizeHeader` (`src/IO/Image/TJXLSizeHeader.php`). `brob` is opened where `ext-brotli` is loaded and read as the box it stands for; never written. |
 
 ## 3. The contract a new container must satisfy
 
@@ -109,6 +109,15 @@ form reads as absent, and `getHasBrotliCarrier()` lets a caller tell that from a
 file. Writing a carrier **removes** the `brob` that stood for it, so a file never holds a plain
 copy and a compressed copy that disagree. Adding real decompression later means adding an
 ext-brotli read path *and* a way to cover it in CI.
+
+That was done for v0.2.0. The read path is `TJXL::inflateBrotli()` behind `openBox()`, and
+it is covered without the extension: the three functions it calls are named by the
+`BrotliFunctions` constant, and the tests name a stand-in codec there, so every line and
+branch runs in a CI job that has no Brotli. The one job with ImageMagick loads the real
+extension as well, for the test that opens a real stream and a hostile one. What made the
+read path more than a call: `brotli_uncompress()` has no output limit, and the incremental
+`brotli_uncompress_add()` returns everything its input releases, so the stream is measured
+one byte at a time before it is read whole (see the class docblock for the measurements).
 
 ## 6. Order of work
 

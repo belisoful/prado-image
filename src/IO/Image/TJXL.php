@@ -42,13 +42,25 @@ use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
  * loses nothing.  New boxes are placed before the codestream, where a decoder meets them
  * first.
  *
- * Two deliberate limits, both about things this library will not guess at:
- * - A **`brob`** box is a Brotli-compressed box whose first four bytes name the type it
- *   stands for.  Brotli is not decompressed here (PHP has no bundled Brotli), so a carrier
- *   that exists only in compressed form reads as absent; {@see getHasBrotliCarrier()} says
- *   when that is the case, rather than leaving a caller to assume the file is empty.
- *   Writing a carrier **removes** the `brob` that stood for it, so a file never ends up
- *   holding two copies that disagree.
+ * A **`brob`** box is a Brotli-compressed box whose first four bytes name the type it
+ * stands for.  It is opened where the `brotli` extension is loaded, and is then the box it
+ * stands for: an `Exif`, `xml ` or `jumb` box in that form is read like one that is not
+ * compressed.  PHP bundles no Brotli, so without the extension such a carrier reads as
+ * absent, and {@see getHasBrotliCarrier()} says when that is the case, rather than leaving
+ * a caller to assume the file is empty.  Nothing is ever written compressed: writing a
+ * carrier **replaces** the `brob` that stood for it with the plain box, so a file never
+ * ends up holding two copies that disagree.
+ *
+ * A compressed box is opened within the {@see TPNG::getMaxInflatedSize() inflation
+ * ceiling}, the one number for whatever a file has compressed, and one that would open to
+ * more reads as absent.  The extension has no way to be told a ceiling, so the stream is
+ * first measured a byte at a time ({@see inflateBrotli()}), which is slow (about four
+ * megabytes of compressed data a second) and safe: one byte releases at most one
+ * meta-block, {@see BrotliBurst} bytes, and a stream is not opened at all where the
+ * {@see TImageFile::getMemoryBudget() memory budget} could not hold that.
+ * {@see getCanOpenBrotli()} tells whether compressed boxes are opened here, and
+ * {@see getUnreadData()} says of each one that was not why it was not.
+ *
  * The pixel dimensions come from the codestream's bit-packed `SizeHeader`, read by
  * {@see TJXLSizeHeader}; {@see getCodestream()} assembles it from `jxlc`, or from the `jxlp`
  * parts in index order, or from the bare file itself.
@@ -124,6 +136,34 @@ class TJXL extends TImageFile
 	/** The Brotli-compressed box, whose first four bytes name the type it stands for. */
 	public const BrotliBox = 'brob';
 
+	/**
+	 * @var array{0: callable-string, 1: callable-string, 2: callable-string} The functions
+	 *   of the `brotli` extension a compressed box is opened with: the one that begins a
+	 *   stream read in pieces, the one that reads a piece of it, and the one that reads a
+	 *   stream whole.  A subclass names its own to have those called instead.
+	 */
+	public const BrotliFunctions = ['brotli_uncompress_init', 'brotli_uncompress_add', 'brotli_uncompress'];
+
+	/**
+	 * The most one byte of a Brotli stream can release: a meta-block, which states its
+	 * length in at most 24 bits and can be written so that none of its bytes costs a bit.
+	 * Measured on a stream of 256 MiB of zeros (421 bytes): a byte at a time, no step gave
+	 * more than half of this, and the step held 16.5 MiB at its peak when it gave all of it.
+	 */
+	public const BrotliBurst = 0x1000000;
+
+	/** Why no compressed box is opened: PHP bundles no Brotli, and the extension is not loaded. */
+	public const BrotliNoExtension = 'the brotli extension is not loaded';
+
+	/** Why no compressed box is opened: the memory budget is under two of {@see BrotliBurst}. */
+	public const BrotliNoBudget = 'the memory budget is under 32 MiB, which one step of reading Brotli can need';
+
+	/** Why a compressed box was not opened: it holds more than the inflation ceiling allows. */
+	public const BrotliOverCeiling = 'more than a compressed box may open to';
+
+	/** Why a compressed box was not opened: its bytes are not a Brotli stream, or not all of one. */
+	public const BrotliNotAStream = 'not a whole Brotli stream';
+
 	/** The JUMBF box. */
 	public const JumbfBox = 'jumb';
 
@@ -153,6 +193,14 @@ class TJXL extends TImageFile
 
 	/** @var string The bare codestream bytes, while the file is one. */
 	private string $_codestream = '';
+
+	/**
+	 * @var ?\WeakMap<TBMFFBox, array{0: string, 1: int|string, 2: array{0: ?string, 1: ?string}}>
+	 *   What each compressed box opened to: the bytes it was opened from, the ceiling it was
+	 *   opened within or why none is opened, and what the bytes hold or why that was not
+	 *   read.  Kept while the box is, and read again when either of the first two changes.
+	 */
+	private ?\WeakMap $_opened = null;
 
 	/**
 	 * Returns the format name.
@@ -257,9 +305,11 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Indicates whether a carrier is present only as a Brotli-compressed `brob` box, which
-	 * this class does not decompress.  A caller that gets null from {@see getXMP()} or
-	 * {@see getEXIF()} can tell "absent" from "present but compressed" with this.
+	 * Indicates whether a Brotli-compressed `brob` box stands for a type.  A caller that
+	 * gets null from {@see getXMP()} or {@see getEXIF()} can tell "absent" from "present
+	 * and not opened" with this: the `brotli` extension is not loaded, or the box holds
+	 * more than the {@see TPNG::getMaxInflatedSize() inflation ceiling} allows, or it
+	 * is not a Brotli stream.
 	 * @param string $type The four-character type the `brob` stands for (e.g. {@see XmlBox}).
 	 * @return bool Whether a `brob` box stands for that type.
 	 */
@@ -273,17 +323,137 @@ class TJXL extends TImageFile
 		return false;
 	}
 
+	/**
+	 * Tells whether the functions that open a compressed box can be called.
+	 * @return bool Whether the `brotli` extension is loaded.
+	 */
+	protected function hasBrotli(): bool
+	{
+		return function_exists(static::BrotliFunctions[0]);
+	}
+
+	/**
+	 * Tells whether a Brotli-compressed box can be opened here at all: whether the `brotli`
+	 * extension is loaded and the {@see TImageFile::getMemoryBudget() memory budget} could
+	 * hold what one step of reading a stream can release.  Where it cannot, every `brob` box
+	 * reads as absent and {@see getUnreadData()} says which of the two is why; where it
+	 * can, a box may still not open, for holding more than the
+	 * {@see TPNG::getMaxInflatedSize() inflation ceiling} or for not being a Brotli
+	 * stream, and the report says that of it.
+	 * @return bool Whether compressed boxes are opened.
+	 */
+	public function getCanOpenBrotli(): bool
+	{
+		return $this->getBrotliRefusal() === null;
+	}
+
+	/**
+	 * Says why no compressed box is opened here, if none is.
+	 * @return ?string {@see BrotliNoExtension} or {@see BrotliNoBudget}, or null where
+	 *   compressed boxes are opened.
+	 */
+	protected function getBrotliRefusal(): ?string
+	{
+		if (!$this->hasBrotli()) {
+			return self::BrotliNoExtension;
+		}
+		$budget = static::getMemoryBudget();
+		return $budget !== null && $budget < 2 * self::BrotliBurst ? self::BrotliNoBudget : null;
+	}
+
+	/**
+	 * Reads a Brotli stream, to no more than a ceiling.  The extension reads a stream to
+	 * whatever length it has, and a few hundred bytes can state gigabytes, so the stream is
+	 * measured first, a byte at a time with nothing kept, and read whole only once that
+	 * shows what it holds.  A stream longer than the ceiling is not measured: it would hold
+	 * more than its own length, and the measuring is slow.
+	 * @param string $data The Brotli stream.
+	 * @param int $ceiling The most it may hold, in bytes.
+	 * @return array{0: ?string, 1: ?string} What the stream holds, and null; or null, and
+	 *   why it was not read: {@see BrotliOverCeiling} or {@see BrotliNotAStream}.
+	 */
+	protected function inflateBrotli(string $data, int $ceiling): array
+	{
+		if (strlen($data) > $ceiling) {
+			return [null, self::BrotliOverCeiling];
+		}
+		[$begin, $add, $whole] = static::BrotliFunctions;
+		$stream = $begin();
+		if ($stream === false) {
+			return [null, self::BrotliNotAStream];
+		}
+		$length = 0;
+		for ($i = 0, $count = strlen($data); $i < $count; $i++) {
+			$piece = @$add($stream, $data[$i]);
+			if ($piece === false) {
+				return [null, self::BrotliNotAStream];
+			}
+			if (($length += strlen($piece)) > $ceiling) {
+				return [null, self::BrotliOverCeiling];
+			}
+		}
+		$plain = @$whole($data);
+		return $plain === false ? [null, self::BrotliNotAStream] : [$plain, null];
+	}
+
+	/**
+	 * Reads a box as the box it is or stands for: a `brob` box is opened, its first four
+	 * bytes naming the type and the rest the compressed payload.
+	 * @param TBMFFBox $box The box.
+	 * @return array{0: string, 1: ?string, 2: ?string} The type; the payload, null for a
+	 *   compressed box that was not opened; and why it was not, one of the `Brotli*`
+	 *   reasons, null for a box that was read.
+	 */
+	protected function openBox(TBMFFBox $box): array
+	{
+		if ($box->getType() !== self::BrotliBox) {
+			return [$box->getType(), $box->getPayload(), null];
+		}
+		$payload = $box->getPayload();
+		$within = $this->getBrotliRefusal() ?? static::PngClass::getMaxInflatedSize();
+		$this->_opened ??= new \WeakMap();
+		$held = $this->_opened[$box] ?? null;
+		if ($held === null || $held[0] !== $payload || $held[1] !== $within) {
+			if (is_string($within)) {
+				$read = [null, $within];
+			} elseif (strlen($payload) < 4) {
+				$read = [null, self::BrotliNotAStream];
+			} else {
+				$read = $this->inflateBrotli(substr($payload, 4), $within);
+			}
+			$held = [$payload, $within, $read];
+			$this->_opened[$box] = $held;
+		}
+		return [substr($payload, 0, 4), $held[2][0], $held[2][1]];
+	}
+
+	/**
+	 * Returns the payload of the first box of a type that can be read, compressed or not.
+	 * @param string $type The four-character box type.
+	 * @return ?string The payload, or null when no box of the type can be read.
+	 */
+	protected function getMetaBox(string $type): ?string
+	{
+		foreach ($this->_boxes as $box) {
+			[$is, $payload] = $this->openBox($box);
+			if ($is === $type && $payload !== null) {
+				return $payload;
+			}
+		}
+		return null;
+	}
+
 	//
 	// ─── The metadata carriers ───────────────────────────────────────────────
 	//
 
 	/**
-	 * Returns the XMP packet text of the `xml ` box.
-	 * @return ?string The packet text, or null when absent (or only Brotli-compressed).
+	 * Returns the XMP packet text of the `xml ` box, compressed or not.
+	 * @return ?string The packet text, or null when absent, or compressed and not opened.
 	 */
 	public function getXmpText(): ?string
 	{
-		return $this->getBox(self::XmlBox)?->getPayload();
+		return $this->getMetaBox(self::XmlBox);
 	}
 
 	/**
@@ -319,13 +489,13 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Returns the EXIF metadata of the `Exif` box, stepping over the four-byte offset that
-	 * precedes the TIFF header.
+	 * Returns the EXIF metadata of the `Exif` box, compressed or not, stepping over the
+	 * four-byte offset that precedes the TIFF header.
 	 * @return ?TEXIF The EXIF, or null when absent or unparsable.
 	 */
 	public function getEXIF(): ?TEXIF
 	{
-		$payload = $this->getBox(self::ExifBox)?->getPayload();
+		$payload = $this->getMetaBox(self::ExifBox);
 		if ($payload === null || strlen($payload) < 4) {
 			return null;
 		}
@@ -357,18 +527,21 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Returns the JUMBF boxes the file carries, each parsed from a `jumb` box.
+	 * Returns the JUMBF boxes the file carries, each parsed from a `jumb` box, compressed
+	 * or not.
 	 * @return array<int, TJUMBFBox> The JUMBF boxes.
 	 */
 	public function getJumbfBoxes(): array
 	{
 		$boxes = [];
 		foreach ($this->_boxes as $box) {
-			if ($box->getType() !== self::JumbfBox) {
+			[$type, $payload] = $this->openBox($box);
+			if ($type !== self::JumbfBox || $payload === null) {
 				continue;
 			}
+			$plain = $box->getType() === $type ? $box : new (static::BoxClass)($type, $payload);
 			// A `jumb` box always re-reads as one JUMBF superbox, so this adds exactly one.
-			foreach (static::JumbfBoxClass::parseBoxes($box->toBinary()) as $jumbf) {
+			foreach (static::JumbfBoxClass::parseBoxes($plain->toBinary()) as $jumbf) {
 				$boxes[] = $jumbf;
 			}
 		}
@@ -376,13 +549,14 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Replaces the JUMBF boxes, writing one `jumb` box each.  An empty array drops them.
+	 * Replaces the JUMBF boxes, writing one `jumb` box each.  An empty array drops them,
+	 * the compressed ones too.
 	 * @param array<int, TJUMBFBox> $boxes The JUMBF boxes.
 	 */
 	public function setJumbfBoxes(array $boxes): void
 	{
 		$this->toContainer();
-		$kept = array_values(array_filter($this->_boxes, fn ($b) => $b->getType() !== self::JumbfBox));
+		$kept = array_values(array_filter($this->_boxes, fn ($b) => $this->standsFor($b) !== self::JumbfBox));
 		$at = $this->metaInsertIndex($kept);
 		$fresh = [];
 		foreach ($boxes as $jumbf) {
@@ -529,10 +703,20 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Stores (or drops, when null) a metadata box of a type: an existing box of that type is
-	 * rewritten where it is, and a new one is placed before the codestream.  Any `brob` box
-	 * standing for the same type is removed, so the file cannot hold a plain copy and a
-	 * compressed copy that disagree.
+	 * Returns the type a box is, or the type a `brob` box stands for, opened or not.
+	 * @param TBMFFBox $box The box.
+	 * @return string The four-character type.
+	 */
+	protected function standsFor(TBMFFBox $box): string
+	{
+		return $box->getType() === self::BrotliBox ? substr($box->getPayload(), 0, 4) : $box->getType();
+	}
+
+	/**
+	 * Stores (or drops, when null) a metadata box of a type: the first box of that type,
+	 * or the first `brob` box standing for it, is replaced where it is by the plain box, and
+	 * a new one is placed before the codestream.  Every other box of the type goes,
+	 * compressed or not, so the file cannot hold two copies that disagree.
 	 * @param string $type The four-character box type.
 	 * @param ?string $payload The payload, or null to drop the box.
 	 */
@@ -542,10 +726,7 @@ class TJXL extends TImageFile
 		$boxes = [];
 		$replaced = false;
 		foreach ($this->_boxes as $box) {
-			if ($box->getType() === self::BrotliBox && substr($box->getPayload(), 0, 4) === $type) {
-				continue;   // the compressed stand-in for what is being written
-			}
-			if ($box->getType() !== $type) {
+			if ($this->standsFor($box) !== $type) {
 				$boxes[] = $box;
 				continue;
 			}
@@ -577,19 +758,21 @@ class TJXL extends TImageFile
 	 * Finds what the container holds that this class does not read
 	 * ({@see classifyUnreadBoxes()}).
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
-	 *   it is and how much, and a function that removes it.
+	 *   it is and how much (for compressed boxes that were not opened, each reason one of
+	 *   them was not), and a function that removes it.
 	 */
 	protected function findUnreadData(): array
 	{
 		$kinds = [];
 		foreach ($this->classifyUnreadBoxes() as $index => [$name, $category, $what]) {
-			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name] ??= [$category, [], 0, 0];
+			$kinds[$name][1][$what] = true;
 			$kinds[$name][2]++;
 			$kinds[$name][3] += strlen($this->_boxes[$index]->getPayload());
 		}
 		$found = [];
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
-			$found[$name] = [$category, self::describeUnread($count, 'box', $bytes, $what), function () use ($name): void {
+			$found[$name] = [$category, self::describeUnread($count, 'box', $bytes, implode('; ', array_keys($what))), function () use ($name): void {
 				$unread = array_filter($this->classifyUnreadBoxes(), static fn (array $kind): bool => $kind[0] === $name);
 				$this->_boxes = array_values(array_diff_key($this->_boxes, $unread));
 			}];
@@ -598,7 +781,9 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Lists the copies of the Exif block and the XMP packet after the first of each.
+	 * Lists the copies of the Exif block and the XMP packet after the first of each that
+	 * can be read.  A compressed one is given as what it opens to, and is written back as
+	 * the plain box in its place.
 	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
 	 *   of each, as {@see TImageFile::findFurtherCopies()} gives them.
 	 */
@@ -607,16 +792,16 @@ class TJXL extends TImageFile
 		$copies = [];
 		$seen = [];
 		foreach ($this->_boxes as $index => $box) {
-			$type = $box->getType();
-			if (!in_array($type, self::ReadOnceBoxes, true)) {
+			[$type, $payload] = $this->openBox($box);
+			if ($payload === null || !in_array($type, self::ReadOnceBoxes, true)) {
 				continue;
 			}
 			if (isset($seen[$type])) {
-				$payload = $box->getPayload();
 				// An Exif box opens with the four-byte offset of its TIFF header.
 				$skip = $type === self::ExifBox ? 4 + (int) (unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]) : 0;
 				$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', substr($payload, $skip), function (string $bytes) use ($box, $type): void {
-					$box->setPayload(($type === self::ExifBox ? pack('N', 0) : '') . $bytes);
+					$plain = new (static::BoxClass)($type, ($type === self::ExifBox ? pack('N', 0) : '') . $bytes);
+					$this->_boxes = array_map(static fn (TBMFFBox $held): TBMFFBox => $held === $box ? $plain : $held, $this->_boxes);
 				}];
 			}
 			$seen[$type] = true;
@@ -625,11 +810,12 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Says which boxes a scrub should know of.  A Brotli-compressed box is a carrier
-	 * this library cannot open, and the JPEG reconstruction box holds the segments of
-	 * the JPEG the picture was made from, its Exif, IPTC and comments among them: both
-	 * are unread carriers, as is an `Exif` or `xml ` box after the first.  A box of any
-	 * other type this class does not know is a block of unknown purpose.
+	 * Says which boxes a scrub should know of.  A Brotli-compressed box that was not
+	 * opened is a carrier this library did not read, named apart and with why it was not;
+	 * and the JPEG reconstruction box holds the segments of the JPEG the picture was made
+	 * from, its Exif, IPTC and comments among them: both are unread carriers, as is an
+	 * `Exif` or `xml ` box after the first that does not read.  A compressed box that was opened is the box it stands for.  A box of
+	 * any other type this class does not know is a block of unknown purpose.
 	 * @return array<int, array{0: string, 1: int, 2: string}> By the box's place in the
 	 *   file: the name of its kind, the {@see TPrivacyCategory::Unread} flag, and what it is.
 	 */
@@ -640,13 +826,15 @@ class TJXL extends TImageFile
 		// The second copies that read are cleaned by category, and are not unread.
 		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
 		foreach ($this->_boxes as $index => $box) {
-			$type = $box->getType();
-			if ($type === self::BrotliBox || $type === self::JpegReconstructionBox || (isset($seen[$type]) && !isset($further[$index]))) {
-				$unread[$index] = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'compressed, a second copy, or the segments of the JPEG the picture came from'];
+			[$type, $payload, $refused] = $this->openBox($box);
+			if ($payload === null) {
+				$unread[$index] = ['compressed boxes not opened', TPrivacyCategory::UnreadCarrier, (string) $refused];
+			} elseif ($type === self::JpegReconstructionBox || (isset($seen[$type]) && !isset($further[$index]))) {
+				$unread[$index] = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or the segments of the JPEG the picture came from'];
 			} elseif (!in_array($type, self::ReadOnceBoxes, true) && !in_array($type, self::KnownBoxes, true)) {
 				$unread[$index] = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows'];
 			}
-			if (in_array($type, self::ReadOnceBoxes, true)) {
+			if ($payload !== null && in_array($type, self::ReadOnceBoxes, true)) {
 				$seen[$type] = true;
 			}
 		}
