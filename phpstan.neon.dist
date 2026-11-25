@@ -1,8 +1,11 @@
 parameters:
     phpVersion: 80300 # PHP 8.3
-    level: 4
+    level: 5
     bootstrapFiles:
         - tests/test_tools/phpstan-bootstrap.php
+    # The framework's exception constructor, typed for the way it is called here.
+    stubFiles:
+        - tests/test_tools/phpstan-exceptions.stub
     paths:
         - src
 

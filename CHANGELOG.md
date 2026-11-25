@@ -310,6 +310,18 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   That, and names and namespaces no XML can have, is refused with `TInvalidDataValueException`
   before anything is changed.
   ([php-image#4](https://github.com/belisoful/php-image/issues/4))
+- IPTC text longer than its dataset allows was cut at the byte limit, wherever in a
+  character that fell: a hundred characters of three bytes each, set as a headline of at most
+  256 bytes, were written as 256 bytes that are no longer UTF-8. Text is now cut after the
+  last whole character that fits, by the framework's `TMultibyteString::cut()`
+  ([prado#1635](https://github.com/pradosoft/prado/issues/1635)).
+- A lazy scan (`TEXIF::scanStream()`, `scanFile()`) of a file whose thumbnail states a
+  length of gigabytes ran the process out of memory, because the framework's reader made
+  room for the whole length before it read any of it. The framework now reads in pieces
+  ([prado#1634](https://github.com/pradosoft/prado/issues/1634)); a checkout of
+  `pradosoft/prado` from before 23 November 2026 does not, and `composer update
+  pradosoft/prado` brings the change. Only prado-image was affected: php-image has its own
+  reader.
 - `save()` made its temporary file with the process's default permissions and set the
   target's afterwards, so the new content of a private file stood readable to others for as
   long as the write took; the bits are now set before the bytes are written. A write that
@@ -349,9 +361,10 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - The message for bytes in no known format named five of the eight formats that are read,
   and the factories' docblocks did not name the exception for it (`TIOException`).
   ([php-image#6](https://github.com/belisoful/php-image/issues/6))
-- The three PHPStan level 5 findings are corrected here as well. What remains at that level
-  is the framework's exception constructors declaring their message arguments as strings,
-  which is not this library's to change.
+- PHPStan runs at level 5 here as well, after the same three corrections. The framework's
+  exception constructor declares its first message argument a string;
+  `tests/test_tools/phpstan-exceptions.stub` tells the analyser the type it has when the
+  call begins with a message key.
   ([php-image#6](https://github.com/belisoful/php-image/issues/6))
 - CI: the actions are pinned to the commit of a release, the workflow's token can read the
   repository and nothing more, and the style and analysis tools are pinned to their major

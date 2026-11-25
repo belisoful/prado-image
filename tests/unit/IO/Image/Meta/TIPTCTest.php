@@ -946,6 +946,44 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		self::assertStringNotContainsString("\x1B%G", $iptc->toBinary(null, false));
 	}
 
+	public function testTextTooLongForItsDatasetIsCutBetweenCharacters()
+	{
+		// Cut by bytes, a hundred characters of three bytes in a dataset of 256 ended on
+		// the first byte of the eighty-sixth: what was written was no longer UTF-8.
+		$iptc = new TIPTC();
+		$iptc[TIPTCTags::Headline] = str_repeat('日', 100);
+		self::assertSame(str_repeat('日', 85), $iptc[TIPTCTags::Headline]);
+		$iptc[TIPTCTags::ObjectName] = str_repeat('a', 63) . 'é';
+		self::assertSame(str_repeat('a', 63), $iptc[TIPTCTags::ObjectName]);
+		$iptc[TIPTCTags::ObjectName] = str_repeat('a', 62) . 'é';
+		self::assertSame(str_repeat('a', 62) . 'é', $iptc[TIPTCTags::ObjectName]);
+		$iptc[TIPTCTags::Keywords] = [str_repeat('é', 40), 'kept'];
+		self::assertSame([str_repeat('é', 32), 'kept'], $iptc[TIPTCTags::Keywords]);
+		$written = $iptc->toBinary();
+		$round = TIPTC::parse($written);
+		self::assertSame(str_repeat('日', 85), $round[TIPTCTags::Headline]);
+		self::assertSame([str_repeat('é', 32), 'kept'], $round[TIPTCTags::Keywords]);
+
+		$fix = new class () extends TIPTC {
+			public static function fix(string $value, ?int $lower, ?int $upper, bool $zero = false, bool $text = false): array
+			{
+				$adjusted = static::fixBoundary($value, $lower, $upper, $zero, $text);
+				return [$value, $adjusted];
+			}
+		};
+		// Bytes are cut as bytes; text that fits no whole character is cut to nothing.
+		self::assertSame(["\xE6\x97", true], $fix::fix('日本', 0, 2));
+		self::assertSame(['', true], $fix::fix('日本', 0, 2, false, true));
+		// Text cut below the least its dataset may hold is padded back to it.
+		self::assertSame(['é ', true], $fix::fix('éé', 3, 3, false, true));
+		self::assertSame(['007', true], $fix::fix('7', 3, null, true));
+		self::assertSame(['ab ', true], $fix::fix('ab', 3, 8));
+		// Within its bounds, with no upper bound, or with no bounds at all, nothing changes.
+		self::assertSame(['日本', false], $fix::fix('日本', 0, 6, false, true));
+		self::assertSame(['日本', false], $fix::fix('日本', 0, -1, false, true));
+		self::assertSame(['日本', false], $fix::fix('日本', null, null));
+	}
+
 	public function testADatasetWithNoDefinitionIsKeptAsItsBytes()
 	{
 		// One dataset this class does not define used to make the whole block read as

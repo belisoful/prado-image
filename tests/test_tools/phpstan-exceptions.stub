@@ -1,0 +1,22 @@
+<?php
+
+namespace Prado\Exceptions;
+
+/**
+ * What the analyser is told about the framework's exception constructor.  Called the way
+ * every exception here is thrown, with a message key first, the second parameter is the
+ * first argument of the message: any value, which the framework turns into text.  The
+ * framework's own docblock gives it the type it has only in the other form of the call
+ * (an integer code, then the key), so an integer argument read as an error.
+ */
+class TException extends \Exception
+{
+	/**
+	 * @param int|string $errorCode The error code, or the message key.
+	 * @param mixed $errorMessage The message key after a code, or the first message argument after a key.
+	 * @param mixed ...$args The remaining message arguments, the last of them optionally the previous Throwable.
+	 */
+	public function __construct($errorCode, $errorMessage = null, ...$args)
+	{
+	}
+}

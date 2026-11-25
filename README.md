@@ -780,7 +780,7 @@ composer install
 composer unittest                                    # tests
 vendor/bin/php-cs-fixer fix src                      # code style (tabs)
 vendor/bin/php-cs-fixer fix tests                    # (the finder excludes tests/, so name it)
-vendor/bin/phpstan analyse --memory-limit=1G         # static analysis (level 4)
+vendor/bin/phpstan analyse --memory-limit=1G         # static analysis (level 5)
 ```
 
 Coverage is gated rather than merely reported, at two depths. **Lines** (99.96%) are checked

@@ -24,6 +24,7 @@ use Prado\IO\Stream\TLimitStream;
 use Prado\IO\TStream;
 use Prado\Prado;
 use Prado\Util\Helpers\TEscCharsetConverter;
+use Prado\Util\TMultibyteString;
 use Prado\Util\TUtf8Converter;
 use Psr\Http\Message\StreamInterface;
 
@@ -935,29 +936,33 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * Pads or trims a value to its dataset's size bounds.
+	 * Pads or trims a value to its dataset's size bounds, which count bytes.  Text is
+	 * measured as it is held, in UTF-8, and trimmed to the last whole character that
+	 * fits: cut by bytes alone, a character of several bytes is left in part and the
+	 * value is no longer text.  A value trimmed below the minimum is then padded to it.
 	 * @param string &$value The value to adjust.
 	 * @param ?int $lower The minimum length, or null for no bound.
 	 * @param ?int $upper The maximum length, or null to match the minimum.
 	 * @param bool $leadingZero Whether to left-pad with '0' (else right-pad with space).
+	 * @param bool $text Whether the value is text, trimmed between characters.
 	 * @return bool Whether the value was adjusted.
 	 */
-	protected static function fixBoundary(string &$value, ?int $lower, ?int $upper, bool $leadingZero = false): bool
+	protected static function fixBoundary(string &$value, ?int $lower, ?int $upper, bool $leadingZero = false, bool $text = false): bool
 	{
 		if ($lower === null) {
 			return false;
 		}
 		$upper ??= $lower;
-		$len = strlen($value);
-		if ($len < $lower) {
-			$value = str_pad($value, $lower, $leadingZero ? '0' : ' ', $leadingZero ? STR_PAD_LEFT : STR_PAD_RIGHT);
-			return true;
+		$fixed = $value;
+		if ($upper !== -1 && strlen($fixed) > $upper) {
+			$fixed = $text ? TMultibyteString::cut($fixed, 0, $upper) : substr($fixed, 0, $upper);
 		}
-		if ($upper !== -1 && $len > $upper) {
-			$value = substr($value, 0, $upper);
-			return true;
+		if (strlen($fixed) < $lower) {
+			$fixed = str_pad($fixed, $lower, $leadingZero ? '0' : ' ', $leadingZero ? STR_PAD_LEFT : STR_PAD_RIGHT);
 		}
-		return false;
+		$adjusted = $fixed !== $value;
+		$value = $fixed;
+		return $adjusted;
 	}
 
 	/**
@@ -1128,7 +1133,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		if ($property & self::PROP_OBJECTNAME) {
 			$s = (string) preg_replace('/[\*\?]/u', '', $s);
 		}
-		self::fixBoundary($s, $min, $max, ($property & self::PROP_LEFT_ZERO) !== 0);
+		self::fixBoundary($s, $min, $max, ($property & self::PROP_LEFT_ZERO) !== 0, true);
 		return $s;
 	}
 
