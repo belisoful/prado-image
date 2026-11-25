@@ -200,7 +200,10 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   a carrier in the form another tool gives it — ImageMagick's `exif`, `APP1` and `xmp` raw
   profiles in a PNG, which `getEXIF()` and `getXMP()` now read where the file has no chunk of
   the standard's own, its IPTC and Photoshop extensions in a GIF, a PNG or WebP Exif chunk
-  behind the signature of a JPEG segment — and so is a carrier held inside another — the fields of an Exif block, the copies in a Photoshop
+  behind the signature of a JPEG segment — so is a movie's metadata outside its
+  own user data — Apple's keyed metadata by key (`TBMFF::getKeyedMetadata()` reads the
+  movie's), a track's user data by atom, a QuickTime XMP atom as a packet — and so is a
+  carrier held inside another — the fields of an Exif block, the copies in a Photoshop
   block — down to the second level of nesting. The rest is reported by
   `getUnreadData()` and removed by the default scrub; see Unread data under Added.
 - **A scrub that could not write a carrier back counted it as removed.** An Exif item stored

@@ -913,22 +913,113 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$this->assertUnread($jpeg, ['other Exif: field holding an XMP packet' => TPrivacyCategory::UnreadCarrier]);
 	}
 
-	public function testMovieMetadataThatIsNotRead()
+	public function testMovieMetadataIsCleanedByCategory()
 	{
 		$box = [ContainerFixtures::class, 'box'];
-		$keys = $box('meta', $box('hdlr', str_repeat("\0", 8) . 'mdta' . str_repeat("\0", 13))
-			. $box('keys', pack('NN', 0, 1) . $box('mdta', 'com.apple.quicktime.location.ISO6709'))
-			. $box('ilst', $box(pack('N', 1), $box('data', pack('NN', 1, 0) . '+48.1+009.5/SECRET-keyed'))));
+		$key = static fn (string $name): string => $box('mdta', $name);
+		$value = static fn (int $number, string $text): string => $box(pack('N', $number), $box('data', pack('NN', 1, 0) . $text));
+		$handler = static fn (string $type): string => $box('hdlr', str_repeat("\0", 8) . $type . str_repeat("\0", 13));
+		// The movie's keyed metadata, as QuickTime writes it: where and with what a phone
+		// took the video, a key that describes the video, and one nobody knows.
+		$keyed = $box('meta', $handler('mdta')
+			. $box('keys', pack('NN', 0, 5) . $key('com.apple.quicktime.location.ISO6709') . $key('com.apple.quicktime.make')
+				. $key('com.apple.quicktime.live-photo.auto') . $key('com.vendor.custom') . pack('N', 4) . 'mdta')
+			. $box('ilst', $value(1, '+48.1+009.5/SECRET-keyedloc') . $value(2, 'SECRET-make') . $value(3, 'KEEP-live')
+				. $value(4, 'SECRET-vendorkey') . $value(9, 'a value with no key') . $box(pack('N', 3), $box('data', pack('NN', 13, 0) . "\xFF\xD8"))));
+		// A track's, as an ISO file writes it: four bytes before the children.
+		$trackKeyed = $box('meta', pack('N', 0) . $handler('mdta') . $box('keys', pack('NN', 0, 1) . $key('com.apple.quicktime.author'))
+			. $box('ilst', $value(1, 'SECRET-trackauthor')));
 		$movie = $box('ftyp', 'qt  ' . pack('N', 0) . 'qt  ')
 			. $box('moov', $box('mvhd', str_repeat("\0", 100))
-				. $keys
-				. $box('trak', $box('tkhd', str_repeat("\0", 84)) . $box('udta', ContainerFixtures::userDataAtom("\xA9xyz", 'SECRET-track')) . $box('meta', 'SECRET-trackmeta'))
-				. $box('udta', ContainerFixtures::userDataAtom("\xA9nam", 'a title') . $box('XMP_', '<x:xmpmeta>SECRET-xmp</x:xmpmeta>')))
+				. $keyed
+				. $box('trak', $box('tkhd', str_repeat("\0", 84))
+					. $box('udta', ContainerFixtures::userDataAtom("\xA9xyz", 'SECRET-track') . $box('vndr', 'SECRET-trackvendor')
+						. $box('XMP_', $this->creditedPacket('SECRET-trackxmp')->toPacketText()))
+					. $trackKeyed)
+				. $box('udta', ContainerFixtures::userDataAtom("\xA9nam", 'a title') . ContainerFixtures::userDataAtom("\xA9mak", 'SECRET-maker')
+					. $box('XMP_', $this->creditedPacket('SECRET-xmp')->toPacketText())))
+			. $box('mdat', str_repeat("\x11", 32));
+
+		$file = TBMFF::fromString($movie);
+		self::assertSame(
+			['com.apple.quicktime.location.ISO6709' => '+48.1+009.5/SECRET-keyedloc', 'com.apple.quicktime.make' => 'SECRET-make', 'com.apple.quicktime.live-photo.auto' => 'KEEP-live', 'com.vendor.custom' => 'SECRET-vendorkey'],
+			$file->getKeyedMetadata(),
+		);
+		self::assertSame(['keyed metadata of unknown purpose', 'user data of unknown purpose'], array_keys($file->getUnreadData()));
+		self::assertStringStartsWith('1 key, 17 bytes:', $file->getUnreadData()['keyed metadata of unknown purpose']);
+		self::assertStringStartsWith('1 atom, ', $file->getUnreadData()['user data of unknown purpose']);
+
+		// Where it was taken: the movie's key and the track's atom, and nothing else.
+		self::assertSame(2, $file->clearPrivateData(TPrivacyCategory::Location));
+		$out = $file->toBinary();
+		self::assertSame(strlen($movie), strlen($out), 'the media after the movie box has not moved');
+		self::assertStringNotContainsString('SECRET-keyedloc', $out);
+		self::assertStringNotContainsString('SECRET-track' . "\0", $out . "\0");
+		self::assertStringNotContainsString('location.ISO6709', $out);
+		foreach (['SECRET-make', 'SECRET-vendorkey', 'SECRET-trackauthor', 'SECRET-trackvendor', 'SECRET-trackxmp', 'SECRET-xmp', 'SECRET-maker'] as $left) {
+			self::assertStringContainsString($left, $out);
+		}
+		// The values that stay are numbered again to match the keys that stay.
+		self::assertSame(
+			['com.apple.quicktime.make' => 'SECRET-make', 'com.apple.quicktime.live-photo.auto' => 'KEEP-live', 'com.vendor.custom' => 'SECRET-vendorkey'],
+			TBMFF::fromString($out)->getKeyedMetadata(),
+		);
+
+		// With what, and by whom: the keys and atoms of each, and the name in each packet.
+		$file = TBMFF::fromString($movie);
+		self::assertSame(2, $file->clearPrivateData(TPrivacyCategory::CameraModel));
+		self::assertSame(3, $file->clearPrivateData(TPrivacyCategory::Author));
+		$out = $file->toBinary();
+		foreach (['SECRET-make', 'SECRET-maker', 'SECRET-trackauthor', 'SECRET-trackxmp', 'SECRET-xmp'] as $gone) {
+			self::assertStringNotContainsString($gone, $out);
+		}
+		self::assertSame(2, substr_count($out, 'tiff:Orientation>1<'));
+		self::assertSame(strlen($movie), strlen($out));
+
+		$round = $this->assertUnread($movie, [
+			'keyed metadata of unknown purpose' => TPrivacyCategory::UnknownBlock,
+			'user data of unknown purpose' => TPrivacyCategory::UnknownBlock,
+		], ['KEEP-live']);
+		self::assertSame(strlen($movie), strlen($round->toBinary()));
+		self::assertSame(['com.apple.quicktime.live-photo.auto' => 'KEEP-live'], $round->getKeyedMetadata());
+		self::assertNull($round->getUserDataValue("\xA9nam"));
+		self::assertSame([], TBMFF::fromString(ContainerFixtures::movie())->getUnreadData());
+		self::assertSame([], TBMFF::fromString(ContainerFixtures::movie())->getKeyedMetadata());
+	}
+
+	public function testMovieMetadataInAFormThatIsNotReadIsAnUnreadCarrier()
+	{
+		$box = [ContainerFixtures::class, 'box'];
+		$handler = static fn (string $type): string => $box('hdlr', str_repeat("\0", 8) . $type . str_repeat("\0", 13));
+		$movie = $box('ftyp', 'qt  ' . pack('N', 0) . 'qt  ')
+			. $box('moov', $box('mvhd', str_repeat("\0", 100))
+				. $box('meta', $handler('mdta') . $box('ilst', 'SECRET-nokeys'))
+				. $box('trak', $box('tkhd', str_repeat("\0", 84))
+					. $box('udta', $box('meta', $handler('mdir') . $box('ilst', 'SECRET-tracklist')))
+					. $box('meta', 'SECRET-trackmeta'))
+				. $box('udta', $box('XMP_', '<x:xmpmeta>SECRET-xmp</x:xmpmeta>')))
 			. $box('mdat', str_repeat("\x11", 32));
 		$round = $this->assertUnread($movie, ['movie metadata not read' => TPrivacyCategory::UnreadCarrier]);
 		self::assertSame(strlen($movie), strlen($round->toBinary()), 'the media after the movie box has not moved');
 		self::assertStringStartsWith('4 boxes, ', TBMFF::fromString($movie)->getUnreadData()['movie metadata not read']);
-		self::assertSame([], TBMFF::fromString(ContainerFixtures::movie())->getUnreadData());
+		self::assertSame([], TBMFF::fromString($movie)->getKeyedMetadata());
+	}
+
+	public function testAQuickTimePacketThatGrowsIsWrittenThroughTheMovieBox()
+	{
+		// A packet with no wrapper comes back from a scrub longer than it went in.  With
+		// nothing after the movie box to move, it is simply written.
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:City="SECRET-city" photoshop:Urgency="5"/></rdf:RDF></x:xmpmeta>';
+		$movie = ContainerFixtures::movie(ContainerFixtures::box('XMP_', $packet));
+		$file = TBMFF::fromString($movie);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Location));
+		$out = $file->toBinary();
+		self::assertGreaterThan(strlen($movie), strlen($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringContainsString('Urgency', $out);
+		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData());
 	}
 
 	public function testAMovieAheadOfItsMediaGivesUpALocationWithoutMoving()

@@ -186,12 +186,63 @@ class TBMFF extends TImageFile
 	 * listed: nothing that describes the picture is touched.
 	 */
 	protected const PrivacyKeys = [
-		TPrivacyCategory::Location => [self::KeyLocation],
-		TPrivacyCategory::Author => [self::KeyArtist, self::KeyCopyright, self::KeyWriter],
-		TPrivacyCategory::Description => [self::KeyTitle, self::KeyComment, self::KeyDescription, self::KeyAlbum, self::KeyGenre],
-		TPrivacyCategory::Timestamp => [self::KeyDate],
-		TPrivacyCategory::Software => [self::KeyEncoder],
+		TPrivacyCategory::Location => [self::KeyLocation, 'loci'],
+		TPrivacyCategory::Author => [self::KeyArtist, self::KeyCopyright, self::KeyWriter, "\xA9aut", "\xA9prd", "\xA9dir", 'auth', 'cprt', 'perf'],
+		TPrivacyCategory::Description => [
+			self::KeyTitle, self::KeyComment, self::KeyDescription, self::KeyAlbum, self::KeyGenre,
+			"\xA9inf", "\xA9key", 'titl', 'dscp', 'kywd', 'albm', 'gnre',
+		],
+		TPrivacyCategory::CameraModel => ["\xA9mak", "\xA9mod"],
+		TPrivacyCategory::Timestamp => [self::KeyDate, 'yrrc'],
+		TPrivacyCategory::Software => [self::KeyEncoder, "\xA9swr"],
 	];
+
+	/**
+	 * @var array<int, string[]> The keys of Apple's keyed metadata (a `meta` box whose
+	 *   handler is `mdta`, in the movie box or a track) that each {@see PrivacyCategory}
+	 *   flag removes.  This is where a phone records where a video was taken.
+	 */
+	protected const KeyedPrivacyKeys = [
+		TPrivacyCategory::Location => [
+			'com.apple.quicktime.location.ISO6709', 'com.apple.quicktime.location.name', 'com.apple.quicktime.location.body',
+			'com.apple.quicktime.location.note', 'com.apple.quicktime.location.role', 'com.apple.quicktime.location.date',
+			'com.apple.quicktime.location.accuracy.horizontal', 'com.apple.quicktime.direction.facing', 'com.apple.quicktime.direction.motion',
+		],
+		TPrivacyCategory::Author => [
+			'com.apple.quicktime.author', 'com.apple.quicktime.artist', 'com.apple.quicktime.copyright',
+			'com.apple.quicktime.producer', 'com.apple.quicktime.director', 'com.apple.quicktime.publisher',
+		],
+		TPrivacyCategory::Description => [
+			'com.apple.quicktime.title', 'com.apple.quicktime.description', 'com.apple.quicktime.comment', 'com.apple.quicktime.keywords',
+			'com.apple.quicktime.displayname', 'com.apple.quicktime.information', 'com.apple.quicktime.album', 'com.apple.quicktime.genre',
+		],
+		TPrivacyCategory::CameraModel => [
+			'com.apple.quicktime.make', 'com.apple.quicktime.model', 'com.apple.quicktime.camera.lens_model',
+			'com.android.manufacturer', 'com.android.model',
+		],
+		TPrivacyCategory::SerialNumber => ['com.apple.quicktime.content.identifier', 'com.apple.quicktime.camera.identifier'],
+		TPrivacyCategory::Timestamp => ['com.apple.quicktime.creationdate', 'com.apple.quicktime.year'],
+		TPrivacyCategory::Software => ['com.apple.quicktime.software', 'com.apple.quicktime.version', 'com.android.version'],
+	];
+
+	/**
+	 * @var string[] The keys of Apple's keyed metadata that describe the video and nobody
+	 *   else, which every scrub leaves.  A key in neither list has no known purpose.
+	 */
+	public const KeyedPictureKeys = [
+		'com.apple.quicktime.camera.focal_length.35mm_equivalent', 'com.apple.quicktime.live-photo.auto',
+		'com.apple.quicktime.live-photo.vitality-score', 'com.apple.quicktime.live-photo.vitality-scoring-version',
+		'com.apple.quicktime.full-frame-rate-playback-intent', 'com.android.capture.fps',
+	];
+
+	/** @var string The handler type of Apple's keyed metadata. */
+	public const KeyedHandler = 'mdta';
+
+	/** @var string The box of keyed metadata that names its keys. */
+	public const KeysBox = 'keys';
+
+	/** @var string[] The children of a user data box that are no text atom: the lists and packets read as what they are, and padding. */
+	public const KnownUserData = [self::MetaBox, self::QuickTimeXmpAtom, self::FreeBox, self::SkipBox];
 
 	/** Adobe's user type for the `uuid` box that carries an XMP packet. */
 	public const XmpUuid = "\xBE\x7A\xCF\xCB\x97\xA9\x42\xE8\x9C\x71\x99\x94\x91\xE3\xAF\xAC";
@@ -591,8 +642,8 @@ class TBMFF extends TImageFile
 	{
 		$atoms = [];
 		foreach ($this->getUserDataBox()?->getChildren() ?? [] as $atom) {
-			if ($atom->getType() === self::MetaBox) {
-				continue;   // the iTunes list, not a text atom
+			if (in_array($atom->getType(), self::KnownUserData, true)) {
+				continue;   // the iTunes list, a packet or padding, not a text atom
 			}
 			$payload = $atom->getPayload();
 			if (strlen($payload) >= 4) {
@@ -716,6 +767,30 @@ class TBMFF extends TImageFile
 			return;
 		}
 		$this->setItunesTag($key, $value);
+	}
+
+	/**
+	 * Returns the text values of Apple's keyed metadata in the movie box, each by its key
+	 * (`com.apple.quicktime.location.ISO6709`, `com.apple.quicktime.make`): what a phone
+	 * records about a video.  A value that is not UTF-8 text is left out.
+	 * @return array<string, string> The values, empty when the movie has no such metadata.
+	 */
+	public function getKeyedMetadata(): array
+	{
+		$meta = $this->getBox(self::MovieBox)?->getChild(self::MetaBox);
+		$keyed = $meta === null ? null : $this->readKeyedMetadata($meta);
+		$values = [];
+		foreach ($keyed['children'] ?? [] as $child) {
+			foreach ($child->getType() === self::ItemListBox ? $child->getChildren() : [] as $value) {
+				$name = $keyed['names'][(int) unpack('N', $value->getType())[1]] ?? null;
+				foreach ($name === null ? [] : static::BoxClass::parseBoxes($value->getPayload()) as $data) {
+					if ($data->getType() === self::DataBox && (int) unpack('N', str_pad(substr($data->getPayload(), 0, 4), 4, "\0"))[1] === self::TextTypeIndicator) {
+						$values[$name] = substr($data->getPayload(), 8);
+					}
+				}
+			}
+		}
+		return $values;
 	}
 
 	/**
@@ -1231,7 +1306,169 @@ class TBMFF extends TImageFile
 					$this->setUserDataValue($key, null);
 					$removed++;
 				}
+				// The same atom in the user data of a track, blanked where it lies.
+				foreach ($this->findTrackAtoms() as $atom) {
+					if ($atom->getType() === $key) {
+						$this->blankBox($atom);
+						$removed++;
+					}
+				}
 			}
+		}
+		return $removed + $this->clearKeyedMetadata($types & ~TPrivacyCategory::Unread);
+	}
+
+	/**
+	 * Lists the atoms of each track's user data.
+	 * @return TBMFFBox[] The atoms.
+	 */
+	protected function findTrackAtoms(): array
+	{
+		$atoms = [];
+		foreach ($this->getBox(self::MovieBox)?->getChildren() ?? [] as $track) {
+			foreach ($track->getType() === self::TrackBox ? $track->getChildren() : [] as $inner) {
+				if ($inner->getType() === self::UserDataBox) {
+					array_push($atoms, ...$inner->getChildren());
+				}
+			}
+		}
+		return $atoms;
+	}
+
+	/**
+	 * Lists the `meta` boxes of a movie outside its own user data, where the iTunes list
+	 * is: the movie's own, each track's, and the one in each track's user data.
+	 * @return TBMFFBox[] The boxes.
+	 */
+	protected function findMovieMetaBoxes(): array
+	{
+		$boxes = [];
+		foreach ($this->getBox(self::MovieBox)?->getChildren() ?? [] as $child) {
+			if ($child->getType() === self::MetaBox) {
+				$boxes[] = $child;
+			}
+			foreach ($child->getType() === self::TrackBox ? $child->getChildren() : [] as $inner) {
+				if ($inner->getType() === self::MetaBox) {
+					$boxes[] = $inner;
+				}
+			}
+		}
+		foreach ($this->findTrackAtoms() as $atom) {
+			if ($atom->getType() === self::MetaBox) {
+				$boxes[] = $atom;
+			}
+		}
+		return $boxes;
+	}
+
+	/**
+	 * Reads Apple's keyed metadata from a `meta` box: a handler of type `mdta`, a `keys`
+	 * box that names each key, and an `ilst` whose values are typed by the place of their
+	 * key.  QuickTime writes the box with nothing before its children and ISO files with
+	 * the four bytes of a full box, so both are read, told apart by where the handler is.
+	 * @param TBMFFBox $meta The box.
+	 * @return ?array{lead: string, children: TBMFFBox[], keys: int, entries: array<int, string>, names: array<int, string>}
+	 *   The bytes before the children, the children, the place of the `keys` box among
+	 *   them, and each key's entry and name by its number, from 1; null when the box is
+	 *   not keyed metadata.
+	 */
+	protected function readKeyedMetadata(TBMFFBox $meta): ?array
+	{
+		$body = substr($meta->toBinary(), $meta->getUsesLargeSize() ? 16 : 8);
+		$lead = array_search(self::HandlerBox, [4 => substr($body, 4, 4), 8 => substr($body, 8, 4)], true);
+		if ($lead === false) {
+			return null;
+		}
+		$children = static::BoxClass::parseBoxes(substr($body, $lead - 4));
+		$keys = null;
+		$handler = '';
+		foreach ($children as $index => $child) {
+			if ($child->getType() === self::HandlerBox) {
+				$handler = substr($child->getPayload(), 8, 4);
+			} elseif ($child->getType() === self::KeysBox) {
+				$keys ??= $index;
+			}
+		}
+		if ($handler !== self::KeyedHandler || $keys === null) {
+			return null;
+		}
+		$payload = $children[$keys]->getPayload();
+		$entries = [];
+		$names = [];
+		for ($pos = 8; $pos + 8 <= strlen($payload); $pos += $size) {
+			$size = (int) unpack('N', substr($payload, $pos, 4))[1];
+			if ($size < 8 || $pos + $size > strlen($payload)) {
+				break;
+			}
+			$entries[count($entries) + 1] = substr($payload, $pos, $size);
+			$names[count($names) + 1] = substr($payload, $pos + 8, $size - 8);
+		}
+		return ['lead' => substr($body, 0, $lead - 4), 'children' => $children, 'keys' => $keys, 'entries' => $entries, 'names' => $names];
+	}
+
+	/**
+	 * Tells what a key of Apple's keyed metadata falls under.
+	 * @param string $name The key.
+	 * @return int The {@see PrivacyCategory} flag that removes it:
+	 *   {@see TPrivacyCategory::UnknownBlock} for a key with no known purpose, and none for
+	 *   one that describes the video.
+	 */
+	protected function keyedCategory(string $name): int
+	{
+		foreach (self::KeyedPrivacyKeys as $category => $names) {
+			if (in_array($name, $names, true)) {
+				return $category;
+			}
+		}
+		return in_array($name, self::KeyedPictureKeys, true) ? 0 : TPrivacyCategory::UnknownBlock;
+	}
+
+	/**
+	 * Removes keys of Apple's keyed metadata by category, from the movie's and from each
+	 * track's: the key leaves the list of keys with its value, and the values that stay
+	 * are numbered again.  A value whose number names no key means nothing, and is not
+	 * kept by a box that is rewritten.
+	 * @param int $types The {@see PrivacyCategory} flags to remove.
+	 * @throws TIOException When the movie box cannot give up the bytes without moving the media.
+	 * @return int The number of keys removed.
+	 */
+	protected function clearKeyedMetadata(int $types): int
+	{
+		$removed = 0;
+		foreach ($this->findMovieMetaBoxes() as $meta) {
+			$keyed = $this->readKeyedMetadata($meta);
+			$drop = array_filter($keyed['names'] ?? [], fn (string $name): bool => ($this->keyedCategory($name) & $types) !== 0);
+			if ($keyed === null || $drop === []) {
+				continue;
+			}
+			$this->rewriteMovie(function () use ($meta, $keyed, $drop): void {
+				$numbers = [];
+				$entries = '';
+				foreach (array_diff_key($keyed['entries'], $drop) as $number => $entry) {
+					$numbers[$number] = count($numbers) + 1;
+					$entries .= $entry;
+				}
+				$children = $keyed['children'];
+				$head = substr($children[$keyed['keys']]->getPayload(), 0, 4);
+				$children[$keyed['keys']] = new (static::BoxClass)(self::KeysBox, $head . pack('N', count($numbers)) . $entries);
+				foreach ($children as $index => $child) {
+					if ($child->getType() !== self::ItemListBox) {
+						continue;
+					}
+					$values = '';
+					foreach ($child->getChildren() as $value) {
+						$number = (int) unpack('N', $value->getType())[1];
+						if (isset($numbers[$number])) {
+							$values .= (new (static::BoxClass)(pack('N', $numbers[$number]), $value->getPayload()))->toBinary();
+						}
+					}
+					// Given as bytes, which a box of a type that holds boxes takes only this way.
+					$children[$index] = new (static::BoxClass)(self::ItemListBox);
+					$children[$index]->setPayload($values);
+				}
+				$meta->setPayload($keyed['lead'] . implode('', array_map(static fn (TBMFFBox $box): string => $box->toBinary(), $children)));
+			});
+			$removed += count($drop);
 		}
 		return $removed;
 	}
@@ -1267,8 +1504,31 @@ class TBMFF extends TImageFile
 		if ($movie !== []) {
 			$found['movie metadata not read'] = [
 				TPrivacyCategory::UnreadCarrier,
-				self::describeUnread(count($movie), 'box', $size($movie), 'the metadata of a track, keyed metadata, or a QuickTime XMP packet'),
+				self::describeUnread(count($movie), 'box', $size($movie), 'metadata in a form that is not read, or a QuickTime XMP packet that did not parse'),
 				fn () => array_map([$this, 'blankBox'], $this->findUnreadMovieBoxes()),
+			];
+		}
+		$keys = [];
+		foreach ($this->findMovieMetaBoxes() as $meta) {
+			foreach ($this->readKeyedMetadata($meta)['names'] ?? [] as $name) {
+				if ($this->keyedCategory($name) === TPrivacyCategory::UnknownBlock) {
+					$keys[] = $name;
+				}
+			}
+		}
+		if ($keys !== []) {
+			$found['keyed metadata of unknown purpose'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($keys), 'key', strlen(implode('', $keys)), 'not a key this library knows'),
+				fn () => $this->clearKeyedMetadata(TPrivacyCategory::UnknownBlock),
+			];
+		}
+		$atoms = $this->findUnknownUserData();
+		if ($atoms !== []) {
+			$found['user data of unknown purpose'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($atoms), 'atom', $size($atoms), 'not an atom this library knows'),
+				fn () => array_map([$this, 'blankBox'], $this->findUnknownUserData()),
 			];
 		}
 		$foreign = fn (): array => array_values(array_filter(
@@ -1341,6 +1601,18 @@ class TBMFF extends TImageFile
 			}
 			$seen[$kind] = true;
 		}
+		// The packet QuickTime keeps in an atom of the user data, a movie's or a track's.
+		foreach ($this->findPacketAtoms() as $atom) {
+			$copies[] = ['XMP', $atom->getPayload(), function (string $bytes) use ($atom): void {
+				$room = strlen($atom->getPayload()) - strlen($bytes);
+				if ($room >= 0) {
+					// Padded to the length it had, as a packet may be, so nothing in the movie moves.
+					$atom->setPayload($bytes . str_repeat(' ', $room));
+					return;
+				}
+				$this->rewriteMovie(static fn () => $atom->setPayload($bytes));
+			}, null];
+		}
 		return $copies;
 	}
 
@@ -1353,23 +1625,35 @@ class TBMFF extends TImageFile
 	 */
 	protected function findUnreadMovieBoxes(): array
 	{
-		$boxes = [];
-		foreach ($this->getBox(self::MovieBox)?->getChildren() ?? [] as $child) {
-			if ($child->getType() === self::MetaBox) {
-				$boxes[] = $child;
-			}
-			foreach ($child->getType() === self::TrackBox ? $child->getChildren() : [] as $inner) {
-				if ($inner->getType() === self::UserDataBox || $inner->getType() === self::MetaBox) {
-					$boxes[] = $inner;
-				}
-			}
-		}
-		foreach ($this->getUserDataBox()?->getChildren() ?? [] as $atom) {
-			if ($atom->getType() === self::QuickTimeXmpAtom) {
+		$boxes = array_values(array_filter($this->findMovieMetaBoxes(), fn (TBMFFBox $meta): bool => $this->readKeyedMetadata($meta) === null));
+		foreach ($this->findPacketAtoms() as $atom) {
+			if ($this->readFurtherCarrier('XMP', $atom->getPayload()) === null) {
 				$boxes[] = $atom;
 			}
 		}
 		return $boxes;
+	}
+
+	/**
+	 * Lists the QuickTime XMP atoms: in the movie's user data and in each track's.
+	 * @return TBMFFBox[] The atoms.
+	 */
+	protected function findPacketAtoms(): array
+	{
+		$atoms = array_merge($this->getUserDataBox()?->getChildren() ?? [], $this->findTrackAtoms());
+		return array_values(array_filter($atoms, static fn (TBMFFBox $atom): bool => $atom->getType() === self::QuickTimeXmpAtom));
+	}
+
+	/**
+	 * Lists the atoms of the movie's user data and of each track's that are of no type
+	 * this class knows: not one a category removes, and not a list, a packet or padding.
+	 * @return TBMFFBox[] The atoms.
+	 */
+	protected function findUnknownUserData(): array
+	{
+		$known = array_merge(self::KnownUserData, ...array_values(self::PrivacyKeys));
+		$atoms = array_merge($this->getUserDataBox()?->getChildren() ?? [], $this->findTrackAtoms());
+		return array_values(array_filter($atoms, static fn (TBMFFBox $atom): bool => !in_array($atom->getType(), $known, true)));
 	}
 
 	/**
