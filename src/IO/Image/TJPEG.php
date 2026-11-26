@@ -1664,8 +1664,10 @@ class TJPEG extends TImageFile
 	 * Finds the images a Multi-Picture file keeps after its first, each a whole JPEG with
 	 * metadata of its own, and reads each.  They are read only where the index accounts
 	 * for all of them: every entry lies after the end of the first image, within the
-	 * file, and reads as a JPEG.  An index that does not is left alone, and what follows
-	 * the first image is then data that is not read.
+	 * file, apart from every other, and reads as a JPEG.  An index that does not is left
+	 * alone, and what follows the first image is then data that is not read.  Entries that
+	 * share bytes are no account of the file: an entry costs sixteen bytes, and a thousand
+	 * naming one image were each read as an image of their own and each written out.
 	 * @return ?array{segment: int, index: array{big: bool, table: int, entries: array<int, array{0: int, 1: int}>}, images: array<int, array{0: int, 1: int, 2: static}>}
 	 *   The place of the index among the segments, the index, and for each further image,
 	 *   by its number in the index: where it begins in the scan, its length, and the image.
@@ -1682,15 +1684,23 @@ class TJPEG extends TImageFile
 			}
 			$index = $this->readMultiPictureIndex($segment['payload']);
 			$scan = $this->getScanDirect();
-			$images = [];
+			$places = [];
 			foreach ($index['entries'] ?? [] as $image => [$length, $offset]) {
-				if ($offset === 0) {
-					continue;   // the first image, which is this one
+				if ($offset !== 0) {   // zero is the first image, which is this one
+					$places[$image] = [$offset - $this->_mpOrigin, $length];
 				}
-				$start = $offset - $this->_mpOrigin;
-				if ($start < $this->endOfImage($scan) || $length < 4 || $start + $length > strlen($scan)) {
+			}
+			$ordered = $places;
+			uasort($ordered, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
+			$end = $this->endOfImage($scan);
+			foreach ($ordered as [$start, $length]) {
+				if ($start < $end || $length < 4 || $start + $length > strlen($scan)) {
 					return null;
 				}
+				$end = $start + $length;
+			}
+			$images = [];
+			foreach ($places as $image => [$start, $length]) {
 				try {
 					$picture = static::fromString(substr($scan, $start, $length));
 				} catch (TIOException $e) {

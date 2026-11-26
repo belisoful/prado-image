@@ -1081,11 +1081,19 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 			'an index with no table' => str_replace(pack('vvVV', 0xB002, 7, 32, 50), pack('vvVV', 0xB00F, 7, 32, 50), $good),
 			'an index of the first image alone' => str_replace($entry(strlen($second), $at), $entry(strlen($second), 0), $good),
 		];
+		// An entry costs sixteen bytes and may name any bytes of the file: entries that name
+		// the same image, or images that overlap, are no account of what the file holds.
+		$pair = $this->multiPicture('', [$second, $second]);
+		$third = $entry(strlen($second), strlen($pair) - strlen($second) - 10);
+		self::assertStringContainsString($third, $pair);
+		$broken['two entries that name one image'] = str_replace($third, $entry(strlen($second), strlen($pair) - 2 * strlen($second) - 10), $pair);
+		$broken['an image that begins inside another'] = str_replace($third, $entry(strlen($second), strlen($pair) - strlen($second) - 12), $pair . "\xFF\xD9");
 		foreach ($broken as $what => $file) {
 			self::assertNotSame($good, $file, $what);
 			self::assertSame($file, TJPEG::fromString($file)->toBinary(), $what);
 			$jpeg = TJPEG::fromString($file);
 			self::assertStringEndsWith(' and 1 index segment: further images or video, each with metadata of its own', $jpeg->getUnreadData()['data after the end of the image'], $what);
+			self::assertLessThanOrEqual(strlen($file), strlen(TJPEG::fromString($file)->toBinary()), $what);
 			// A change to the first image is still written, with the index as it can be.
 			$jpeg->setComment('a comment');
 			self::assertStringContainsString('a comment', $jpeg->toBinary(), $what);
