@@ -417,10 +417,14 @@ class TBMFF extends TImageFile
 		$iloc = $meta?->getChild(self::ItemLocationBox);
 		$idat = $meta?->getChild(self::ItemDataBox);
 		$was = $item->getLength();
-		if ($item->getConstructionMethod() === TBMFFItem::IdatConstruction && $idat !== null && strlen($data) <= $was) {
+		// The slot in the item data box is what the box holds from the item's offset, however
+		// long the item says it is: the length is a number in the file, and padding new bytes
+		// out to it built two gigabytes for an item that claimed them.
+		$slot = $idat === null ? 0 : min($was, max(0, strlen($idat->getPayload()) - $item->getOffset()));
+		if ($item->getConstructionMethod() === TBMFFItem::IdatConstruction && $idat !== null && strlen($data) <= $slot) {
 			// Bytes in the item data box are written over where they lie, the rest of the
 			// slot zeroed: the box keeps its length, so nothing in `meta` moves.
-			$idat->setPayload(substr_replace($idat->getPayload(), str_pad($data, $was, "\0"), $item->getOffset(), $was));
+			$idat->setPayload(substr_replace($idat->getPayload(), str_pad($data, $slot, "\0"), $item->getOffset(), $slot));
 			return;
 		}
 		if ($meta === null || $iloc === null || !$item->getIsWritable()) {
@@ -434,9 +438,10 @@ class TBMFF extends TImageFile
 			$iloc->setPayload($item->writeLocation($iloc->getPayload(), $item->getOffset(), strlen($data)));
 			return;
 		}
-		// The payload lands in a new mdat appended at the end; its offset is where that
-		// box's payload will begin once the current bytes are composed.
-		$offset = strlen($this->compose()) + 8;
+		// The payload lands in a new mdat appended after the last box; its offset is where
+		// that box's payload will begin once the current boxes are composed.  Bytes after
+		// the last box that are no box stay last, so they are not counted.
+		$offset = strlen($this->compose()) - strlen($this->_remainder) + 8;
 		if (!$item->fits($offset, strlen($data))) {
 			throw new TIOException('bmff_item_location_overflow', $item->getType());
 		}
@@ -2203,16 +2208,22 @@ class TBMFF extends TImageFile
 	//
 
 	/**
-	 * Returns an item id nothing is using yet.
-	 * @return int The next free item id.
+	 * Returns an item id nothing is using yet: the lowest, since an entry describes its
+	 * item in sixteen bits and one past the highest in use may not fit where a lower one
+	 * is free.
+	 * @return int The lowest free item id.
 	 */
 	protected function nextItemId(): int
 	{
-		$highest = 0;
+		$used = [];
 		foreach ($this->getItems() as $item) {
-			$highest = max($highest, $item->getId());
+			$used[$item->getId()] = true;
 		}
-		return $highest + 1;
+		$id = 1;
+		while (isset($used[$id])) {
+			$id++;
+		}
+		return $id;
 	}
 
 	/**
