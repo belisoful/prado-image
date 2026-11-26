@@ -1160,7 +1160,7 @@ class TGIF extends TImageFile
 		$this->_backgroundIndex = ord($header[11]);
 		$this->_aspectRatio = ord($header[12]);
 		if ($packed & 0x80) {
-			$this->_globalColorTable = TStreamHelper::copyToString($stream, 3 * (2 << ($packed & 0x07)));
+			$this->_globalColorTable = $this->readRun($stream, 3 * (2 << ($packed & 0x07)));
 		}
 		$pending = null;
 		while (($markerByte = TStreamHelper::copyToString($stream, 1)) !== '') {
@@ -1192,7 +1192,7 @@ class TGIF extends TImageFile
 	private function parseFrameStream(StreamInterface $stream, ?array $pending): void
 	{
 		$frame = new (static::FrameClass)();
-		$descriptor = TStreamHelper::copyToString($stream, 9);   // 8 geometry bytes + 1 packed byte
+		$descriptor = $this->readRun($stream, 9);   // 8 geometry bytes + 1 packed byte
 		$d = unpack('vleft/vtop/vwidth/vheight', substr($descriptor, 0, 8));
 		$frame->setLeft($d['left']);
 		$frame->setTop($d['top']);
@@ -1202,11 +1202,11 @@ class TGIF extends TImageFile
 		$frame->setInterlaced(($packed & 0x40) !== 0);
 		$frame->setSorted(($packed & 0x20) !== 0);
 		if ($packed & 0x80) {
-			$frame->setLocalColorTable(TStreamHelper::copyToString($stream, 3 * (2 << ($packed & 0x07))));
+			$frame->setLocalColorTable($this->readRun($stream, 3 * (2 << ($packed & 0x07))));
 		}
-		$frame->setMinCodeSize(max(2, ord(TStreamHelper::copyToString($stream, 1))));
+		$frame->setMinCodeSize(max(2, ord($this->readRun($stream, 1))));
 		$runStart = $stream->tell();
-		while (($size = ord(TStreamHelper::copyToString($stream, 1))) !== 0) {
+		while (($size = ord($this->readRun($stream, 1))) !== 0) {
 			$stream->seek($stream->tell() + $size);   // skip a data sub-block without loading it
 		}
 		$this->_partBytes = $stream->tell();
@@ -1231,10 +1231,10 @@ class TGIF extends TImageFile
 	 */
 	private function readExtensionBody(StreamInterface $stream): string
 	{
-		$label = TStreamHelper::copyToString($stream, 1);
-		$first = TStreamHelper::copyToString($stream, 1);
+		$label = $this->readRun($stream, 1);
+		$first = $this->readRun($stream, 1);
 		if (ord($label) === TGIFBlockType::ApplicationLabel && ord($first) === 11) {
-			$identity = TStreamHelper::copyToString($stream, 11);
+			$identity = $this->readRun($stream, 11);
 			if ($identity === self::XmpIdentity) {   // raw XMP: not sub-block framed, ends at the magic trailer
 				return $label . $first . $identity . $this->readUntilTrailer($stream);
 			}
@@ -1243,7 +1243,7 @@ class TGIF extends TImageFile
 		if (ord($first) === 0) {
 			return $label . $first;
 		}
-		return $label . $first . TStreamHelper::copyToString($stream, ord($first)) . $this->readSubBlockChain($stream);
+		return $label . $first . $this->readRun($stream, ord($first)) . $this->readSubBlockChain($stream);
 	}
 
 	/**
@@ -1255,11 +1255,11 @@ class TGIF extends TImageFile
 	{
 		$out = '';
 		do {
-			$sizeByte = TStreamHelper::copyToString($stream, 1);
+			$sizeByte = $this->readRun($stream, 1);
 			$out .= $sizeByte;
 			$size = ord($sizeByte);
 			if ($size !== 0) {
-				$out .= TStreamHelper::copyToString($stream, $size);
+				$out .= $this->readRun($stream, $size);
 			}
 		} while ($size !== 0);
 		return $out;
@@ -1268,6 +1268,7 @@ class TGIF extends TImageFile
 	/**
 	 * Reads bytes until the magic trailer is seen, returning them (trailer included).
 	 * @param StreamInterface $stream The source.
+	 * @throws TIOException When the stream ends with no trailer seen.
 	 * @return string The bytes up to and including the trailer.
 	 */
 	private function readUntilTrailer(StreamInterface $stream): string
@@ -1276,9 +1277,27 @@ class TGIF extends TImageFile
 		$length = strlen($trailer);
 		$buffer = '';
 		do {
-			$buffer .= TStreamHelper::copyToString($stream, 1);
+			$buffer .= $this->readRun($stream, 1);
 		} while (strlen($buffer) < $length || substr($buffer, -$length) !== $trailer);
 		return $buffer;
+	}
+
+	/**
+	 * Reads the bytes a block states it has.  The stream helper answers with what there
+	 * was, and a reader that goes on with fewer never learns the file has ended: a search
+	 * for a trailer that is not there reads nothing for ever.
+	 * @param StreamInterface $stream The source.
+	 * @param int $length The number of bytes the block holds.
+	 * @throws TIOException When the stream ends before them.
+	 * @return string The bytes.
+	 */
+	private function readRun(StreamInterface $stream, int $length): string
+	{
+		$bytes = TStreamHelper::copyToString($stream, $length);
+		if (strlen($bytes) < $length) {
+			throw new TIOException('gif_invalid', 'the data ends inside a block');
+		}
+		return $bytes;
 	}
 
 	/**

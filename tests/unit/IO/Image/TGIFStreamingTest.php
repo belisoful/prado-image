@@ -100,6 +100,37 @@ class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex((string) TGIF::fromString($gif)->toBinary()), bin2hex($target->getContents()));
 	}
 
+	public function testALazyReadOfAGifThatEndsInsideABlockFails()
+	{
+		// A reader that goes on with the bytes there were never learns the file has ended:
+		// the search for an XMP packet's trailer read nothing, for ever, on 27 bytes.
+		$descriptor = "\x2C" . pack('vvvv', 0, 0, 4, 4);
+		$cut = [
+			'a packet with no trailer' => "\x21\xFF\x0BXMP DataXMP<x/>",
+			'an extension with no label' => "\x21",
+			'an extension with no length' => "\x21\xFE",
+			'a block shorter than its length' => "\x21\xFE\x05ab",
+			'a chain with no end' => "\x21\xFE\x02ab",
+			'an application identity cut short' => "\x21\xFF\x0BXMP",
+			'an application chain with no end' => "\x21\xFF\x0BNETSCAPE2.0\x03\x01",
+			'an image descriptor cut short' => "\x2C\x00\x00",
+			'a local table cut short' => $descriptor . chr(0x80) . "\x00",
+			'a frame with no code size' => $descriptor . chr(0),
+			'frame data with no end' => $descriptor . chr(0) . "\x02\x02XX",
+		];
+		$gifs = array_map(fn (string $rest): string => $this->craftedHeader() . $rest, $cut);
+		$gifs['a global table cut short'] = substr($this->craftedHeader(), 0, 16);
+		foreach ($gifs as $what => $gif) {
+			try {
+				TGIF::fromStreamLazy(TStream::fromString($gif));
+				self::fail($what . ' was read');
+			} catch (\Prado\Exceptions\TIOException $e) {
+				self::assertSame('gif_invalid', $e->getErrorCode(), $what);
+				self::assertStringContainsString('ends inside a block', $e->getMessage(), $what);
+			}
+		}
+	}
+
 	public function testLazyParseRejectsAnUnexpectedBlockMarker()
 	{
 		$this->expectException(\Prado\Exceptions\TIOException::class);
