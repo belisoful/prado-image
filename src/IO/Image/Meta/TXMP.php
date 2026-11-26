@@ -407,14 +407,30 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function prefixFor(string $namespace): string
 	{
-		if (isset($this->_prefixes[$namespace])) {
-			return $this->_prefixes[$namespace];
-		}
-		if (isset(self::Prefixes[$namespace])) {
-			return self::Prefixes[$namespace];
-		}
-		$declared = array_search($namespace, $this->getNamespaces(), true);
-		return $declared === false || $declared === '' ? 'ns' . (count($this->_prefixes) + 1) : $declared;
+		return $this->_prefixes[$namespace] ?? self::Prefixes[$namespace] ?? $this->declaredPrefix($namespace, $this->getDeclaredPrefixes());
+	}
+
+	/**
+	 * Returns the prefix each namespace is declared under in the packet: the first, where
+	 * a namespace has several.
+	 * @return array<string, string> The namespace URI => prefix map.
+	 */
+	protected function getDeclaredPrefixes(): array
+	{
+		return array_flip(array_reverse($this->getNamespaces(), true));
+	}
+
+	/**
+	 * Returns the prefix of a namespace that is neither registered nor canonical: the one
+	 * the packet declares it under, or a generated one.
+	 * @param string $namespace The namespace URI.
+	 * @param array<string, string> $declared The {@see getDeclaredPrefixes() declared prefixes}.
+	 * @return string The declared or generated prefix.
+	 */
+	protected function declaredPrefix(string $namespace, array $declared): string
+	{
+		$prefix = (string) ($declared[$namespace] ?? '');
+		return $prefix === '' ? 'ns' . (count($this->_prefixes) + 1) : $prefix;
 	}
 
 	/**
@@ -442,8 +458,8 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	protected function getRdf(): ?\DOMElement
 	{
-		$list = $this->_dom->getElementsByTagNameNS(self::NS_RDF, 'RDF');
-		return $list->length > 0 ? $list->item(0) : null;
+		// The first one, and not a count of them: counting walks the whole packet.
+		return $this->_dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->item(0);
 	}
 
 	/**
@@ -471,16 +487,56 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function getNamespaces(): array
 	{
+		[$inherited, $own] = $this->readDeclarations($this->getDescriptions());
+		// Each description's scope in turn, a later one's prefix replacing an earlier
+		// one's: what all inherit, then what each declares, then what the last inherits
+		// of the prefixes an earlier one had declared again.
+		$last = $own === [] ? [] : $own[count($own) - 1];
+		$scopes = [...$own, array_diff_key($inherited, $last)];
 		$namespaces = [];
-		$xpath = new \DOMXPath($this->_dom);
-		foreach ($this->getDescriptions() as $description) {
-			foreach ($xpath->query('namespace::*', $description) as $node) {
-				if ($node->localName !== 'xml' && $node->nodeValue !== self::NS_RDF && $node->nodeValue !== self::NS_X) {
-					$namespaces[$node->localName === 'xmlns' ? '' : $node->localName] = $node->nodeValue;
+		foreach ([$inherited, ...$scopes] as $declared) {
+			foreach ($declared as $prefix => $uri) {
+				if ($prefix !== 'xml' && $uri !== self::NS_RDF && $uri !== self::NS_X) {
+					$namespaces[$prefix] = $uri;
 				}
 			}
 		}
 		return $namespaces;
+	}
+
+	/**
+	 * Reads the namespace declarations in scope of the descriptions without asking for
+	 * the whole scope of each.  The namespace axis lists what a node inherits as well as
+	 * what it declares, at the cost of the square of that list every time it is asked: a
+	 * packet of a hundred kilobytes that declares two thousand namespaces on rdf:RDF, over
+	 * two thousand empty descriptions, took a minute to list.  What the descriptions
+	 * inherit is read once, from the element that holds them, and what each declares is
+	 * read from a copy of it that stands alone.
+	 * @param \DOMElement[] $descriptions The rdf:Description elements.
+	 * @return array{0: array<string, string>, 1: array<int, array<string, string>>} The
+	 *   prefix => URI declarations every description inherits, then those each makes
+	 *   itself together with the ones its own name and attributes use, in the order of
+	 *   the descriptions; the default namespace is under the prefix ''.
+	 */
+	protected function readDeclarations(array $descriptions): array
+	{
+		if ($descriptions === []) {
+			return [[], []];
+		}
+		$xpath = new \DOMXPath($this->_dom);
+		$read = static function (\DOMNode $element) use ($xpath): array {
+			$declared = [];
+			foreach ($xpath->query('namespace::*', $element) as $node) {
+				$declared[$node->localName === 'xmlns' ? '' : $node->localName] = $node->nodeValue;
+			}
+			return $declared;
+		};
+		$inherited = $read($descriptions[0]->parentNode);
+		$own = [];
+		foreach ($descriptions as $description) {
+			$own[] = $read($description->cloneNode(false));
+		}
+		return [$inherited, $own];
 	}
 
 	/**
@@ -889,31 +945,38 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	public function getPropertyNames(): array
 	{
 		$names = [];
-		$seen = [];
+		foreach ($this->getPropertyNodes() as [$node]) {
+			$names[] = [$node->namespaceURI, $node->localName];
+		}
+		return $names;
+	}
+
+	/**
+	 * Lists the nodes of every top-level property in the order of the packet: the
+	 * attributes of each rdf:Description, then its child elements.  One walk of the
+	 * packet, where asking for each property in turn is a search of it for each.
+	 * @return array<string, array<int, \DOMAttr|\DOMElement>> The nodes of each property,
+	 *   keyed by its namespace, a space, and its local name.
+	 */
+	protected function getPropertyNodes(): array
+	{
+		$nodes = [];
 		foreach ($this->getDescriptions() as $description) {
 			foreach ($description->attributes as $attribute) {
 				if ($attribute->namespaceURI !== null
 					&& $attribute->namespaceURI !== self::NS_RDF
 					&& $attribute->namespaceURI !== self::NS_XML
 					&& $attribute->prefix !== 'xmlns') {
-					$key = $attribute->namespaceURI . ' ' . $attribute->localName;
-					if (!isset($seen[$key])) {
-						$seen[$key] = true;
-						$names[] = [$attribute->namespaceURI, $attribute->localName];
-					}
+					$nodes[$attribute->namespaceURI . ' ' . $attribute->localName][] = $attribute;
 				}
 			}
 			foreach ($description->childNodes as $child) {
 				if ($child instanceof \DOMElement && $child->namespaceURI !== null) {
-					$key = $child->namespaceURI . ' ' . $child->localName;
-					if (!isset($seen[$key])) {
-						$seen[$key] = true;
-						$names[] = [$child->namespaceURI, $child->localName];
-					}
+					$nodes[$child->namespaceURI . ' ' . $child->localName][] = $child;
 				}
 			}
 		}
-		return $names;
+		return $nodes;
 	}
 
 	/**
@@ -1160,14 +1223,57 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	protected function descriptionFor(string $namespace, string $prefix): \DOMElement
 	{
-		$xpath = new \DOMXPath($this->_dom);
-		foreach ($this->getDescriptions() as $description) {
-			foreach ($xpath->query('namespace::*', $description) as $node) {
-				if ($node->nodeValue === $namespace) {
-					return $description;
-				}
+		$descriptions = $this->getDescriptions();
+		[$inherited, $own] = $this->readDeclarations($descriptions);
+		// In scope where the description declares it, or inherits it under a prefix it
+		// has not declared again for something else.
+		$inheritedUnder = array_flip(array_keys($inherited, $namespace, true));
+		foreach ($descriptions as $index => $description) {
+			if (in_array($namespace, $own[$index], true) || array_diff_key($inheritedUnder, $own[$index]) !== []) {
+				return $description;
 			}
 		}
+		return $this->addDescription($namespace, $prefix);
+	}
+
+	/**
+	 * Returns, for every namespace in scope in the packet, the first rdf:Description that
+	 * has it in scope: what {@see descriptionFor()} finds, for all of them in one walk.
+	 * @return array<string, \DOMElement> The namespace URI => description map.
+	 */
+	protected function getNamespaceHomes(): array
+	{
+		$descriptions = $this->getDescriptions();
+		[$inherited, $own] = $this->readDeclarations($descriptions);
+		// An inherited namespace waits, with the prefixes it is inherited under, for the
+		// first description that has not declared every one of them again.
+		$waiting = [];
+		foreach ($inherited as $prefix => $uri) {
+			$waiting[$uri][$prefix] = true;
+		}
+		$homes = [];
+		foreach ($descriptions as $index => $description) {
+			foreach ($waiting as $uri => $prefixes) {
+				if (array_diff_key($prefixes, $own[$index]) !== []) {
+					$homes[$uri] = $description;
+					unset($waiting[$uri]);
+				}
+			}
+			foreach ($own[$index] as $uri) {
+				$homes[$uri] ??= $description;
+			}
+		}
+		return $homes;
+	}
+
+	/**
+	 * Adds an rdf:Description that declares a namespace.
+	 * @param string $namespace The namespace URI.
+	 * @param string $prefix The prefix to declare it under.
+	 * @return \DOMElement The new description.
+	 */
+	protected function addDescription(string $namespace, string $prefix): \DOMElement
+	{
 		$rdf = $this->getRdf();
 		$description = $this->_dom->createElementNS(self::NS_RDF, 'rdf:Description');
 		$description->setAttributeNS(self::NS_RDF, 'rdf:about', '');
@@ -1422,24 +1528,34 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Merges another packet's properties into this one, property by property, adding
 	 * the namespaces they need — the operation that rejoins an extended XMP packet
-	 * with its main one.
+	 * with its main one.  Both packets are walked once: what this one holds, the prefixes
+	 * it declares and the description each namespace lives in are read before the first
+	 * property is moved, since looking each up for every property costs the packet again
+	 * each time, and a file states how many properties there are.
 	 * @param TXMP $other The packet to merge in.
 	 * @param bool $overwrite Whether to replace properties this packet already has.
 	 *   Default true.
 	 */
 	public function merge(TXMP $other, bool $overwrite = true): void
 	{
-		foreach ($other->getPropertyNames() as [$namespace, $name]) {
-			if (!$overwrite && $this->containsProperty($namespace, $name)) {
+		$held = $this->getPropertyNodes();
+		$declared = $this->getDeclaredPrefixes();
+		$homes = $this->getNamespaceHomes();
+		foreach ($other->getPropertyNodes() as $key => [$node]) {
+			if (isset($held[$key]) && !$overwrite) {
 				continue;
 			}
-			$node = $other->findProperty($namespace, $name);
-			if ($node === null) {
-				continue;
+			foreach ($held[$key] ?? [] as $existing) {
+				if ($existing instanceof \DOMAttr) {
+					$existing->ownerElement->removeAttributeNode($existing);
+				} else {
+					$existing->parentNode->removeChild($existing);
+				}
 			}
-			$this->removeProperty($namespace, $name);
-			$prefix = $this->prefixFor($namespace);
-			$description = $this->descriptionFor($namespace, $prefix);
+			$namespace = $node->namespaceURI;
+			$name = $node->localName;
+			$prefix = $this->_prefixes[$namespace] ?? self::Prefixes[$namespace] ?? $this->declaredPrefix($namespace, $declared);
+			$description = $homes[$namespace] ??= $this->addDescription($namespace, $prefix);
 			if ($node instanceof \DOMAttr) {
 				$description->setAttributeNS($namespace, "$prefix:$name", $node->value);
 			} else {

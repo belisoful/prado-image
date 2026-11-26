@@ -474,14 +474,62 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$target->merge(TXMP::parse($xml));
 		self::assertSame('Oslo', $target->getProperty(TXMP::NS_PHOTOSHOP, 'City'));
 		self::assertSame('Oslo', TXMP::parse($target->toXml())->getProperty(TXMP::NS_PHOTOSHOP, 'City'));
+	}
 
-		// A name with no node behind it is skipped, not merged as an empty property.
-		$phantom = TXMPPhantomNameStub::parse($xml);
-		$other = TXMP::blank();
-		$other->merge($phantom);
-		self::assertSame('Oslo', $other->getProperty(TXMP::NS_PHOTOSHOP, 'City'));
-		self::assertFalse($other->containsProperty(TXMP::NS_DC, 'nosuchproperty'));
-		self::assertCount(1, $other->getPropertyNames());
+	public function testMergeGivesEachPropertyTheDescriptionItsNamespaceIsInScopeOf()
+	{
+		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"';
+		// rdf:RDF declares p and q for both descriptions; the first declares p again, for
+		// another namespace, so u:A is in scope of the second alone.
+		$main = TXMP::parse($open . ' xmlns:p="u:A" xmlns:q="u:Q">'
+			. '<rdf:Description rdf:about="" xmlns:p="u:B" p:kept="b" q:old="1"><q:old2>2</q:old2></rdf:Description>'
+			. '<rdf:Description rdf:about="" xmlns:own="u:own" q:old="again"/>'
+			. '</rdf:RDF></x:xmpmeta>');
+		self::assertEquals(['p' => 'u:A', 'q' => 'u:Q', 'own' => 'u:own'], $main->getNamespaces());
+		self::assertSame('p', $main->prefixFor('u:A'));
+		$main->registerNamespace('u:reg', 'reg');
+
+		$other = TXMP::parse($open . '><rdf:Description rdf:about="" xmlns:a="u:A" xmlns:q="u:Q" xmlns:own="u:own" xmlns:new="u:new"'
+			. ' xmlns:r="u:reg" xmlns:dc="http://purl.org/dc/elements/1.1/"'
+			. ' a:moved="A" q:old="new" own:attr="o" new:attr="n" r:x="1" dc:format="f">'
+			. '<q:old2>two</q:old2><new:el>e</new:el></rdf:Description></rdf:RDF></x:xmpmeta>');
+		$main->merge($other);
+
+		$dom = new \DOMDocument();
+		$dom->loadXML($main->toXml());
+		$descriptions = $dom->getElementsByTagNameNS(TXMP::NS_RDF, 'Description');
+		self::assertSame(5, $descriptions->length, 'one more for each namespace that had none: u:new, u:reg, dc');
+		[$first, $second, $new, $registered, $canonical] = iterator_to_array($descriptions);
+		// What the main packet held is replaced where it was held more than once.
+		self::assertSame('new', $first->getAttributeNS('u:Q', 'old'));
+		self::assertFalse($second->hasAttributeNS('u:Q', 'old'));
+		self::assertSame('two', $main->getProperty('u:Q', 'old2'));
+		self::assertSame(1, substr_count($main->toXml(), 'old2>two<'));
+		self::assertSame('b', $first->getAttributeNS('u:B', 'kept'));
+		// Inherited past the description that declared its prefix for something else.
+		self::assertFalse($first->hasAttributeNS('u:A', 'moved'));
+		self::assertSame('A', $second->getAttributeNS('u:A', 'moved'));
+		self::assertSame('p:moved', $second->getAttributeNodeNS('u:A', 'moved')->nodeName);
+		self::assertSame('o', $second->getAttributeNS('u:own', 'attr'));
+		// A namespace with no description gets one, for all of its properties.
+		self::assertSame('n', $new->getAttributeNS('u:new', 'attr'));
+		self::assertSame('e', $main->getProperty('u:new', 'el'));
+		self::assertSame('new:el', $new->firstChild->nodeName);
+		self::assertSame('reg:x', $registered->getAttributeNodeNS('u:reg', 'x')->nodeName);
+		self::assertSame('dc:format', $canonical->getAttributeNodeNS(TXMP::NS_DC, 'format')->nodeName);
+
+		// A property set afterwards goes by the same rule.
+		$main->setProperty('u:Q', 'set', 's');
+		$main->setProperty('u:A', 'set', 't');
+		$dom->loadXML($main->toXml());
+		[$first, $second] = iterator_to_array($dom->getElementsByTagNameNS(TXMP::NS_RDF, 'Description'));
+		self::assertTrue($first->hasAttributeNS('u:Q', 'set') || $first->getElementsByTagNameNS('u:Q', 'set')->length === 1);
+		self::assertTrue($second->hasAttributeNS('u:A', 'set') || $second->getElementsByTagNameNS('u:A', 'set')->length === 1);
+
+		// A packet with no description has no namespaces in scope of one.
+		$bare = TXMP::parse($open . ' xmlns:k="u:k"/></x:xmpmeta>');
+		self::assertSame([], $bare->getNamespaces());
+		self::assertSame([], $bare->getPropertyNames());
 	}
 
 	public function testJpegExtendedXmpRoundTrip()
@@ -733,20 +781,5 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$listed->setProperty(TXMP::NS_MM, 'DerivedFrom', ['one', 'two'], 'Bag');
 		self::assertSame(['one', 'two'], $listed->getProperty(TXMP::NS_MM, 'DerivedFrom'));
 		self::assertSame('expected a structure', $listed->validate()['xmpMM:DerivedFrom']);
-	}
-}
-
-/**
- * A packet that reports one property name more than it holds, so
- * {@see TXMP::merge()} meets a name it cannot resolve to a node.
- */
-class TXMPPhantomNameStub extends TXMP
-{
-	/**
-	 * @return array<int, array{0: string, 1: string}> The real names plus one phantom.
-	 */
-	public function getPropertyNames(): array
-	{
-		return array_merge(parent::getPropertyNames(), [[TXMP::NS_DC, 'nosuchproperty']]);
 	}
 }

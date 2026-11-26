@@ -17,6 +17,7 @@ use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\Makernote\TCanonMakernote;
 use Prado\IO\Image\Meta\Makernote\TKonicaMinoltaMakernote;
 use Prado\IO\Image\Meta\Makernote\TMakernote;
+use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TPNG;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFDocument;
@@ -755,6 +756,36 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame('<x:one/>', $image->getXmpText());
 	}
 
+	public function testAPacketIsMergedInOneWalkOfEach()
+	{
+		// Extended XMP is merged into the main packet as a JPEG is opened.  Each property
+		// was looked up in both packets in turn, and the namespaces of every description
+		// listed for it besides: 363 kilobytes of properties took over thirty seconds.
+		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"';
+		$description = '<rdf:Description rdf:about="" xmlns:e="http://example.org/e/"';
+		$properties = '';
+		for ($i = 0; $i < 300; $i++) {
+			$properties .= "<e:p$i>v</e:p$i>";
+		}
+		$main = TCountingXMP::parse($open . '>' . $description . ' e:p0="main"/></rdf:RDF></x:xmpmeta>');
+		$other = TCountingXMP::parse($open . '>' . $description . '>' . $properties . '</rdf:Description></rdf:RDF></x:xmpmeta>');
+		$main->merge($other);
+		self::assertLessThan(10, $main->walks);
+		self::assertLessThan(10, $other->walks);
+		self::assertCount(300, $main->getPropertyNames());
+		self::assertSame('v', $main->getProperty('http://example.org/e/', 'p0'));
+
+		// Namespaces declared once, above the descriptions, are read once: asked of every
+		// description they cost the square of their number each time.
+		$declared = '';
+		for ($i = 0; $i < 300; $i++) {
+			$declared .= " xmlns:n$i=\"u:$i\"";
+		}
+		$wide = TXMP::parse($open . $declared . '>' . str_repeat('<rdf:Description rdf:about=""/>', 300) . '</rdf:RDF></x:xmpmeta>');
+		self::assertCount(300, $wide->getNamespaces());
+		self::assertSame('n299', $wide->prefixFor('u:299'));
+	}
+
 	public function testASizeTableIsGoneThroughOnceForAWrite()
 	{
 		// Ten thousand entries: splicing each size in copies the table every time.
@@ -918,5 +949,20 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertStringEndsWith(': ' . TJXL::BrotliNoBudget, $small->getUnreadData()['compressed boxes not opened']);
 		TImageFile::setMemoryBudget(null);
 		self::assertSame('<x:xmpmeta/>', $small->getXmpText());
+	}
+}
+
+/**
+ * A packet that counts how often its descriptions are listed.
+ */
+class TCountingXMP extends TXMP
+{
+	/** @var int The times the descriptions were listed. */
+	public int $walks = 0;
+
+	protected function getDescriptions(): array
+	{
+		$this->walks++;
+		return parent::getDescriptions();
 	}
 }
