@@ -355,7 +355,9 @@ class TJPEG extends TImageFile
 	}
 
 	/**
-	 * Returns the segments in file order.
+	 * Returns the segments in file order.  The kind `fill` is no segment: it is the `FF`
+	 * bytes that stood before the marker of the segment after it, which any marker may
+	 * have, kept so that the file is written as it was read.
 	 * @return array<int, array{marker: int, kind: string, payload: string}> The segments.
 	 */
 	public function getSegments(): array
@@ -1040,6 +1042,7 @@ class TJPEG extends TImageFile
 		$chunks = ['icc' => [], 'irb' => [], 'jumbf' => [], 'xmpext' => []];
 		$parts = 0;
 		$index = null;
+		$fill = 0;
 		$i = 2;
 		while ($i + 1 < $len) {
 			if (ord($bytes[$i]) !== self::MARKER_PREFIX) {
@@ -1047,6 +1050,19 @@ class TJPEG extends TImageFile
 				continue;
 			}
 			$marker = ord($bytes[$i + 1]);
+			if ($marker === self::MARKER_PREFIX) {
+				// A fill byte: any marker may have FF bytes before it (ISO 10918-1, B.1.1.2).
+				// Read as a marker it took the two bytes after it for a length, and the
+				// rest of the file for its segment.
+				$fill++;
+				$i++;
+				continue;
+			}
+			if ($fill > 0) {   // kept where they stood, so the file is written as it was read
+				self::assertPartCount(++$parts, $len);
+				$this->addSegment(self::MARKER_PREFIX, 'fill', str_repeat("\xFF", $fill));
+				$fill = 0;
+			}
 			if ($marker === self::EOI || $marker === self::SOS) { // keep the rest as the scan
 				$this->setScanDirect(substr($bytes, $i));
 				if ($index !== null) {
@@ -1153,7 +1169,11 @@ class TJPEG extends TImageFile
 		$chunks = ['icc' => [], 'irb' => [], 'jumbf' => [], 'xmpext' => []];
 		$parts = 0;
 		while (($marker = $this->nextMarker($stream)) !== null) {
-			[$m, $markerOffset] = $marker;
+			[$m, $markerOffset, $fill] = $marker;
+			if ($fill > 0) {
+				self::assertPartCount(++$parts, $markerOffset);
+				$this->addSegment(self::MARKER_PREFIX, 'fill', str_repeat("\xFF", $fill));
+			}
 			if ($m === self::SOS || $m === self::EOI) {   // the rest of the file is the scan
 				$stream->seek(0, SEEK_END);
 				$this->_scan = '';
@@ -1165,9 +1185,16 @@ class TJPEG extends TImageFile
 			if (!self::markerHasLength($m)) {
 				continue;
 			}
-			$segLen = (int) unpack('n', TStreamHelper::copyToString($stream, 2))[1];
+			$length = TStreamHelper::copyToString($stream, 2);
+			if (strlen($length) < 2) {
+				throw new TIOException('jpeg_invalid', 'the data ends inside a segment');
+			}
+			$segLen = (int) unpack('n', $length)[1];
 			self::assertSegmentLength($segLen);
 			$payload = TStreamHelper::copyToString($stream, $segLen - 2);
+			if (strlen($payload) < $segLen - 2) {
+				throw new TIOException('jpeg_invalid', 'the data ends inside a segment');
+			}
 			self::assertPartCount(++$parts, $stream->tell());
 			if (self::isStartOfFrameMarker($m) || $m === self::DHP) {
 				$this->readStartOfFrame($payload);
@@ -1183,15 +1210,21 @@ class TJPEG extends TImageFile
 	 * Reads the next JPEG marker (the two-byte `0xFF` code) that follows an exactly-sized
 	 * segment, so the reader is always positioned on it.
 	 * @param StreamInterface $stream The source.
-	 * @return ?array{0: int, 1: int} The marker code and the offset of its leading `0xFF`, or null at end of stream.
+	 * @return ?array{0: int, 1: int, 2: int} The marker code, the offset of its leading `0xFF`
+	 *   and the number of fill bytes that stood before it, or null at end of stream.
 	 */
 	private function nextMarker(StreamInterface $stream): ?array
 	{
+		$fill = 0;
 		$marker = TStreamHelper::copyToString($stream, 2);
+		while (strlen($marker) === 2 && $marker[1] === "\xFF") {
+			$marker = "\xFF" . TStreamHelper::copyToString($stream, 1);   // a fill byte before the marker
+			$fill++;
+		}
 		if (strlen($marker) < 2) {
 			return null;   // end of stream
 		}
-		return [ord($marker[1]), $stream->tell() - 2];
+		return [ord($marker[1]), $stream->tell() - 2, $fill];
 	}
 
 	/**
@@ -1459,6 +1492,10 @@ class TJPEG extends TImageFile
 			$marker = ord($bytes[$i + 1]);
 			if ($marker === self::EOI) {
 				break;
+			}
+			if ($marker === self::MARKER_PREFIX) {
+				$i++;   // a fill byte before a marker
+				continue;
 			}
 			if (!self::markerHasLength($marker)) {
 				$i += 2;
@@ -1824,6 +1861,8 @@ class TJPEG extends TImageFile
 					return $this->composeICC($this->getICCProfileDirect());
 				}
 				return '';
+			case 'fill':
+				return $segment['payload'];   // the fill bytes before a marker, as they were read
 			default:
 				return $this->segmentBytes($segment['marker'], $segment['payload']);
 		}

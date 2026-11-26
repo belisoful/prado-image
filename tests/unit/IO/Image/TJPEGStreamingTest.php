@@ -153,4 +153,69 @@ class TJPEGStreamingTest extends PHPUnit\Framework\TestCase
 		$this->expectException(\Prado\Exceptions\TInvalidDataTypeException::class);
 		$jpeg->streamTo('not a stream');
 	}
+
+	public function testFillBytesBeforeAMarkerAreNoMarker()
+	{
+		// Any marker may have FF bytes before it.  Read as a marker, the first of them took
+		// the two bytes after it for a length and the rest of the file for its segment: the
+		// picture had no dimensions and no metadata, and any write of it destroyed it.
+		// They are kept where they stood, so the file is still written as it was read.
+		$comment = "\xFF\xFE\x00\x07hello";
+		$frame = "\xFF\xC0\x00\x0B\x08\x00\x10\x00\x18\x01\x01\x11\x00";
+		$scan = "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00" . 'scandata' . "\xFF\xD9";
+		$filled = "\xFF\xD8\xFF" . $comment . "\xFF\xFF\xFF" . $frame . "\xFF\xFF" . $scan;
+
+		$jpeg = TJPEG::fromString($filled);
+		self::assertSame([24, 16], [$jpeg->getWidth(), $jpeg->getHeight()]);
+		self::assertSame('hello', $jpeg->getComment());
+		self::assertSame(bin2hex($filled), bin2hex((string) $jpeg->toBinary()));
+		self::assertSame(["\xFF", "\xFF\xFF\xFF", "\xFF\xFF"], array_column(array_filter($jpeg->getSegments(), static fn (array $s): bool => $s['kind'] === 'fill'), 'payload'));
+
+		// They stay where they stood when a segment between them changes.
+		$jpeg->setComment('goodbye');
+		self::assertSame(bin2hex(str_replace("\x00\x07hello", "\x00\x09goodbye", $filled)), bin2hex((string) $jpeg->toBinary()));
+
+		$lazy = TJPEG::fromStreamLazy(TStream::fromString($filled));
+		self::assertSame([24, 16], [$lazy->getWidth(), $lazy->getHeight()]);
+		self::assertSame('hello', $lazy->getComment());
+		$target = fopen('php://temp', 'r+b');
+		$lazy->streamTo($target);
+		rewind($target);
+		self::assertSame(bin2hex($filled), bin2hex((string) stream_get_contents($target)));
+		fclose($target);
+
+		// A run of them is one part of the file, and counts as one: three bytes of fill and
+		// of a marker with no length are otherwise a record each that nothing counts.
+		$runs = "\xFF\xD8" . str_repeat("\xFF\xFF\x01", 40) . $scan;
+		TJPEG::setMaxParts(20);
+		try {
+			foreach (['read whole' => static fn () => TJPEG::fromString($runs), 'read lazily' => static fn () => TJPEG::fromStreamLazy(TStream::fromString($runs))] as $how => $read) {
+				try {
+					$read();
+					self::fail('a file of nothing but fill was ' . $how);
+				} catch (\Prado\Exceptions\TIOException $e) {
+					self::assertStringContainsString('parts', $e->getMessage(), $how);
+				}
+			}
+		} finally {
+			TJPEG::setMaxParts(null);
+		}
+
+		// Fill bytes that no marker follows end the walk like the end of the data.
+		$ended = TJPEG::fromStreamLazy(TStream::fromString("\xFF\xD8" . $comment . "\xFF\xFF"));
+		self::assertSame('hello', $ended->getComment());
+		self::assertSame('hello', TJPEG::fromString("\xFF\xD8" . $comment . "\xFF\xFF")->getComment());
+	}
+
+	public function testALazyReadOfAJpegThatEndsInsideASegmentFails()
+	{
+		foreach (['its length' => "\xFF\xD8\xFF\xFE\x00", 'its payload' => "\xFF\xD8\xFF\xFE\x00\x07he"] as $what => $jpeg) {
+			try {
+				TJPEG::fromStreamLazy(TStream::fromString($jpeg));
+				self::fail('a segment cut short in ' . $what . ' was read');
+			} catch (\Prado\Exceptions\TIOException $e) {
+				self::assertStringContainsString('ends inside a segment', $e->getMessage(), $what);
+			}
+		}
+	}
 }
