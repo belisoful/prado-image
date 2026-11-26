@@ -495,6 +495,52 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testAStripOffsetOrByteCountBelowZeroIsNoStrip()
+	{
+		$this->failOnAnyWarning();
+		// Byte counts stored as signed numbers: a count of -1 passed the check against the
+		// length of the data, lowered the tally of the bytes claimed, and was then read as a
+		// length measured from the end: nearly the whole file, once for every strip.
+		$count = 400;
+		$at = 8 + 2 + 12 * 2 + 4;
+		$cases = [
+			'count' => [TTIFFDataType::ULong, 8, TTIFFDataType::SLong, 0xFFFFFFFF],
+			'offset' => [TTIFFDataType::SLong, 0xFFFFFFFF, TTIFFDataType::ULong, 1],
+		];
+		foreach ($cases as $which => [$offsetType, $offset, $countType, $length]) {
+			$tiff = "II*\0" . pack('V', 8) . pack('v', 2)
+				. pack('vvVV', 273, $offsetType, $count, $at)
+				. pack('vvVV', 279, $countType, $count, $at + 4 * $count)
+				. pack('V', 0)
+				. str_repeat(pack('V', $offset), $count) . str_repeat(pack('V', $length), $count)
+				. str_repeat("\0", 20000);
+
+			$document = TTIFFDocument::fromString($tiff);
+			self::assertNull($document->getIfd(0)->getTag(273)->getExternalData(), $which);
+			self::assertStringContainsString('runs past the data', implode("\n", $document->getWarnings()), $which);
+			self::assertLessThan(strlen($tiff), strlen($document->toBinary()), $which);
+
+			$lazy = TTIFFDocument::scanStream(TStream::fromString($tiff), null, 16777216, true);
+			self::assertNull($lazy->getIfd(0)->getTag(273)->getExternalData(), $which);
+			self::assertStringContainsString('negative offset or byte count', implode("\n", $lazy->getWarnings()), $which);
+		}
+	}
+
+	public function testStripOffsetsStoredAsRationalsNameNoStrips()
+	{
+		$this->failOnAnyWarning();
+		$at = 8 + 2 + 12 * 2 + 4;
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 2)
+			. pack('vvVV', 273, TTIFFDataType::URational, 1, $at)
+			. pack('vvVV', 279, TTIFFDataType::ULong, 1, 4)
+			. pack('V', 0) . pack('VV', 8, 1);
+		$document = TTIFFDocument::fromString($tiff);
+		self::assertNull($document->getIfd(0)->getTag(273)->getExternalData());
+		self::assertStringContainsString('0 offsets but 1 byte counts', implode("\n", $document->getWarnings()));
+		$lazy = TTIFFDocument::scanStream(TStream::fromString($tiff), null, 16777216, true);
+		self::assertNull($lazy->getIfd(0)->getTag(273)->getExternalData());
+	}
+
 	public function testAScanCountsTheValuesItReads()
 	{
 		$fields = [];
