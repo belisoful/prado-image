@@ -402,11 +402,17 @@ class TPNG extends TImageFile
 
 	/**
 	 * Returns the Photoshop image-resource block carried in the {@see IrbKeyword} text
-	 * chunk.
+	 * chunk.  Where the file has no such chunk, a block that ImageMagick left under the
+	 * {@see IptcKeyword} — which is where it puts the one it takes from a JPEG — is the
+	 * file's.
 	 * @return ?TPhotoshopIRB The resource block, or null when absent or undecodable.
 	 */
 	public function getPhotoshopIRB(): ?TPhotoshopIRB
 	{
+		if ($this->getTextChunkIndex(self::IrbKeyword) === null) {
+			$profile = $this->readIptcProfile();
+			return $profile !== null && $profile[1] instanceof TPhotoshopIRB ? $profile[1] : null;
+		}
 		$data = $this->getRawProfile(self::IrbKeyword);
 		if ($data === null) {
 			return null;
@@ -422,7 +428,47 @@ class TPNG extends TImageFile
 	 */
 	public function setPhotoshopIRB(?TPhotoshopIRB $irb): void
 	{
+		if ($this->getTextChunkIndex(self::IrbKeyword) === null && $this->getPhotoshopIRB() !== null) {
+			// The block was read from the other keyword: written under its own, it is not
+			// left there as well.
+			$this->setRawProfile(self::IptcKeyword, 'iptc', null);
+		}
 		$this->setRawProfile(self::IrbKeyword, '8bim', $irb?->toBinary());
+	}
+
+	/**
+	 * Reads the {@see IptcKeyword} profile.  It holds a record set as it is, or — as
+	 * ImageMagick writes the one it takes from a JPEG — the Photoshop resource block
+	 * that held the record set there.
+	 * @return ?array{0: string, 1: TIPTC|TPhotoshopIRB, 2: string} `IPTC` or `Photoshop`, the
+	 *   carrier, and its bytes; null when the file has no such profile or it reads as
+	 *   neither.
+	 */
+	protected function readIptcProfile(): ?array
+	{
+		$bytes = $this->getRawProfile(self::IptcKeyword);
+		foreach ($bytes === null ? [] : ['Photoshop', 'IPTC'] as $kind) {
+			$carrier = $this->readFurtherCarrier($kind, $bytes);
+			if ($carrier instanceof TPhotoshopIRB || $carrier instanceof TIPTC) {
+				return [$kind, $carrier, $bytes];
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Says whether the {@see IptcKeyword} profile is where an accessor reads from: a
+	 * resource block in a file with no {@see IrbKeyword} chunk, or a record set in a
+	 * file whose resource block holds none.  Otherwise it is one more copy beside the
+	 * one that is read.
+	 * @param string $kind What the profile holds, `IPTC` or `Photoshop`.
+	 * @return bool Whether the profile is the copy that is read.
+	 */
+	protected function getIsIptcProfileRead(string $kind): bool
+	{
+		return $kind === 'Photoshop'
+			? $this->getTextChunkIndex(self::IrbKeyword) === null
+			: $this->getPhotoshopIRB()?->getIPTC() === null;
 	}
 
 	/**
@@ -436,12 +482,8 @@ class TPNG extends TImageFile
 		if ($iptc !== null) {
 			return $iptc;
 		}
-		$bare = $this->getRawProfile(self::IptcKeyword);
-		if ($bare === null) {
-			return null;
-		}
-		$parsed = static::IptcClass::parse($bare);
-		return $parsed === false ? null : $parsed;
+		$profile = $this->readIptcProfile();
+		return $profile !== null && $profile[1] instanceof TIPTC ? $profile[1] : null;
 	}
 
 	/**
@@ -453,8 +495,8 @@ class TPNG extends TImageFile
 	 */
 	public function setIPTC(?TIPTC $iptc): void
 	{
+		$irb = $this->getPhotoshopIRB();   // before the profile goes: the block may be read from it
 		$this->setRawProfile(self::IptcKeyword, 'iptc', null);
-		$irb = $this->getPhotoshopIRB();
 		if ($iptc === null) {
 			if ($irb === null) {
 				return;
@@ -686,6 +728,22 @@ class TPNG extends TImageFile
 	}
 
 	/**
+	 * Returns the place of the first `tEXt`, `zTXt`, or `iTXt` chunk with a keyword.
+	 * @param string $keyword The chunk keyword.
+	 * @return ?int The place of the chunk among the chunks, or null when there is none.
+	 */
+	protected function getTextChunkIndex(string $keyword): ?int
+	{
+		$prefix = $keyword . "\x00";
+		foreach ($this->_chunks as $index => $chunk) {
+			if (in_array($chunk->getType(), self::TextChunks, true) && str_starts_with($chunk->getData(), $prefix)) {
+				return $index;
+			}
+		}
+		return null;
+	}
+
+	/**
 	 * Removes every `tEXt`, `zTXt`, or `iTXt` chunk with a keyword.
 	 * @param string $keyword The chunk keyword.
 	 */
@@ -805,7 +863,10 @@ class TPNG extends TImageFile
 				continue;
 			}
 			$second = isset($seen[$key]) && !isset($further[$index]);
-			if ($second || ($type === TPNGChunkType::Exif && $chunk->getData() !== '' && $this->getEXIF() === null)) {
+			// The first profile of a resource block or of a record set that reads as neither.
+			$unparsed = !isset($seen[$key])
+				&& (($key === self::IrbKeyword && $this->getPhotoshopIRB() === null) || ($key === self::IptcKeyword && $this->readIptcProfile() === null));
+			if ($second || $unparsed || ($type === TPNGChunkType::Exif && $chunk->getData() !== '' && $this->getEXIF() === null)) {
 				$unread[$index] = $carrier;
 			}
 			$seen[$key] = true;
@@ -814,7 +875,8 @@ class TPNG extends TImageFile
 	}
 
 	/**
-	 * Lists the `eXIf` chunks and the XMP `iTXt` chunks after the first of each.
+	 * Lists the `eXIf` chunks and the XMP `iTXt` chunks after the first of each, and the
+	 * raw profiles that hold a carrier beside the one that is read.
 	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
 	 *   of each chunk, as {@see TImageFile::findFurtherCopies()} gives them.
 	 */
@@ -842,6 +904,14 @@ class TPNG extends TImageFile
 				}];
 			}
 			$seen[$kind] = true;
+		}
+		// The profile under the IPTC keyword, where another holds what is read.
+		$profile = $this->readIptcProfile();
+		if ($profile !== null && !$this->getIsIptcProfileRead($profile[0])) {
+			$index = (int) $this->getTextChunkIndex(self::IptcKeyword);
+			$copies[$index] = [$profile[0], $profile[2], function (string $bytes) use ($index): void {
+				$this->_chunks[$index] = $this->rawProfileChunk(self::IptcKeyword, 'iptc', $bytes);
+			}];
 		}
 		// Another tool's raw profiles, but for the one a carrier is read from.
 		foreach ($this->findCarrierProfiles() as $index => [$kind, $bytes, $identifier, $keyword]) {

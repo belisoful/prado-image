@@ -853,6 +853,77 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame(strlen($bytes), strlen($round->toBinary()), 'nothing in the file moved');
 	}
 
+	public function testTheProfileUnderTheIptcKeywordIsReadInEitherShape()
+	{
+		$profile = fn (string $name, string $bytes): string => $this->pngChunk('tEXt', "Raw profile type $name\0\n$name\n" . sprintf('%8d', strlen($bytes)) . "\n" . bin2hex($bytes) . "\n");
+		$probe = new class () extends TPNG {
+			public function profile(string $name): ?string
+			{
+				return $this->getRawProfile('Raw profile type ' . $name);
+			}
+		};
+		// A record set as it is, and inside the resource block that held it in a JPEG,
+		// which is how ImageMagick writes the one it takes from there.
+		$records = static fn (string $byline): string => "\x1C\x02\x50" . pack('n', strlen($byline)) . $byline . "\x1C\x02\x83\x00\x01L";
+		$block = static function (string $byline) use ($records): string {
+			$irb = new TPhotoshopIRB();
+			$bytes = $records($byline);
+			$set = TIPTC::parse($bytes);
+			$irb->setIPTC($set);
+			return $irb->toBinary();
+		};
+		$clean = static fn (string $bytes): TPNG => $probe::fromString($bytes);
+
+		// Alone, in either shape, it is the file's record set; a block is the file's block.
+		foreach (['a block' => $block('SECRET-alone'), 'a record set' => $records('SECRET-alone')] as $shape => $bytes) {
+			$png = $this->png($profile('iptc', $bytes));
+			$file = TPNG::fromString($png);
+			self::assertSame(['2#080', '2#131'], $file->getIPTC()->getKeys(), $shape);
+			self::assertSame($shape === 'a block', $file->getPhotoshopIRB() !== null, $shape);
+			self::assertSame([], $file->getUnreadData(), $shape);
+			self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::Location), $shape);
+			self::assertSame($png, $file->toBinary(), $shape);
+			self::assertGreaterThan(0, $file->clearPrivateData(TPrivacyCategory::Author), $shape);
+			$round = $clean($file->toBinary());
+			self::assertSame(['2#131'], $round->getIPTC()->getKeys(), $shape);
+			self::assertNull($round->profile('iptc'), $shape . ' is written as the block the format keeps one in');
+			self::assertStringNotContainsString('SECRET', (string) $round->profile('8bim'), $shape);
+			self::assertSame(0, $round->clearPrivateData(), $shape);
+			// Removing the record set leaves neither profile behind.
+			$file = TPNG::fromString($png);
+			$file->setIPTC(null);
+			self::assertNull($file->getIPTC(), $shape);
+			self::assertStringNotContainsString('Raw profile', $file->toBinary(), $shape);
+		}
+
+		// Beside a block that holds a record set it is one more copy, cleaned where it
+		// lies and in the shape it had.
+		foreach (['a block' => $block('SECRET-beside'), 'a record set' => $records('SECRET-beside')] as $shape => $bytes) {
+			$png = $this->png($profile('8bim', $block('SECRET-first')) . $profile('iptc', $bytes));
+			$file = TPNG::fromString($png);
+			self::assertSame([], $file->getUnreadData(), $shape);
+			self::assertGreaterThan(1, $file->clearPrivateData(TPrivacyCategory::Author), $shape);
+			$round = $clean($file->toBinary());
+			self::assertStringNotContainsString('SECRET', $round->profile('8bim') . $round->profile('iptc'), $shape);
+			self::assertStringContainsString("\x1C\x02\x83\x00\x01L", (string) $round->profile('8bim'), $shape);
+			self::assertStringContainsString("\x1C\x02\x83\x00\x01L", (string) $round->profile('iptc'), $shape);
+			self::assertSame($shape === 'a block', str_starts_with((string) $round->profile('iptc'), '8BIM'), $shape);
+			self::assertSame([], $round->getUnreadData(), $shape);
+			self::assertSame(0, $round->clearPrivateData(), $shape);
+		}
+
+		// One that reads as neither, and a block that does not read, are carriers not read.
+		foreach ([$profile('iptc', 'SECRET-neither'), $profile('8bim', 'SECRET-noblock'), $profile('8bim', 'SECRET-noblock') . $profile('iptc', $block('SECRET-beside'))] as $chunks) {
+			$file = TPNG::fromString($this->png($chunks));
+			self::assertSame(['metadata chunks not read'], array_keys($file->getUnreadData()));
+			self::assertNull($file->getPhotoshopIRB());
+			$file->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+			$round = $clean($file->toBinary());
+			self::assertStringNotContainsString('SECRET-n', $round->profile('8bim') . $round->profile('iptc'));
+			self::assertSame([], $round->getUnreadData());
+		}
+	}
+
 	public function testACarrierInAnotherToolsFormIsReadAndCleaned()
 	{
 		$chunk = [ContainerFixtures::class, 'chunk'];
