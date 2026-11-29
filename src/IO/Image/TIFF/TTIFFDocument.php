@@ -611,7 +611,7 @@ class TTIFFDocument extends TComponent
 	 */
 	protected function countValues(int $type, int $count): void
 	{
-		$this->_valueBytes += $count * TTIFFDataType::getUnpackedSize($type);
+		$this->_valueBytes += $count * TTIFFDataType::getUnpackedSize($type, $count);
 		TImageFile::assertPartCount($this->_entryCount + intdiv($this->_valueBytes, TImageFile::BudgetBytesPerPart), $this->_entryBytes);
 	}
 

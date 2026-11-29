@@ -79,6 +79,7 @@ imagegraphics_library_required	= No graphics library is available; enable ext-gd
 imagegraphics_image_mismatch	= The {0} graphics library cannot operate on a {1} image.
 imagegraphics_raster_too_large	= A {0}x{1} raster exceeds the ceiling of {2} pixels; raise it with TImageGraphics::setMaxPixels().
 imagegraphics_samples_too_large	= A {0}x{1} raster of {2} bytes a pixel exceeds the ceiling of {3} pixels; raise it with TImageGraphics::setMaxPixels().
+imagegraphics_picture_too_large	= A {0}x{1} picture exceeds the ceiling of {2} pixels a graphics library is given to decode; raise it with TImageGraphics::setMaxDecodedPixels().
 iccprofile_intent_invalid		= ''{0}'' is not an ICC rendering intent; use 0 (perceptual), 1 (relative colorimetric), 2 (saturation), or 3 (absolute colorimetric).
 iccprofile_tag_signature_invalid = ''{0}'' is not a four-character ICC tag signature.
 iccprofile_version_invalid		= ''{0}'' is not a dotted ICC version such as '4.3.0'.

@@ -10,6 +10,7 @@
 
 namespace Prado\IO\Image\TIFF;
 
+use Prado\IO\Image\TImageFile;
 use Prado\TComponent;
 
 /**
@@ -38,7 +39,7 @@ class TTIFFTag extends TComponent
 	/** @var int The {@see TTIFFDataType} of the value set. */
 	private int $_type;
 
-	/** @var array|string The value set (byte string for Ascii/Undefined). */
+	/** @var array|string The value set (a byte string for Ascii/Undefined and for a long field of bytes). */
 	private array|string $_values;
 
 	/** @var ?TTIFFIfd The parsed child IFD of a sub-IFD pointer tag. */
@@ -63,7 +64,7 @@ class TTIFFTag extends TComponent
 	{
 		$this->_id = $id;
 		$this->_type = $type;
-		$this->_values = $values;
+		$this->_values = TTIFFDataType::normalize($type, $values);
 		parent::__construct();
 	}
 
@@ -93,11 +94,15 @@ class TTIFFTag extends TComponent
 	{
 		TTIFFDataType::getSize($value);
 		$this->_type = $value;
+		$this->_values = TTIFFDataType::normalize($value, $this->_values);
 	}
 
 	/**
-	 * Returns the value set.
-	 * @return array|string The values (a byte string for Ascii/Undefined).
+	 * Returns the value set.  A field of the BYTE or SBYTE type with more values than
+	 * {@see TTIFFDataType::MaxUnpackedBytes} is held as its bytes, like one of a string
+	 * type; {@see getIntegers()} and {@see getBytes()} answer the same for either form.
+	 * @return array|string The values (a byte string for Ascii/Undefined, and for a long
+	 *   field of bytes).
 	 */
 	public function getValues(): array|string
 	{
@@ -105,12 +110,14 @@ class TTIFFTag extends TComponent
 	}
 
 	/**
-	 * Sets the value set.
-	 * @param array|string $values The values (a byte string for Ascii/Undefined).
+	 * Sets the value set.  A field of bytes is held in the form its length calls for
+	 * ({@see TTIFFDataType::normalize()}), whichever it is given in.
+	 * @param array|string $values The values (a byte string for Ascii/Undefined, and for a
+	 *   long field of bytes).
 	 */
 	public function setValues(array|string $values): void
 	{
-		$this->_values = $values;
+		$this->_values = TTIFFDataType::normalize($this->_type, $values);
 	}
 
 	/**
@@ -118,13 +125,22 @@ class TTIFFTag extends TComponent
 	 * of an integer type, the bytes of a string type, and nothing for a type whose values
 	 * are not whole numbers.  A file may store any tag in any type, so a reader that
 	 * shifts, masks or looks up what it is given asks for them this way: a rational or a
-	 * float where it expected a number is then an empty list, not an error.
+	 * float where it expected a number is then an empty list, not an error.  So is a field
+	 * held as bytes that is too long to be numbers: each takes the memory of sixteen bytes
+	 * and more, which is counted against the {@see TImageFile::getMaxParts() part ceiling}
+	 * as it is for the fields that are held as numbers.
 	 * @return int[] The values.
 	 */
 	public function getIntegers(): array
 	{
 		if (is_string($this->_values)) {
-			return array_values(unpack('C*', $this->_values));
+			if (!TImageFile::allowsPartCount(intdiv(strlen($this->_values) * TTIFFDataType::UnpackedValueSize, TImageFile::BudgetBytesPerPart))) {
+				return [];
+			}
+			$integers = array_values(unpack('C*', $this->_values));
+			return $this->_type === TTIFFDataType::SByte
+				? array_map(static fn (int $value): int => $value > 0x7F ? $value - 0x100 : $value, $integers)
+				: $integers;
 		}
 		return TTIFFDataType::isInteger($this->_type) ? array_values($this->_values) : [];
 	}
@@ -140,7 +156,14 @@ class TTIFFTag extends TComponent
 		if (is_string($this->_values)) {
 			return $this->_values;
 		}
-		return implode('', array_map(static fn (int $value): string => chr($value & 0xFF), $this->getIntegers()));
+		// A run at a time: all of them at once are as many arguments, and a character
+		// for each in an array of its own was the values held three times over.
+		$integers = $this->getIntegers();
+		$bytes = '';
+		for ($at = 0, $count = count($integers); $at < $count; $at += 4096) {
+			$bytes .= pack('C*', ...array_slice($integers, $at, 4096));
+		}
+		return $bytes;
 	}
 
 	/**

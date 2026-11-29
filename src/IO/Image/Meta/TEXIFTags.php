@@ -1461,6 +1461,9 @@ class TEXIFTags
 	{
 		$values = $tag->getValues();
 		if (!is_array($values)) {
+			if (strlen($values) > TTIFFDataType::MaxUnpackedBytes) {
+				return sprintf('(%d bytes)', strlen($values));   // too many to spell out, each a number
+			}
 			return $values === '' ? '' : implode(' ', array_map('ord', str_split($values)));
 		}
 		$parts = [];

@@ -23,6 +23,47 @@ use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TTIFF;
 use Prado\IO\Image\TWebP;
 
+/** A container with no place of its own for anything: what the base class says of one. */
+class TBareImage extends TImageFile
+{
+	protected function parse(): void
+	{
+	}
+
+	protected function compose(): string
+	{
+		return '';
+	}
+
+	public function getFormat(): string
+	{
+		return 'bare';
+	}
+
+	public function streamTo(mixed $target): int
+	{
+		return 0;
+	}
+
+	public function getXMP(): ?TXMP
+	{
+		return null;
+	}
+
+	public function setXMP(?TXMP $xmp): void
+	{
+	}
+
+	public function getXmpText(): ?string
+	{
+		return null;
+	}
+
+	public function setXmpText(?string $xmp): void
+	{
+	}
+}
+
 /** Stands in for an installation without ext-dom, which is suggested and not required. */
 class TNoDomXMP extends TXMP
 {
@@ -858,6 +899,13 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$blank = new TTIFF();
 		self::assertSame([], $blank->getUnreadData());
 		self::assertSame(0, $blank->clearPrivateData());
+	}
+
+	public function testAContainerThatListsNothingOfItsOwnHoldsNothingUnread()
+	{
+		$bare = new TBareImage();
+		self::assertSame([], $bare->getUnreadData());
+		self::assertSame(0, $bare->clearPrivateData());
 	}
 
 	public function testBytesInAProfilesPlaceThatAreNoProfileAreReported()

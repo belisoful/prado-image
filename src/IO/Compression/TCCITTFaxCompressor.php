@@ -392,9 +392,10 @@ class TCCITTFaxCompressor implements ICompressor
 		$a0 = -1;
 		$white = true;
 		$index = 0;
+		$from = 0;
 		while (true) {
 			$a1 = $changes[$index] ?? $this->_columns;
-			[$b1, $b2] = $this->findB($reference, $a0, $white);
+			[$b1, $b2] = $this->findB($reference, $a0, $white, $from);
 			if ($b2 < $a1) {
 				$writer->writeBits(0x1, 4);   // pass: 0001
 				$a0 = $b2;
@@ -431,24 +432,27 @@ class TCCITTFaxCompressor implements ICompressor
 	}
 
 	/**
-	 * Finds the reference changing elements b1 and b2 for a coding position.
-	 * @param int[] $reference The reference row's change positions.
+	 * Finds the reference changing elements b1 and b2 for a coding position.  The coding
+	 * position only moves right along a row, so the search goes on from where the last one
+	 * for that row ended: begun at the start of the reference row for every code, a row
+	 * of sixteen thousand changes was gone through sixteen thousand times.
+	 * @param int[] $reference The reference row's change positions, ascending.
 	 * @param int $a0 The coding position (-1 at row start).
 	 * @param bool $white Whether the coding color is white.
+	 * @param int &$from Where in the reference row to look from: 0 at row start, and left
+	 *   at the first change right of the coding position.
 	 * @return array{0: int, 1: int} The [b1, b2] positions (the row width when absent).
 	 */
-	protected function findB(array $reference, int $a0, bool $white): array
+	protected function findB(array $reference, int $a0, bool $white, int &$from = 0): array
 	{
+		$count = count($reference);
+		while ($from < $count && $reference[$from] <= $a0) {
+			$from++;
+		}
 		// b1: first reference change right of a0 starting a run of the opposite color
 		// of the coding color — an even-index change starts black, odd starts white.
-		$wantParity = $white ? 0 : 1;
-		$count = count($reference);
-		for ($i = 0; $i < $count; $i++) {
-			if ($reference[$i] > $a0 && ($i & 1) === $wantParity) {
-				return [$reference[$i], $reference[$i + 1] ?? $this->_columns];
-			}
-		}
-		return [$this->_columns, $this->_columns];
+		$i = $from + ((($from & 1) === ($white ? 0 : 1)) ? 0 : 1);
+		return $i < $count ? [$reference[$i], $reference[$i + 1] ?? $this->_columns] : [$this->_columns, $this->_columns];
 	}
 
 	/**
@@ -525,8 +529,8 @@ class TCCITTFaxCompressor implements ICompressor
 		$decoded = false;
 		while ($position < $this->_columns) {
 			$run = $this->readRun($reader, $white);
-			if ($run === null) {
-				return $decoded ? $changes : null;
+			if ($run === null || count($changes) > $this->_columns) {
+				return $decoded ? $changes : null;   // the data ended, or runs of no length went on past any row
 			}
 			$decoded = true;
 			$position += $run;
@@ -551,10 +555,13 @@ class TCCITTFaxCompressor implements ICompressor
 		$changes = [];
 		$a0 = -1;
 		$white = true;
+		$from = 0;
 		while ($a0 < $this->_columns) {
-			[$b1, $b2] = $this->findB($reference, $a0, $white);
+			[$b1, $b2] = $this->findB($reference, $a0, $white, $from);
 			$mode = $this->readModeCode($reader);
-			if ($mode === null) {
+			// A row has no more changes than it has columns: codes that add one without
+			// moving along the row are damage, and went on for as long as the data did.
+			if ($mode === null || count($changes) > $this->_columns) {
 				return $changes === [] ? null : $changes;
 			}
 			switch ($mode[0]) {
@@ -578,7 +585,10 @@ class TCCITTFaxCompressor implements ICompressor
 					break;
 				case 'V':
 					$a1 = $b1 + $mode[1];
-					$changes[] = min(max($a1, 0), $this->_columns);
+					if ($a1 <= $a0) {
+						return $changes === [] ? null : $changes;   // a change left of the last one: no row is coded so
+					}
+					$changes[] = min($a1, $this->_columns);
 					$a0 = $a1;
 					$white = !$white;
 					break;

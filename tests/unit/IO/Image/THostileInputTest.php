@@ -4,6 +4,7 @@ use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TAVI;
 use Prado\IO\Image\BMFF\TBMFFBox;
 use Prado\IO\Image\TBMFF;
+use Prado\IO\Compression\TCCITTFaxCompressor;
 use Prado\IO\Compression\TGIFLZWCompressor;
 use Prado\IO\Compression\TLZWCompressor;
 use Prado\IO\Compression\TPackBitsCompressor;
@@ -14,6 +15,7 @@ use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TJPEG;
 use Prado\IO\Image\TJXL;
 use Prado\IO\Image\Meta\TEXIF;
+use Prado\IO\Image\Meta\TEXIFTags;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\Makernote\TCanonMakernote;
 use Prado\IO\Image\Meta\Makernote\TKonicaMinoltaMakernote;
@@ -498,6 +500,139 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testAToneCurveOfMoreSamplesThanAreReadIsNotDecoded()
+	{
+		// The count of a sampled curve is bounded only by the length of its tag, and a
+		// profile arrives deflated a thousand to one: 2,698 bytes of PNG were three curves
+		// of sixteen million numbers each.
+		$curve = static fn (int $samples): string => 'curv' . "\0\0\0\0" . pack('N', $samples) . str_repeat("\x80\x00", $samples);
+		$profile = static function (string $curve): TICCProfile {
+			$icc = TICCProfile::parse(ICCProfileBuilder::sRgb());
+			foreach (['rTRC', 'gTRC', 'bTRC'] as $signature) {
+				$icc->setTag($signature, $curve);
+			}
+			return TShortCurveProfile::parse($icc->toBinary());
+		};
+		self::assertGreaterThanOrEqual(4096, TICCProfile::MaxCurveSamples, 'what profiles in use state is read');
+		$most = $profile($curve(TShortCurveProfile::MaxCurveSamples));
+		self::assertCount(TShortCurveProfile::MaxCurveSamples, $most->decodeCurve('rTRC')['samples']);
+		self::assertNotNull($most->getToneCurves());
+		$over = $profile($curve(TShortCurveProfile::MaxCurveSamples + 1));
+		self::assertNull($over->decodeCurve('rTRC'));
+		self::assertNull($over->getToneCurves(), 'so the caller falls back, as for a lookup table');
+	}
+
+	public function testAFaxRowThatDoesNotMoveAlongIsDamage()
+	{
+		// A vertical code may place a change left of the last one, and two runs of no
+		// length place two where the last one was: neither moves along the row, and a row
+		// of them grew its list of changes for as long as the data lasted -- two megabytes
+		// of it, for a picture of 64 by 2.
+		$bytes = static fn (string $bits): string => implode('', array_map(
+			static fn (string $byte): string => chr((int) bindec(str_pad($byte, 8, '0'))),
+			str_split($bits, 8),
+		));
+		$left = $bytes(str_repeat('010', 8000));   // vertical, one to the left
+		self::assertSame(16, strlen(TCCITTFaxCompressor::decompress($left, 64, TCCITTFaxCompressor::Group4, 2)));
+		self::assertLessThan(8 * 8000, strlen(TCCITTFaxCompressor::decompress($left, 64, TCCITTFaxCompressor::Group4)));
+
+		$none = '00110101' . '0000110111';   // a white run and a black run of no length
+		$still = $bytes(str_repeat('001' . $none, 2000));   // horizontal, both runs of none
+		self::assertSame(1, strlen(TCCITTFaxCompressor::decompress($still, 8, TCCITTFaxCompressor::Group4, 1)));
+		self::assertSame(1, strlen(TCCITTFaxCompressor::decompress($bytes(str_repeat($none, 2000)), 8, TCCITTFaxCompressor::ModifiedHuffman, 1)));
+	}
+
+	public function testAPictureOverTheCeilingIsNotGivenToAGraphicsLibrary()
+	{
+		// A graphics library sizes a picture from its header before it reads a pixel: 693
+		// bytes that state 30,000 by 30,000 took gigabytes, in memory PHP's limit does not
+		// count where the library is the system's own.
+		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 30000, 30000) . "\x01\x01\x11\x00" . "\xFF\xD9";
+		$limit = (string) ini_set('memory_limit', '128M');
+		try {
+			self::assertSame(1 << 24, TImageGraphics::getMaxDecodedPixels(), 'four bytes of the budget a pixel');
+			ini_set('memory_limit', '-1');
+			self::assertSame(TImageGraphics::DefaultMaxPixels, TImageGraphics::getMaxDecodedPixels());
+			TImageGraphics::setMaxDecodedPixels(1000000);
+			self::assertSame(1000000, TImageGraphics::getMaxDecodedPixels());
+			TImageGraphics::assertDecodedPixelCount(1000, 1000);
+			try {
+				TJPEG::fromString($jpeg)->getImage();
+				self::fail('a picture of 900 million pixels was given to a graphics library');
+			} catch (TIOException $e) {
+				self::assertStringContainsString('30000x30000', $e->getMessage());
+				self::assertStringContainsString('setMaxDecodedPixels', $e->getMessage());
+			}
+		} finally {
+			TImageGraphics::setMaxDecodedPixels(null);
+			ini_set('memory_limit', $limit);
+		}
+	}
+
+	public function testALongFieldOfBytesIsHeldAsItsBytes()
+	{
+		// A number in an array takes sixteen times what a byte does, and whatever reads
+		// the array into another takes that again: a color profile stored as two million
+		// values of the BYTE type, in a file of two megabytes, did not open in 128.
+		$long = str_repeat("\x01\xFE", 50000);
+		$tiff = TTIFF::fromString($this->tiff([
+			[256, 4, 1, pack('V', 4)], [257, 4, 1, pack('V', 4)],
+			[700, 1, strlen($long), $long],
+			[34675, 6, strlen($long), $long],
+			[0x9C9B, 1, 4, 'abcd'],
+		]));
+		$ifd = $tiff->getEXIF()->getIfd0();
+		self::assertSame($long, $ifd->getTag(700)->getValues(), 'held as it lies in the file');
+		self::assertSame($long, $ifd->getTag(34675)->getValues());
+		self::assertSame($long, $tiff->getICCProfile());
+		self::assertSame(100000, $ifd->getTag(700)->getCount());
+		self::assertSame([97, 98, 99, 100], $ifd->getTag(0x9C9B)->getValues(), 'and a short one as its numbers');
+		// Asked for as numbers, either form answers the same, a signed type signed.
+		self::assertSame([1, 254, 1], array_slice($ifd->getTag(700)->getIntegers(), 0, 3));
+		self::assertSame([1, -2, 1], array_slice($ifd->getTag(34675)->getIntegers(), 0, 3));
+		self::assertSame('(100000 bytes)', TEXIFTags::textValue($ifd->getTag(700), 'none'));
+		self::assertSame($tiff->toBinary(), TTIFF::fromString($tiff->toBinary())->toBinary());
+
+		// A field is held in the form its length calls for, whichever it is given in.
+		$tag = new TTIFFTag(700, TTIFFDataType::UByte, array_fill(0, 2000, 65));
+		self::assertSame(str_repeat('A', 2000), $tag->getValues());
+		$tag->setValues('AB');
+		self::assertSame([65, 66], $tag->getValues());
+		$tag->setValues([67]);
+		self::assertSame([67], $tag->getValues());
+		self::assertSame(67, $tag->getValue());
+		$tag->setValues(str_repeat('B', 2000));
+		self::assertSame(str_repeat('B', 2000), $tag->getValue());
+		$tag = new TTIFFTag(700, TTIFFDataType::Undefined, 'AB');
+		$tag->setType(TTIFFDataType::UByte);
+		self::assertSame([65, 66], $tag->getValues());
+		self::assertSame(2, TTIFFDataType::countOf(TTIFFDataType::UShort, [1, 2]));
+		self::assertSame('ABC', TTIFFDataType::pack(TTIFFDataType::UByte, 'ABC', false));
+
+		// The packet a caller sets is held as it is given, and not as a number for each byte.
+		$exif = new TEXIF();
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/">' . str_repeat(' ', 4000) . '</x:xmpmeta>';
+		$exif->setXmpText($packet);
+		self::assertSame($packet, $exif->getIfd0()->getTag(TEXIF::XmpTag)->getValues());
+		self::assertSame($packet, TEXIF::fromSegment($exif->toBinary())->getXmpText());
+
+		// Numbers are given as bytes a run at a time, and not as a character for each.
+		$shorts = new TTIFFTag(34675, TTIFFDataType::UShort, array_map(static fn (int $i): int => $i % 300, range(0, 9999)));
+		$bytes = $shorts->getBytes();
+		self::assertSame(10000, strlen($bytes));
+		self::assertSame([0, 255, 0, 43], [ord($bytes[0]), ord($bytes[255]), ord($bytes[256]), ord($bytes[299])]);
+		self::assertSame('', (new TTIFFTag(1, TTIFFDataType::UShort, []))->getBytes());
+
+		// Bytes too many to be numbers within the part ceiling are no numbers.
+		TImageFile::setMaxParts(10);
+		try {
+			self::assertSame([], (new TTIFFTag(700, TTIFFDataType::Undefined, str_repeat('A', 2000)))->getIntegers());
+			self::assertCount(600, (new TTIFFTag(700, TTIFFDataType::Undefined, str_repeat('A', 600)))->getIntegers());
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+	}
+
 	public function testAStripOffsetOrByteCountBelowZeroIsNoStrip()
 	{
 		$this->failOnAnyWarning();
@@ -840,6 +975,52 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $creators(TPNG::fromString($file->toBinary())));
 	}
 
+	public function testAPacketOfMoreMarkupThanIsReadIsNoPacket()
+	{
+		// The parser under this class compares each attribute of a tag with every other
+		// before version 2.12 of it: 40,000 on one tag took three seconds, in a file of
+		// half a megabyte.  A packet is judged from its text before the parser sees it.
+		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="u:e">';
+		$close = '</rdf:RDF></x:xmpmeta>';
+		$description = static function (int $attributes, string $prefix): string {
+			$tag = '<rdf:Description rdf:about=""';
+			for ($i = 0; $i < $attributes - 1; $i++) {
+				$tag .= " e:$prefix$i=\"v\"";
+			}
+			return $tag . '/>';
+		};
+		// As many attributes as one tag may have, and as many again on another, are read.
+		$most = TXMP::MaxAttributes;
+		$packet = TXMP::parse($open . $description($most, 'a') . $description($most, 'b') . $close);
+		self::assertNotFalse($packet);
+		self::assertSame('v', $packet->getProperty('u:e', 'b7'));
+		// One more on a tag is not, though a subclass may name a higher number.
+		$over = $open . $description($most + 1, 'a') . $close;
+		self::assertFalse(TXMP::parse($over));
+		self::assertNotFalse(TPatientXMP::parse($over));
+
+		// Its tags and attributes count as parts, as each becomes a node.
+		$small = $open . str_repeat('<rdf:Description rdf:about="" e:p="v"/>', 40) . $close;
+		self::assertNotFalse(TXMP::parse($small));
+		TImageFile::setMaxParts(100);
+		try {
+			self::assertFalse(TXMP::parse($small));
+			self::assertNotFalse(TXMP::parse($open . str_repeat('<rdf:Description rdf:about="" e:p="v"/>', 20) . $close));
+			// The file that holds one says so, and a scrub of everything removes it.
+			$exif = new TEXIF();
+			$exif->setSignature('');
+			$exif->getIfd0()->setTagValues(256, TTIFFDataType::ULong, [1]);
+			$exif->setXmpText(str_replace('"v"', '"SECRET-creator"', $small));
+			$file = TTIFF::fromString($exif->toBinary());
+			self::assertNull($file->getXMP());
+			self::assertSame(['XMP packet not read'], array_keys($file->getUnreadData()));
+			$file->clearPrivateData();
+			self::assertStringNotContainsString('SECRET', $file->toBinary());
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+	}
+
 	public function testAviChunksOfAKindAreRemovedInOnePass()
 	{
 		// Each removal read the whole chunk list again and merged its padding, and a chunk
@@ -1055,6 +1236,18 @@ class TCountingXMP extends TXMP
 		$this->walks++;
 		return parent::getDescriptions();
 	}
+}
+
+/** A profile whose sampled curves are read to fewer samples than most, so the test of the ceiling is a cheap one. */
+class TShortCurveProfile extends TICCProfile
+{
+	public const MaxCurveSamples = 16;
+}
+
+/** A packet with more attributes to a tag read than most. */
+class TPatientXMP extends TXMP
+{
+	public const MaxAttributes = 8192;
 }
 
 /** Counts the packets that are held at one time. */

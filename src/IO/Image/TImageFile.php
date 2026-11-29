@@ -167,6 +167,14 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	public const BudgetBytesPerPixel = 16;
 
 	/**
+	 * @var int The bytes of a memory budget that allow one pixel of a picture a graphics
+	 *   library decodes.  GD holds a picture at 4.1 bytes a pixel, measured -- in memory
+	 *   that PHP's limit does not count where GD is the system's own, so nothing but this
+	 *   stands between the dimensions a file states and that much of the machine.
+	 */
+	public const BudgetBytesPerDecodedPixel = 4;
+
+	/**
 	 * @var int The bytes of a memory budget that allow one byte of a file read whole.
 	 *   Reading a file and writing it back was measured to peak at 3.0 to 3.2 times its
 	 *   length, and at 3.8 for a GIF of full sub-blocks.
@@ -297,7 +305,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * - the {@see TPNG::getMaxInflatedSize() inflation ceiling} one byte for every
 	 *   {@see BudgetBytesPerInflatedByte}, and
 	 * - the {@see TImageGraphics::getMaxPixels() pixel ceiling} one pixel for every
-	 *   {@see BudgetBytesPerPixel}.
+	 *   {@see BudgetBytesPerPixel}, and the
+	 *   {@see TImageGraphics::getMaxDecodedPixels() ceiling on a picture a graphics library
+	 *   decodes} one for every {@see BudgetBytesPerDecodedPixel}.
 	 *
 	 * Until one is {@see setMemoryBudget() set} the budget is {@see DefaultBudgetShare half}
 	 * of PHP's `memory_limit`, read each time it is asked for, so the ceilings follow the

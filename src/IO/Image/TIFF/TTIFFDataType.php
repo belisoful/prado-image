@@ -77,6 +77,15 @@ class TTIFFDataType extends TEnumerable
 	public const UnpackedRationalSize = 256;
 
 	/**
+	 * @var int The most values of a byte type ({@see UByte}, {@see SByte}) that are held as
+	 *   an array of numbers.  A field of more is held as its bytes, the way the string
+	 *   types are: a number in an array takes sixteen times what a byte does and more,
+	 *   whoever copies the array takes that again, and a field of bytes is as long as its
+	 *   file lets it be -- an XMP packet, a color profile, megabytes of either.
+	 */
+	public const MaxUnpackedBytes = 1024;
+
+	/**
 	 * Returns the per-element byte size of a data type.
 	 * @param int $type The data type.
 	 * @throws TInvalidDataValueException When the type is not a TIFF data type.
@@ -92,17 +101,53 @@ class TTIFFDataType extends TEnumerable
 
 	/**
 	 * Returns what one value of a data type takes in memory once {@see unpack() unpacked}:
-	 * nothing more than its bytes for the string types, which stay a string, and a slot of
-	 * an array — or a whole array, for a rational — for the others.
+	 * nothing more than its bytes for a field {@see isHeldAsBytes() held as bytes}, which
+	 * stays a string, and a slot of an array — or a whole array, for a rational — for the
+	 * others.
 	 * @param int $type The data type.
+	 * @param int $count The number of values the field has. Default 1.
 	 * @return int The bytes one unpacked value takes beyond the bytes it was read from.
 	 */
-	public static function getUnpackedSize(int $type): int
+	public static function getUnpackedSize(int $type, int $count = 1): int
 	{
-		if ($type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
+		if (self::isHeldAsBytes($type, $count)) {
 			return 0;
 		}
 		return $type === self::URational || $type === self::SRational ? self::UnpackedRationalSize : self::UnpackedValueSize;
+	}
+
+	/**
+	 * Indicates whether a field's values are held as a string of its bytes and not as an
+	 * array: those of the string types always, and those of the byte types when there are
+	 * more than {@see MaxUnpackedBytes}.
+	 * @param int $type The data type.
+	 * @param int $count The number of values the field has.
+	 * @return bool Whether the value set is a string.
+	 */
+	public static function isHeldAsBytes(int $type, int $count): bool
+	{
+		return $type === self::Ascii || $type === self::Undefined || $type === self::Utf8
+			|| (($type === self::UByte || $type === self::SByte) && $count > self::MaxUnpackedBytes);
+	}
+
+	/**
+	 * Gives a value set the form it is held in: the string a long field of bytes is
+	 * {@see isHeldAsBytes() held as} where it was given as numbers, and the numbers of a
+	 * short one where it was given as a string.  Any other is returned as it was given.
+	 * @param int $type The data type.
+	 * @param array|string $values The value set.
+	 * @return array|string The value set as it is held.
+	 */
+	public static function normalize(int $type, array|string $values): array|string
+	{
+		if ($type !== self::UByte && $type !== self::SByte) {
+			return $values;
+		}
+		$held = self::isHeldAsBytes($type, self::countOf($type, $values));
+		if ($held === is_string($values)) {
+			return $values;
+		}
+		return $held ? self::pack($type, $values, false) : self::unpack($type, $values, false);
 	}
 
 	/**
@@ -127,24 +172,25 @@ class TTIFFDataType extends TEnumerable
 	}
 
 	/**
-	 * Returns the element count of a value set: the byte length for Ascii and
-	 * Undefined, otherwise the number of array elements.
+	 * Returns the element count of a value set: the byte length of one held as a string,
+	 * otherwise the number of array elements.
 	 * @param int $type The data type.
 	 * @param array|string $values The value set.
 	 * @return int The element count.
 	 */
 	public static function countOf(int $type, array|string $values): int
 	{
-		if ($type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
+		if (is_string($values) || $type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
 			return strlen((string) $values);
 		}
-		return count((array) $values);
+		return count($values);
 	}
 
 	/**
 	 * Packs a value set into TIFF field bytes.
 	 * @param int $type The data type.
-	 * @param array|string $values The value set (a byte string for Ascii/Undefined).
+	 * @param array|string $values The value set (a byte string for Ascii/Undefined, and
+	 *   for a field {@see isHeldAsBytes() held as bytes}).
 	 * @param bool $bigEndian Whether to pack big-endian (MM) rather than little-endian (II).
 	 * @throws TInvalidDataValueException When the type is not a TIFF data type.
 	 * @return string The packed bytes.
@@ -152,11 +198,11 @@ class TTIFFDataType extends TEnumerable
 	public static function pack(int $type, array|string $values, bool $bigEndian): string
 	{
 		static::getSize($type);
-		if ($type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
+		if (is_string($values) || $type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
 			return (string) $values;
 		}
 		$data = '';
-		foreach ((array) $values as $value) {
+		foreach ($values as $value) {
 			$data .= match ($type) {
 				self::UByte => chr($value & 0xFF),
 				self::SByte => chr($value < 0 ? $value + 0x100 : $value),
@@ -183,12 +229,13 @@ class TTIFFDataType extends TEnumerable
 	 * @param string $data The packed bytes.
 	 * @param bool $bigEndian Whether the bytes are big-endian (MM) rather than little-endian (II).
 	 * @throws TInvalidDataValueException When the type is not a TIFF data type.
-	 * @return array|string The value set (a byte string for Ascii/Undefined).
+	 * @return array|string The value set (a byte string for Ascii/Undefined, and for a
+	 *   field {@see isHeldAsBytes() held as bytes}).
 	 */
 	public static function unpack(int $type, string $data, bool $bigEndian): array|string
 	{
 		$size = static::getSize($type);
-		if ($type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
+		if (self::isHeldAsBytes($type, strlen($data))) {
 			return $data;
 		}
 		$values = [];

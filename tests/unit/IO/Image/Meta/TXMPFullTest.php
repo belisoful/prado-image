@@ -476,51 +476,60 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame('Oslo', TXMP::parse($target->toXml())->getProperty(TXMP::NS_PHOTOSHOP, 'City'));
 	}
 
-	public function testMergeGivesEachPropertyTheDescriptionItsNamespaceIsInScopeOf()
+	public function testMergeCopiesEachDescriptionWithTheNamespacesItDeclares()
 	{
 		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"';
 		// rdf:RDF declares p and q for both descriptions; the first declares p again, for
 		// another namespace, so u:A is in scope of the second alone.
-		$main = TXMP::parse($open . ' xmlns:p="u:A" xmlns:q="u:Q">'
+		$text = $open . ' xmlns:p="u:A" xmlns:q="u:Q">'
 			. '<rdf:Description rdf:about="" xmlns:p="u:B" p:kept="b" q:old="1"><q:old2>2</q:old2></rdf:Description>'
 			. '<rdf:Description rdf:about="" xmlns:own="u:own" q:old="again"/>'
-			. '</rdf:RDF></x:xmpmeta>');
+			. '</rdf:RDF></x:xmpmeta>';
+		$main = TXMP::parse($text);
 		self::assertEquals(['p' => 'u:A', 'q' => 'u:Q', 'own' => 'u:own'], $main->getNamespaces());
 		self::assertSame('p', $main->prefixFor('u:A'));
-		$main->registerNamespace('u:reg', 'reg');
 
-		$other = TXMP::parse($open . '><rdf:Description rdf:about="" xmlns:a="u:A" xmlns:q="u:Q" xmlns:own="u:own" xmlns:new="u:new"'
-			. ' xmlns:r="u:reg" xmlns:dc="http://purl.org/dc/elements/1.1/"'
-			. ' a:moved="A" q:old="new" own:attr="o" new:attr="n" r:x="1" dc:format="f">'
-			. '<q:old2>two</q:old2><new:el>e</new:el></rdf:Description></rdf:RDF></x:xmpmeta>');
+		// The other packet declares one namespace above its descriptions and the rest on
+		// the first, states one property twice, and has a description of nothing new.
+		$other = TXMP::parse($open . ' xmlns:in="u:inherited">'
+			. '<rdf:Description rdf:about="" xmlns:a="u:A" xmlns:q="u:Q" xmlns:new="u:new" a:moved="A" q:old="new" new:attr="n" in:attr="i">'
+			. '<q:old2>two</q:old2><new:el>e</new:el><new:el>second</new:el></rdf:Description>'
+			. '<rdf:Description rdf:about="" xmlns:new="u:new" new:attr="later"/>'
+			. '</rdf:RDF></x:xmpmeta>');
+		$read = static fn (TXMP $xmp): array => array_map(
+			static fn (array $name): mixed => $xmp->getProperty($name[0], $name[1]),
+			['old' => ['u:Q', 'old'], 'old2' => ['u:Q', 'old2'], 'kept' => ['u:B', 'kept'], 'moved' => ['u:A', 'moved'], 'attr' => ['u:new', 'attr'], 'el' => ['u:new', 'el'], 'in' => ['u:inherited', 'attr']],
+		);
+		$descriptions = static fn (TXMP $xmp): int => substr_count($xmp->toXml(), '<rdf:Description');
+
+		// What this packet holds stays, where that is asked: only what it lacks is taken,
+		// the first statement of each, and a description left with nothing is not added.
+		$quiet = TXMP::parse($text);
+		$quiet->merge($other, false);
+		$taken = ['old' => '1', 'old2' => '2', 'kept' => 'b', 'moved' => 'A', 'attr' => 'n', 'el' => 'e', 'in' => 'i'];
+		self::assertSame($taken, $read($quiet));
+		self::assertSame(3, $descriptions($quiet));
+		self::assertSame($taken, $read(TXMP::parse($quiet->toPacketText())), 'and the packet written holds the same');
+		self::assertStringNotContainsString('second', $quiet->toXml());
+		self::assertStringNotContainsString('later', $quiet->toXml());
+
+		// Otherwise the other packet's statement replaces every one this packet held.
 		$main->merge($other);
-
-		$dom = new \DOMDocument();
-		$dom->loadXML($main->toXml());
-		$descriptions = $dom->getElementsByTagNameNS(TXMP::NS_RDF, 'Description');
-		self::assertSame(5, $descriptions->length, 'one more for each namespace that had none: u:new, u:reg, dc');
-		[$first, $second, $new, $registered, $canonical] = iterator_to_array($descriptions);
-		// What the main packet held is replaced where it was held more than once.
-		self::assertSame('new', $first->getAttributeNS('u:Q', 'old'));
-		self::assertFalse($second->hasAttributeNS('u:Q', 'old'));
-		self::assertSame('two', $main->getProperty('u:Q', 'old2'));
+		$replaced = ['old' => 'new', 'old2' => 'two'] + $taken;
+		self::assertSame($replaced, $read($main));
+		self::assertSame($replaced, $read(TXMP::parse($main->toPacketText())));
+		self::assertSame(1, substr_count($main->toXml(), 'old='));
 		self::assertSame(1, substr_count($main->toXml(), 'old2>two<'));
-		self::assertSame('b', $first->getAttributeNS('u:B', 'kept'));
-		// Inherited past the description that declared its prefix for something else.
-		self::assertFalse($first->hasAttributeNS('u:A', 'moved'));
-		self::assertSame('A', $second->getAttributeNS('u:A', 'moved'));
-		self::assertSame('p:moved', $second->getAttributeNodeNS('u:A', 'moved')->nodeName);
-		self::assertSame('o', $second->getAttributeNS('u:own', 'attr'));
-		// A namespace with no description gets one, for all of its properties.
-		self::assertSame('n', $new->getAttributeNS('u:new', 'attr'));
-		self::assertSame('e', $main->getProperty('u:new', 'el'));
-		self::assertSame('new:el', $new->firstChild->nodeName);
-		self::assertSame('reg:x', $registered->getAttributeNodeNS('u:reg', 'x')->nodeName);
-		self::assertSame('dc:format', $canonical->getAttributeNodeNS(TXMP::NS_DC, 'format')->nodeName);
+		self::assertSame(3, $descriptions($main));
+
+		// A packet that holds nothing this one lacks adds nothing.
+		$main->merge($other, false);
+		self::assertSame(3, $descriptions($main));
 
 		// A property set afterwards goes by the same rule.
 		$main->setProperty('u:Q', 'set', 's');
 		$main->setProperty('u:A', 'set', 't');
+		$dom = new \DOMDocument();
 		$dom->loadXML($main->toXml());
 		[$first, $second] = iterator_to_array($dom->getElementsByTagNameNS(TXMP::NS_RDF, 'Description'));
 		self::assertTrue($first->hasAttributeNS('u:Q', 'set') || $first->getElementsByTagNameNS('u:Q', 'set')->length === 1);

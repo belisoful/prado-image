@@ -195,12 +195,20 @@ class TJXL extends TImageFile
 	private string $_codestream = '';
 
 	/**
-	 * @var ?\WeakMap<TBMFFBox, array{0: string, 1: int|string, 2: array{0: ?string, 1: ?string}}>
-	 *   What each compressed box opened to: the bytes it was opened from, the ceiling it was
-	 *   opened within or why none is opened, and what the bytes hold or why that was not
-	 *   read.  Kept while the box is, and read again when either of the first two changes.
+	 * @var ?array{0: array<int, array{0: TBMFFBox, 1: string}>, 1: int|string, 2: array<int, array{0: bool, 1: ?string}>}
+	 *   What was found of the compressed boxes: each with the bytes it was judged from, the
+	 *   ceiling they were judged within or why none is opened, and of each box, by its
+	 *   object id, whether it opens and why not.  Found again when a box, its bytes or the
+	 *   ceiling is no longer what it was.
 	 */
-	private ?\WeakMap $_opened = null;
+	private ?array $_judged = null;
+
+	/**
+	 * @var ?array{0: TBMFFBox, 1: string} The one compressed box whose payload is held
+	 *   opened, and that payload.  One at a time: a file of twenty, each a few bytes that
+	 *   open to the ceiling, was otherwise twenty times the ceiling held.
+	 */
+	private ?array $_openedLast = null;
 
 	/**
 	 * Returns the format name.
@@ -397,9 +405,67 @@ class TJXL extends TImageFile
 	}
 
 	/**
+	 * Finds which of the file's compressed boxes open, all of them at once and in the
+	 * order of the file, within one ceiling for all of them together: what one box opens
+	 * to is taken from what the next may, so that a file of many, each a few bytes that
+	 * open to the ceiling, is not read to that many times the ceiling.  What is found is
+	 * kept until a box, its bytes or the ceiling changes.
+	 * @return array<int, array{0: bool, 1: ?string}> For each compressed box, by its object
+	 *   id: whether it opens, and why not, one of the `Brotli*` reasons.
+	 */
+	protected function judgeBoxes(): array
+	{
+		$within = $this->getBrotliRefusal() ?? static::PngClass::getMaxInflatedSize();
+		$compressed = [];
+		foreach ($this->_boxes as $box) {
+			if ($box->getType() === self::BrotliBox) {
+				$compressed[] = [$box, $box->getPayload()];
+			}
+		}
+		if ($this->_judged !== null && $this->_judged[0] === $compressed && $this->_judged[1] === $within) {
+			return $this->_judged[2];
+		}
+		$found = [];
+		$left = $within;
+		$this->_openedLast = null;
+		foreach ($compressed as [$box, $payload]) {
+			if (is_string($left)) {
+				$read = [null, $left];
+			} elseif (strlen($payload) < 4) {
+				$read = [null, self::BrotliNotAStream];
+			} else {
+				$read = $this->inflateBrotli(substr($payload, 4), $left);
+			}
+			if ($read[0] !== null) {
+				$left -= strlen($read[0]);
+				$this->_openedLast = [$box, $read[0]];
+			}
+			$found[spl_object_id($box)] = [$read[0] !== null, $read[1]];
+		}
+		$this->_judged = [$compressed, $within, $found];
+		return $found;
+	}
+
+	/**
+	 * Tells what a box is and whether it can be read, without reading it: a box that is
+	 * not compressed can, and a `brob` box when {@see judgeBoxes()} found that it opens.
+	 * @param TBMFFBox $box A box of the file.
+	 * @return array{0: string, 1: bool, 2: ?string} The type the box is or stands for,
+	 *   whether it can be read, and why not, one of the `Brotli*` reasons.
+	 */
+	protected function judgeBox(TBMFFBox $box): array
+	{
+		if ($box->getType() !== self::BrotliBox) {
+			return [$box->getType(), true, null];
+		}
+		return [$this->standsFor($box), ...$this->judgeBoxes()[spl_object_id($box)]];
+	}
+
+	/**
 	 * Reads a box as the box it is or stands for: a `brob` box is opened, its first four
-	 * bytes naming the type and the rest the compressed payload.
-	 * @param TBMFFBox $box The box.
+	 * bytes naming the type and the rest the compressed payload.  One opened payload is
+	 * held at a time, so a box asked for after another is read again.
+	 * @param TBMFFBox $box A box of the file.
 	 * @return array{0: string, 1: ?string, 2: ?string} The type; the payload, null for a
 	 *   compressed box that was not opened; and why it was not, one of the `Brotli*`
 	 *   reasons, null for a box that was read.
@@ -409,34 +475,30 @@ class TJXL extends TImageFile
 		if ($box->getType() !== self::BrotliBox) {
 			return [$box->getType(), $box->getPayload(), null];
 		}
-		$payload = $box->getPayload();
-		$within = $this->getBrotliRefusal() ?? static::PngClass::getMaxInflatedSize();
-		$this->_opened ??= new \WeakMap();
-		$held = $this->_opened[$box] ?? null;
-		if ($held === null || $held[0] !== $payload || $held[1] !== $within) {
-			if (is_string($within)) {
-				$read = [null, $within];
-			} elseif (strlen($payload) < 4) {
-				$read = [null, self::BrotliNotAStream];
-			} else {
-				$read = $this->inflateBrotli(substr($payload, 4), $within);
-			}
-			$held = [$payload, $within, $read];
-			$this->_opened[$box] = $held;
+		[$type, $opens, $refused] = $this->judgeBox($box);
+		if (!$opens) {
+			return [$type, null, $refused];
 		}
-		return [substr($payload, 0, 4), $held[2][0], $held[2][1]];
+		if ($this->_openedLast === null || $this->_openedLast[0] !== $box) {
+			$this->_openedLast = [$box, (string) $this->inflateBrotli(substr($box->getPayload(), 4), (int) $this->_judged[1])[0]];
+		}
+		return [$type, $this->_openedLast[1], null];
 	}
 
 	/**
 	 * Returns the payload of the first box of a type that can be read, compressed or not.
+	 * Only a box of that type is opened.
 	 * @param string $type The four-character box type.
 	 * @return ?string The payload, or null when no box of the type can be read.
 	 */
 	protected function getMetaBox(string $type): ?string
 	{
 		foreach ($this->_boxes as $box) {
-			[$is, $payload] = $this->openBox($box);
-			if ($is === $type && $payload !== null) {
+			if ($this->standsFor($box) !== $type) {
+				continue;
+			}
+			$payload = $this->openBox($box)[1];
+			if ($payload !== null) {
 				return $payload;
 			}
 		}
@@ -535,8 +597,9 @@ class TJXL extends TImageFile
 	{
 		$boxes = [];
 		foreach ($this->_boxes as $box) {
-			[$type, $payload] = $this->openBox($box);
-			if ($type !== self::JumbfBox || $payload === null) {
+			$type = $this->standsFor($box);
+			$payload = $type === self::JumbfBox ? $this->openBox($box)[1] : null;
+			if ($payload === null) {
 				continue;
 			}
 			$plain = $box->getType() === $type ? $box : new (static::BoxClass)($type, $payload);
@@ -784,7 +847,7 @@ class TJXL extends TImageFile
 	 * Lists the copies of the Exif block and the XMP packet after the first of each that
 	 * can be read.  A compressed one is given as what it opens to, and is written back as
 	 * the plain box in its place.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> The copies by the place
 	 *   of each, as {@see TImageFile::findFurtherCopies()} gives them.
 	 */
 	protected function findFurtherCopies(): array
@@ -792,14 +855,18 @@ class TJXL extends TImageFile
 		$copies = [];
 		$seen = [];
 		foreach ($this->_boxes as $index => $box) {
-			[$type, $payload] = $this->openBox($box);
-			if ($payload === null || !in_array($type, self::ReadOnceBoxes, true)) {
+			[$type, $opens] = $this->judgeBox($box);
+			if (!$opens || !in_array($type, self::ReadOnceBoxes, true)) {
 				continue;
 			}
 			if (isset($seen[$type])) {
-				// An Exif box opens with the four-byte offset of its TIFF header.
-				$skip = $type === self::ExifBox ? 4 + (int) (unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]) : 0;
-				$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', substr($payload, $skip), function (string $bytes) use ($box, $type): void {
+				$read = function () use ($box, $type): string {
+					$payload = (string) $this->openBox($box)[1];
+					// An Exif box opens with the four-byte offset of its TIFF header.
+					$skip = $type === self::ExifBox ? 4 + (int) (unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]) : 0;
+					return substr($payload, $skip);
+				};
+				$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', $read, function (string $bytes) use ($box, $type): void {
 					$plain = new (static::BoxClass)($type, ($type === self::ExifBox ? pack('N', 0) : '') . $bytes);
 					$this->_boxes = array_map(static fn (TBMFFBox $held): TBMFFBox => $held === $box ? $plain : $held, $this->_boxes);
 				}];
@@ -826,15 +893,15 @@ class TJXL extends TImageFile
 		// The second copies that are read are cleaned by category, and are not unread.
 		$further = $this->findReadCopies();
 		foreach ($this->_boxes as $index => $box) {
-			[$type, $payload, $refused] = $this->openBox($box);
-			if ($payload === null) {
+			[$type, $opens, $refused] = $this->judgeBox($box);
+			if (!$opens) {
 				$unread[$index] = ['compressed boxes not opened', TPrivacyCategory::UnreadCarrier, (string) $refused];
 			} elseif ($type === self::JpegReconstructionBox || (isset($seen[$type]) && !isset($further[$index]))) {
 				$unread[$index] = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or the segments of the JPEG the picture came from'];
 			} elseif (!in_array($type, self::ReadOnceBoxes, true) && !in_array($type, self::KnownBoxes, true)) {
 				$unread[$index] = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows'];
 			}
-			if ($payload !== null && in_array($type, self::ReadOnceBoxes, true)) {
+			if ($opens && in_array($type, self::ReadOnceBoxes, true)) {
 				$seen[$type] = true;
 			}
 		}

@@ -845,7 +845,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		if ($xmp === null) {
 			$this->getIfd0()->removeTag(self::XmpTag);
 		} else {
-			$this->getIfd0()->setTagValues(self::XmpTag, TTIFFDataType::UByte, array_map('ord', str_split($xmp)));
+			$this->getIfd0()->setTagValues(self::XmpTag, TTIFFDataType::UByte, $xmp);
 		}
 	}
 

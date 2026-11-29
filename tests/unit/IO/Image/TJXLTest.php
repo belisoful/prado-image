@@ -542,6 +542,45 @@ class TJXLTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $jxl->getJumbfBoxes());
 	}
 
+	public function testCompressedBoxesAreOpenedWithinOneCeilingForAllOfThem(): void
+	{
+		// Twenty boxes, each a few bytes that open to the ceiling, were twenty times the
+		// ceiling held, in a file of 572 bytes: every box was opened to find one of a type,
+		// and what each opened to was kept.
+		$block = fn (string $artist): string => pack('N', 0) . $this->exif($artist)->toBinary();
+		$first = $this->compressed(TJXL::ExifBox, $block('first-artist..'));
+		$second = $this->compressed(TJXL::ExifBox, $block('SECRET-second.'));
+		$packet = $this->compressed(TJXL::XmlBox, $this->xmp()->toPacketText());
+		$bytes = $this->container($first, $second, $packet);
+
+		// Each is read as it is asked for, one after another and again.
+		$file = TJXLWithStandInBrotli::fromString($bytes);
+		self::assertStringContainsString('A JXL', (string) $file->getXmpText());
+		self::assertSame('first-artist..', $file->getEXIF()->getValueByName('Artist'));
+		self::assertNotNull($file->getXMP());
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(2, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertStringNotContainsString('SECRET', $file->toBinary());
+		self::assertStringNotContainsString(bin2hex('SECRET'), $file->toBinary());
+
+		// What one opens to is taken from what the next may: with room for the first and
+		// little more, the second does not open, though alone it would.
+		try {
+			TPNG::setMaxInflatedSize(strlen($first) - 8 - 4 + 3);
+			$alone = TJXLWithStandInBrotli::fromString($this->container($second));
+			self::assertSame('SECRET-second.', $alone->getEXIF()->getValueByName('Artist'));
+			$file = TJXLWithStandInBrotli::fromString($bytes);
+			self::assertSame('first-artist..', $file->getEXIF()->getValueByName('Artist'));
+			self::assertNull($file->getXMP());
+			$report = $file->getUnreadData();
+			self::assertSame(['compressed boxes not opened'], array_keys($report));
+			self::assertStringStartsWith('2 boxes', $report['compressed boxes not opened']);
+			self::assertStringEndsWith(TJXL::BrotliOverCeiling, $report['compressed boxes not opened']);
+		} finally {
+			TPNG::setMaxInflatedSize(null);
+		}
+	}
+
 	public function testACompressedCarrierIsCleanedByCategory(): void
 	{
 		$credited = function (string $creator): string {

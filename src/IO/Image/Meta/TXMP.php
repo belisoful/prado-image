@@ -14,6 +14,7 @@ use Prado\Exceptions\TConfigurationException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\IConformable;
 use Prado\IO\Image\TConformanceCategory;
+use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\IPrivacyScrubbable;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\TComponent;
@@ -200,6 +201,14 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * @var string What the text of a packet may consist of: the characters XML 1.0 allows,
 	 *   as UTF-8.  Text that is not valid UTF-8 does not match at all.
 	 */
+	/**
+	 * @var int The most attributes one tag of a packet may have.  A packet written by any
+	 *   tool has a few hundred on its fullest: the parser of libxml2 before 2.12 compares
+	 *   each attribute of a tag with every other, so that 40,000 on one tag took it three
+	 *   seconds.  A subclass names its own number here.
+	 */
+	public const MaxAttributes = 4096;
+
 	public const TextPattern = '/^[\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]*$/Du';
 
 	/** @var string What a property name, a field name or a prefix may be: an XML name with no colon. */
@@ -260,12 +269,17 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * a node, so its own guard against expansion never sees it, and reading a property's
 	 * text then expands every reference, in memory the limit does not count until the text
 	 * comes back: a packet of a few kilobytes read as hundreds of megabytes.
+	 *
+	 * Nor is one with more markup than {@see allowsMarkup()} takes: it reads as absent,
+	 * as metadata over a ceiling does, and its container reports it as a carrier that
+	 * was not read.
 	 * @return false|static The parsed XMP, or false when the text is empty, the XML does
-	 *   not parse, it declares a document type, or it carries no rdf:RDF element.
+	 *   not parse, it declares a document type, it holds more markup than is read, or it
+	 *   carries no rdf:RDF element.
 	 */
 	public static function parse(string $xml): false|static
 	{
-		if ($xml === '' || !static::hasDom()) {
+		if ($xml === '' || !static::hasDom() || !static::allowsMarkup($xml)) {
 			return false;   // DOMDocument::loadXML() throws a \ValueError on an empty source
 		}
 		$dom = new \DOMDocument('1.0', 'UTF-8');
@@ -277,6 +291,35 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			return false;
 		}
 		return new static($dom);
+	}
+
+	/**
+	 * Tells whether a packet holds no more markup than is read, judged from its text
+	 * before the parser sees it.  Its tags and attributes are counted as parts against the
+	 * {@see TImageFile::getMaxParts() part ceiling}, since each becomes a node costing far
+	 * more than its few bytes; and no one tag may have more than {@see MaxAttributes}.
+	 * Every tag opens with `<`, one that closes an element with `</`, and every attribute
+	 * has its `=`; the text between has neither often enough to matter -- a `<` there is
+	 * written as an entity -- so they are counted as characters, and the attributes of a
+	 * tag are the `=` up to the next `<`.
+	 * @param string $xml The packet text.
+	 * @return bool Whether the packet is read.
+	 */
+	protected static function allowsMarkup(string $xml): bool
+	{
+		$attributes = substr_count($xml, '=');
+		$tags = substr_count($xml, '<') - substr_count($xml, '</');
+		if (!TImageFile::allowsPartCount($tags + $attributes, strlen($xml))) {
+			return false;
+		}
+		if ($attributes > static::MaxAttributes) {
+			foreach (explode('<', $xml) as $tag) {
+				if (substr_count($tag, '=') > static::MaxAttributes) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -962,18 +1005,34 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	{
 		$nodes = [];
 		foreach ($this->getDescriptions() as $description) {
-			foreach ($description->attributes as $attribute) {
-				if ($attribute->namespaceURI !== null
-					&& $attribute->namespaceURI !== self::NS_RDF
-					&& $attribute->namespaceURI !== self::NS_XML
-					&& $attribute->prefix !== 'xmlns') {
-					$nodes[$attribute->namespaceURI . ' ' . $attribute->localName][] = $attribute;
-				}
+			foreach (self::propertyNodesOf($description) as $key => $found) {
+				$nodes[$key] = array_merge($nodes[$key] ?? [], $found);
 			}
-			foreach ($description->childNodes as $child) {
-				if ($child instanceof \DOMElement && $child->namespaceURI !== null) {
-					$nodes[$child->namespaceURI . ' ' . $child->localName][] = $child;
-				}
+		}
+		return $nodes;
+	}
+
+	/**
+	 * Lists the nodes of the properties one rdf:Description holds: its attributes that
+	 * are properties, then its child elements.
+	 * @param \DOMElement $description The description.
+	 * @return array<string, array<int, \DOMAttr|\DOMElement>> The nodes of each property,
+	 *   keyed as {@see getPropertyNodes()} keys them.
+	 */
+	protected static function propertyNodesOf(\DOMElement $description): array
+	{
+		$nodes = [];
+		foreach ($description->attributes as $attribute) {
+			if ($attribute->namespaceURI !== null
+				&& $attribute->namespaceURI !== self::NS_RDF
+				&& $attribute->namespaceURI !== self::NS_XML
+				&& $attribute->prefix !== 'xmlns') {
+				$nodes[$attribute->namespaceURI . ' ' . $attribute->localName][] = $attribute;
+			}
+		}
+		foreach ($description->childNodes as $child) {
+			if ($child instanceof \DOMElement && $child->namespaceURI !== null) {
+				$nodes[$child->namespaceURI . ' ' . $child->localName][] = $child;
 			}
 		}
 		return $nodes;
@@ -1237,36 +1296,6 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * Returns, for every namespace in scope in the packet, the first rdf:Description that
-	 * has it in scope: what {@see descriptionFor()} finds, for all of them in one walk.
-	 * @return array<string, \DOMElement> The namespace URI => description map.
-	 */
-	protected function getNamespaceHomes(): array
-	{
-		$descriptions = $this->getDescriptions();
-		[$inherited, $own] = $this->readDeclarations($descriptions);
-		// An inherited namespace waits, with the prefixes it is inherited under, for the
-		// first description that has not declared every one of them again.
-		$waiting = [];
-		foreach ($inherited as $prefix => $uri) {
-			$waiting[$uri][$prefix] = true;
-		}
-		$homes = [];
-		foreach ($descriptions as $index => $description) {
-			foreach ($waiting as $uri => $prefixes) {
-				if (array_diff_key($prefixes, $own[$index]) !== []) {
-					$homes[$uri] = $description;
-					unset($waiting[$uri]);
-				}
-			}
-			foreach ($own[$index] as $uri) {
-				$homes[$uri] ??= $description;
-			}
-		}
-		return $homes;
-	}
-
-	/**
 	 * Adds an rdf:Description that declares a namespace.
 	 * @param string $namespace The namespace URI.
 	 * @param string $prefix The prefix to declare it under.
@@ -1526,12 +1555,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * Merges another packet's properties into this one, property by property, adding
-	 * the namespaces they need — the operation that rejoins an extended XMP packet
-	 * with its main one.  Both packets are walked once: what this one holds, the prefixes
-	 * it declares and the description each namespace lives in are read before the first
-	 * property is moved, since looking each up for every property costs the packet again
-	 * each time, and a file states how many properties there are.
+	 * Merges another packet's properties into this one -- the operation that rejoins an
+	 * extended XMP packet with its main one.  Each rdf:Description of the other packet
+	 * is copied whole, with the namespaces it declares, and added beside this packet's
+	 * own once the properties that are not wanted have been taken out of the copy: a
+	 * packet may hold as many descriptions as it likes, and they read as one.  Both
+	 * packets are walked once.  Moved one at a time, each property was looked up in what
+	 * this packet held and laid into a description of it, and the library under this
+	 * class does both at the cost of everything already there: a file states how many
+	 * properties there are, and thirty thousand took seconds.
 	 * @param TXMP $other The packet to merge in.
 	 * @param bool $overwrite Whether to replace properties this packet already has.
 	 *   Default true.
@@ -1539,27 +1571,27 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	public function merge(TXMP $other, bool $overwrite = true): void
 	{
 		$held = $this->getPropertyNodes();
-		$declared = $this->getDeclaredPrefixes();
-		$homes = $this->getNamespaceHomes();
-		foreach ($other->getPropertyNodes() as $key => [$node]) {
-			if (isset($held[$key]) && !$overwrite) {
-				continue;
-			}
-			foreach ($held[$key] ?? [] as $existing) {
-				if ($existing instanceof \DOMAttr) {
-					$existing->ownerElement->removeAttributeNode($existing);
-				} else {
-					$existing->parentNode->removeChild($existing);
+		$rdf = $this->getRdf();
+		$taken = [];
+		foreach ($other->getDescriptions() as $description) {
+			/** @var \DOMElement $copy */
+			$copy = $this->_dom->importNode($description, true);
+			$properties = 0;
+			foreach (self::propertyNodesOf($copy) as $key => $nodes) {
+				// The first of a property is the one that is read, here as in a packet.
+				$wanted = !isset($taken[$key]) && ($overwrite || !isset($held[$key]));
+				foreach ($wanted ? array_merge($held[$key] ?? [], array_slice($nodes, 1)) : $nodes as $node) {
+					if ($node instanceof \DOMAttr) {
+						$node->ownerElement->removeAttributeNode($node);
+					} else {
+						$node->parentNode->removeChild($node);
+					}
 				}
+				$taken[$key] = true;
+				$properties += (int) $wanted;
 			}
-			$namespace = $node->namespaceURI;
-			$name = $node->localName;
-			$prefix = $this->_prefixes[$namespace] ?? self::Prefixes[$namespace] ?? $this->declaredPrefix($namespace, $declared);
-			$description = $homes[$namespace] ??= $this->addDescription($namespace, $prefix);
-			if ($node instanceof \DOMAttr) {
-				$description->setAttributeNS($namespace, "$prefix:$name", $node->value);
-			} else {
-				$description->appendChild($this->_dom->importNode($node, true));
+			if ($properties > 0) {
+				$rdf->appendChild($copy);
 			}
 		}
 	}
