@@ -1977,11 +1977,11 @@ class TJPEG extends TImageFile
 	{
 		switch ($segment['kind']) {
 			case 'exif':
-				return $this->getEXIF() === null ? '' : $this->segmentBytes(self::APP1, $this->asReadOr('exif', [$this->getEXIF()->toSegment()], $this->recomposeExif(...))[0]);
+				return $this->getEXIF() === null ? '' : $this->segmentBytes(self::APP1, $this->blockAsReadOr('exif', $this->getEXIF()));
 			case 'xmp':
 				return $this->composeXmp();
 			case 'meta':
-				return $this->getMeta() === null ? '' : $this->segmentBytes(self::APP3, $this->asReadOr('meta', [$this->getMeta()->toSegment()], $this->recomposeExif(...))[0]);
+				return $this->getMeta() === null ? '' : $this->segmentBytes(self::APP3, $this->blockAsReadOr('meta', $this->getMeta()));
 			case 'jumbf':
 				return $this->composeJumbf();
 			case 'pictureinfo':
@@ -2099,6 +2099,20 @@ class TJPEG extends TImageFile
 			return $composed;
 		}
 		return $recompose($read) === $composed ? $read : $composed;
+	}
+
+	/**
+	 * Returns the payload to write for an Exif or Meta block: the one it was read from
+	 * where it still composes to what that composes to ({@see asReadOr()}) -- unless bytes
+	 * of it that no field owns were asked to go, which the payload as read holds still.
+	 * @param string $kind `exif` or `meta`.
+	 * @param TEXIF $block The block.
+	 * @return string The payload to write.
+	 */
+	protected function blockAsReadOr(string $kind, TEXIF $block): string
+	{
+		$composed = $block->toSegment();
+		return $block->getTiff()->getDropsUnowned() ? $composed : $this->asReadOr($kind, [$composed], $this->recomposeExif(...))[0];
 	}
 
 	/**

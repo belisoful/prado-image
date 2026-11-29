@@ -566,6 +566,265 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData(TPrivacyCategory::Software));
 	}
 
+	/**
+	 * A still built from its tables.
+	 * @param string[] $entries The entries of `iinf`.
+	 * @param callable $iloc Gives the `iloc` box, told where the media data begins; or nothing.
+	 * @param string $references The boxes of `iref`.
+	 * @param string $media The bytes of the media data box.
+	 * @param string ...$more More boxes of `meta`.
+	 */
+	private function still(array $entries, callable $iloc, string $references, string $media, string ...$more): string
+	{
+		$ftyp = $this->ftyp();
+		$build = fn (int $at): string => $this->meta(
+			$this->iinf(...$entries),
+			$iloc($at),
+			$this->fullBox('pitm', pack('n', 1)),
+			$this->fullBox('iref', $references),
+			...$more,
+		);
+		return $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', $media);
+	}
+
+	/** One item reference: its type, the item it is from and the items it names. */
+	private function reference(string $type, int $from, int ...$to): string
+	{
+		return $this->box($type, pack('n', $from) . pack('n', count($to)) . implode('', array_map(static fn (int $id): string => pack('n', $id), $to)));
+	}
+
+	/** A row of a version 0 or 1 `iloc` with four-byte fields: an item, where it lies, and its extents as [offset, length]. */
+	private function row(int $id, ?int $construction, int $base, array ...$extents): string
+	{
+		return pack('n', $id) . ($construction === null ? '' : pack('n', $construction)) . pack('n', 0) . pack('N', $base) . pack('n', count($extents))
+			. implode('', array_map(static fn (array $extent): string => pack('NN', ...$extent), $extents));
+	}
+
+	public function testAThumbnailGoesWithWhatIsOnlyItsOwn(): void
+	{
+		// A thumbnail is a small copy of the picture, and may show what a crop or a
+		// redaction took out of it.  What refers to it and to nothing else is part of it.
+		$parts = [1 => 'PICTURE-BYTES!', 2 => 'ALPHA-OF-PICTURE', 3 => 'SECRET-thumbnail', 4 => 'SECRET-thumbalpha'];
+		$iloc = function (int $at) use ($parts): string {
+			$rows = [];
+			foreach ($parts as $id => $bytes) {
+				$rows[] = [$id, $at, 0, strlen($bytes)];
+				$at += strlen($bytes);
+			}
+			return $this->iloc($rows);
+		};
+		$references = $this->reference('auxl', 2, 1, 3)   // the alpha plane of the picture, and of its thumbnail
+			. $this->reference('thmb', 3, 1)
+			. $this->reference('auxl', 4, 3)              // the alpha plane of the thumbnail alone
+			. $this->reference('cdsc', 1, 3)              // the picture, said to describe its own thumbnail
+			. $this->reference('cdsc', 6);                // a reference that names nothing
+		$ipma = $this->box('ipma', "\0\0\0\0" . pack('N', 2) . pack('n', 1) . "\x01\x01" . pack('n', 3) . "\x01\x01");
+		$bytes = $this->still(
+			array_map(fn (int $id): string => $this->infe($id, 'hvc1'), array_keys($parts)),
+			$iloc,
+			$references,
+			implode('', $parts),
+			$this->box('iprp', $this->box('ipco', $this->fullBox('ispe', pack('NN', 6, 4))) . $ipma),
+		);
+
+		$file = TBMFF::fromString($bytes);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::Thumbnail));
+		self::assertStringContainsString('SECRET-thumbnail', $file->toBinary());
+		self::assertSame(2, $file->clearPrivateData(TPrivacyCategory::Thumbnail));
+		$out = $file->toBinary();
+		self::assertSame(strlen($bytes), strlen($out), 'nothing in the file has moved');
+		self::assertSame(strpos($bytes, 'PICTURE-BYTES!'), strpos($out, 'PICTURE-BYTES!'));
+		self::assertStringContainsString('ALPHA-OF-PICTURE', $out);
+		self::assertStringNotContainsString('SECRET', $out);
+
+		$round = TBMFF::fromString($out);
+		self::assertSame([1, 2], array_map(static fn (TBMFFItem $item): int => $item->getId(), $round->getItems()));
+		self::assertSame('PICTURE-BYTES!', $round->getItemData($round->getItemById(1)));
+		self::assertSame('ALPHA-OF-PICTURE', $round->getItemData($round->getItemById(2)));
+		$meta = $round->getBox('meta');
+		$left = array_map(static fn ($box): string => $box->getType() . ':' . bin2hex($box->getPayload()), $meta->getChild('iref')->getChildren());
+		self::assertSame(['auxl:' . bin2hex(pack('nnn', 2, 1, 1)), 'cdsc:' . bin2hex(pack('nn', 6, 0))], $left, 'no reference leads to an item that is gone');
+		self::assertSame(bin2hex("\0\0\0\0" . pack('N', 1) . pack('n', 1) . "\x01\x01"), bin2hex($meta->getChild('iprp')->getChild('ipma')->getPayload()));
+		$children = $meta->getChildren();
+		self::assertSame('free', end($children)->getType(), 'the box keeps its length by free space of its own');
+		self::assertSame(0, $round->clearPrivateData(TPrivacyCategory::Thumbnail));
+		self::assertSame([], $round->getUnreadData());
+	}
+
+	public function testThumbnailsAreRemovedFromTablesOfEitherWidth(): void
+	{
+		$ftyp = $this->ftyp();
+		$row = static fn (int $id, int $base, int $length): string => pack('N', $id) . pack('n', 0) . pack('n', 0) . pack('N', $base) . pack('n', 1) . pack('N', 0) . pack('N', $length);
+		$associations = "\x01\0\0\x01" . pack('N', 2) . pack('N', 1) . "\x01" . pack('n', 0x8001) . pack('N', 70000) . "\x01" . pack('n', 1);
+		$build = fn (int $at): string => $this->meta(
+			$this->fullBox('iinf', pack('N', 2) . $this->infe(1, 'hvc1', '', '', 3) . $this->infe(70000, 'hvc1', '', '', 3), 1),
+			$this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('N', 2) . $row(1, $at, 14) . $row(70000, $at + 14, 16), 2),
+			$this->fullBox('pitm', pack('N', 1), 1),
+			$this->fullBox('iref', $this->box('thmb', pack('N', 70000) . pack('n', 1) . pack('N', 1)), 1),
+			$this->box('iprp', $this->box('ipco', $this->fullBox('ispe', pack('NN', 6, 4))) . $this->box('ipma', $associations)),
+		);
+		$bytes = $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', 'PICTURE-BYTES!' . 'SECRET-thumbnail');
+
+		$file = TBMFF::fromString($bytes);
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Thumbnail));
+		$out = $file->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		$round = TBMFF::fromString($out);
+		self::assertSame([1], array_map(static fn (TBMFFItem $item): int => $item->getId(), $round->getItems()));
+		self::assertSame('PICTURE-BYTES!', $round->getItemData($round->getItemById(1)));
+		$meta = $round->getBox('meta');
+		self::assertSame([], $meta->getChild('iref')->getChildren());
+		self::assertSame(bin2hex("\x01\0\0\x01" . pack('N', 1) . pack('N', 1) . "\x01" . pack('n', 0x8001)), bin2hex($meta->getChild('iprp')->getChild('ipma')->getPayload()));
+	}
+
+	public function testAThumbnailTakesNoBytesAnItemThatStaysIsStoredIn(): void
+	{
+		$picture = 'PICTURE-BYTES!';
+		$entries = [$this->infe(1, 'hvc1'), $this->infe(2, 'hvc1')];
+		$thumbnail = $this->reference('thmb', 2, 1);
+		$cases = [
+			'the same bytes as the picture' => [$picture, fn (int $at): string => $this->row(2, null, $at, [0, 14]), $picture],
+			'bytes that run on from the picture' => [$picture . 'SECRET-thumbnail', fn (int $at): string => $this->row(2, null, $at, [8, 22]), $picture . str_repeat("\0", 16)],
+			'two extents' => ['SECRET-one' . $picture . 'SECRET-two', fn (int $at): string => $this->row(2, null, $at, [0, 10], [24, 10]), str_repeat("\0", 10) . $picture . str_repeat("\0", 10)],
+		];
+		foreach ($cases as $case => [$media, $second, $left]) {
+			$at = (int) strpos($media, $picture);
+			$iloc = fn (int $base): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 2) . $this->row(1, null, $base, [$at, 14]) . $second($base));
+			// The picture has a property and the thumbnail none: a table that lists no
+			// thumbnail is left as it is.
+			$properties = $this->box('iprp', $this->box('ipco', $this->fullBox('ispe', pack('NN', 6, 4))) . $this->ipma(1, [[false, 1]]));
+			$bytes = $this->still($entries, $iloc, $thumbnail, $media, $properties);
+			$file = TBMFF::fromString($bytes);
+			self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Thumbnail), $case);
+			$out = $file->toBinary();
+			self::assertSame(strlen($bytes), strlen($out), $case);
+			self::assertSame($left, substr($out, -strlen($media)), $case);
+			self::assertStringContainsString($properties, $out, $case);
+			$round = TBMFF::fromString($out);
+			self::assertCount(1, $round->getItems(), $case);
+			self::assertSame($picture, $round->getItemData($round->getItemById(1)), $case);
+			self::assertSame([], $round->getUnreadData(), $case);
+		}
+	}
+
+	public function testAThumbnailInTheItemDataBoxOrInNoPlaceAtAll(): void
+	{
+		// Bytes in the item data box are zeroed there; an item that says it is made of
+		// another's bytes, or lies in a box the file does not have, has none of its own.
+		$entries = [
+			$this->infe(1, 'hvc1'), $this->infe(2, 'hvc1'),
+			$this->box('skip', 'xx'),                              // no entry at all
+			$this->fullBox('infe', str_repeat("\0", 12), 1),       // an entry of a layout long out of use
+		];
+		$thumbnail = $this->box('thmb', pack('n', 2) . pack('n', 5) . pack('n', 1));   // five items said, one named
+		$cases = [
+			'in the item data box' => [1, $this->box('idat', 'SECRET-thumbnail'), true],
+			'in an item data box the file has none of' => [1, '', false],
+			'made of the bytes of another item' => [2, $this->box('idat', 'KEPT-BY-ANOTHER!'), false],
+		];
+		foreach ($cases as $case => [$construction, $idat, $zeroed]) {
+			$iloc = fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 2)
+				. $this->row(1, 0, $at, [0, 14]) . $this->row(2, $construction, 0, [0, 16]), 1);
+			$bytes = $this->still($entries, $iloc, $thumbnail, 'PICTURE-BYTES!', ...array_filter([$idat]));
+			$file = TBMFF::fromString($bytes);
+			self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Thumbnail), $case);
+			$out = $file->toBinary();
+			self::assertSame(strlen($bytes), strlen($out), $case);
+			self::assertStringNotContainsString('SECRET', $out, $case);
+			self::assertSame($zeroed ? str_repeat("\0", 16) : substr($idat, 8), (string) TBMFF::fromString($out)->getBox('meta')->getChild('idat')?->getPayload(), $case);
+			$round = TBMFF::fromString($out);
+			self::assertCount(1, $round->getItems(), $case);
+			self::assertSame('PICTURE-BYTES!', $round->getItemData($round->getItemById(1)), $case);
+			self::assertStringContainsString('skip', $out, $case);
+		}
+
+		// With no location table there are no bytes to look for, and the items still go.
+		$bytes = $this->still([$this->infe(1, 'hvc1'), $this->infe(2, 'hvc1')], static fn (int $at): string => '', $this->reference('thmb', 2, 1), 'PICTURE-BYTES!');
+		$file = TBMFF::fromString($bytes);
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Thumbnail));
+		self::assertCount(1, TBMFF::fromString($file->toBinary())->getItems());
+		self::assertSame(strlen($bytes), strlen($file->toBinary()));
+	}
+
+	public function testAThumbnailThatCannotBeTakenOutOfTheFileIsRefused(): void
+	{
+		$entries = [$this->infe(1, 'hvc1'), $this->infe(2, 'hvc1')];
+		$thumbnail = $this->reference('thmb', 2, 1);
+		$tables = [
+			'a table cut short' => fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 2) . $this->row(1, null, $at, [0, 14]) . substr($this->row(2, null, $at, [14, 16]), 0, 12)),
+			'bytes that lie in no media data box' => fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 2) . $this->row(1, null, $at, [0, 14]) . $this->row(2, null, 0, [0, 8])),
+		];
+		foreach ($tables as $case => $iloc) {
+			$bytes = $this->still($entries, $iloc, $thumbnail, 'PICTURE-BYTES!' . 'SECRET-thumbnail');
+			$file = TBMFF::fromString($bytes);
+			try {
+				$file->clearPrivateData(TPrivacyCategory::Thumbnail);
+				self::fail($case . ': a removal the file would not show was reported');
+			} catch (TIOException $e) {
+				self::assertStringContainsString('thumbnail', $e->getMessage(), $case);
+			}
+			self::assertSame($bytes, $file->toBinary(), $case . ': nothing was changed');
+		}
+	}
+
+	public function testMediaDataNoItemNamesIsReportedAndZeroed(): void
+	{
+		// In a still the location table is every reference there is to the media data:
+		// what it does not name is no part of any picture -- what an editor left behind
+		// when it gave an item new bytes elsewhere, or anything put there.
+		$media = 'PICT' . 'SECRET-leftbehind' . 'URE!' . "\0\0\0\0" . 'ALPHA';
+		$entries = [$this->infe(1, 'hvc1'), $this->infe(2, 'hvc1'), $this->infe(3, 'hvc1'), $this->infe(4, 'hvc1')];
+		$iloc = fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 4)
+			. $this->row(1, 0, $at, [0, 4], [21, 4])      // the picture, in two extents
+			. $this->row(2, 0, $at, [29, 5])
+			. $this->row(3, 1, 0, [0, 4])                 // in the item data box: no place in the file
+			. $this->row(4, 0, $at, [4, 0]), 1);          // an item that holds nothing
+		$still = $this->still($entries, $iloc, '', $media);
+		$bytes = $still . $this->box('mdat', 'SECRET-secondbox');
+
+		$what = 'bytes of a media data box that no item is stored in';
+		$file = TBMFF::fromString($bytes);
+		self::assertSame(['media data no item names' => "2 runs, 33 bytes: $what"], $file->getUnreadData());
+		self::assertSame([], $file->getUnreadData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::TrailingData));
+		self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+		self::assertSame($bytes, $file->toBinary());
+		self::assertGreaterThan(0, $file->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $file->toBinary();
+		self::assertSame(strlen($bytes), strlen($out), 'nothing in the file has moved');
+		self::assertStringNotContainsString('SECRET', $out);
+		foreach (['PICT', 'URE!', 'ALPHA'] as $kept) {
+			self::assertSame(strpos($bytes, $kept), strpos($out, $kept), $kept);
+		}
+		$round = TBMFF::fromString($out);
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData());
+
+		// Nothing is said of a file that a movie's tables address too, nor of one whose
+		// table does not say where everything lies.
+		$silent = [
+			'a movie' => $bytes . $this->box('moov', $this->box('mvhd', str_repeat("\0", 100))),
+			'a movie in fragments' => $bytes . $this->box('moof'),
+			'a table cut short' => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 4) . $this->row(1, null, $at, [0, 4])), '', $media),
+			'extents cut short' => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 1) . substr($this->row(1, null, $at, [0, 4], [21, 4]), 0, 20)), '', $media),
+			'a place that is none in any file' => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x84) . chr(0x40) . pack('n', 1) . pack('n', 1) . pack('n', 0) . pack('N', $at) . pack('n', 1) . pack('J', PHP_INT_MAX) . pack('N', 4)), '', $media),
+			'extents of no stated length' => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x40) . chr(0x40) . pack('n', 1) . pack('n', 1) . pack('n', 0) . pack('N', $at) . pack('n', 1) . pack('N', 0)), '', $media),
+			'no table' => $this->still($entries, static fn (int $at): string => '', '', $media),
+		];
+		foreach ($silent as $case => $file) {
+			self::assertArrayNotHasKey('media data no item names', TBMFF::fromString($file)->getUnreadData(), $case);
+		}
+		// Nor of one with more extents than a file of its length is read for.
+		$file = TBMFF::fromString($bytes);
+		TImageFile::setMaxParts(4);   // the four entries, and not the five extents
+		try {
+			self::assertSame([], $file->getUnreadData());
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+	}
+
 	public function testAStillHoldsNothingAScrubDoesNotKnow(): void
 	{
 		// Beside the Exif item and the packet a still has items of any kind of metadata,

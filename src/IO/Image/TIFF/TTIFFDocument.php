@@ -143,6 +143,15 @@ class TTIFFDocument extends TComponent
 	/** @var int The memory the unpacked values of the parse in progress take. */
 	private int $_valueBytes = 0;
 
+	/** @var ?array<int, int> Where each run of bytes a parse in progress has accounted for begins and ends; null when none is. */
+	private ?array $_owned = null;
+
+	/** @var array<int, array{0: int, 1: int}> The runs of the parsed data that nothing accounted for and that hold something. */
+	private array $_unowned = [];
+
+	/** @var bool Whether {@see dropUnowned()} was asked to let such runs go. */
+	private bool $_dropsUnowned = false;
+
 	/**
 	 * Constructs an empty big-endian document.
 	 */
@@ -499,6 +508,7 @@ class TTIFFDocument extends TComponent
 		$offset = $this->readULong($bytes, 4);
 		$this->_readIfds = [];
 		$this->startCounts(strlen($bytes), strlen($bytes));
+		$this->_owned = [0 => 8];   // the header
 		while ($offset > 0 && count($this->_ifds) < static::MaxIfds) {
 			if (!$this->claimIfd($offset)) {
 				$this->addWarning("IFD chain loops back to offset $offset");
@@ -511,6 +521,86 @@ class TTIFFDocument extends TComponent
 			$this->captureExternalData($ifd, $bytes, count($this->_ifds) === 1);
 			$this->_ifds[] = $ifd;
 		}
+		$this->_unowned = $this->findUnowned($bytes);
+	}
+
+	/**
+	 * Notes a run of the data as accounted for by the parse in progress: a directory, a
+	 * value stored outside its entry, a strip or a tile.  Nothing is noted outside a
+	 * {@see parse()} -- a maker note's directory is read from bytes of its own.
+	 * @param int $offset Where the run begins.
+	 * @param int $length Its length.
+	 */
+	protected function own(int $offset, int $length): void
+	{
+		if ($this->_owned !== null && $offset >= 0 && $length > 0) {
+			$this->_owned[$offset] = max($this->_owned[$offset] ?? 0, $offset + $length);
+		}
+	}
+
+	/**
+	 * Finds the runs of the data that the parse accounted for in no way and that hold
+	 * something: what lies between the directories, the values and the blocks, and after
+	 * the last of them.  A run of zeros is padding and is not one.
+	 * @param string $bytes The TIFF bytes.
+	 * @return array<int, array{0: int, 1: int}> Where each run begins, and its length.
+	 */
+	protected function findUnowned(string $bytes): array
+	{
+		$owned = (array) $this->_owned + [strlen($bytes) => strlen($bytes)];
+		$this->_owned = null;
+		ksort($owned);
+		$found = [];
+		$position = 0;
+		foreach ($owned as $offset => $end) {
+			if ($offset > $position && strspn($bytes, "\0", $position, $offset - $position) < $offset - $position) {
+				$found[] = [$position, $offset - $position];
+			}
+			$position = max($position, $end);
+		}
+		return $found;
+	}
+
+	/**
+	 * Returns the runs of the data this document was parsed from that no directory, value
+	 * or block of it accounts for and that hold something: what a vendor's own pointer
+	 * leads to, what an editor left behind when it removed a field by unlinking it, or
+	 * anything put there.  A document is laid out afresh when it is written
+	 * ({@see toBinary()}), and these are not carried: nothing says what they are, so
+	 * nothing could keep a pointer at them true.
+	 * @return array<int, array{0: int, 1: int}> Where each run begins, and its length; none
+	 *   for a document that was built, {@see scanStream() scanned}, or told to
+	 *   {@see dropUnowned() let them go}.
+	 */
+	public function getUnownedRanges(): array
+	{
+		return $this->_unowned;
+	}
+
+	/**
+	 * Lets go of the runs no field owns ({@see getUnownedRanges()}), and has the document
+	 * say so ({@see getDropsUnowned()}) to whatever would otherwise write it as the bytes
+	 * it was read from.
+	 * @return int How many runs there were.
+	 */
+	public function dropUnowned(): int
+	{
+		$count = count($this->_unowned);
+		if ($count > 0) {
+			$this->_unowned = [];
+			$this->_dropsUnowned = true;
+		}
+		return $count;
+	}
+
+	/**
+	 * Tells whether runs no field owns were let go ({@see dropUnowned()}): a document that
+	 * says so is not to be written as the bytes it was read from, which hold them still.
+	 * @return bool Whether there were such runs and they were dropped.
+	 */
+	public function getDropsUnowned(): bool
+	{
+		return $this->_dropsUnowned;
 	}
 
 	/**
@@ -579,7 +669,15 @@ class TTIFFDocument extends TComponent
 		foreach (self::OffsetPairs as $offsetsId => $countsId) {
 			$offsetsTag = $ifd->getTag($offsetsId);
 			$countsTag = $ifd->getTag($countsId);
-			if ($offsetsTag === null || $countsTag === null || ($second && $offsetsId === self::ThumbnailOffsetsTag)) {
+			if ($offsetsTag === null || $countsTag === null) {
+				continue;
+			}
+			if ($second && $offsetsId === self::ThumbnailOffsetsTag) {
+				// The thumbnail of an Exif block is the block's to read, and its bytes are
+				// spoken for where they are all there to be read.
+				$at = (int) current($offsetsTag->getIntegers());
+				$size = (int) current($countsTag->getIntegers());
+				$this->own($at, $at + $size <= $len ? $size : 0);
 				continue;
 			}
 			$offsets = $offsetsTag->getIntegers();
@@ -596,6 +694,7 @@ class TTIFFDocument extends TComponent
 					continue 2;
 				}
 				$this->claimBytes($size);
+				$this->own($blockOffset, $size);
 				$blocks[] = substr($bytes, $blockOffset, $size);
 			}
 			$offsetsTag->setExternalData($blocks);
@@ -707,6 +806,7 @@ class TTIFFDocument extends TComponent
 			$count = max(0, intdiv($len - $offset - 2, 12));
 		}
 		$this->countEntries($count);
+		$this->own($offset, min(2 + $count * 12 + ($readNext ? 4 : 0), $len - $offset));
 		$ifd = new (static::IfdClass)();
 		for ($i = 0; $i < $count; $i++) {
 			$entry = $offset + 2 + $i * 12;
@@ -729,6 +829,7 @@ class TTIFFDocument extends TComponent
 				}
 				$this->claimBytes($byteSize);
 				$this->countValues($type, $valueCount);
+				$this->own($valueOffset, $byteSize);
 				$data = substr($bytes, $valueOffset, $byteSize);
 			}
 			$tag = new (static::TagClass)($tagId, $type, TTIFFDataType::unpack($type, $data, $this->_bigEndian));

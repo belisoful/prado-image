@@ -403,6 +403,49 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $exif->getIfd0()->getTags());
 	}
 
+	public function testBytesNoFieldOwnsAreReportedAndGoWithTheUnknown()
+	{
+		$build = static function (string $gap, string $tail): string {
+			$at = 8 + strlen($gap);
+			return 'II*' . "\0" . pack('V', $at) . $gap . pack('v', 1) . pack('vvVV', 256, 3, 1, 4) . pack('V', 0) . $tail;
+		};
+		$what = 'what no directory, value or block accounts for, and a write that lays the fields out afresh does not carry';
+		self::assertSame([], TEXIF::fromTiffString($build('', ''))->getUnreadData());
+		self::assertSame(['bytes no field owns' => "1 run, 4 bytes: $what"], TEXIF::fromTiffString($build('GAP!', ''))->getUnreadData());
+
+		$exif = TEXIF::fromTiffString($build('GAP!', 'TAIL'));
+		self::assertSame(['bytes no field owns' => "2 runs, 8 bytes: $what"], $exif->getUnreadData());
+		self::assertSame([], $exif->getUnreadData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::TrailingData));
+		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+		self::assertSame(['bytes no field owns' => "2 runs, 8 bytes: $what"], $exif->getUnreadData());
+		self::assertSame(2, $exif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame([], $exif->getUnreadData());
+		self::assertSame(0, $exif->clearPrivateData());
+		self::assertSame([256], array_keys($exif->getIfd0()->getTags()), 'the fields are as they were');
+	}
+
+	public function testAThumbnailOwnsItsBytesWhereTheyAreAllThere()
+	{
+		// An empty first directory, then the thumbnail's: where it lies and how long it is.
+		$block = static fn (int $type, int $at, int $length, string $tail): string => 'II*' . "\0" . pack('V', 8)
+			. pack('v', 0) . pack('V', 14)
+			. pack('v', 2) . pack('vvVV', 513, $type, 1, $at) . pack('vvVV', 514, 4, 1, $length) . pack('V', 0) . $tail;
+
+		$exif = TEXIF::fromTiffString($block(4, 44, 9, 'THUMBNAIL'));
+		self::assertSame('THUMBNAIL', $exif->getThumbnail());
+		self::assertSame([], $exif->getTiff()->getUnownedRanges());
+
+		// One said to run past the data is not read as one, and owns nothing...
+		$exif = TEXIF::fromTiffString($block(4, 44, 1000, 'STRAY'));
+		self::assertNull($exif->getThumbnail());
+		self::assertSame([[44, 5]], $exif->getTiff()->getUnownedRanges());
+
+		// ...and neither is one said to lie before the block begins.
+		$exif = TEXIF::fromTiffString($block(9, 0xFFFFFFFB, 5, 'STRAY'));
+		self::assertNull($exif->getThumbnail());
+		self::assertSame([[44, 5]], $exif->getTiff()->getUnownedRanges());
+	}
+
 	public function testPhotoshopLayersGoWithTheThumbnail()
 	{
 		// A layered TIFF holds the picture as it was before it was flattened: what a crop

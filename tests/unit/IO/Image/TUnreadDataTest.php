@@ -1139,6 +1139,29 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame($avi, $file->toBinary());
 	}
 
+	public function testBytesOfAnExifBlockNoFieldOwnsAreNotRead()
+	{
+		// A block that was only read is written as it was read, and so with whatever lies
+		// in it that no field accounts for.
+		$block = 'II*' . "\0" . pack('V', 8) . pack('v', 1) . pack('vvVV', 256, 3, 1, 4) . pack('V', 0) . 'SECRET-strayexif';
+		$jpeg = $this->jpeg($this->segment(0xE1, TEXIF::ExifSignature . $block));
+		$file = TJPEG::fromString($jpeg);
+		self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($jpeg, $file->toBinary());
+
+		$round = $this->assertUnread($jpeg, ['EXIF bytes no field owns' => TPrivacyCategory::UnknownBlock]);
+		self::assertSame([256], array_keys($round->getEXIF()->getIfd0()->getTags()));
+	}
+
+	public function testMediaDataOfAStillNoItemNamesIsNotRead()
+	{
+		// What an editor left behind when it gave an item new bytes elsewhere is in the
+		// file and in no item: no reader shows it, and it is no part of the picture.
+		$heif = ContainerFixtures::heif() . ContainerFixtures::box('mdat', 'SECRET-leftbehind');
+		$round = $this->assertUnread($heif, ['media data no item names' => TPrivacyCategory::UnknownBlock]);
+		self::assertSame(strlen($heif), strlen($round->toBinary()), 'nothing in the file has moved');
+	}
+
 	public function testSegmentsBetweenTheScansOfAJpegAreNotRead()
 	{
 		// A picture stored in several scans has tables between them, and room for any

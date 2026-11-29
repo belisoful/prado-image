@@ -340,7 +340,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		}
 		$offset = $ifd1->getTagValue(self::ThumbnailOffsetTag);
 		$length = $ifd1->getTagValue(self::ThumbnailLengthTag);
-		if (is_int($offset) && is_int($length) && $length > 0 && $offset + $length <= strlen($bytes)) {
+		if (is_int($offset) && is_int($length) && $offset >= 0 && $length > 0 && $offset + $length <= strlen($bytes)) {
 			$this->_thumbnail = substr($bytes, $offset, $length);
 		}
 	}
@@ -1401,6 +1401,10 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			if ($count > 0) {
 				$unread['fields of unknown purpose'] = sprintf('%d field%s, %d bytes: not a field this library knows', $count, $count === 1 ? '' : 's', $bytes);
 			}
+			$runs = $this->_tiff->getUnownedRanges();
+			if ($runs !== []) {
+				$unread['bytes no field owns'] = sprintf('%d run%s, %d bytes: what no directory, value or block accounts for, and a write that lays the fields out afresh does not carry', count($runs), count($runs) === 1 ? '' : 's', array_sum(array_column($runs, 1)));
+			}
 		}
 		foreach ($this->findNestedCarriers() as $name => [$tag, $carrier]) {
 			if ($carrier === null) {
@@ -1555,6 +1559,10 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 				$emptied[spl_object_id($directory)] = true;
 				$removed++;
 			}
+		}
+		if ($types & TPrivacyCategory::UnknownBlock) {
+			// What no field owns goes by not being written: the block is laid out afresh.
+			$removed += $this->_tiff->dropUnowned();
 		}
 		// A directory this left with no field is not kept for the sake of the field that
 		// points at it: a pointer at an empty directory is what some readers refuse the

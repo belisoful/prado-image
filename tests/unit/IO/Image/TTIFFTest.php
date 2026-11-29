@@ -377,6 +377,25 @@ class TTIFFTest extends PHPUnit\Framework\TestCase
 		self::assertStringContainsString('PIXELS-12-B.', $out);
 	}
 
+	public function testBytesNoFieldOwnsAreNotWrittenAsReadOnceTheyAreAskedToGo()
+	{
+		$bytes = $this->foreignTiff();
+		$tiff = TTIFF::fromString($bytes);
+		$tiff->setWriteAsRead(true);
+		self::assertSame(
+			['EXIF bytes no field owns' => '1 run, 4 bytes: what no directory, value or block accounts for, and a write that lays the fields out afresh does not carry'],
+			$tiff->getUnreadData(TPrivacyCategory::UnknownBlock)
+		);
+		self::assertSame($bytes, $tiff->toBinary(), 'as read, they are still there');
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertFalse($tiff->getIsAsRead());
+		$out = $tiff->toBinary();
+		self::assertStringNotContainsString('GAP!', $out);
+		self::assertStringContainsString('PIXELS-12-B.', $out);
+		self::assertSame('Jane', TTIFF::fromString($out)->getEXIF()->getValueByName('Artist'));
+		self::assertSame([], TTIFF::fromString($out)->getUnreadData(TPrivacyCategory::UnknownBlock));
+	}
+
 	public function testAFileThatIsNotHeldHasNoBytesToBeWrittenAs()
 	{
 		// Opened lazily, the file is not held: the write is the usual one, asked or not.
