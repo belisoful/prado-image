@@ -595,7 +595,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		// GD refuses an allocation whose size overflows; both entry points answer false
 		// rather than handing back a broken image.
 		$huge = 200000000;
-		self::assertFalse(@TImageGraphics::fromRgbPixels('', $huge, $huge, TImageGraphicsMode::GD));
+		self::assertFalse(@TImageGraphics::getLibrary(TImageGraphicsMode::GD)->fromRgbPixels('', $huge, $huge));
 		self::assertFalse(@TImageGraphics::resampled($this->gdImage(4, 4), $huge, $huge));
 	}
 

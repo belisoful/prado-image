@@ -73,6 +73,7 @@ class TFormatEdgeTest extends PHPUnit\Framework\TestCase
 
 	public function testPngICCProfileInflates()
 	{
+		TestExtensions::requireZlib();
 		$profile = 'FAKE-ICC-PROFILE-' . str_repeat('x', 64);
 		$iccp = "iccname\x00\x00" . gzcompress($profile);
 		$png = "\x89PNG\r\n\x1a\n";

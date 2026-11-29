@@ -130,4 +130,16 @@ class TPNGStreamingTest extends PHPUnit\Framework\TestCase
 		$this->expectException(\RuntimeException::class);
 		$chunk->copyDeferredTo(TStream::fromMemory());
 	}
+
+	public function testALazyReadOfAPngThatEndsInsideAChunkFails()
+	{
+		// A chunk that states more bytes than the stream has left is no chunk: the reading
+		// is refused, with the exception a file that cannot be read is answered with.
+		$png = "\x89PNG\r\n\x1a\n" . pack('N', 13) . 'IHDR' . pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0) . pack('N', 0)
+			. pack('N', 40) . 'IDAT' . 'short';
+		$this->expectException(\Prado\Exceptions\TIOException::class);
+		$lazy = TPNG::fromStreamLazy(TStream::fromString($png));
+		$target = fopen('php://temp', 'r+b');
+		$lazy->streamTo($target);
+	}
 }

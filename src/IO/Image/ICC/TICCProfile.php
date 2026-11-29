@@ -93,6 +93,14 @@ class TICCProfile
 	private bool $_edited = false;
 
 	/**
+	 * @var ?string The bytes the profile was parsed from, until the first change to it.  A
+	 *   profile that was only read is written as these: laid out afresh, tags of equal
+	 *   content come to share one copy and the profile is no longer the bytes its stored id
+	 *   is the digest of.
+	 */
+	private ?string $_asRead = null;
+
+	/**
 	 * A profile is built by {@see parse()} or {@see fromStream()}; the constructor is
 	 * final so those factories can answer `new static()` in a subclass.
 	 */
@@ -142,6 +150,7 @@ class TICCProfile
 			}
 			$profile->_tags[$signature] = $ranges["$offset:$size"];
 		}
+		$profile->_asRead = $bytes;
 		return $profile;
 	}
 
@@ -164,6 +173,9 @@ class TICCProfile
 	 */
 	public function toBinary(): string
 	{
+		if ($this->_asRead !== null) {
+			return $this->_asRead;
+		}
 		$offset = self::HeaderSize + 4 + count($this->_tags) * 12;
 		$table = pack('N', count($this->_tags));
 		$data = '';
@@ -349,6 +361,7 @@ class TICCProfile
 	{
 		$this->_header = substr_replace($this->_header, $bytes, $offset, strlen($bytes));
 		$this->_edited = true;
+		$this->_asRead = null;
 	}
 
 	/**
@@ -640,6 +653,7 @@ class TICCProfile
 			$this->_tags[$signature] = $content;
 		}
 		$this->_edited = true;
+		$this->_asRead = null;
 	}
 
 	/**
@@ -675,6 +689,7 @@ class TICCProfile
 		}
 		unset($this->_tags[$signature]);
 		$this->_edited = true;
+		$this->_asRead = null;
 		return true;
 	}
 

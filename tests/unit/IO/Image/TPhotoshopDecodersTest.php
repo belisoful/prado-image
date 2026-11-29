@@ -32,6 +32,7 @@ class TPhotoshopDecodersTest extends PHPUnit\Framework\TestCase
 
 	public function testVersionInfoDecoder()
 	{
+		TestExtensions::requireIconv();
 		$data = pack('N', 1) . "\x01" . $this->psUnicode('Adobe Photoshop') . $this->psUnicode('Reader ✓') . pack('N', 3);
 		$resource = new TPhotoshopResource(TPhotoshopResource::VersionInfo, $data);
 		$decoded = $resource->decodeVersionInfo();
@@ -132,6 +133,7 @@ class TPhotoshopDecodersTest extends PHPUnit\Framework\TestCase
 
 	public function testVersionInfoWithATruncatedUnicodeString()
 	{
+		TestExtensions::requireIconv();
 		// The writer string is complete; the reader string's length field runs past the end.
 		$data = pack('N', 1) . "\x01" . $this->psUnicode('Adobe Photoshop');
 		$decoded = (new TPhotoshopResource(TPhotoshopResource::VersionInfo, $data))->decodeVersionInfo();
@@ -142,6 +144,7 @@ class TPhotoshopDecodersTest extends PHPUnit\Framework\TestCase
 
 	public function testAUnicodeStringThatIsNotQuiteUnicodeGivesTheTextItHolds()
 	{
+		TestExtensions::requireIconv();
 		// A lone surrogate among the code units: converted plainly the string is refused
 		// whole, so it is asked for again with what cannot be converted left out.  The
 		// plain request comes first because the option to leave things out is not one

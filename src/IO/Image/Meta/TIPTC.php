@@ -89,6 +89,13 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	public const LastRecord = 9;
 
 	/**
+	 * The records outside the model that software is known to write among its own: 240 is
+	 * FotoStation's.  Their datasets have no definition here and are kept as their bytes,
+	 * like any other of unknown purpose; a block holding one is still a record set.
+	 */
+	public const VendorRecords = [240];
+
+	/**
 	 * @var array<int, array{0: ?string, 1: string}> The datasets read with no definition
 	 *   here: the id of the dataset each followed (null for none), and its bytes.
 	 */
@@ -591,7 +598,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				return false;
 			}
 			if (!array_key_exists($tag, self::TAG_MAP)) {
-				if ($record < self::FirstRecord || $record > self::LastRecord) {
+				if (($record < self::FirstRecord || $record > self::LastRecord) && !in_array($record, static::VendorRecords, true)) {
 					return false;   // no such record: these are not datasets
 				}
 				// A dataset this class has no definition for is kept as the bytes it is,
@@ -603,15 +610,18 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$last = $tag;
 			$value = $this->decodeValue($tag, $value, $record, $tagid, $charset);
 
+			// Held as it was read, and not as a caller's value is taken: cut to the length
+			// the dataset allows and filtered to the characters it takes, a caption of
+			// three thousand bytes was two thousand after the first edit of anything else.
 			if (self::TAG_MAP[$tag][self::PROPERTY_KEY] & self::PROP_REPEATABLE) {
 				$repeated[$tag][] = $value;
 				$this->_d[$tag] = [];   // holds the dataset's place in the order of the file
 			} elseif (!$this->contains($tag)) {
-				$this[$tag] = $value;
+				$this->_d[$tag] = $value;
 			}
 		}
 		foreach ($repeated as $tag => $values) {
-			$this[$tag] = $values;
+			$this->_d[$tag] = $values;
 		}
 		$this->_asRead = true;
 		$this->_raw = substr($iptc_block, $start, $end - $start);
@@ -659,7 +669,12 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			}
 			// Silenced: iconv raises a notice on bytes the charset does not hold, and the
 			// converter already answers with the text unconverted when that happens.
-			return static::hasIconv() ? @TUtf8Converter::toUTF8($value, $charset) : $value;
+			$text = static::hasIconv() ? @TUtf8Converter::toUTF8($value, $charset) : $value;
+			// Text is held as UTF-8.  A block that declares one set and holds another, or a
+			// conversion there was nothing to make with, leaves bytes that are not: read
+			// then as undeclared text is, where held as they were the first edit wrote
+			// the by-line, the copyright and the caption empty.
+			return preg_match('//u', $text) === 1 ? $text : static::decodeUndeclared($value);
 		}
 		return $value;
 	}
@@ -717,7 +732,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	/**
 	 * Works out where the set departs from IIM: the datasets it requires and lacks, and the
 	 * record versions that stand where their record holds nothing.
-	 * @return array<string, array{0: int, 1: string, 2: null|int|string}> For each dataset
+	 * @return array<string, array{0: int, 1: string, 2: null|array|int|string}> For each dataset
 	 *   out of line, by tag id: its {@see TConformanceCategory}, what is wrong, and the value
 	 *   that corrects it -- null where the correction is to remove the dataset.
 	 */
@@ -748,6 +763,19 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				$found[$version] = [TConformanceCategory::Required, 'required and missing', 4];
 			} elseif (!$used && $this->contains($version)) {
 				$found[$version] = [TConformanceCategory::Structure, 'a record version with no dataset in its record', null];
+			}
+		}
+		// Text a file held that is longer than its dataset allows, or holds characters the
+		// dataset does not take: read as it is, and fitted only when that is asked for.
+		foreach ($this->_d as $id => $value) {
+			$property = self::TAG_MAP[$id][self::PROPERTY_KEY];
+			if (self::TAG_MAP[$id][self::TYPE_KEY] !== self::TYPE_STRING || ($property & (self::PROP_DATE | self::PROP_TIME))) {
+				continue;
+			}
+			$fit = fn ($text) => $this->filterString((string) $text, $property, self::TAG_MAP[$id][self::MIN_KEY], self::TAG_MAP[$id][self::MAX_KEY]);
+			$fitted = is_array($value) ? array_map($fit, $value) : $fit($value);
+			if ($fitted !== $value) {
+				$found[$id] = [TConformanceCategory::Type, 'longer than the dataset allows, or holds characters it does not take', $fitted];
 			}
 		}
 		return $found;
@@ -822,6 +850,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			return $photoshopEncode ? TPhotoshop8BIM::iptcEncode($this->_raw) : $this->_raw;
 		}
 		$declare = $charset === null;
+		$free = $declare;
 		$charset ??= self::defaultCharset();
 		if (!$this->_asRead) {
 			$this->conform(TConformanceCategory::All);
@@ -850,7 +879,13 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 					if ($escape !== null) {
 						$charset = $value;
 						$value = $escape;
-					}   // else an unrecognized designation: written back as it was read
+					} elseif ($free && $this->holdsTextBeyondAscii()) {
+						// A designation this library cannot name, over text it holds as
+						// UTF-8 and would write as that: left in place, it would say the
+						// text is in a set it is no longer in.
+						$charset = 'UTF-8';
+						$value = (string) TEscCharsetConverter::encodeEscapeCharset('UTF-8');
+					}   // else an unrecognized designation over plain text: written back as it was read
 				}
 				$result .= self::tagBinary($id, $value, $charset);
 				if ($singleValue) {
@@ -1123,6 +1158,11 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	{
 		if ($s === null) {
 			return null;
+		}
+		if (preg_match('//u', $s) !== 1) {
+			// Not the UTF-8 text is held as: what a block declared and did not keep to.
+			// Filtered as it is, nothing of it matched and the value was written empty.
+			$s = static::decodeUndeclared($s);
 		}
 		$opt = '';
 		$chars = '';

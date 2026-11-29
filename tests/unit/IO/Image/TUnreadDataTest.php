@@ -11,7 +11,9 @@ use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TJPEG;
 use Prado\IO\Image\TJXL;
 use Prado\IO\Image\Meta\TEXIF;
+use Prado\IO\Image\Meta\TEXIFAudio;
 use Prado\IO\Image\Meta\TIPTC;
+use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\Meta\TJFXX;
 use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\TXMP;
@@ -19,6 +21,8 @@ use Prado\IO\Image\TPhotoshopIRB;
 use Prado\IO\Image\TPhotoshopResource;
 use Prado\IO\Image\TPNG;
 use Prado\IO\Image\TPrivacyCategory;
+use Prado\IO\Image\TRIFF;
+use Prado\IO\TStream;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TTIFF;
@@ -265,6 +269,264 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('3 segments, ', $report['application segments of unknown purpose']);
 		self::assertStringStartsWith('1 segment, ', $report['picture information segments not read']);
 		self::assertStringStartsWith('1 segment, ', $report['IPTC segments not read']);
+	}
+
+	public function testAJpegPhotoshopBlockThatDoesNotReadIsWrittenBackAndReported()
+	{
+		// A block that read as absent was a block the first write dropped.
+		$jpeg = $this->jpeg($this->segment(0xED, TPhotoshopIRB::Signature . 'XXXX SECRET-notablock'));
+		$file = TJPEG::fromString($jpeg);
+		self::assertNull($file->getPhotoshopIRB());
+		self::assertSame($jpeg, $file->toBinary());
+		$this->assertUnread($jpeg, ['Photoshop segments not read' => TPrivacyCategory::UnreadCarrier]);
+
+		// So was a block whose IPTC resource did not read as a record set: with no set to
+		// write into it, the writer removed the resource, and the block with it.
+		$jpeg = $this->jpeg($this->segment(0xED, TPhotoshopIRB::Signature . $this->resource(0x0404, 'SECRET-notiptc')));
+		$file = TJPEG::fromString($jpeg);
+		self::assertNull($file->getIPTC());
+		self::assertTrue($file->getPhotoshopIRB()->getHasUnreadIptc());
+		self::assertSame($jpeg, $file->toBinary());
+		$file->setIPTC(null);
+		self::assertSame($jpeg, $file->toBinary(), 'there being no set to write is no reason to remove it');
+		$this->assertUnread($jpeg, ['IPTC resource not read' => TPrivacyCategory::UnreadCarrier]);
+
+		// A set the caller gives takes its place.
+		$iptc = new TIPTC();
+		$iptc[TIPTCTags::City] = 'Oslo';
+		$file->setIPTC($iptc);
+		$round = TJPEG::fromString($file->toBinary());
+		self::assertSame('Oslo', $round->getIPTC()[TIPTCTags::City]);
+		self::assertStringNotContainsString('SECRET-notiptc', $round->toBinary());
+	}
+
+	public function testPlacesNoReaderInUseLooksAreReportedAndCleaned()
+	{
+		// A JPEG segment under a marker the standard reserves, or longer than its marker
+		// allows, and an APP14 that is not Adobe's.
+		$jpeg = $this->jpeg(
+			$this->segment(0xC8, 'SECRET-jpg')
+			. $this->segment(0xF7, 'SECRET-jpg7')
+			. $this->segment(0x4F, 'SECRET-low')
+			. $this->segment(0xDF, 'SECRET-exp')
+			. $this->segment(0xDF, "\x11")
+			. $this->segment(0xDD, "\x00\x00")
+			. $this->segment(0xEE, 'Vendor SECRET-app14')
+			. $this->segment(0xEE, "Adobe\0\x64\0\0\0\0\0KEEP-adobe"),
+		);
+		$round = $this->assertUnread($jpeg, [
+			'segments under a reserved marker' => TPrivacyCategory::UnknownBlock,
+			'application segments of unknown purpose' => TPrivacyCategory::UnknownBlock,
+		], ['KEEP-adobe']);
+		self::assertStringStartsWith('4 segments, ', TJPEG::fromString($jpeg)->getUnreadData()['segments under a reserved marker']);
+		self::assertStringContainsString("\xFF\xDF\x00\x03\x11\xFF\xDD\x00\x04\x00\x00", $round->toBinary(), 'the segments of the picture stay');
+
+		// A GIF's plain text extension, which the format would draw and no reader does,
+		// and an extension under a label the format does not define.
+		$gif = 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
+			. "!\x01\x0C" . str_repeat("\0", 12) . "\x0CSECRET-plain\0"
+			. "!\x77\x0CSECRET-label\0"
+			. "!\xFE\x04keep\0"
+			. ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x02\x44\x01\x00" . ';';
+		$round = $this->assertUnread($gif, [
+			'plain text extensions' => TPrivacyCategory::UnknownBlock,
+			'extensions of unknown purpose' => TPrivacyCategory::UnknownBlock,
+		]);
+		self::assertInstanceOf(TGIF::class, $round);
+
+		// A chunk inside a frame of a WebP animation that is no part of the frame's picture.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$frame = static fn (string $inside): string => $chunk('ANMF', str_repeat("\0", 16) . $chunk('VP8L', 'KEEP-pictures') . $inside);
+		$body = $chunk('VP8X', "\x02" . str_repeat("\0", 9)) . $chunk('ANIM', str_repeat("\0", 6))
+			. $frame($chunk('EXIF', 'SECRET-frameexif') . $chunk('XMP ', 'SECRET-framexmp') . "\x01\x02\x03\x04")
+			. $frame("\0\0");
+		$webp = 'RIFF' . pack('V', 4 + strlen($body)) . 'WEBP' . $body;
+		$round = $this->assertUnread($webp, ['chunks of unknown purpose in animation frames' => TPrivacyCategory::UnknownBlock], ['KEEP-pictures']);
+		self::assertStringStartsWith('3 chunks, ', TWebP::fromString($webp)->getUnreadData()['chunks of unknown purpose in animation frames']);
+		self::assertSame($frame('') . $frame("\0\0"), substr($round->toBinary(), -strlen($frame('') . $frame("\0\0"))), 'the frames stay, and padding with them');
+		// A frame opened lazily is not held, and is not gone through.
+		$lazy = TWebP::fromStreamLazy(TStream::fromString($webp));
+		self::assertSame([], $lazy->getUnreadData());
+	}
+
+	public function testANamedPngChunkKeepsOnlyTheNameOfWhatItIs()
+	{
+		TestExtensions::requireZlib();
+		// A profile is as often named for the screen it was measured on as for what it is.
+		$png = $this->png(
+			$this->pngChunk('iCCP', "SECRET-screen\0\0" . gzcompress(ICCProfileBuilder::sRgb()))
+			. $this->pngChunk('sPLT', "SECRET-first\0\x08")
+			. $this->pngChunk('sPLT', "SECRET-second\0\x08")
+			. $this->pngChunk('pCAL', "SECRET-scale\0" . str_repeat("\0", 10) . "mm\0"),
+		);
+		$names = static fn (TPNG $image): array => array_values(array_filter(array_map(
+			static fn ($chunk): ?string => in_array($chunk->getType(), ['iCCP', 'sPLT', 'pCAL'], true) ? strstr($chunk->getData(), "\0", true) : null,
+			$image->getChunks(),
+		)));
+		$image = TPNG::fromString($png);
+		self::assertSame(0, $image->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::Description));
+		self::assertSame(['SECRET-screen', 'SECRET-first', 'SECRET-second', 'SECRET-scale'], $names($image));
+		self::assertSame(4, $image->clearPrivateData(TPrivacyCategory::Description));
+		self::assertSame(['ICC Profile', 'palette', 'palette 2', 'calibration'], $names($image));
+		$round = TPNG::fromString($image->toBinary());
+		self::assertSame(ICCProfileBuilder::sRgb(), $round->getICCProfile(), 'the profile itself is the picture\'s');
+		self::assertSame(0, $round->clearPrivateData());
+		self::assertStringNotContainsString('SECRET-', $round->toBinary());
+	}
+
+	public function testBytesAfterTheLastChunkAreKeptReportedAndRemovedWhenAsked()
+	{
+		TestExtensions::requireZlib();
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$riff = static fn (string $form, string $chunks): string => 'RIFF' . pack('V', 4 + strlen($chunks)) . $form . $chunks;
+		$source = static fn (string $bytes) => TStream::fromString($bytes);
+		$streamed = static function (object $file): string {
+			$target = TStream::fromMemory();
+			$file->streamTo($target);
+			$target->rewind();
+			return $target->getContents();
+		};
+
+		// A PNG: what follows the last chunk.  Dropped, a write lost an appended file
+		// without a word, and a scrub never saw it.
+		$png = $this->png('') . 'SECRET-afterpng';
+		self::assertSame($png, TPNG::fromString($png)->toBinary());
+		self::assertSame('SECRET-afterpng', TPNG::fromString($png)->getTrailingData());
+		$this->assertUnread($png, ['data after the end of the image' => TPrivacyCategory::TrailingData]);
+		$lazy = TPNG::fromStreamLazy($source($png));
+		self::assertSame(15, $lazy->getTrailingLength());
+		self::assertSame('SECRET-afterpng', $lazy->getTrailingData());
+		self::assertSame($png, $streamed($lazy));
+		self::assertSame($png, $lazy->toBinary());
+		self::assertTrue($lazy->removeTrailingData());
+		self::assertFalse($lazy->removeTrailingData());
+		self::assertSame($this->png(''), $streamed($lazy));
+		// One that ends with no IEND chunk, on bytes too few to be a chunk.
+		$cut = substr($this->png(''), 0, -12) . 'abc';
+		self::assertSame($cut, TPNG::fromString($cut)->toBinary());
+		self::assertSame($cut, $streamed(TPNG::fromStreamLazy($source($cut))));
+
+		// A RIFF container ends where its size says.  The few bytes it counts as its own
+		// after its last chunk, the RIFF chunks of one form that follow it, and the rest
+		// are each kept where they stood.
+		$body = $riff('WAVE', $chunk('data', 'dddd') . 'wxyz');
+		$second = $riff('WAVX', $chunk('data', 'eeee'));
+		$bytes = $body . $second . $second . $riff('OTHR', '') . 'tail';
+		$padded = $riff('WAVE', $chunk('data', 'dddd') . "\0\0\0\0");
+		foreach ([TRIFF::fromString($bytes), TRIFF::fromStreamLazy($source($bytes), ['data'])] as $container) {
+			self::assertCount(1, $container->getChunks());
+			self::assertSame('WAVX', $container->getSegmentForm());
+			self::assertSame(2 * strlen($second), $container->getSegmentsLength());
+			self::assertSame('wxyz' . $riff('OTHR', '') . 'tail', $container->getTrailingData());
+			self::assertSame(20, $container->getTrailingLength());
+			self::assertSame($bytes, $container->toBinary());
+			self::assertSame($bytes, $streamed($container));
+			// Removed, the bytes inside the container become padding where chunks follow
+			// it: taken out, those chunks would move.
+			self::assertTrue($container->removeTrailingData());
+			self::assertSame(0, $container->getTrailingLength());
+			self::assertSame('', $container->getTrailingData());
+			self::assertSame($padded . $second . $second, $container->toBinary());
+			self::assertTrue($container->removeSegments());
+			self::assertFalse($container->removeSegments());
+			self::assertNull($container->getSegmentForm());
+			self::assertFalse($container->removeTrailingData());
+			self::assertSame($padded, $streamed($container));
+		}
+		$container = TRIFF::fromString($body);
+		self::assertSame('wxyz', $container->getTrailingData());
+		self::assertTrue($container->removeTrailingData());
+		self::assertSame($riff('WAVE', $chunk('data', 'dddd')), $container->toBinary());
+		// A size that reaches past the file, or cannot hold the form type, says nothing:
+		// the container then runs to the end of the file.
+		foreach ([0, 3, 5000] as $stated) {
+			$bytes = 'RIFF' . pack('V', $stated) . 'WAVE' . $chunk('data', 'dddd');
+			self::assertCount(1, TRIFF::fromString($bytes)->getChunks());
+			self::assertCount(1, TRIFF::fromStreamLazy($source($bytes), [])->getChunks());
+		}
+		$wave = $riff('WAVE', $chunk('fmt ', str_repeat("\0", 16)) . $chunk('data', 'dddd')) . 'abc';
+		self::assertSame($wave, TEXIFAudio::fromString($wave)->toBinary());
+
+		// A WebP: a second RIFF file after the picture's is an appended file, like any
+		// other bytes there.
+		$webp = $riff('WEBP', $chunk('VP8X', str_repeat("\0", 10)));
+		$bytes = $webp . $riff('WEBP', $chunk('EXIF', 'SECRET-second')) . 'SECRET-afterwebp';
+		self::assertSame($bytes, TWebP::fromString($bytes)->toBinary());
+		$round = $this->assertUnread($bytes, ['data after the end of the image' => TPrivacyCategory::TrailingData]);
+		self::assertSame($webp, $round->toBinary());
+		$lazy = TWebP::fromStreamLazy($source($bytes));
+		self::assertSame($bytes, $streamed($lazy));
+		self::assertSame(['data after the end of the image'], array_keys($lazy->getUnreadData()));
+		self::assertSame(1, $lazy->clearPrivateData(TPrivacyCategory::TrailingData));
+		self::assertSame($webp, $streamed($lazy));
+	}
+
+	public function testTheFurtherChunksOfAnOpenDmlMovieAreTheMovie()
+	{
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$riff = static fn (string $form, string $chunks): string => 'RIFF' . pack('V', 4 + strlen($chunks)) . $form . $chunks;
+		// A movie longer than its first RIFF chunk may be continues in chunks of the form
+		// AVIX.  Read as chunks of no known purpose, a scrub of everything removed them:
+		// the rest of the video.
+		$segment = $riff('AVIX', $chunk('LIST', 'movi' . $chunk('00dc', 'KEEP-more')));
+		$avi = ContainerFixtures::avi();
+		$movie = $avi . $segment . $segment;
+		$file = TAVI::fromString($movie . 'SECRET-afteravi');
+		self::assertTrue($file->getHasMovieSegments());
+		self::assertFalse($file->getCanRearrange());
+		self::assertSame($movie . 'SECRET-afteravi', $file->toBinary());
+		$round = $this->assertUnread($movie . 'SECRET-afteravi', ['data after the end of the movie' => TPrivacyCategory::TrailingData], ['KEEP-more']);
+		self::assertSame(strlen($movie), strlen($round->toBinary()));
+		self::assertStringEndsWith($segment . $segment, $round->toBinary());
+		self::assertSame([], TAVI::fromString($movie)->getUnreadData());
+
+		// After a movie that does not continue, a RIFF chunk is an appended file.
+		$bytes = $avi . $riff('WEBP', $chunk('EXIF', 'SECRET-appended'));
+		self::assertFalse(TAVI::fromString($bytes)->getHasMovieSegments());
+		$round = $this->assertUnread($bytes, ['data after the end of the movie' => TPrivacyCategory::TrailingData]);
+		self::assertSame(strlen($avi), strlen($round->toBinary()));
+
+		// The first chunk keeps its length ahead of the others, which an index addresses
+		// by where they lie: a write that no padding can hold is refused, and the file
+		// left as it was ...
+		$refuse = function (TAVI $file, string $before): void {
+			try {
+				$file->setXmpText($this->packet());
+				self::fail('a longer first chunk would move the ones after it');
+			} catch (TIOException $refused) {
+				self::assertStringContainsString('further RIFF chunks', $refused->getMessage());
+			}
+			self::assertSame($before, $file->toBinary());
+		};
+		$refuse(TAVI::fromString($movie), $movie);
+		$small = ContainerFixtures::avi($chunk('_PMX', '<x/>')) . $segment;
+		$refuse(TAVI::fromString($small), $small);
+		// ... one that padding can hold is made there, and one that is shorter where it stood.
+		$roomy = ContainerFixtures::avi($chunk('JUNK', str_repeat("\0", 4000))) . $segment;
+		$file = TAVI::fromString($roomy);
+		$file->setXmpText($this->packet());
+		self::assertSame(strlen($roomy), strlen($file->toBinary()));
+		self::assertStringEndsWith($segment, $file->toBinary());
+		self::assertSame($this->packet(), TAVI::fromString($file->toBinary())->getXmpText());
+		$file->setXmpText('<x/>');
+		self::assertSame(strlen($roomy), strlen($file->toBinary()));
+		self::assertSame('<x/>', TAVI::fromString($file->toBinary())->getXmpText());
+
+		// A chunk after the media, which leaves a movie of one chunk when it is removed,
+		// becomes padding here, and one written there keeps to the room it had.
+		$tail = $chunk('vndr', 'SECRET-vendor') . $chunk('_PMX', str_pad($this->packet(), 3000));
+		$grown = 'RIFF' . pack('V', strlen($avi) - 8 + strlen($tail)) . substr($avi, 8) . $tail;
+		$file = TAVI::fromString($grown . $segment);
+		self::assertGreaterThan(0, $file->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$file->setXmpText('<x/>');
+		$out = $file->toBinary();
+		self::assertSame(strlen($grown . $segment), strlen($out));
+		self::assertStringEndsWith($segment, $out);
+		self::assertStringNotContainsString('SECRET-vendor', $out);
+		self::assertSame('<x/>', TAVI::fromString($out)->getXmpText());
+		$file = TAVI::fromString($grown);
+		$file->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		self::assertSame(strlen($grown) - strlen($chunk('vndr', 'SECRET-vendor')), strlen($file->toBinary()));
 	}
 
 	/**
@@ -618,6 +880,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 
 	public function testPngChunksThatAreNotRead()
 	{
+		TestExtensions::requireZlib();
 		$text = fn (string $keyword, string $value): string => $this->pngChunk('tEXt', $keyword . "\0" . $value);
 		$xmp = fn (string $packet): string => $this->pngChunk('iTXt', TPNG::XmpKeyword . "\0\0\0\0\0" . $packet);
 		$png = $this->png(
@@ -859,6 +1122,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 
 	public function testAPngSaysWhenItWasLastChanged()
 	{
+		TestExtensions::requireZlib();
 		$time = $this->pngChunk('tIME', pack('n', 2026) . "\x01\x02\x03\x04\x05");
 		$png = $this->png($time);
 		$file = TPNG::fromString($png);
@@ -1132,6 +1396,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 
 	public function testASecondCopyOfACarrierIsCleanedByCategoryInEveryContainer()
 	{
+		TestExtensions::requireZlib();
 		$chunk = [ContainerFixtures::class, 'chunk'];
 		$box = [ContainerFixtures::class, 'box'];
 		$first = $this->creditedPacket('first')->toPacketText();
@@ -1199,6 +1464,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 
 	public function testTheProfileUnderTheIptcKeywordIsReadInEitherShape()
 	{
+		TestExtensions::requireZlib();
 		$profile = fn (string $name, string $bytes): string => $this->pngChunk('tEXt', "Raw profile type $name\0\n$name\n" . sprintf('%8d', strlen($bytes)) . "\n" . bin2hex($bytes) . "\n");
 		$probe = new class () extends TPNG {
 			public function profile(string $name): ?string
@@ -1270,6 +1536,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 
 	public function testACarrierInAnotherToolsFormIsReadAndCleaned()
 	{
+		TestExtensions::requireZlib();
 		$chunk = [ContainerFixtures::class, 'chunk'];
 		$profile = fn (string $name, string $bytes): string => $this->pngChunk('tEXt', "Raw profile type $name\0\n$name\n" . sprintf('%8d', strlen($bytes)) . "\n" . bin2hex($bytes) . "\n");
 		$probe = new class () extends TPNG {

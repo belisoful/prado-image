@@ -16,6 +16,7 @@ use Prado\IO\Image\TPNG;
 use Prado\IO\Image\TRIFF;
 use Prado\IO\Image\TRIFFChunkType;
 use Prado\IO\Image\TRIFFList;
+use Prado\IO\Image\TIFF\TTIFFDocument;
 use Prado\IO\Image\TTIFF;
 use Prado\IO\Image\TWebP;
 use Prado\IO\TStream;
@@ -105,17 +106,21 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 	{
 		$gib = 1 << 30;
 		self::assertSame(0.5, TImageFile::DefaultBudgetShare);
+		// Half of what the limit leaves after the room PHP and the library's own classes
+		// stand in, which no ratio has a term for: the limits set here are that much over
+		// a round number.
+		self::assertSame(8 << 20, TImageFile::BudgetReserve);
 
-		ini_set('memory_limit', '16G');
+		ini_set('memory_limit', '16392M');
 		self::assertSame(8 * $gib, TImageFile::getMemoryBudget());
 		self::assertSame(intdiv(8 * $gib, TImageFile::BudgetBytesPerPart), TImageFile::getMaxParts());
 		self::assertSame($gib, TPNG::getMaxInflatedSize());
 		self::assertSame(intdiv($gib, 2), TImageGraphics::getMaxPixels());
 
 		// The limit is read each time, in whichever way PHP was given it.
-		ini_set('memory_limit', '32g');
+		ini_set('memory_limit', '32776m');
 		self::assertSame(16 * $gib, TImageFile::getMemoryBudget());
-		ini_set('memory_limit', (string) (64 * $gib));
+		ini_set('memory_limit', (string) (64 * $gib + TImageFile::BudgetReserve));
 		self::assertSame(32 * $gib, TImageFile::getMemoryBudget());
 		self::assertSame(32 * $gib, TImageFile::getMemoryBudget(), 'and parsed once for each value it takes');
 
@@ -153,14 +158,14 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		})());
 
 		// A share is of the limit the process runs under, read when it is asked for.
-		ini_set('memory_limit', '16G');
+		ini_set('memory_limit', '16392M');
 		$gib = 1 << 30;
 		foreach (['25%' => 4 * $gib, '12.5%' => 2 * $gib, ' 100 % ' => 16 * $gib, '0%' => 0] as $text => $bytes) {
 			TImageFile::setMemoryBudget($text);
 			self::assertSame($bytes, TImageFile::getMemoryBudget(), "'$text'");
 		}
 		TImageFile::setMemoryBudget('25%');
-		ini_set('memory_limit', '32G');
+		ini_set('memory_limit', '32776M');
 		self::assertSame(8 * $gib, TImageFile::getMemoryBudget());
 		self::assertSame($gib, TPNG::getMaxInflatedSize());
 
@@ -235,6 +240,62 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testALazyReadCountsWhatItHoldsAgainstTheFileCeiling()
+	{
+		$source = static fn (string $bytes) => TStream::fromString($bytes);
+		$held = function (callable $open, string $what): void {
+			try {
+				$open();
+				self::fail("$what is read whole, and over the file ceiling");
+			} catch (TIOException $e) {
+				self::assertStringContainsString('read whole beside its picture data', $e->getMessage(), $what);
+				self::assertStringContainsString('setMaxFileSize()', $e->getMessage(), $what);
+			}
+		};
+		$long = str_repeat('t', 2000);
+		$magic = "\x01" . implode('', array_map('chr', range(255, 0))) . "\0";
+		$packet = "\x21\xFF\x0BXMP DataXMP" . $long . $magic;
+		TImageFile::setMaxFileSize(1000);
+
+		// The picture data stays in the source, however long it is.
+		self::assertCount(3, TPNG::fromStreamLazy($source($this->png($this->pngChunk('IDAT', $long))))->getChunks());
+		self::assertInstanceOf(TWebP::class, TWebP::fromStreamLazy($source($this->riff('WEBP', $this->chunk('VP8 ', $long)))));
+		$frame = "\x2C" . pack('vvvv', 0, 0, 1, 1) . "\x00\x02" . str_repeat("\xFF" . str_repeat('p', 255), 8) . "\x00";
+		self::assertInstanceOf(TGIF::class, TGIF::fromStreamLazy($source($this->gif($frame))));
+
+		// What is read whole is counted.  A file that is one text chunk, one chunk of no
+		// known kind, one extension, one packet or what follows its trailer was held like
+		// a file read whole, three times over, with no ceiling asked.
+		$held(fn () => TPNG::fromStreamLazy($source($this->png($this->pngChunk('tEXt', $long)))), 'a PNG text chunk');
+		$two = $this->pngChunk('tEXt', str_repeat('t', 600)) . $this->pngChunk('zzZz', str_repeat('z', 600));
+		$held(fn () => TPNG::fromStreamLazy($source($this->png($two))), 'two PNG chunks together');
+		$held(fn () => TWebP::fromStreamLazy($source($this->riff('WEBP', $this->chunk('VNDR', $long)))), 'a WebP chunk');
+		$comment = "\x21\xFE" . str_repeat("\xFF" . str_repeat('c', 255), 8) . "\x00";
+		$held(fn () => TGIF::fromStreamLazy($source($this->gif($comment))), 'a GIF comment');
+		$held(fn () => TGIF::fromStreamLazy($source($this->gif($packet))), 'a GIF XMP packet');
+		$held(fn () => TGIF::fromStreamLazy($source($this->gif('') . $long)), 'what follows a GIF trailer');
+
+		// A scan of a TIFF holds its values: fields may be many, and all name the same bytes.
+		$fields = '';
+		foreach ([0x9000, 0x9001, 0x9002] as $tag) {
+			$fields .= pack('vvVV', $tag, 7, 600, 50);
+		}
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 3) . $fields . pack('V', 0) . str_repeat('v', 600) . str_repeat("\0", 1400);
+		$scanned = TTIFFDocument::scanStream($source($tiff));
+		self::assertSame([0x9000], array_keys($scanned->getIfd(0)->getTags()));
+		self::assertCount(2, preg_grep('/more than the scan may still hold/', $scanned->getWarnings()));
+
+		// Under the ceiling each reads as it did.
+		TImageFile::setMaxFileSize(100000);
+		self::assertSame($long, TGIF::fromStreamLazy($source($this->gif('') . $long))->getTrailingData());
+		self::assertSame($long, TGIF::fromStreamLazy($source($this->gif($packet)))->getXmpText());
+		self::assertCount(3, TTIFFDocument::scanStream($source($tiff))->getIfd(0)->getTags());
+		// A packet with more after it: the reader goes on from the end of the trailer.
+		$gif = TGIF::fromStreamLazy($source($this->gif($packet . $comment)));
+		self::assertSame($long, $gif->getXmpText());
+		self::assertSame([str_repeat('c', 2040)], $gif->getComments());
+	}
+
 	public function testTheFileCeilingFollowsTheBudget()
 	{
 		// No memory limit and so no budget: a file may be any length.
@@ -244,14 +305,14 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		// Reading and saving a file peaks at up to 3.8 times its length, so a budget allows
 		// a quarter of itself.  (The limit set here is one the suite's own memory fits under
 		// however it is run: PHP refuses a limit below what is already in use.)
-		ini_set('memory_limit', '16G');
+		ini_set('memory_limit', '16392M');
 		self::assertSame(4, TImageFile::BudgetBytesPerFileByte);
 		self::assertSame(2 << 30, TImageFile::getMaxFileSize());
 		TImageFile::setMemoryBudget('100M');
 		self::assertSame(25 << 20, TImageFile::getMaxFileSize());
-		// Half of PHP's stock 128M is a budget of 64 MiB, and so a file of 16.
-		TImageFile::setMemoryBudget(64 << 20);
-		self::assertSame(16 << 20, TImageFile::getMaxFileSize());
+		// Half of what PHP's stock 128M leaves is a budget of 60 MiB, and so a file of 15.
+		TImageFile::setMemoryBudget(60 << 20);
+		self::assertSame(15 << 20, TImageFile::getMaxFileSize());
 
 		// Its own setter moves it alone and outlasts a new budget, until it is handed back.
 		TImageFile::setMaxFileSize(1000);

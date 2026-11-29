@@ -889,6 +889,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 
 	public function testTextWithNoDeclaredCharacterSetIsReadForWhatItIs()
 	{
+		TestExtensions::requireIconv();
 		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
 		$parse = static fn (string $block, ?string $charset = null): false|TIPTC => TIPTC::parse($block, $charset);
 		// Declared nothing and wrote UTF-8, as much software does.
@@ -901,9 +902,14 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame('grüß “so”', $iptc[TIPTCTags::Headline]);
 		self::assertSame($latin, $iptc->toBinary(null, false), 'unchanged, it is written back as read');
 		// A byte Windows-1252 leaves undefined: as Latin-1, where every byte is a character
-		// (and that one a control character, which a headline does not keep).
+		// (and that one a control character, which a headline does not take: held as it was
+		// read, reported, and removed when the set is asked to conform).
 		$iptc = $parse($dataset(105, "a\x81\xE9"));
+		self::assertSame("a\u{81}é", $iptc[TIPTCTags::Headline]);
+		self::assertSame([TIPTCTags::Headline], array_keys($iptc->validate(TConformanceCategory::Type)));
+		self::assertSame(1, $iptc->conform(TConformanceCategory::Type));
 		self::assertSame('aé', $iptc[TIPTCTags::Headline]);
+		self::assertSame([], $iptc->validate(TConformanceCategory::Type));
 
 		// A fallback that is a real character set is the one used; a set given to read() is not second-guessed.
 		$block = $dataset(105, "\xA3\xF3d\xBC");
@@ -920,6 +926,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 
 	public function testAnEditedSetThatDeclaredNothingSaysWhatItIsWrittenIn()
 	{
+		TestExtensions::requireIconv();
 		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
 		$parse = static fn (string $block, ?string $charset = null): false|TIPTC => TIPTC::parse($block, $charset);
 		$declaration = "\x1C\x01\x5A\x00\x03\x1B%G";
@@ -1022,6 +1029,92 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 
 		$iptc->clear();
 		self::assertSame([], $iptc->getUnknownDatasets());
+	}
+
+	public function testARecordOfAVendorsOwnIsKeptAmongTheOthers()
+	{
+		// FotoStation writes a record 240 beside the application record.  Read as no
+		// record set at all, the block was dropped by the first write: by-line with it.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(2, 80, 'Photographer') . $dataset(240, 10, 'station');
+		$iptc = TIPTC::parse($block);
+		self::assertNotFalse($iptc);
+		self::assertSame(['Photographer'], $iptc[TIPTCTags::ByLine]);
+		self::assertSame([$dataset(240, 10, 'station')], $iptc->getUnknownDatasets());
+		self::assertSame($block, $iptc->toBinary(null, false));
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertSame($dataset(2, 80, 'Photographer') . $dataset(240, 10, 'station') . $dataset(2, 90, 'Oslo'), $iptc->toBinary('UTF-8', false));
+	}
+
+	public function testTextLongerThanItsDatasetAllowsIsHeldAsReadUntilTheSetIsAskedToConform()
+	{
+		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
+		$caption = str_repeat('c', 3000);
+		$block = $dataset(120, $caption) . $dataset(25, str_repeat('k', 100)) . $dataset(25, 'short') . $dataset(80, str_repeat('b', 60));
+		$iptc = TIPTC::parse($block);
+
+		// Editing something else used to cut each of them to its bound.
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertSame($caption, $iptc[TIPTCTags::CaptionAbstract]);
+		self::assertSame($block . $dataset(90, 'Oslo'), $iptc->toBinary('UTF-8', false));
+
+		// Reported, and cut when that is asked for -- a repeated dataset value by value.
+		$found = $iptc->validate(TConformanceCategory::Type);
+		self::assertSame([TIPTCTags::CaptionAbstract, TIPTCTags::Keywords, TIPTCTags::ByLine], array_keys($found));
+		self::assertSame(3, $iptc->conform(TConformanceCategory::Type));
+		self::assertSame(2000, strlen($iptc[TIPTCTags::CaptionAbstract]));
+		self::assertSame([str_repeat('k', 64), 'short'], $iptc[TIPTCTags::Keywords]);
+		self::assertSame([str_repeat('b', 32)], $iptc[TIPTCTags::ByLine]);
+		self::assertSame([], $iptc->validate(TConformanceCategory::Type));
+
+		// A value the caller sets is fitted as it is taken.
+		$iptc[TIPTCTags::CaptionAbstract] = $caption;
+		self::assertSame(2000, strlen($iptc[TIPTCTags::CaptionAbstract]));
+	}
+
+	public function testTextThatIsNotInTheCharacterSetItsBlockDeclaresIsNotLost()
+	{
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		// Declared UTF-8, written as Windows-1252: such a by-line was written empty by the
+		// first edit of anything else, and by a scrub of another category.
+		$block = $dataset(1, 90, "\x1B%G") . $dataset(2, 80, "Jos\xE9") . $dataset(2, 120, 'caption') . $dataset(2, 90, 'Oslo');
+		$iptc = TIPTC::parse($block);
+		self::assertSame(['José'], $iptc[TIPTCTags::ByLine]);
+		self::assertSame($block, $iptc->toBinary(null, false), 'unchanged, it is written back as read');
+		self::assertSame(1, $iptc->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 80, "Jos\xC3\xA9") . $dataset(2, 120, 'caption'), $iptc->toBinary(null, false));
+
+		// Bytes a caller sets that are not UTF-8 are read the same way, and not emptied.
+		$iptc = new TIPTC();
+		$iptc[TIPTCTags::Headline] = "gr\xFC\xDF";
+		self::assertSame('grüß', $iptc[TIPTCTags::Headline]);
+	}
+
+	public function testADesignationThisLibraryCannotNameIsReplacedWhereTheTextIsWrittenAsUtf8()
+	{
+		TestExtensions::requireIconv();
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$unnamed = $dataset(1, 90, "\x1B(~");
+		$block = $unnamed . $dataset(2, 120, "caf\xE9");
+		$iptc = TIPTC::parse($block);
+		self::assertSame('café', $iptc[TIPTCTags::CaptionAbstract]);
+		self::assertSame($block, $iptc->toBinary(null, false), 'unchanged, it is written back as read');
+
+		// Edited, the text is written as UTF-8: under the designation it was read with it
+		// would be said to be in a set it is no longer in.
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertSame(
+			$dataset(1, 90, "\x1B%G") . $dataset(2, 120, "caf\xC3\xA9") . $dataset(2, 90, 'Oslo'),
+			$iptc->toBinary(null, false),
+		);
+		// A caller that names a character set has chosen, and the designation is left.
+		self::assertSame($unnamed . $dataset(2, 120, "caf\xE9") . $dataset(2, 90, 'Oslo'), $iptc->toBinary('ISO-8859-1', false));
+
+		// Over plain text there is nothing a designation could be wrong about.
+		$plain = $unnamed . $dataset(2, 120, 'plain');
+		$iptc = TIPTC::parse($plain);
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertSame($plain . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
 	}
 
 	public function testUnknownTagKeysAreRefused()
@@ -1276,6 +1369,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 
 	public function testWithoutIconvTextPassesThroughUnconverted()
 	{
+		TestExtensions::requireIconv();
 		// ext-iconv is only suggested.  Without it nothing can be converted, so text is
 		// read and written as the bytes it is, which is what a failed conversion leaves.
 		// The block names ISO 8859-1 and holds UTF-8, so a conversion shows as mojibake.
@@ -1368,7 +1462,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 
 		// Reading it changes nothing, and it reads in the order the file had.
 		self::assertSame(['one', 'two'], $iptc[TIPTCTags::Keywords]);
-		self::assertSame(str_repeat('n', 64), $iptc[TIPTCTags::ObjectName]);
+		self::assertSame(str_repeat('n', 70), $iptc[TIPTCTags::ObjectName], 'longer than its dataset allows, and held as it was read');
 		self::assertSame(4, $iptc[TIPTCTags::EnvelopeRecordVersion]);
 		$order = [TIPTCTags::CaptionAbstract, TIPTCTags::Keywords, TIPTCTags::ObjectName, TIPTCTags::EnvelopeRecordVersion];
 		self::assertSame($order, array_keys($iptc->toArray()));
@@ -1386,7 +1480,8 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 	public function testAnEditedSetKeepsTheOrderItWasReadIn()
 	{
 		$block = $this->blockAsAnotherWriterLeftIt();
-		$name = "\x1C\x02\x05\x00\x40" . str_repeat('n', 64);
+		// The name is longer than its dataset allows: an edit of something else leaves it so.
+		$name = "\x1C\x02\x05\x00\x46" . str_repeat('n', 70);
 		$version = "\x1C\x01\x00\x00\x02\x00\x04";
 
 		// A changed value is written where the old one stood; what was read is now written

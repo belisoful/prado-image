@@ -189,6 +189,9 @@ class TJPEG extends TImageFile
 	/** @var int The maximum ICC payload bytes per APP2 segment (65533 - 14-byte header). */
 	protected const ICC_CHUNK_SIZE = 65519;
 
+	/** The most segments an ICC profile is split over: each states its number and the count in one byte. */
+	public const MaxIccSegments = 255;
+
 	/** @var string The ICC profile APP2 identifier. */
 	protected const ICC_IDENTIFIER = "ICC_PROFILE\x00";
 
@@ -233,6 +236,13 @@ class TJPEG extends TImageFile
 	 *   or null when the file held none.
 	 */
 	private ?bool $_extendedXmpDigestMatches = null;
+
+	/**
+	 * @var ?array{0: string, 1: string[]} The packet an extended XMP packet was merged
+	 *   into, and what it was read from: the main packet, then the payload of each
+	 *   extension segment.  Null when the file held none.
+	 */
+	private ?array $_extendedXmpAsRead = null;
 
 	/** @var string The preserved entropy-coded scan (from the SOS marker to the end). */
 	private string $_scan = '';
@@ -1068,7 +1078,9 @@ class TJPEG extends TImageFile
 	 * parse, is an unread carrier; any other application segment is a block of unknown
 	 * purpose, where vendors keep what they like.  The tables, the frame and the scan are
 	 * the picture, and Adobe's APP14 says how its colors are stored: none of those is
-	 * reported.
+	 * reported.  A segment under a marker the standard reserves, or longer than its marker
+	 * allows ({@see isPictureMarker()}), is a block of unknown purpose as well: no decoder
+	 * reads it, which is what makes it a place to keep something.
 	 * @param int $marker The marker byte.
 	 * @param string $payload The segment payload.
 	 * @param bool $read Whether the segment is a {@see findReadCopies() further copy that is read}.
@@ -1078,8 +1090,15 @@ class TJPEG extends TImageFile
 	 */
 	protected function classifyUnreadSegment(int $marker, string $payload, bool $read = false): ?array
 	{
-		if ($read || $marker < self::APP0 || $marker > self::APP15 || $marker === self::APP14) {
+		if ($read) {
 			return null;   // a second copy that is read is cleaned by category like the first
+		}
+		if ($marker < self::APP0 || $marker > self::APP15) {
+			return static::isPictureMarker($marker, $payload) ? null
+				: ['segments under a reserved marker', TPrivacyCategory::UnknownBlock, 'a marker the standard defines no segment for, where no decoder looks'];
+		}
+		if ($marker === self::APP14 && str_starts_with($payload, 'Adobe')) {
+			return null;   // how the colors are stored; any other APP14 is a vendor's own
 		}
 		$carrier = match (true) {
 			$marker === self::APP1 && str_starts_with($payload, TEXIF::ExifSignature) => 'Exif',
@@ -1088,12 +1107,33 @@ class TJPEG extends TImageFile
 			$marker === self::APP0 && (TJFIF::isJFIF($payload) || TJFXX::isJFXX($payload)) => 'JFIF',
 			$marker === self::APP12 && TPictureInfo::isPictureInfo($payload) => 'picture information',
 			$marker === self::APP13 && $this->isIptc($payload) => 'IPTC',
+			$marker === self::APP13 && str_starts_with($payload, TPhotoshopIRB::Signature) => 'Photoshop',
 			default => null,
 		};
 		if ($carrier !== null) {
 			return ["$carrier segments not read", TPrivacyCategory::UnreadCarrier, 'a second copy that did not parse, one more than are read, or one the library does not read twice'];
 		}
 		return ['application segments of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a carrier this library knows'];
+	}
+
+	/**
+	 * Tells whether a segment outside the application markers is one the picture is made
+	 * of or a comment: a frame header, a table, the restart interval, the number of lines,
+	 * the two segments of a hierarchical picture.  `EXP` holds one byte by its definition,
+	 * and one holding more is not that segment.  What is left is `JPG` and `JPG0` to
+	 * `JPG13`, which the standard reserves, and the markers below `SOF0`.
+	 * @param int $marker The marker byte.
+	 * @param string $payload The segment payload.
+	 * @return bool Whether a decoder of the picture, or {@see getComment()}, reads the segment.
+	 */
+	protected static function isPictureMarker(int $marker, string $payload): bool
+	{
+		return match (true) {
+			$marker === self::JPG => false,
+			$marker >= self::SOF0 && $marker <= self::SOF15 => true,   // the frames, and the Huffman and arithmetic tables among them
+			$marker === self::EXP => strlen($payload) === 1,
+			default => in_array($marker, [self::DQT, self::DNL, self::DRI, self::DHP, self::COM], true),
+		};
 	}
 
 	/**
@@ -1176,7 +1216,18 @@ class TJPEG extends TImageFile
 		}
 		if ($chunks['irb'] !== []) {
 			$irb = static::IrbClass::parse(static::IrbClass::joinSegments($chunks['irb']));
-			if ($irb !== false) {
+			if ($irb === false) {
+				// Not read, and so not written from what was read: the segments go back as
+				// they came, in the place of the first, where a block that reads as absent
+				// was a block the first write dropped.
+				$segments = [];
+				foreach ($this->getSegmentsDirect() as $segment) {
+					foreach ($segment['kind'] === 'irb' ? $chunks['irb'] : [null] as $payload) {
+						$segments[] = $payload === null ? $segment : ['marker' => self::APP13, 'kind' => 'raw', 'payload' => $payload];
+					}
+				}
+				$this->setSegmentsDirect($segments);
+			} else {
 				$this->setPhotoshopIRB($irb);
 				$this->_asRead['irb'] = $chunks['irb'];
 				// The record set the block holds is the file's.  A segment of the older
@@ -1369,9 +1420,16 @@ class TJPEG extends TImageFile
 			return;
 		}
 		$this->_extendedXmpDigestMatches = strtoupper(md5($text)) === strtoupper($wanted);
+		$read = [(string) $this->getXmpText()];
+		foreach ($payloads as $payload) {
+			if (strlen($payload) >= 40 && substr($payload, 0, 32) === $wanted) {
+				$read[] = $payload;
+			}
+		}
 		$main->merge($extended);
 		$main->removeProperty(TXMP::NS_NOTE, 'HasExtendedXMP');
 		$this->setXmpText($main->toPacketText());
+		$this->_extendedXmpAsRead = [(string) $this->getXmpText(), $read];
 	}
 
 	/**
@@ -1385,6 +1443,17 @@ class TJPEG extends TImageFile
 		$text = $this->getXmpText();
 		if ($text === null) {
 			return '';
+		}
+		if ($this->_extendedXmpAsRead !== null && $this->_extendedXmpAsRead[0] === $text) {
+			// The packet the two were read as, unchanged: written as the main packet and
+			// the extension the file had.  Composed afresh, everything went to the
+			// extension, and a reader that knows only the main packet then saw none of
+			// what the file had shown it.
+			$out = '';
+			foreach ($this->_extendedXmpAsRead[1] as $index => $payload) {
+				$out .= $this->segmentBytes(self::APP1, ($index === 0 ? self::XMP_IDENTIFIER : self::XMP_EXTENSION_IDENTIFIER) . $payload);
+			}
+			return $out;
 		}
 		if (strlen($text) <= static::XMP_CHUNK_SIZE) {
 			return $this->segmentBytes(self::APP1, self::XMP_IDENTIFIER . $text);
@@ -1994,7 +2063,12 @@ class TJPEG extends TImageFile
 		if ($irb === null) {
 			return '';
 		}
-		$irb->setIPTC($this->getIptcDirect());
+		// The file's record set goes into the block -- and a resource that did not read as
+		// one stays where it is: there being no set to write is then no reason to remove it.
+		$iptc = $this->getIptcDirect();
+		if ($iptc !== null || !$irb->getHasUnreadIptc()) {
+			$irb->setIPTC($iptc);
+		}
 		// Read again from the segments it came in, the block composes to nothing when it
 		// does not read and to its own segments otherwise.
 		$recompose = static fn (array $read): array => array_merge([], ...array_map(
@@ -2051,6 +2125,10 @@ class TJPEG extends TImageFile
 		// differs from the way it came in by nothing but where it is cut.
 		$split = static function (string $profile): array {
 			$chunks = str_split($profile, static::ICC_CHUNK_SIZE);
+			if (count($chunks) > self::MaxIccSegments) {
+				// One more and the count wraps to zero: a profile no reader can put together.
+				throw new TIOException('jpeg_icc_too_long', self::MaxIccSegments * static::ICC_CHUNK_SIZE, self::MaxIccSegments, strlen($profile));
+			}
 			return array_map(static fn (int $index): string => static::ICC_IDENTIFIER . chr($index + 1) . chr(count($chunks)) . $chunks[$index], array_keys($chunks));
 		};
 		$join = static function (array $read): string {

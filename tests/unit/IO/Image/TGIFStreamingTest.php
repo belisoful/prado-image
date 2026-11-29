@@ -100,6 +100,14 @@ class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex((string) TGIF::fromString($gif)->toBinary()), bin2hex($target->getContents()));
 	}
 
+	public function testALazyReadOfAGifWithNoTrailerEndsWhereTheFileDoes()
+	{
+		$gif = 'GIF89a' . pack('vv', 1, 1) . "\x00\x00\x00" . "\x21\xFE\x04keep\x00";
+		$image = TGIF::fromStreamLazy(TStream::fromString($gif));
+		self::assertSame(['keep'], $image->getComments());
+		self::assertSame('', $image->getTrailingData());
+	}
+
 	public function testALazyReadOfAGifThatEndsInsideABlockFails()
 	{
 		// A reader that goes on with the bytes there were never learns the file has ended:

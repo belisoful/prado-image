@@ -63,7 +63,10 @@ trait TStreamIOTrait
 			$length = strlen($bytes);
 			$total = 0;
 			while ($total < $length) {
-				$written = $target->write($total === 0 ? $bytes : substr($bytes, $total));
+				// Only what a call may take is cut from the rest.  Cut whole on every pass,
+				// the rest was copied once for each write a slow target accepted in part: the
+				// square of their count.
+				$written = $target->write($total === 0 ? $bytes : substr($bytes, $total, 0x10000));
 				if ($written < 1) {
 					throw new TIOException('streamio_write_failed', $total, $length);
 				}
@@ -93,7 +96,8 @@ trait TStreamIOTrait
 	 * What this does not do: the new file is not flushed to the disk before the rename, so
 	 * a power failure just after can still lose it; and since it is a new file, the owner,
 	 * any access-control list and any hard links of the old one do not carry over -- only
-	 * the permission bits.  A link is followed wherever it leads, so a caller writing into a
+	 * the permission bits, and of those not the set-user-id, set-group-id and sticky bits.
+	 * A file that does not allow writing is not replaced, though a rename would do it.  A link is followed wherever it leads, so a caller writing into a
 	 * directory other people can write to checks for one itself.  The messages of the
 	 * exceptions name the path as it was given.
 	 * @param string $path The destination file path.
@@ -108,6 +112,9 @@ trait TStreamIOTrait
 		}
 		if (stripos($path, 'file://') === 0) {
 			$path = substr($path, 7);   // a file by its long name is replaced like any other
+			if (stripos($path, 'localhost/') === 0) {
+				$path = substr($path, 9);   // and so is one whose long name says which host: this one
+			}
 		}
 		$target = str_contains($path, '://') ? null : self::replaceableFile($path);
 		if ($target === null) {
@@ -116,6 +123,11 @@ trait TStreamIOTrait
 				throw new TIOException('imagefile_unwritable', $path);
 			}
 			return $written;
+		}
+		if (is_file($target) && !is_writable($target)) {
+			// Renaming a new file over it asks leave of the directory alone, and so would
+			// replace a file that says it is not to be written to.
+			throw new TIOException('imagefile_read_only', $path);
 		}
 		// Named for nothing but chance, so a target whose own name is as long as a name may
 		// be still has room for one beside it.
@@ -129,7 +141,7 @@ trait TStreamIOTrait
 		// others for as long as the write took.
 		$mode = @fileperms($target);
 		if ($mode !== false) {
-			@chmod($temp, $mode & 0o7777);
+			@chmod($temp, $mode & 0o777);
 		}
 		$written = false;
 		try {

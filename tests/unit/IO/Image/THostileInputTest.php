@@ -17,6 +17,7 @@ use Prado\IO\Image\TJXL;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TEXIFTags;
 use Prado\IO\Image\Meta\TIPTC;
+use Prado\IO\Image\Meta\TJFXX;
 use Prado\IO\Image\Meta\Makernote\TCanonMakernote;
 use Prado\IO\Image\Meta\Makernote\TKonicaMinoltaMakernote;
 use Prado\IO\Image\Meta\Makernote\TMakernote;
@@ -548,7 +549,7 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		// bytes that state 30,000 by 30,000 took gigabytes, in memory PHP's limit does not
 		// count where the library is the system's own.
 		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 30000, 30000) . "\x01\x01\x11\x00" . "\xFF\xD9";
-		$limit = (string) ini_set('memory_limit', '128M');
+		$limit = (string) ini_set('memory_limit', '136M');   // a budget of 64 MiB: half of what the reserve leaves
 		try {
 			self::assertSame(1 << 24, TImageGraphics::getMaxDecodedPixels(), 'four bytes of the budget a pixel');
 			ini_set('memory_limit', '-1');
@@ -567,6 +568,39 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 			TImageGraphics::setMaxDecodedPixels(null);
 			ini_set('memory_limit', $limit);
 		}
+	}
+
+	public function testWhatIsNoFileAndNoPictureIsRefusedAsOne()
+	{
+		// A path that names no file -- none at all, one with a NUL in it, a directory --
+		// is answered like any file that cannot be opened, and not with an error of
+		// another kind from the function that was to open it.
+		foreach (['', "a\0b", __DIR__] as $path) {
+			foreach ([static fn () => TJPEG::fromFile($path), static fn () => TEXIF::scanFile($path)] as $read) {
+				try {
+					$read();
+					self::fail('a path that names no file was read');
+				} catch (TIOException $e) {
+					self::assertStringContainsString('cannot be read', $e->getMessage());
+				}
+			}
+		}
+		$jpeg = TJPEG::fromString($this->jpeg(''));
+		foreach (['', "a\0b"] as $path) {
+			try {
+				$jpeg->save($path);
+				self::fail('a path that names no file was written');
+			} catch (TIOException $e) {
+				self::assertStringContainsString('cannot be written', $e->getMessage());
+			}
+		}
+
+		// A thumbnail of pixels cut off before the two bytes that state its size is none.
+		self::assertFalse(TJFXX::parse("JFXX\0\x11\x05"));
+		self::assertFalse(TJFXX::parse("JFXX\0\x13"));
+		self::assertNotFalse(TJFXX::parse("JFXX\0\x13\x01\x01abc"));
+		// Fewer pixels than the dimensions state build no image.
+		self::assertFalse(TImageGraphics::fromRgbPixels('abc', 2, 2));
 	}
 
 	public function testALongFieldOfBytesIsHeldAsItsBytes()
@@ -925,6 +959,7 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 
 	public function testFurtherCopiesAreReadOneAtATimeAndOnlySoMany()
 	{
+		TestExtensions::requireZlib();
 		// Every copy of a carrier beside the one that is read was read and held before any
 		// was cleaned: twenty compressed packets of eight megabytes each, in a file of 156
 		// kilobytes, were 160 megabytes at once.  Each is now read, cleaned and let go

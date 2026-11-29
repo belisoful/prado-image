@@ -126,6 +126,29 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		self::assertSame("\x1C\x02\x78\x00\x06edited" . "\x1C\x02\x05\x00\x04name", $irb->getResource(TPhotoshopResource::IptcNaa)->getData());
 	}
 
+	public function testAResourceNameLongerThanItsLengthByteCanStateIsRefused()
+	{
+		// The name is stored behind one byte that states its length.  One of 300 bytes was
+		// written with a length of 44, and the rest of it read back as the resource's data.
+		$name = str_repeat('n', 255);
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(0x0BB7, 'data', $name));
+		$round = TPhotoshopIRB::parse($irb->toBinary());
+		self::assertSame($name, $round->getResource(0x0BB7)->getName());
+		self::assertSame('data', $round->getResource(0x0BB7)->getData());
+
+		$resource = new TPhotoshopResource(0x0BB7, 'data');
+		try {
+			$resource->setName($name . 'n');
+			self::fail('a name of 256 bytes cannot be stated');
+		} catch (\Prado\Exceptions\TInvalidDataValueException $refused) {
+			self::assertStringContainsString('at most 255 bytes', $refused->getMessage());
+		}
+		self::assertSame('', $resource->getName());
+		$this->expectException(\Prado\Exceptions\TInvalidDataValueException::class);
+		new TPhotoshopResource(0x0BB7, 'data', $name . 'n');
+	}
+
 	public function testGetIptcAnswersNullForAnUnparsableResource()
 	{
 		$irb = new TPhotoshopIRB();
@@ -136,6 +159,23 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		// ... and the resource itself is left exactly as it was found.
 		self::assertSame('not an IIM dataset', $irb->getResource(TPhotoshopResource::IptcNaa)->getData());
 		self::assertCount(1, $irb);
+
+		// It is told apart from a block with none, reported, and removed only when a
+		// carrier that was not read is asked to go.
+		self::assertTrue($irb->getHasUnreadIptc());
+		self::assertSame(['IPTC resource not read'], array_keys($irb->getUnreadData()));
+		self::assertSame(['IPTC resource not read'], array_keys($irb->getUnreadData(TPrivacyCategory::UnreadCarrier)));
+		self::assertSame(0, $irb->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnreadCarrier));
+		self::assertCount(1, $irb);
+		self::assertSame(1, $irb->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertCount(0, $irb);
+
+		self::assertFalse($irb->getHasUnreadIptc());
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::IptcNaa, ''));
+		self::assertFalse($irb->getHasUnreadIptc(), 'an empty resource holds nothing to read');
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::IptcNaa, "\x1C\x02\x05\x00\x04name"));
+		self::assertFalse($irb->getHasUnreadIptc());
+		self::assertSame([], $irb->getUnreadData());
 	}
 
 	public function testDecoders()

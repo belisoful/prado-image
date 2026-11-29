@@ -88,6 +88,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testEveryContainerPersistsWhatItAccepts()
 	{
+		TestExtensions::requireZlib();
 		$profile = ICCProfileBuilder::sRgb();
 		$cases = [
 			'JPEG' => [TJPEG::class, $this->jpeg()],
@@ -183,6 +184,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testARoundTripLeavesTheIptcOfAJpegOrPngByteForByte()
 	{
+		TestExtensions::requireZlib();
 		// The block as Photoshop writes it into a JPEG: an APP13 segment after the SOI marker.
 		$payload = "Photoshop 3.0\0" . $this->foreignIrb()->toBinary();
 		$jpeg = $this->jpeg();
@@ -357,6 +359,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngCarriersRoundTrip()
 	{
+		TestExtensions::requireZlib();
 		$profile = ICCProfileBuilder::sRgb();
 		$png = TPNG::fromString($this->png());
 		$png->setICCProfile($profile);
@@ -382,6 +385,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngCarriersAreRemovable()
 	{
+		TestExtensions::requireZlib();
 		$png = TPNG::fromString($this->png());
 		$png->setICCProfile(ICCProfileBuilder::sRgb());
 		$png->setEXIF($this->exif());
@@ -448,6 +452,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngRasterRoundTripCarriesMetadata()
 	{
+		TestExtensions::requireZlib();
 		$profile = ICCProfileBuilder::sRgb();
 		$png = TPNG::fromString($this->png());
 		$png->setICCProfile($profile);
@@ -481,6 +486,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngReadsForeignRawProfileForms()
 	{
+		TestExtensions::requireZlib();
 		// A bare IIM block under the other keyword other writers use, and hexadecimal
 		// broken across lines with stray whitespace, both decode.
 		$png = TPNG::fromString($this->png());
@@ -565,6 +571,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngReadsACompressedITxtPacketAndSkipsMalformedOnes()
 	{
+		TestExtensions::requireZlib();
 		$packet = $this->xmp()->toPacketText();
 		// iTXt: keyword, NUL, compression flag and method, language tag, translated
 		// keyword, then the text — deflated when the flag is 1.
@@ -637,6 +644,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngUninflatableCompressedTextReadsAsAbsent()
 	{
+		TestExtensions::requireZlib();
 		// A zTXt chunk holds one compression-method byte and then deflated bytes; when
 		// those do not inflate the carrier is absent, not partially read.
 		$png = TPNG::fromString($this->png());
@@ -673,6 +681,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngCompressedChunksInflateOnlyUpToTheCeiling()
 	{
+		TestExtensions::requireZlib();
 		// Each of the three compressed carriers inflates past the probe's 1 KiB ceiling:
 		// the stock class reads them, the probe reads them as absent rather than
 		// allocating whatever the stream asks for.
@@ -730,6 +739,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngWithoutZlibReadsCompressedChunksAsAbsentAndRefusesToWriteThem()
 	{
+		TestExtensions::requireZlib();
 		$png = TPNG::fromString($this->png());
 		$png->setICCProfile(ICCProfileBuilder::sRgb());
 		$png->setIPTC($this->iptc('Deflated'));
@@ -777,6 +787,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testPngKeepsTheResourceBlockWhenOnlyItsIptcIsDropped()
 	{
+		TestExtensions::requireZlib();
 		// The 8BIM block carries more than IPTC; dropping the record set must redact it
 		// out of the block, not throw the block (and the other resources) away.
 		$png = TPNG::fromString($this->png());

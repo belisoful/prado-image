@@ -364,6 +364,14 @@ class TTIFFDocument extends TComponent
 					$this->addWarning("tag $tagId value of $byteSize bytes exceeds the $maxTagBytes-byte scan cap");
 					continue;
 				}
+				// A scan holds the values and leaves the picture where it is, so the values
+				// are what counts against the file ceiling: fields may be many, each under
+				// its own cap, and all name the same bytes.
+				$ceiling = TImageFile::getMaxFileSize();
+				if ($ceiling !== null && $this->_claimedBytes + $byteSize > $ceiling) {
+					$this->addWarning("tag $tagId value of $byteSize bytes is more than the scan may still hold");
+					continue;
+				}
 				$this->claimBytes($byteSize);
 				$this->countValues($type, $valueCount);
 				try {

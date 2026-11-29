@@ -459,6 +459,7 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 
 	public function testPngScrubReachesEveryCarrier()
 	{
+		TestExtensions::requireZlib();
 		$this->assertContainerScrubReachesEveryCarrier(
 			TPNG::class,
 			$this->encoded('imagepng'),

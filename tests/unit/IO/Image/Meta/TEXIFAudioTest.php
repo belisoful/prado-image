@@ -121,6 +121,7 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 
 	public function testUnicodeUserCommentAndRemoval()
 	{
+		TestExtensions::requireIconv();
 		$audio = TEXIFAudio::fromString($this->waveBytes(['ever' => '0300']));
 		$audio->setUserComment('メモ 音声');
 		self::assertSame('UNICODE', $audio->getUserCommentCharset());

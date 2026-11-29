@@ -187,6 +187,15 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public const DefaultBudgetShare = 0.5;
 
+	/**
+	 * What a share of the memory limit is taken of: the limit less this much, which is
+	 * what PHP, the autoloader and the classes of this library hold before a file is read
+	 * (measured at 5 to 6 MiB with every container and carrier loaded).  The ratios have
+	 * no term for it, so under a limit of 16 MiB a file at its ceiling otherwise ran out
+	 * of memory for want of the room the library itself stands in.
+	 */
+	public const BudgetReserve = 0x800000;
+
 	/** @var ?int The part ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxParts = null;
 
@@ -294,6 +303,23 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
+	 * Refuses a file whose parts that are read whole are together longer than the
+	 * {@see getMaxFileSize() file ceiling}.  A lazy reader leaves the picture data in its
+	 * source and holds everything else, each part about three times over while it is
+	 * written back; a file that is one text chunk or one extension is then held like a
+	 * file read whole, and is refused as that one is.
+	 * @param int $bytes The bytes read whole so far.
+	 * @throws TIOException When they are over the ceiling.
+	 */
+	public static function assertHeldSize(int $bytes): void
+	{
+		$ceiling = self::getMaxFileSize();
+		if ($ceiling !== null && $bytes > $ceiling) {
+			throw new TIOException('imagefile_parts_too_long', $ceiling);
+		}
+	}
+
+	/**
 	 * Returns the memory budget: the memory the library sizes its four ceilings on
 	 * untrusted input to.  PHP cannot catch running out of memory, so the library refuses,
 	 * with an exception, what would not fit -- and the budget is what says how much that is:
@@ -329,7 +355,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			return self::$_budget;
 		}
 		$limit = self::memoryLimit();
-		return $limit === null ? null : (int) ($limit * self::$_budget);
+		return $limit === null ? null : (int) (max(0, $limit - self::BudgetReserve) * self::$_budget);
 	}
 
 	/**

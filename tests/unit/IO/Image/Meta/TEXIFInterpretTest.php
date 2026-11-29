@@ -9,6 +9,7 @@ class TEXIFInterpretTest extends PHPUnit\Framework\TestCase
 {
 	public function testCodedStringUserComment()
 	{
+		TestExtensions::requireIconv();
 		$ascii = new TTIFFTag(37510, TTIFFDataType::Undefined, "ASCII\x00\x00\x00Hello EXIF\x00");
 		self::assertSame('Hello EXIF', TEXIFTags::textValue($ascii, TEXIFTags::EXIF));
 
@@ -21,6 +22,7 @@ class TEXIFInterpretTest extends PHPUnit\Framework\TestCase
 
 	public function testCodedStringUnicodeByteOrderIsNamedNotGuessed()
 	{
+		TestExtensions::requireIconv();
 		// 'UTF-16' without a byte-order mark is big-endian by the Unicode default, and
 		// that is what encodeCodedString() writes -- but iconv's bare 'UTF-16' resolves
 		// the default per platform (libiconv big-endian, glibc little-endian), so an
@@ -143,6 +145,7 @@ class TEXIFInterpretTest extends PHPUnit\Framework\TestCase
 
 	public function testCodedStringJisAndTruncatedUnicode()
 	{
+		TestExtensions::requireIconv();
 		// The JIS (ISO-2022-JP) charset of the coded-string form round trips.
 		$coded = TEXIFTags::encodeCodedString('日本語', 'JIS');
 		self::assertStringStartsWith("JIS\0\0\0\0\0", $coded);
@@ -239,6 +242,7 @@ class TEXIFInterpretTest extends PHPUnit\Framework\TestCase
 
 	public function testCodedStringThatCannotBeConverted()
 	{
+		TestExtensions::requireIconv();
 		// Text ending mid-character cannot be converted at all (iconv answers false
 		// whether or not it is asked to ignore): the charset marker is written with an
 		// empty payload rather than raising.
@@ -291,6 +295,7 @@ class TEXIFInterpretTest extends PHPUnit\Framework\TestCase
 
 	public function testCodedStringsWithoutIconv()
 	{
+		TestExtensions::requireIconv();
 		// ext-iconv is only suggested.  Without it ASCII still round-trips; a comment in a
 		// charset that needs converting reads as one that does not convert, and writing
 		// one is refused, since it would otherwise be written empty.

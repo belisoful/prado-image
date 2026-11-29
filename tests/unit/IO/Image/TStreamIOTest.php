@@ -175,6 +175,15 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex($expected), bin2hex($trickle->buffer));
 		self::assertSame((int) ceil(strlen($expected) / 5), $trickle->writes);
 
+		// A call is handed all there is to write, and once the stream has taken less than
+		// it was given, a bounded piece of the rest: handed all of the rest every time,
+		// the rest was copied for every call, the square of their count.
+		$long = TJPEG::fromString($this->jpegBytes() . str_repeat('t', 300000));
+		$slow = new TChunkedWriteStream(4000);
+		self::assertSame(strlen($long->toBinary()), $long->writeTo($slow));
+		self::assertSame(bin2hex($long->toBinary()), bin2hex($slow->buffer));
+		self::assertSame([strlen($long->toBinary()), 0x10000], [$slow->largest, $slow->largestAfterFirst]);
+
 		// A stream that stops accepting bytes raises rather than looping forever.
 		$stalled = new TChunkedWriteStream(0);
 		try {
@@ -318,6 +327,12 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 			clearstatcache();
 			self::assertNotSame($before, fileinode($path), 'written beside and renamed over, not in place');
 			self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents($path)));
+			// The long name may say which host the file is on, where that is this one.
+			$before = fileinode($path);
+			$jpeg->save('file://localhost' . $path);
+			clearstatcache();
+			self::assertNotSame($before, fileinode($path));
+			self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
 
 			// And a write that fails leaves it whole, as for any other path.
 			$original = (string) file_get_contents($path);
@@ -428,6 +443,31 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 			} finally {
 				chmod($dir, 0o755);
 			}
+		});
+	}
+
+	public function testAFileThatDoesNotAllowWritingIsNotReplaced()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			// Its directory takes a new file and a rename, which is all replacing it
+			// needs: the file's own word that it is not to be written to is asked for.
+			chmod($path, 0o444);
+			clearstatcache();
+			if (is_writable($path)) {
+				self::markTestSkipped('this user writes to a read-only file');
+			}
+			$original = (string) file_get_contents($path);
+			$before = fileinode($path);
+			try {
+				$this->editedJpeg($path)->save($path);
+				self::fail('a file that does not allow writing was replaced');
+			} catch (TIOException $e) {
+				self::assertStringContainsString('does not allow writing', $e->getMessage());
+			}
+			clearstatcache();
+			self::assertSame($before, fileinode($path));
+			self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+			self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
 		});
 	}
 

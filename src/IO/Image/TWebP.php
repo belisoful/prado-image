@@ -63,6 +63,12 @@ class TWebP extends TImageFile
 	/** The VP8X flag bit marking an ICC profile chunk present. */
 	public const Vp8xICCFlag = 0x20;
 
+	/** The length of what an animation frame opens with: its place, its size, how long it is shown and how it is drawn. */
+	public const FrameHeaderLength = 16;
+
+	/** The chunks an animation frame's picture is made of. */
+	public const FramePictureChunks = [TRIFFChunkType::Alpha, TRIFFChunkType::Vp8, TRIFFChunkType::Vp8Lossless];
+
 	/**
 	 * @var string[] The chunk order the WebP container specification defines: the
 	 *   extended header, then the color profile, then the animation and image data, then
@@ -490,9 +496,43 @@ class TWebP extends TImageFile
 		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
 			$kinds[$name] ??= [$category, $what, 0, 0];
 			$kinds[$name][2]++;
-			$kinds[$name][3] += $chunks[$index]->getSize();
+			$kinds[$name][3] += $chunks[$index]->getHeldSize();
 		}
 		$found = [];
+		// A frame of an animation is its place, its picture and nothing more: a chunk of
+		// any other kind inside one is read by no decoder, whatever it is named.
+		$inFrames = [0, 0];
+		foreach ($chunks as $chunk) {
+			if ($chunk->getType() === TRIFFChunkType::AnimationFrame && !$chunk->getIsDeferred()) {
+				[$count, $bytes] = static::sortFrame($chunk->getData());
+				$inFrames = [$inFrames[0] + $count, $inFrames[1] + $bytes];
+			}
+		}
+		if ($inFrames[0] > 0) {
+			$found['chunks of unknown purpose in animation frames'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread($inFrames[0], 'chunk', $inFrames[1], 'not a chunk a frame is made of'),
+				function (): void {
+					foreach ($this->_riff->getChunks() as $chunk) {
+						if ($chunk->getType() === TRIFFChunkType::AnimationFrame && !$chunk->getIsDeferred()) {
+							$chunk->setData(static::sortFrame($chunk->getData())[2]);
+						}
+					}
+				},
+			];
+		}
+		// A RIFF chunk after the picture's own is an appended file, like any other bytes there.
+		$trailing = (int) $this->_riff?->getSegmentsLength() + (int) $this->_riff?->getTrailingLength();
+		if ($trailing > 0) {
+			$found['data after the end of the image'] = [
+				TPrivacyCategory::TrailingData,
+				sprintf('%d bytes where no decoder of the picture looks', $trailing),
+				function (): void {
+					$this->_riff->removeSegments();
+					$this->_riff->removeTrailingData();
+				},
+			];
+		}
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
 				$unread = array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name);
@@ -505,6 +545,40 @@ class TWebP extends TImageFile
 			}];
 		}
 		return $found;
+	}
+
+	/**
+	 * Goes through what an animation frame holds after its sixteen bytes of place, size
+	 * and timing: the picture -- `ALPH`, `VP8 ` or `VP8L` -- and whatever else was put
+	 * there.  Nothing is kept of the walk but the count, so a frame of any number of
+	 * chunks costs no more than its length.  A frame opened lazily is not held, and is not
+	 * gone through.
+	 * @param string $data The frame chunk's payload.
+	 * @return array{0: int, 1: int, 2: string} The chunks that are no part of the picture,
+	 *   bytes that are no chunk counted as one; their length; and the frame without them.
+	 */
+	protected static function sortFrame(string $data): array
+	{
+		$length = strlen($data);
+		$kept = substr($data, 0, self::FrameHeaderLength);
+		$count = 0;
+		$at = self::FrameHeaderLength;
+		while ($at + 8 <= $length) {
+			$size = unpack('V', substr($data, $at + 4, 4))[1];
+			$whole = min($length - $at, 8 + $size + ($size & 1));
+			if (in_array(substr($data, $at, 4), self::FramePictureChunks, true)) {
+				$kept .= substr($data, $at, $whole);
+			} else {
+				$count++;
+			}
+			$at += $whole;
+		}
+		if ($at < $length && trim(substr($data, $at), "\0") !== '') {
+			$count++;   // what is left is no chunk, and is not padding either
+		} else {
+			$kept .= substr($data, $at);
+		}
+		return [$count, $length - strlen($kept), $kept];
 	}
 
 	/**

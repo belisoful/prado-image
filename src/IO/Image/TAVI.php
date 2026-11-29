@@ -527,6 +527,9 @@ class TAVI extends TImageFile
 	 */
 	public function getCanRearrange(): bool
 	{
+		if ($this->getHasMovieSegments()) {
+			return false;   // the chunks after the first lie where an index says they do
+		}
 		if ($this->getRIFF()->getList(TRIFFChunkType::HeaderList)?->getChunk(TRIFFChunkType::OpenDmlIndex) !== null) {
 			return false;
 		}
@@ -627,8 +630,12 @@ class TAVI extends TImageFile
 			$this->rearrangeChunk($index, $chunk);
 			return;
 		}
+		// Where the movie continues in further RIFF chunks, the first keeps its length
+		// whatever is written: its end is no longer past every offset.
+		$held = $this->getHasMovieSegments();
 		if ($index === null) {
 			if ($chunk !== null && !$this->placeInPadding($chunk)) {
+				$this->assertMayGrow();
 				$riff->addChunk($chunk);   // nothing moves: the end is past every offset
 			}
 			return;
@@ -636,7 +643,7 @@ class TAVI extends TImageFile
 		$chunks = $riff->getChunks();
 		$movi = $this->findMoviIndex();
 		$existing = $chunks[$index];
-		if ($movi === null || $index > $movi) {
+		if (!$held && ($movi === null || $index > $movi)) {
 			// Past the media, so the bytes are free to change length.
 			if ($chunk === null) {
 				unset($chunks[$index]);
@@ -658,11 +665,41 @@ class TAVI extends TImageFile
 		}
 		// It outgrew its own slot, so the slot becomes padding and the chunk looks for room
 		// among the file's other padding before resorting to the end.
+		$before = $chunks;
 		$chunks[$index] = $this->junk($existing->getSize());
 		$riff->setChunks($chunks);
 		$this->mergeAdjacentPadding();
 		if ($chunk !== null && !$this->placeInPadding($chunk)) {
+			if ($held) {
+				$riff->setChunks($before);   // undone: a write that is refused leaves the file as it was
+			}
+			$this->assertMayGrow();
 			$riff->addChunk($chunk);
+		}
+	}
+
+	/**
+	 * Indicates whether the movie continues in further RIFF chunks after its first, as an
+	 * OpenDML file longer than one chunk may be does: chunks of the form `AVIX`, each
+	 * holding more of the media.  They are the movie as much as the first is -- kept by
+	 * every write and by a scrub of everything -- and an index addresses them by where
+	 * they lie, so the first chunk may not change its length ahead of them.
+	 * @return bool Whether `AVIX` chunks follow the first.
+	 */
+	public function getHasMovieSegments(): bool
+	{
+		return $this->getRIFF()->getSegmentForm() === TRIFFChunkType::OpenDmlSegment;
+	}
+
+	/**
+	 * Refuses a write that would lengthen the first RIFF chunk of a movie that continues
+	 * in further ones ({@see getHasMovieSegments()}).
+	 * @throws TIOException When a longer first chunk would move the ones after it.
+	 */
+	protected function assertMayGrow(): void
+	{
+		if ($this->getHasMovieSegments()) {
+			throw new TIOException('avi_segments_stay');
 		}
 	}
 
@@ -680,7 +717,7 @@ class TAVI extends TImageFile
 		$riff = $this->getRIFF();
 		$chunks = $riff->getChunks();
 		$free = $this->getCanRearrange();
-		$movi = $this->findMoviIndex();
+		$movi = $this->getHasMovieSegments() ? PHP_INT_MAX : $this->findMoviIndex();   // every chunk is ahead of the further segments
 		$padded = false;
 		foreach ($indexes as $index) {
 			if ($free || $movi === null || $index > $movi) {
@@ -935,16 +972,31 @@ class TAVI extends TImageFile
 		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
 			$kinds[$name] ??= [$category, $what, 0, 0];
 			$kinds[$name][2]++;
-			$kinds[$name][3] += $chunks[$index]->getSize();
+			$kinds[$name][3] += $chunks[$index]->getHeldSize();
 		}
 		foreach ($this->classifyHeaderChunks() as [$list, $index, $name, $category, $what]) {
 			if ($category & TPrivacyCategory::Unread) {
 				$kinds[$name] ??= [$category, $what, 0, 0];
 				$kinds[$name][2]++;
-				$kinds[$name][3] += $list->getChunks()[$index]->getSize();
+				$kinds[$name][3] += $list->getChunks()[$index]->getHeldSize();
 			}
 		}
 		$found = [];
+		// The further RIFF chunks of an OpenDML movie are the movie; after any other AVI
+		// they are an appended file, like the bytes that are no chunk at all.
+		$trailing = $this->getRIFF()->getTrailingLength() + ($this->getHasMovieSegments() ? 0 : $this->getRIFF()->getSegmentsLength());
+		if ($trailing > 0) {
+			$found['data after the end of the movie'] = [
+				TPrivacyCategory::TrailingData,
+				sprintf('%d bytes that are no part of the movie', $trailing),
+				function (): void {
+					if (!$this->getHasMovieSegments()) {
+						$this->getRIFF()->removeSegments();
+					}
+					$this->getRIFF()->removeTrailingData();
+				},
+			];
+		}
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
 				// Found afresh, since removing another kind first has moved these, and then

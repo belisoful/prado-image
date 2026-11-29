@@ -133,6 +133,17 @@ class TImageChunk extends TComponent
 	}
 
 	/**
+	 * Returns the number of payload bytes the chunk holds: the length of its data or, for
+	 * a deferred chunk, the size it states.  A chunk the end of the file cut short states
+	 * more than it holds, and a report of what a file holds counts these.
+	 * @return int The payload bytes held.
+	 */
+	public function getHeldSize(): int
+	{
+		return $this->getIsDeferred() ? $this->getSize() : strlen($this->getData());
+	}
+
+	/**
 	 * Returns the byte offset of the payload within the file.
 	 * @return int The payload offset.
 	 */

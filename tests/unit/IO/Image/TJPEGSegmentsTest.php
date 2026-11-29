@@ -159,14 +159,23 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$mainSegment = $this->segment(TJPEG::APP1, TJPEG::XMP_IDENTIFIER . $main->toPacketText(false));
 
 		// The fragments arrive out of order.
-		$jpeg = TJPEG::fromString($this->minimalJpeg(
+		$bytes = $this->minimalJpeg(
 			$mainSegment
 			. $this->segment(TJPEG::APP1, $chunk($half, substr($text, $half)))
 			. $this->segment(TJPEG::APP1, $chunk(0, substr($text, 0, $half))),
-		));
+		);
+		$jpeg = TJPEG::fromString($bytes);
 		self::assertSame(['Extended Title'], $jpeg->getXMP()?->getProperty(TXMP::NS_DC, 'title'));
 
-		// It is written back as one standard XMP segment, since it now fits in one.
+		// Unchanged, the packet is written as the main packet and the extension it was
+		// read from: composed afresh, a packet too long for one segment goes to the
+		// extension whole, and a reader of the main packet alone then sees none of it.
+		self::assertSame(bin2hex($bytes), bin2hex($jpeg->toBinary()));
+
+		// Changed, it is written back as one standard XMP segment, since it fits in one.
+		$xmp = $jpeg->getXMP();
+		$xmp->setProperty(TXMP::NS_DC, 'format', 'image/jpeg');
+		$jpeg->setXMP($xmp);
 		$out = $jpeg->toBinary();
 		self::assertStringContainsString(TJPEG::XMP_IDENTIFIER, $out);
 		self::assertStringNotContainsString(TJPEG::XMP_EXTENSION_IDENTIFIER, $out);
@@ -252,6 +261,19 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(TJFXX::COLOR_THUMB, $again->getJFXX()?->getFormat());
 		self::assertSame(8, $again->getJFXX()->getXThumbnail());
 		self::assertSame(bin2hex($parsed->toBinary()), bin2hex($again->toBinary()));
+	}
+
+	public function testAnIccProfileOfMoreSegmentsThanTheirCountCanStateIsRefused()
+	{
+		// Each segment states its number and the count of them in one byte.  A profile of
+		// 256 segments was written numbered 1/0 to 0/0, which no reader can put together.
+		$jpeg = TShortIccJpeg::fromString($this->jpegBytes());
+		$jpeg->setICCProfile(str_repeat('p', 255 * 16));
+		self::assertSame(str_repeat('p', 255 * 16), TJPEG::fromString($jpeg->toBinary())->getICCProfile());
+		$jpeg->setICCProfile(str_repeat('p', 255 * 16 + 1));
+		$this->expectException(\Prado\Exceptions\TIOException::class);
+		$this->expectExceptionMessage('in 255 segments');
+		$jpeg->toBinary();
 	}
 
 	public function testDroppedIccProfileEmitsNoSegment()
@@ -640,4 +662,10 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['YYY', 'hello', $profile . '!'], [$round->getMeta()->getValueByName('Make'), $round->getIPTC()[TIPTCTags::Headline], $round->getICCProfile()]);
 		self::assertCount(2, $round->getPhotoshopIRB()->getResources());
 	}
+}
+
+/** A JPEG that cuts an ICC profile into short segments, so a profile of too many is a small one. */
+class TShortIccJpeg extends TJPEG
+{
+	protected const ICC_CHUNK_SIZE = 16;
 }
