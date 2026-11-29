@@ -1088,6 +1088,19 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testAnAviWithNoHeaderListHasNoHeaderChunksToSort()
+	{
+		// The header list is where a movie says what it holds; one without it is still a
+		// RIFF file of that form, and a scrub of it finds nothing to sort and nothing to remove.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$body = 'AVI ' . $chunk('LIST', 'movi' . $chunk('00dc', str_repeat("\x11", 64))) . $chunk('idx1', str_repeat("\x22", 16));
+		$avi = 'RIFF' . pack('V', strlen($body)) . $body;
+		$file = TAVI::fromString($avi);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData());
+		self::assertSame($avi, $file->toBinary());
+	}
+
 	public function testSegmentsBetweenTheScansOfAJpegAreNotRead()
 	{
 		// A picture stored in several scans has tables between them, and room for any

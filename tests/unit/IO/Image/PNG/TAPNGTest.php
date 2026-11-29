@@ -246,6 +246,7 @@ class TAPNGTest extends PHPUnit\Framework\TestCase
 		if (!extension_loaded('imagick')) {
 			self::markTestSkipped('ext-imagick is not loaded.');
 		}
+		TestExtensions::requireZlib();
 		// encodeFrameData turns an image into the IDAT payload a frame carries; when the
 		// library cannot produce PNG bytes for it, the frame is refused rather than stored
 		// empty.

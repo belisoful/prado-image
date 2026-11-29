@@ -536,6 +536,9 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$xmp = TXMP::parse($text);
 		self::assertSame(['properties of unknown purpose' => "$unknown items: properties this library does not know, or markup that is no property"], $xmp->getUnreadData());
 		self::assertSame([], $xmp->getUnreadData(TPrivacyCategory::UnreadCarrier));
+		$one = TXMP::blank();
+		$one->setProperty('http://vendor.example/ns/', 'Owner', 'an owner');
+		self::assertSame(['properties of unknown purpose' => '1 item: properties this library does not know, or markup that is no property'], $one->getUnreadData());
 
 		// Each category takes what is its own, wherever it lies, and nothing else.
 		$scrub = static function (int $flag) use ($text): array {

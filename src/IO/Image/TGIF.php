@@ -1362,7 +1362,7 @@ class TGIF extends TImageFile
 		$trailer = TGIFExtension::MagicTrailer;
 		$start = $stream->tell();
 		$buffer = '';
-		while (true) {
+		do {
 			// Looked for in what is read a piece at a time, from where the last look left
 			// off: asked of every byte as it came, a packet took a read and a comparison for
 			// each byte it has.
@@ -1374,11 +1374,9 @@ class TGIF extends TImageFile
 			$this->hold(strlen($piece));
 			$buffer .= $piece;
 			$end = strpos($buffer, $trailer, $from);
-			if ($end !== false) {
-				$stream->seek($start + $end + strlen($trailer));
-				return substr($buffer, 0, $end + strlen($trailer));
-			}
-		}
+		} while ($end === false);
+		$stream->seek($start + $end + strlen($trailer));
+		return substr($buffer, 0, $end + strlen($trailer));
 	}
 
 	/**

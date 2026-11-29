@@ -549,9 +549,11 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		// bytes that state 30,000 by 30,000 took gigabytes, in memory PHP's limit does not
 		// count where the library is the system's own.
 		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 30000, 30000) . "\x01\x01\x11\x00" . "\xFF\xD9";
-		$limit = (string) ini_set('memory_limit', '136M');   // a budget of 64 MiB: half of what the reserve leaves
+		// A limit a coverage run can be given too: one under what the process already holds
+		// is refused.  The budget is 8 GiB, half of what the reserve leaves.
+		$limit = (string) ini_set('memory_limit', '16392M');
 		try {
-			self::assertSame(1 << 24, TImageGraphics::getMaxDecodedPixels(), 'four bytes of the budget a pixel');
+			self::assertSame(1 << 31, TImageGraphics::getMaxDecodedPixels(), 'four bytes of the budget a pixel');
 			ini_set('memory_limit', '-1');
 			self::assertSame(TImageGraphics::DefaultMaxPixels, TImageGraphics::getMaxDecodedPixels());
 			TImageGraphics::setMaxDecodedPixels(1000000);

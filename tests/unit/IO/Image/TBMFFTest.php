@@ -518,6 +518,54 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testItemNamesAreFoundInEitherWidthOfEntry(): void
+	{
+		// The list of entries counts them in two bytes or, past its first version, in
+		// four, and an entry of version 3 gives its item's id four bytes where the others
+		// give it two: the name follows either.
+		$ftyp = $this->ftyp();
+		$data = 'PICTURE-BYTES!';
+		$build = fn (int $media): string => $this->meta(
+			$this->fullBox('iinf', pack('N', 2) . $this->infe(1, 'hvc1', 'SECRET-picturename') . $this->infe(70000, 'hvc1', 'SECRET-widename', '', 3), 1),
+			$this->iloc([[1, $media, 0, strlen($data)]]),
+			$this->fullBox('pitm', pack('n', 1)),
+		);
+		$bytes = $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', $data);
+
+		$file = TBMFF::fromString($bytes);
+		self::assertSame(2, $file->clearPrivateData(TPrivacyCategory::Description));
+		$out = $file->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame(strpos($bytes, $data), strpos($out, $data));
+		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData(TPrivacyCategory::Description));
+	}
+
+	public function testAKeyedHandlerNameIsEmptiedInABoxOfEitherHeader(): void
+	{
+		// Keyed metadata as QuickTime writes it is not read as a box of boxes, so the name
+		// its handler gives itself is found by where it lies in the box -- past a header
+		// of eight bytes, or of sixteen where the box states its length in eight.
+		$handler = $this->fullBox('hdlr', pack('N', 0) . 'mdta' . str_repeat("\0", 12) . "SECRET-keyedhandler\0");
+		$key = 'com.apple.quicktime.live-photo.auto';
+		$inner = $handler . $this->fullBox('keys', pack('N', 1) . pack('N', 8 + strlen($key)) . 'mdta' . $key)
+			. $this->box('ilst', $this->box(pack('N', 1), $this->box('data', pack('NN', 1, 0) . 'KEEP-live')));
+		$keyed = pack('N', 1) . 'meta' . pack('J', 16 + strlen($inner)) . $inner;
+		$movie = $this->box('ftyp', 'qt  ' . pack('N', 0) . 'qt  ')
+			. $this->box('mdat', str_repeat("\x11", 32))
+			. $this->box('moov', $this->fullBox('mvhd', str_repeat("\0", 96)) . $keyed);
+
+		$file = TBMFF::fromString($movie);
+		self::assertSame([$key => 'KEEP-live'], $file->getKeyedMetadata());
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Software));
+		$out = $file->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame(strlen($movie), strlen($out));
+		self::assertSame(substr($keyed, 0, 16), substr($out, strpos($movie, $keyed), 16), 'the box keeps the header it had');
+		self::assertSame([$key => 'KEEP-live'], TBMFF::fromString($out)->getKeyedMetadata());
+		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData(TPrivacyCategory::Software));
+	}
+
 	public function testAStillHoldsNothingAScrubDoesNotKnow(): void
 	{
 		// Beside the Exif item and the packet a still has items of any kind of metadata,

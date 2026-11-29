@@ -1,5 +1,6 @@
 <?php
 
+use Prado\IO\Image\GIF\TGIFExtension;
 use Prado\IO\Image\GIF\TGIFFrame;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TGIF;
@@ -143,6 +144,32 @@ class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 	{
 		$this->expectException(\Prado\Exceptions\TIOException::class);
 		TGIF::fromStreamLazy(TStream::fromString($this->craftedHeader() . "\x99"));
+	}
+
+	public function testALazyReadFindsTheEndOfAPacketLongerThanOnePiece()
+	{
+		// The trailer of an XMP packet is looked for in what is read a piece at a time: a
+		// packet longer than a piece ends in a later one, and here the trailer itself lies
+		// across the end of the first.
+		$piece = 0x10000;
+		$build = function (int $length): string {
+			$gif = TGIF::fromString($this->gifBytes());
+			$xmp = TXMP::blank();
+			$xmp->setProperty(TXMP::NS_PHOTOSHOP, 'Instructions', str_repeat('i', $length));
+			$gif->setXMP($xmp);
+			return (string) $gif->toBinary();
+		};
+		$trailerAt = static function (string $bytes): int {
+			$start = strpos($bytes, 'XMP DataXMP') + 11;
+			return strpos($bytes, TGIFExtension::MagicTrailer, $start) - $start;
+		};
+		$bytes = $build(1);
+		$bytes = $build(1 + $piece - 100 - $trailerAt($bytes));
+		self::assertSame($piece - 100, $trailerAt($bytes), 'the trailer begins in one piece and ends in the next');
+
+		$gif = TGIF::fromStreamLazy(TStream::fromString($bytes));
+		self::assertSame($piece - 100 - $trailerAt($build(1)) + 1, strlen((string) $gif->getXMP()?->getProperty(TXMP::NS_PHOTOSHOP, 'Instructions')));
+		self::assertSame(bin2hex($bytes), bin2hex((string) $gif->toBinary()));
 	}
 
 	public function testFromStreamLazyRejectsANonSeekableStream()

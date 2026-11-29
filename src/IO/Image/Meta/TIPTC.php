@@ -767,15 +767,48 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		}
 		// Text a file held that is longer than its dataset allows, or holds characters the
 		// dataset does not take: read as it is, and fitted only when that is asked for.
-		foreach ($this->_d as $id => $value) {
-			$property = self::TAG_MAP[$id][self::PROPERTY_KEY];
-			if (self::TAG_MAP[$id][self::TYPE_KEY] !== self::TYPE_STRING || ($property & (self::PROP_DATE | self::PROP_TIME))) {
-				continue;
-			}
-			$fit = fn ($text) => $this->filterString((string) $text, $property, self::TAG_MAP[$id][self::MIN_KEY], self::TAG_MAP[$id][self::MAX_KEY]);
-			$fitted = is_array($value) ? array_map($fit, $value) : $fit($value);
-			if ($fitted !== $value) {
+		foreach (array_keys($this->_d) as $id) {
+			$fitted = $this->fitDataset((string) $id);
+			if ($fitted !== null) {
 				$found[$id] = [TConformanceCategory::Type, 'longer than the dataset allows, or holds characters it does not take', $fitted];
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Fits the text of a dataset to its definition: no longer than it allows, and of the
+	 * characters it takes.
+	 * @param string $id The tag id of a dataset the set holds.
+	 * @return null|array|string The text as its definition would have it, or null where
+	 *   the dataset holds no text or its text already is so.
+	 */
+	private function fitDataset(string $id): null|array|string
+	{
+		$property = self::TAG_MAP[$id][self::PROPERTY_KEY];
+		if (self::TAG_MAP[$id][self::TYPE_KEY] !== self::TYPE_STRING || ($property & (self::PROP_DATE | self::PROP_TIME))) {
+			return null;
+		}
+		$value = $this->_d[$id];
+		$fit = fn ($text) => $this->filterString((string) $text, $property, self::TAG_MAP[$id][self::MIN_KEY], self::TAG_MAP[$id][self::MAX_KEY]);
+		$fitted = is_array($value) ? array_map($fit, $value) : $fit($value);
+		return $fitted === $value ? null : $fitted;
+	}
+
+	/**
+	 * Lists the datasets a scrub keeps that hold more than their definition allows.  One
+	 * is kept for what it says of the picture -- a kind of audio in two characters, an
+	 * orientation in one -- and so is held to that: read as it lies, it holds whatever was
+	 * put there under its number.
+	 * @return array<string, array|string> The text each is fitted to, by tag id.
+	 */
+	protected function findOverfullDatasets(): array
+	{
+		$found = [];
+		foreach (self::KeptDatasets as $id) {
+			$fitted = array_key_exists($id, $this->_d) ? $this->fitDataset($id) : null;
+			if ($fitted !== null) {
+				$found[$id] = $fitted;
 			}
 		}
 		return $found;
@@ -966,6 +999,10 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		if ($this->_unknown !== []) {
 			$bytes = array_sum(array_map('strlen', $this->getUnknownDatasets()));
 			$unread['datasets with no definition'] = sprintf('%d of them, %d bytes, kept as read and not interpreted', count($this->_unknown), $bytes);
+		}
+		$overfull = array_keys($this->findOverfullDatasets());
+		if ($overfull !== []) {
+			$unread['datasets holding more than they are defined to'] = sprintf('%d of them (%s): kept for the picture, and holding text past their length or their characters', count($overfull), implode(', ', $overfull));
 		}
 		$unlisted = $this->findUnlistedDatasets();
 		if ($unlisted !== []) {
@@ -1366,6 +1403,11 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		if (($types & TPrivacyCategory::UnknownBlock) && $this->_unknown !== []) {
 			$this->_unknown = [];
 			$this->_raw = null;
+			$removed++;
+		}
+		foreach ($types & TPrivacyCategory::UnknownBlock ? $this->findOverfullDatasets() : [] as $dataset => $fitted) {
+			$this->_raw = null;
+			$this->_d[$dataset] = $fitted;   // what is past its definition is no part of what it is kept for
 			$removed++;
 		}
 		foreach ($types & TPrivacyCategory::UnknownBlock ? $this->findUnlistedDatasets() : [] as $dataset) {

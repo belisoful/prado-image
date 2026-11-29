@@ -142,7 +142,8 @@ class TEXIFAudio extends TComponent
 	{
 		$riff = static::RiffClass::fromString($bytes);
 		if ($riff->getFormType() !== self::FormType) {
-			throw new TIOException('exifaudio_not_wave', $riff->getFormType());
+			// The four bytes are the file's, and may be anything: shown as text only where they are.
+			throw new TIOException('exifaudio_not_wave', preg_replace('/[^\x20-\x7E]/', '?', $riff->getFormType()));
 		}
 		return new static($riff);
 	}

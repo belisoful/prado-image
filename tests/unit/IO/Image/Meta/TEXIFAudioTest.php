@@ -299,6 +299,14 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 	{
 		$riff = 'RIFF' . pack('V', 4) . 'AVI ';
 		self::assertFalse(TEXIFAudio::isWave($riff));
+		// The form type is four bytes of the file, which may be anything: the message shows
+		// them as text only where they are text.
+		try {
+			TEXIFAudio::fromString('RIFF' . pack('V', 4) . "A\xFF\x00I");
+			self::fail('a container of another form is not an Exif audio file');
+		} catch (TIOException $e) {
+			self::assertStringContainsString("the form type is 'A??I'", $e->getMessage());
+		}
 		self::expectException(TIOException::class);
 		TEXIFAudio::fromString($riff);
 	}

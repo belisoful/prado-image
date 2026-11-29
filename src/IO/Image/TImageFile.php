@@ -336,8 +336,8 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 *   decodes} one for every {@see BudgetBytesPerDecodedPixel}.
 	 *
 	 * Until one is {@see setMemoryBudget() set} the budget is {@see DefaultBudgetShare half}
-	 * of PHP's `memory_limit`, read each time it is asked for, so the ceilings follow the
-	 * limit the process really runs under.  A process with no memory limit has no budget:
+	 * of what PHP's `memory_limit` leaves after the {@see BudgetReserve reserve}, read each
+	 * time it is asked for, so the ceilings follow the limit the process really runs under.  A process with no memory limit has no budget:
 	 * a file may then be any length, and the other three ceilings are their fixed defaults
 	 * ({@see DefaultMaxParts}, {@see TPNG::MaxInflatedSize},
 	 * {@see TImageGraphics::DefaultMaxPixels}).
