@@ -355,3 +355,54 @@ tolerate a `free` box among the item properties before this was built on.
   Verified by decoder, not just by round trip: ImageMagick/libheif reads back
   `exif:Artist` and the XMP profile from items this code created in real HEIC and AVIF files,
   with the picture item intact.
+
+## 8. Where a RIFF container ends (2026-11-26)
+
+`TRIFF` walked chunks to the end of the file, whatever size the container stated. Three
+things followed from that, found by the audit of 0.2.0 and by the work on its findings:
+
+- bytes after the last whole chunk were dropped by a write (fewer than a chunk header's
+  worth, so never read as a chunk);
+- an appended file was read as chunks of the container, each under a size made of the
+  appended file's own bytes, and written back with those sizes corrected — changed, in a
+  rewrite that changed nothing;
+- the `AVIX` chunks an OpenDML movie continues in were chunks named `RIFF` of no known
+  purpose, and a scrub of everything removed them: the rest of the video.
+
+The container now ends where its size says (`bodyEnd()`; a size under four or past the file
+says nothing). After its last whole chunk it keeps, each where it stood: the few bytes it
+counts as its own; the RIFF chunks of one form that follow (`getSegmentForm()`); and the rest.
+Whose they are is the format's to say. `TWebP` reports all of it as trailing data. `TAVI`
+takes `AVIX` segments as the movie (`getHasMovieSegments()`), and since an OpenDML index
+addresses them by where they lie, the first chunk keeps its length ahead of them: no
+rearranging, a removed chunk becomes `JUNK` wherever it lies, and a write that no padding can
+hold throws. That is the never-move rule of section 4 with one more thing that must not move.
+`TPNG` keeps what follows its last chunk the same way.
+
+## 9. A thumbnail item, and media data no item names (2026-11-27)
+
+Two things a scrub of a still did not reach, both where the picture, or a copy of it, can
+outlive what was done to remove it.
+
+**A thumbnail is removed as an item.** The scrub's rule for an item it removes had been to
+zero its bytes and write its length as none, the entry staying. That is right for metadata no
+decoder opens, and wrong for a picture: a reader asked for the thumbnail finds an item that
+holds nothing. So the item goes from every table that lists it — `iinf`, `iloc`, `iref`,
+`ipma` — and `meta` gains a `free` box of the length it lost. Nothing moves, so this needs
+neither the still-only relaxation of section 6a nor a correction of any offset, and a file
+with a movie in it is treated the same. What goes with the thumbnail is whatever refers to
+thumbnails and to nothing else (libheif writes the alpha plane of a thumbnail as an item of
+its own, `auxl` to the thumbnail); the primary item and an item that has a thumbnail of its
+own never go, whatever refers to what. Bytes an item that stays is stored in are left, which
+is decided over every extent of every item: `readExtents()` walks them all, where
+`readItemLocations()` models the first.
+
+Measured on files from libheif 1.23 (`heif-enc -t 64`: HEIC, HEIC with alpha, AVIF): the file
+keeps its length, `heif-info` lists no thumbnail, `heif-dec` gives the same pixels as before,
+ImageIO opens it, and ExifTool validates it.
+
+**Media data no item names is reported, in a still.** The complement of every extent within
+the top-level `mdat` boxes, where it is not zeros, is `media data no item names`, an unknown
+block zeroed where it lies. This is sound only where `iloc` is the complete set of
+references, so a file with `moov` or `moof` is left alone — the limit this note records.
+Four hundred HEIC files written by Apple's encoder report none.

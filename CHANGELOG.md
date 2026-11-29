@@ -114,28 +114,28 @@ so.
   a GIF of full sub-blocks, so a 50 MB file ended a process running under the stock 128M.
   `fromFile()`, `fromStream()` and `fromString()` now throw `TIOException`
   (`imagefile_too_long`) for a file longer than the ceiling, and the first two read no further
-  than one byte past it. The ceiling is a quarter of the memory budget — 16 MiB under the stock
+  than one byte past it. The ceiling is a quarter of the memory budget — 15 MiB under the stock
   128M — and none where the process has no memory limit. The lazy readers (`fromStreamLazy()`)
-  hold only a file's structure and are not subject to it; with `streamTo()` they are how a
-  longer file is read and rewritten. `TRIFF`, `TEXIFAudio` and `TEXIF::fromTiffFile()` keep to
-  it as well.
+  leave the picture data in its source, and what they read whole beside it counts against the
+  same ceiling; with `streamTo()` they are how a longer file is read and rewritten. `TRIFF`,
+  `TEXIFAudio` and `TEXIF::fromTiffFile()` keep to it as well.
 - **A memory budget**: the four ceilings are sized from one number — one byte of a file read
   whole for every 4 bytes of it, one part for every 2,048, one inflated byte for every 8, one
   decoded pixel for every 16. The ratios are measured peaks with room to spare: a hex-encoded
   raw profile peaks at 4.4 times its inflated length, and a TIFF raster decoded to an image at
-  9 bytes a pixel. Unless one is set the budget is half of PHP's `memory_limit`, read each time
-  it is asked for, so a file that would not fit the limit the process really runs under is
-  refused with an exception instead of ending it: under the stock 128M that is a file of 16
-  MiB, 32,768 parts, 8 MiB inflated and about four million pixels. A process with no memory
-  limit has no budget: a file may be any length and the others keep the fixed defaults (65,536
-  parts, 16 MiB, 2^28 pixels). `TImageFile::setMemoryBudget()` takes a number of bytes, a size
-  in PHP's own shorthand (`'256M'`, `'1G'`) or a share of the limit (`'25%'`), and
-  `getMemoryBudget()` reads it back. A ceiling moved by its own setter keeps that value
-  whatever budget is set before or after, until the setter is given `null`. It is not a meter —
-  the limit is configuration and nothing watches memory while a file is read, so a file opens
-  or is refused the same way whatever else the application holds. `TPNG::getMaxInflatedSize()`
-  and `setMaxInflatedSize()` come with it, so the inflation ceiling moves at run time like the
-  others.
+  9 bytes a pixel. Unless one is set the budget is half of what PHP's `memory_limit` leaves
+  after `TImageFile::BudgetReserve`, read each time it is asked for, so a file that would not
+  fit the limit the process really runs under is refused with an exception instead of ending
+  it: under the stock 128M that is a file of 15 MiB, 30,720 parts, 7.5 MiB inflated and about
+  four million pixels. A process with no memory limit has no budget: a file may be any length
+  and the others keep the fixed defaults (65,536 parts, 16 MiB, 2^28 pixels).
+  `TImageFile::setMemoryBudget()` takes a number of bytes, a size in PHP's own shorthand
+  (`'256M'`, `'1G'`) or a share of the limit (`'25%'`), and `getMemoryBudget()` reads it back.
+  A ceiling moved by its own setter keeps that value whatever budget is set before or after,
+  until the setter is given `null`. It is not a meter — the limit is configuration and nothing
+  watches memory while a file is read, so a file opens or is refused the same way whatever else
+  the application holds. `TPNG::getMaxInflatedSize()` and `setMaxInflatedSize()` come with it,
+  so the inflation ceiling moves at run time like the others.
 - **A pixel ceiling** on the pure-PHP raster decoders: `TImageGraphics::getMaxPixels()` and
   `setMaxPixels()`, 2^28 with no memory limit (a 16384 by 16384 raster). `TTIFF::getImage()` and
   `TGIFFrame::getPixels()` size their buffers from the dimensions a file states, so a TIFF of
@@ -144,41 +144,91 @@ so.
 - The incremental codec engines have Prado3 short names: `TLZWEncoder`/`TLZWDecoder`,
   `TPackBitsEncoder`/`TPackBitsDecoder`, and `THorizontalPredictorCodec` with its encoder and
   decoder were missing from `config/classMap.json` (prado-image only).
-- CI now covers PHP 8.4 and 8.5 alongside 8.2 and 8.3.
+- CI now covers PHP 8.4, 8.5 and 8.6 alongside 8.2 and 8.3. The 8.6 job runs with GD alone and
+  measures no coverage, until ImageMagick's extension and the coverage driver are packaged for it.
+- **Every field is one of three things to a scrub**: it describes the picture and is kept, it
+  is removed by its category, or its purpose is not known. The last is reported by
+  `getUnreadData()` under `TPrivacyCategory::UnknownBlock` and removed by a scrub of everything. This now
+  holds for the Exif fields of every directory (`TEXIF::PictureTags`, `PrivacyTags`), XMP
+  properties and whatever else a packet holds (`TXMP::PictureProperties`), IPTC datasets
+  (`TIPTC::KeptDatasets`), Photoshop resources (`TPhotoshopIRB::KeptResources`), the `INFO` and `exif`
+  tags, lists and header chunks of an AVI, a movie's user data and boxes, and the items of a
+  HEIF. Where a list of what to remove was all there was, whatever it did not name stayed in
+  the file and nothing said so.
+- **An AVI's stream data** (`strd`) is sorted by how it begins. A camera's (Fujifilm's,
+  Casio's, Samsung's: `TAVI::CameraStreamData`) goes with the maker notes. Any other is the
+  codec's, which some codecs cannot play the stream without: a scrub keeps it,
+  `getStreamDataLength()` says how much a file holds, and `setRemoveStreamData(true)` has it
+  reported and removed as an unknown block.
+- **Photoshop's layers in a TIFF** (tag 37724, ImageSourceData) go under `Thumbnail`: the
+  picture as it was before it was flattened, with whatever a crop or a redaction took out.
+- **Bytes no field owns** in a TIFF file or an Exif block are found as the block is parsed:
+  `TTIFFDocument::getUnownedRanges()`, `dropUnowned()`, `getDropsUnowned()`. They are reported
+  as `bytes no field owns` and go with a scrub of unknown blocks; a fresh layout never carried
+  them, and a block written as it was read no longer keeps them once they were asked to go.
+- **HEIF and AVIF thumbnails go under `Thumbnail`**: the items a `thmb` reference names, with
+  what refers to them alone, are taken out of the item tables and their bytes zeroed, `meta`
+  keeping its length by free space of its own (`TBMFF::findThumbnailItems()`,
+  `removeThumbnailItems()`).
+- **Media data no item names**, in a still: reported as `media data no item names` and zeroed
+  as an unknown block.
+- **Content credentials are a privacy category**: `TPrivacyCategory::ContentCredentials`, part of `All`. A
+  scrub of it removes the JUMBF boxes of a JPEG or a JPEG XL file and the `jumb` and `c2pa`
+  items of a HEIF: a C2PA manifest says who made a picture, with what, and out of which others.
+- **Trailing data on PNG, WebP, AVI and every other RIFF file**: `TPNG::getTrailingData()`,
+  `getTrailingLength()` and `removeTrailingData()`, and the same three on `TRIFF`. What follows
+  a PNG's last chunk is kept on a write, reported as `data after the end of the image` and
+  removed under `TPrivacyCategory::TrailingData`. A RIFF container ends where its size says and not where
+  the file does: the few bytes it counts as its own after its last chunk, the RIFF chunks of
+  one form that follow it (`getSegmentForm()`, `getSegmentsLength()`, `removeSegments()`) and
+  the rest are each written back where they stood. `TImageChunk::getHeldSize()` is the bytes a
+  chunk holds, of which a chunk cut short by the end of the file states more.
+- **OpenDML movies**: `TAVI::getHasMovieSegments()`. The `AVIX` chunks a movie longer than its
+  first RIFF chunk continues in are the movie: kept by every write and by a scrub of
+  everything. An index addresses them by where they lie, so the first chunk keeps its length
+  ahead of them, and a write that no padding can hold is refused.
+- **TIFF SubIFDs**: tag 330 is read as the directories it points at and written back with them
+  (`TTIFFDocument::SubIfdsTag`, `TTIFFTag::getSubIfds()`/`setSubIfds()`, `TTIFFDocument::getAllIfds()`), and the
+  IFD field type, 13, is known (`TTIFFDataType::Ifd`).
+- **More ceilings on untrusted input.** `TImageFile::MaxFurtherCopies`: the second copies of a carrier
+  that a scrub reads and cleans by category — 16, and 1,024 pages for a TIFF; one past it is
+  an unread carrier. `TXMP::MaxAttributes`, and a count of a packet's tags and attributes
+  against the part ceiling before the XML parser sees it. `TImageGraphics::getMaxDecodedPixels()` and
+  `setMaxDecodedPixels()`: a picture whose header states more pixels than the budget allows
+  (`TImageFile::BudgetBytesPerDecodedPixel`) is not given to GD or ImageMagick. `TICCProfile::MaxCurveSamples`.
+  `TTIFFDataType::MaxUnpackedBytes`: a longer BYTE field is held as a string and not as an array of
+  numbers. `TImageFile::assertHeldSize()`: what a lazy reader reads whole, beside the picture data it
+  leaves in its source, counts against the file ceiling.
+- **A reserve in the memory budget**: `TImageFile::BudgetReserve`, 8 MiB, which is what PHP and the
+  classes of the library hold before a file is read. A share of the memory limit is taken of
+  what the limit leaves after it.
+- **Conformance of two formats themselves**: `validate()` reports a GIF87a that holds
+  extension blocks, a PNG with an `sRGB` chunk beside an ICC profile, and PNG chunks that were
+  read stating a checksum that was not theirs — the one place a damaged PNG can be told from
+  a sound one, since a write states every checksum anew. `conform()` corrects the first two.
+- **`TBMFF::getOverwriteShared()` and `setOverwriteShared()`**: whether an item's new bytes are
+  written over bytes another item names as well. A scrub turns it on, since leaving them
+  leaves what it was asked to remove.
+- **`TIPTC::VendorRecords`** and **`TPhotoshopIRB::getHasUnreadIptc()`**: FotoStation's record 240 is
+  kept beside the IIM records, as datasets of no known purpose; and an IPTC resource that does
+  not read as a record set is told apart from none, reported, and left where it is.
+- **`TJPEG::MaxIccSegments`** and **`TPhotoshopResource::MaxNameLength`**, the two limits of 255 the formats
+  state in one byte.
 
 ### Security
 
 Reported privately, with proof-of-concept files, against v0.1.0 and the unreleased main. Each
-let a small file stop a PHP process or leave data behind that the caller had removed.
+let a small file stop a PHP process, hold it for seconds or minutes, or leave data behind that
+the caller had removed. Each is fixed in this release. An entry marked *also in v0.1.0* is in
+that release as well.
 
-- **TIFF sub-IFD pointers were followed without remembering where they led** (also in
-  v0.1.0). An IFD holding the Exif IFD pointer twice, both back at itself, doubled the work at
-  each of 64 levels: a 349-byte JPEG never finished opening. So did a chain of distinct IFDs
-  that each point twice at the next, with no loop in it. `TTIFFDocument` now reads each IFD
-  once per parse, whichever pointer leads to it, and notes the others as warnings.
-- **An `iloc` table with zero-width fields cost 65535 steps an item.** A 60 KB HEIF took over
-  forty seconds to answer `getEXIF()`. Only the first extent of an item is modelled, so the
-  rest are stepped over rather than read.
-- **An `iloc` offset or length near 2^63 ended in a `\TypeError`**, on a write and, when the
-  base and the offset overflowed together, on a plain `getEXIF()`. A location that is not a
-  place in any file (`TBMFFItem::isLocatable()`) is no longer recorded: the item reads as
-  holding nothing, and a write that would have to move it is refused with the documented
-  `TIOException`.
-- **Rewriting a HEIF or AVIF item left its old bytes in the file.** Every `setEXIF()` or
-  `setXMP()` appended a new `mdat` and repointed the item, so earlier captions stayed readable
-  — and so did the whole original Exif, GPS position included, after `clearPrivateData()`
-  reported it removed. New bytes no longer than the old are now written over them and longer
-  ones appended as before, and the old bytes are zeroed either way. A scrub no longer grows
-  the file. Bytes that another `iloc` extent shares, or that lie outside an `mdat`, are not
-  the item's alone and are left as they are; bytes orphaned by an earlier version or another
-  tool are not found.
+#### A small file could run the process out of memory
+
+Passing the memory limit is a fatal error that no caller can catch.
+
 - **A file of nothing but empty parts cost twenty to a hundred times its size in memory**,
   because every segment, chunk, box and block becomes an object: a 3.8 MB JPEG of empty
-  segments needed 380 MB, which is a fatal error no caller can catch. See the part ceiling
-  under Added.
-- **IPTC parsing was quadratic in a repeated dataset**: each keyword read filtered and copied
-  every earlier one again, so 7 MB of JPEG `APP13` segments took twenty seconds to open and a
-  60 KB PNG with one compressed chunk took minutes. They are gathered and added once.
+  segments needed 380 MB. See the part ceiling under Added.
 - **Many fields naming the same bytes were each given a copy** (also in v0.1.0). A JPEG of
   64 KB whose Exif fields all pointed at one value, a TIFF whose strips all named the whole
   file, and an ICC profile whose tags did the same each exhausted a 128 MB limit. A TIFF's
@@ -196,39 +246,149 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - **The pixel ceiling counted pixels and nothing else** (also in v0.1.0). A TIFF of 135 bytes
   stating sixty thousand samples a pixel, or a tile of two billion pixels in a picture of
   one, sized its buffers past the limit. Samples and tiles are counted.
+- **A TIFF strip or tile that stated a negative byte count ended the process on open** (also
+  in v0.1.0): the count sized an allocation, and a JPEG of 60 KB with such an Exif block ran
+  out of memory. The count is now refused with the block.
+- **A long BYTE field was unpacked into an array of numbers** (also in v0.1.0), at 32 bytes or
+  more a byte: a megabyte of field was tens of megabytes held. Past
+  `TTIFFDataType::MaxUnpackedBytes` it is held as the string it is.
+- **An XMP packet with a document type declaration was parsed** (also in v0.1.0), and its
+  entities expanded: a packet of a few hundred bytes became gigabytes. A packet that declares
+  one now reads as absent.
+- **A picture was handed to the graphics library whatever size its header stated**: 693 bytes
+  that say 30,000 by 30,000 took gigabytes, in memory PHP's limit does not count where the
+  library is the system's own. The stated size now has a ceiling.
+- **An ICC curve stated how many samples it had, and was believed.** The count now has a
+  ceiling.
+- **Nested ISO boxes were copied once for each level**, so a 7 MB file nested sixteen deep
+  was held thirty-two times. They are walked where they lie.
+- **Each Brotli-compressed box of a JPEG XL file was allowed the whole inflation ceiling.**
+  They are now judged together, in the order of the file, against one.
 - **A lazy read allocated whatever length a chunk stated** (php-image only): a PNG or WebP
   of a hundred bytes claiming a chunk of two gigabytes ended `fromStreamLazy()` in a fatal
   error. The reader takes a megabyte at a time and meets the end of the stream instead.
-- **Nested ISO boxes were copied once for each level**, so a 7 MB file nested sixteen deep
-  was held thirty-two times. They are walked where they lie.
-- **Small files took seconds to minutes of CPU** (the first five also in v0.1.0): 32,000 JPEG
-  segments, each looked up among all before it; a TIFF directory sorted again for every field
-  it was given; subsampled YCbCr pixels and TIFF rows each spliced into a copy of the whole
-  raster; a strip of one byte decoded as if it held the picture; a GIF searched to its end for
-  an XMP trailer once for each packet; a 64-bit RIFF's size table copied for each of its
-  entries. Each is now linear in the file.
-- **`clearPrivateData()` left what it did not read**, and reported success (the JPEG, PNG,
-  GIF and WebP cases also in v0.1.0): a second Exif or XMP segment, chunk or item; an Exif
-  chunk that did not parse; the copies of Exif and XMP inside a Photoshop block, and the
-  XMP, IPTC and Photoshop fields inside a JPEG's Exif block; ImageMagick's raw profiles in a
-  PNG and its extensions in a GIF; a JPEG XL file's Brotli-compressed boxes and its JPEG
-  reconstruction data; a movie track's user data, Apple's keyed metadata and a QuickTime XMP
-  atom, which is where a phone records where a video was taken. A second copy of
-  the Exif block or the XMP packet is now read and cleaned by category where it lies; so is
-  a carrier in the form another tool gives it — ImageMagick's `exif`, `APP1` and `xmp` raw
-  profiles in a PNG, which `getEXIF()` and `getXMP()` now read where the file has no chunk of
-  the standard's own, its IPTC and Photoshop extensions in a GIF, a PNG or WebP Exif chunk
-  behind the signature of a JPEG segment — so are the further
-  images of a Multi-Picture JPEG, each cleaned as the JPEG it is and kept, where the index
-  accounts for them all; so is a movie's metadata outside its
-  own user data — Apple's keyed metadata by key (`TBMFF::getKeyedMetadata()` reads the
-  movie's), a track's user data by atom, a QuickTime XMP atom as a packet — and so is a
-  carrier held inside another — the fields of an Exif block, the copies in a Photoshop
-  block — down to the second level of nesting. The rest is reported by
-  `getUnreadData()` and removed by the default scrub; see Unread data under Added.
+
+#### A small file could hold the processor
+
+- **TIFF sub-IFD pointers were followed without remembering where they led** (also in
+  v0.1.0). An IFD holding the Exif IFD pointer twice, both back at itself, doubled the work at
+  each of 64 levels: a 349-byte JPEG never finished opening. So did a chain of distinct IFDs
+  that each point twice at the next, with no loop in it. `TTIFFDocument` now reads each IFD
+  once per parse, whichever pointer leads to it, and notes the others as warnings.
+- **Small files took seconds to minutes of CPU** (the first five also in v0.1.0). Each of
+  these is now linear in the file:
+  - 32,000 JPEG segments, each looked up among all before it;
+  - a TIFF directory sorted again for every field it was given;
+  - subsampled YCbCr pixels and TIFF rows, each spliced into a copy of the whole raster;
+  - a strip of one byte decoded as if it held the picture;
+  - a GIF searched to its end for an XMP trailer once for each packet;
+  - a 64-bit RIFF's size table copied for each of its entries.
+- **IPTC parsing was quadratic in a repeated dataset**: each keyword read filtered and copied
+  every earlier one again, so 7 MB of JPEG `APP13` segments took twenty seconds to open and a
+  60 KB PNG with one compressed chunk took minutes. They are gathered and added once.
+- **An XMP packet's tags and attributes were not counted.** Each becomes a node costing far
+  more than its bytes, and the XML parser's own lists are linear: a hundred thousand
+  attributes on one tag held it for half a minute. They are counted against the part ceiling,
+  and the attributes of one tag against `TXMP::MaxAttributes`, before the parser sees the
+  text.
+- **Extended XMP was merged a property at a time**, each looked up again in a packet that grew
+  as it went: the square of their number, on open. A description is now copied whole —
+  128,000 properties in 0.15 seconds.
+- **An `iloc` table with zero-width fields cost 65535 steps an item.** A 60 KB HEIF took over
+  forty seconds to answer `getEXIF()`. Only the first extent of an item is modelled, so the
+  rest are stepped over rather than read.
+- **A CCITT fax row could fail to advance, or hold more changes than it has columns.** A row
+  now has no more changes than columns, and the reference row is searched once for a row,
+  not once for every code.
+- **Multi-Picture entries that named the same bytes had them read once each.** An index of
+  entries that share bytes is no account of the file, and is now treated as none.
+- **AVI chunks of a kind were removed one at a time**, each removal reading the whole list
+  again: 20,000 empty chunks, 160 KB, held a scrub past the time a request may run.
+- **A scrub read every second copy of a carrier at once, and a HEIF's items once for each
+  item.** Copies are read one at a time and only so many
+  (`TImageFile::MaxFurtherCopies`); a HEIF is composed once for a pass, its unread items
+  emptied together, and the box that holds an extent found by search and not by going
+  through every box for every item.
+- **The lazy GIF reader read nothing, for ever, on a file that ended inside a block**
+  (prado-image only): 27 bytes held a request until it timed out.
+
+#### A file could end in an error no caller expects, or a write in the wrong place
+
+- **An `iloc` offset or length near 2^63 ended in a `\TypeError`**, on a write and, when the
+  base and the offset overflowed together, on a plain `getEXIF()`. A location that is not a
+  place in any file (`TBMFFItem::isLocatable()`) is no longer recorded: the item reads as
+  holding nothing, and a write that would have to move it is refused with the documented
+  `TIOException`.
+- **A HEIF item stored in `idat` was written past the end of its box**, and one appended
+  ahead of bytes that trail the file was not found again.
+
+#### A scrub left data in the file, or reported what it had not done
+
+- **Rewriting a HEIF or AVIF item left its old bytes in the file.** Every `setEXIF()` or
+  `setXMP()` appended a new `mdat` and repointed the item, so earlier captions stayed readable
+  — and so did the whole original Exif, GPS position included, after `clearPrivateData()`
+  reported it removed. New bytes no longer than the old are now written over them and longer
+  ones appended as before, and the old bytes are zeroed either way. A scrub no longer grows
+  the file. Bytes that another `iloc` extent shares, or that lie outside an `mdat`, are not
+  the item's alone and are left as they are; bytes orphaned by an earlier version or another
+  tool are not found.
+- **`clearPrivateData()` left what it did not read, and reported success** (the JPEG, PNG,
+  GIF and WebP cases also in v0.1.0). Left behind were:
+  - a second Exif or XMP segment, chunk or item, and an Exif chunk that did not parse;
+  - the copies of Exif and XMP inside a Photoshop block, and the XMP, IPTC and Photoshop
+    fields inside a JPEG's Exif block;
+  - ImageMagick's raw profiles in a PNG and its extensions in a GIF;
+  - a JPEG XL file's Brotli-compressed boxes and its JPEG reconstruction data;
+  - a movie track's user data, Apple's keyed metadata and a QuickTime XMP atom, which is
+    where a phone records where a video was taken.
+
+  Now read and cleaned by category, each where it lies:
+  - a second copy of the Exif block or the XMP packet;
+  - a carrier in the form another tool gives it: ImageMagick's `exif`, `APP1` and `xmp` raw
+    profiles in a PNG (which `getEXIF()` and `getXMP()` now read where the file has no chunk
+    of the standard's own), its IPTC and Photoshop extensions in a GIF, and a PNG or WebP
+    Exif chunk behind the signature of a JPEG segment;
+  - the further images of a Multi-Picture JPEG, each cleaned as the JPEG it is and kept,
+    where the index accounts for them all;
+  - a movie's metadata outside its own user data: Apple's keyed metadata by key
+    (`TBMFF::getKeyedMetadata()` reads the movie's), a track's user data by atom, and a
+    QuickTime XMP atom as a packet;
+  - a carrier held inside another (the fields of an Exif block, the copies in a Photoshop
+    block), down to the second level of nesting.
+
+  The rest is reported by `getUnreadData()` and removed by the default scrub; see Unread
+  data under Added.
 - **A scrub that could not write a carrier back counted it as removed.** An Exif item stored
   in a HEIF's item data box was cleaned in memory, refused on write, and reported gone. It is
   now written where it lies, and a write-back that does fail throws.
+- **A scrub of everything left what it had no name for.** Each of these is now kept as the
+  picture's, removed by a category, or reported and removed as an unknown block:
+  - Exif fields no specification lists, and listed ones in a directory other than the one
+    they belong in; the directories under another; the pages of a TIFF after the first, with
+    the carriers they hold;
+  - XMP properties of other namespaces, comments, processing instructions and stray text;
+  - IPTC datasets, Photoshop resources and their names, and an ICC profile that does not
+    parse;
+  - in a JPEG, segments between the scans, segments under reserved markers and an APP14 that
+    is not Adobe's;
+  - in a PNG, the first packet where it cannot be read, the `tIME` chunk and the names its
+    chunks open with;
+  - a GIF's plain text extension, and chunks inside the frames of a WebP animation;
+  - an AVI's stream names, a camera's stream data and unknown lists;
+  - a movie's handler and compressor names, header times, `uuid` boxes and tags of any type;
+  - a HEIF's item names and items of no known type;
+  - padding that holds data, in every format that has padding.
+- **A scrub of everything left bytes that nothing in the file refers to, and a HEIF's
+  thumbnail.** Bytes of a TIFF file or an Exif block that no field owns, and bytes of a still's
+  media data that no item names, are where an editor leaves what it removed by unlinking it;
+  both are now reported and removed as unknown blocks. A HEIF or AVIF thumbnail item — a copy
+  of the picture that survives a crop — now goes under `Thumbnail`.
+- **A default scrub removed the `AVIX` chunks of an OpenDML movie**, which read as chunks of
+  no known purpose: the rest of the video. AVI is new in this version, so this did not ship.
+- **What a scrub of everything still leaves** is stated in the README: by decision, the text
+  inside an ICC profile and what an AVI stream holds for its codec; not reached, unnamed media
+  data in a file that holds a movie, the pictures a derived thumbnail is made of, and the
+  unowned bytes of a lazily opened TIFF.
 
 ### Fixed
 
@@ -417,6 +577,45 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - CI: the actions are pinned to the commit of a release, the workflow's token can read the
   repository and nothing more, and the style and analysis tools are pinned to their major
   version. ([php-image#6](https://github.com/belisoful/php-image/issues/6))
+- **A JPEG with fill bytes before a marker was corrupted by any write.** A marker may have
+  `FF` bytes before it; read as a marker, the first took the two bytes after it for a length.
+  They are kept where they stood, so the file is still written byte for byte.
+- **The pictures under a TIFF's SubIFDs tag were lost by any write**, and their strips with
+  them.
+- **IPTC text was cut, emptied or mislabelled by an edit of something else.** A caption longer
+  than its dataset allows was cut to it by the first change to any dataset: values are now held
+  as read, reported by `validate()` and fitted by `conform()`. Text that is not in the
+  character set its block declares was written empty, and is now read as undeclared text is.
+  A designation the library cannot name stayed over text it had written as UTF-8. And a block
+  holding FotoStation's record 240, or a Photoshop block that does not parse, was dropped by
+  the JPEG writer whole — by-line and copyright with it.
+- **A rewrite that changed nothing moved a JPEG's extended XMP whole into the extension**,
+  leaving a main packet that names it and holds nothing: a reader that knows only the main
+  packet then saw none of what the file had shown it. An unchanged packet is written as the
+  segments it was read from.
+- **An ICC profile read and written through `TICCProfile` was laid out afresh under the id of the
+  bytes it had been.** A profile that was only read is written as it was read.
+- **An ICC profile of more than 255 segments, and a Photoshop resource name of more than 255
+  bytes, were written with a count that had wrapped.** Both now throw.
+- **Bytes after a PNG's last chunk, and after a RIFF file's last whole chunk, were dropped by a
+  write**, and bytes after a RIFF's stated size were read as its chunks, under sizes they
+  never stated.
+- **A scrub left an Exif directory it had emptied behind its pointer**, which some readers
+  refuse the file for. The pointer goes with it.
+- **A scrubbed XMP packet came back longer than it went in**, padded with this library's two
+  kilobytes whatever the file had: it no longer fitted where it had lain, so a HEIF or an AVI
+  grew by a scrub. A packet is written with the padding it had, and as writable or not as it
+  said.
+- **A GIF87a given an extension stayed GIF87a, and a PNG given an ICC profile kept its `sRGB`
+  chunk.**
+- **`save()`** replaced a file that does not allow writing, since a rename asks leave of the
+  directory alone; cut a `file://localhost/` path to a relative one; and a stream that takes a
+  kilobyte a call was handed the whole of the rest each time — the square of the calls.
+- **Values in shapes their fields do not define raised instead of reading as absent**: a JFXX
+  thumbnail cut short, a Fujifilm maker note cut before its offset, a structure where File
+  Info expects text, an IPTC number of one byte, an empty path or one holding a NUL.
+- **A new HEIF item took the highest id and one more**, so a file whose only item had id 65535
+  could be given none; it takes the lowest that is free.
 
 ### Changed
 
@@ -473,6 +672,34 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   codestream.
 - Xdebug is pinned to 3.5.3 in the branch-coverage job. 3.6.0alpha1 mis-reports path coverage
   badly enough to fail the gate on unchanged code.
+- **`clearPrivateData()` with no argument removes more than it did**, as the three sets above
+  mean it must: fields, properties, datasets and resources of no known purpose; content
+  credentials; padding that holds data; an AVI's codec stream data and the layers Photoshop
+  keeps in a TIFF, which are of no purpose the library knows. Name the categories to keep
+  those. Under `Description` a PNG's `iCCP`, `sPLT` and `pCAL` chunks keep only the name of
+  what they are; under `Timestamp` a PNG's `tIME` chunk and the date and time a GPS position
+  was fixed go too; and under `Author` the IPTC envelope's service identifier is replaced by
+  `TIPTC::ScrubbedServiceIdentifier`. The text inside an ICC profile is left: software tells
+  profiles apart by it.
+- **`TEXIF::PrivacyTags` lists tag ids by flag**, where it listed pairs of group and id: a field
+  is removed from whichever directory holds it.
+- **The default memory budget is half of what the limit leaves after `TImageFile::BudgetReserve`.**
+  Under the stock 128M that is 60 MiB where it was 64: a file of 15 MiB, 30,720 parts. Under a
+  limit of 16M a file at its ceiling had run out of memory for want of the room the library
+  itself stands in.
+- **A lazy read refuses a file whose parts beside the picture data pass the file ceiling**,
+  where it held them three times over and ran out of memory. A scan of a TIFF leaves out, with
+  a warning, the value that would pass it.
+- **`TIPTC::read()` holds what it read.** A value longer than its dataset allows, or holding
+  characters the dataset does not take, is no longer cut or filtered on the way in.
+- **`TXMP::toPacketText()` pads by the bytes asked for**, where it padded in whole lines of 64,
+  and `TXMP::parse()` takes the padding and the writability of the packet it reads.
+- **`TGIF::getVersion()` answers the version the file is written as.**
+- **`save()` throws for a file that does not allow writing**, and gives the new file the
+  permission bits of the old without the set-user-id, set-group-id and sticky bits.
+- **The suite runs without iconv and zlib.** A test of what one of them does is skipped where
+  it is missing (`TestExtensions::requireIconv()`, `requireZlib()`), and one CI job runs the
+  suite with their functions disabled.
 
 ## [0.1.0] — 2026-09-04
 

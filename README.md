@@ -105,17 +105,20 @@ it). And a file longer than `TImageFile::getMaxFileSize()` is not read whole (`s
 moves it): reading one and writing it back holds three to four times its length, so
 `fromFile()` and `fromStream()` stop a byte past the ceiling and throw, where the alternative
 is running out of memory, which no caller can catch. A longer file is opened with a lazy reader
-(`fromStreamLazy()`), which leaves the payloads where they are.
+(`fromStreamLazy()`), which leaves the picture data where it is; what it reads whole beside
+that — a text chunk, an extension, a profile — counts against the same ceiling, so a file
+that is all one of those is refused as it would be read whole.
 
 The ceilings count what a file can multiply as well as what it states: a raster's samples
 and tiles, not only its pixels; the bytes a TIFF's fields and strips claim, since a thousand
 of them may name the same ones; and what a decoder may produce, which is what its strip or
 frame has room for and no more.
 
-All four are sized from one number, the memory budget, which is half of PHP's `memory_limit`
-unless one is set: under the stock 128M that is a file of 16 MiB, 32,768 parts, 8 MiB inflated
-and about four million pixels (a 2048 by 2048 raster), and a larger limit allows more in
-proportion. A process with no memory limit has no budget: a file may then be any length, and
+All four are sized from one number, the memory budget, which unless one is set is half of
+what PHP's `memory_limit` leaves after the 8 MiB that PHP and the library's own classes stand
+in (`TImageFile::BudgetReserve`): under the stock 128M that is a file of 15 MiB, 30,720 parts,
+7.5 MiB inflated and about four million pixels (a 1920 by 2048 raster), and a larger limit
+allows more in proportion. A process with no memory limit has no budget: a file may then be any length, and
 the other ceilings are 65,536 parts, 16 MiB and 2^28 pixels. `TImageFile::setMemoryBudget()` takes
 a number of bytes, a size in PHP's own shorthand (`'256M'`, `'1G'`) or a share of the limit
 (`'25%'`); a ceiling moved by its own setter keeps that value whatever the budget, until the
@@ -164,6 +167,14 @@ text that needs converting is read unconverted (or empty, for UTF-16) and encodi
 `UNICODE` or `JIS` comment throws. Without `ext-brotli` a compressed JPEG XL box reads as
 absent, `getHasBrotliCarrier()` says it is there, and a scrub reports it as an unread carrier,
 with the reason, and removes it whole when asked.
+
+A few calls into PHP are made with their warning silenced (`@`), where the warning is the only
+way the function reports a failure the library answers for itself: a conversion iconv
+refuses, a stream zlib cannot inflate, a picture whose header does not read, a file that
+cannot be opened or renamed. An application's error handler has to honour that the way PHP
+documents, by checking `error_reporting()` before it acts, as PRADO's does. A handler that turns every
+warning into an exception regardless makes those calls throw where the library would have
+read the value as absent, and is not supported.
 
 ## Installation
 
@@ -220,10 +231,10 @@ ignores them in a dependency:
 | `TTIFF` | The TIFF image file, read-write: dimensions, full EXIF metadata, IPTC, ICC profile, XMP (tag 700) and the Photoshop IRB, lossless metadata rewriting, raster decode/encode (`getImage()`/`setImage()`/`fromImage()`) across none/LZW/PackBits/CCITT compressions, and the private-space stream views (`getReservedSpaces()`/`toReservedSpaceStream()`/`toFreeSpaceStream()`) |
 | `TCCITTFaxCompressor` | The CCITT bilevel fax codec, encode and decode: Modified Huffman, Group 3 (1D and 2D), Group 4 |
 | `TTIFFRaster` | The TIFF raster decoder behind `TTIFF::getImage()`: strips and tiles, chunky and planar, either byte order and fill order, unsigned, signed and floating-point samples of 1 to 64 bits with either predictor, and the bilevel/grayscale/palette/RGB/CMYK/YCbCr/L\*a\*b\* photometrics, normalized to 8-bit RGB |
-| `TTIFFDocument` / `TTIFFIfd` / `TTIFFTag` / `TTIFFDataType` | The TIFF 6.0 engine: tolerant parsing (warnings, not failures), offset-recomputing composition with pinned value areas, and all twelve data types |
+| `TTIFFDocument` / `TTIFFIfd` / `TTIFFTag` / `TTIFFDataType` | The TIFF 6.0 engine: tolerant parsing (warnings, not failures), offset-recomputing composition with pinned value areas, and all twelve data types with the IFD type TIFF/EP adds |
 | `IPrivacyScrubbable` | The privacy contract on every metadata carrier and every image container: `clearPrivateData(int $types = TPrivacyCategory::All): int` removes by category, and `getUnreadData()` reports what a scrub by category could not look inside |
 | `IConformable` / `TConformanceCategory` | The conformance contract: `validate()` reports where metadata departs from its specification, `conform()` corrects it by category, on every metadata carrier and every image container |
-| `TPrivacyCategory` | The identifying-information categories `clearPrivateData()` removes, one bit each (Location, Author, Description, CameraModel, SerialNumber, Timestamp, Software, MakerNote, Thumbnail, Interoperability), the three kinds of data the library does not read (TrailingData, UnreadCarrier, UnknownBlock; together `Unread`), the `Identity`/`Provenance` presets and `All` (-1); its docblock tabulates what each flag removes in each carrier |
+| `TPrivacyCategory` | The identifying-information categories `clearPrivateData()` removes, one bit each (Location, Author, Description, CameraModel, SerialNumber, Timestamp, Software, MakerNote, Thumbnail, Interoperability, ContentCredentials), the three kinds of data the library does not read (TrailingData, UnreadCarrier, UnknownBlock; together `Unread`), the `Identity`/`Provenance` presets and `All` (-1); its docblock tabulates what each flag removes in each carrier |
 | `TEXIF` | The EXIF model: named IFDs, tag access by name (`getValueByName('FNumber')`), interpreted text (`getTextByName`), the IFD1 thumbnail, the embedded IPTC/XMP/IRB/PIM/makernote bridges, the private-space stream views that protect the maker notes on write, and `clearPrivateData()` for privacy scrubbing by category |
 | `TEXIFTags` | The EXIF-family tag knowledge base: TIFF/EXIF/GPS/Interoperability/Kodak groups with names, lookups, units, and special decoders |
 | `TMakernote` (+ `TCanonMakernote`, `TKonicaMinoltaMakernote`) | The camera-makernote decoder, driven by the maker facts in `TMakernoteTags::Headers`, with a registerable per-maker class map |
@@ -341,8 +352,11 @@ TIFF files read through the same model — `TTIFF::fromFile('scan.tif')->getEXIF
 the file holds the old content or the new and never part of one; whatever stops that throws
 `TIOException` and leaves the original as it was. A few things follow from doing it that way:
 
-- The new file takes the old one's permission bits, before any byte is written to it. Its
-  owner, access-control list and hard links do not carry over, since it is a new file.
+- The new file takes the old one's permission bits, before any byte is written to it — not
+  the set-user-id, set-group-id and sticky bits. Its owner, access-control list and hard
+  links do not carry over, since it is a new file.
+- A file that does not allow writing is not replaced. A rename would do it with the leave of
+  the directory alone, so `save()` asks the file, and throws.
 - Nothing is flushed to the disk before the rename. A power failure just after a save can
   still lose it.
 - A symbolic link is followed to the file it names, whether or not that file exists yet. In
@@ -405,22 +419,33 @@ city/state/country), `Author` (artist, copyright, credit, contact, `xmpRights`, 
 document ids), `Timestamp`, `Software`, `MakerNote` (a proprietary blob that routinely
 embeds serials and owner names), `Thumbnail` (a copy of the image that survives cropping
 — a classic redaction leak: IFD1, XMP thumbnails, IRB and IPTC previews, JFIF/JFXX), and
-`Interoperability`; `Identity` and `Provenance` are presets, and `All` is `-1`. The return
+`Interoperability`, and `ContentCredentials` (a C2PA manifest: the JUMBF boxes of a JPEG or a
+JPEG XL file, the `jumb` and `c2pa` items of a HEIF); `Identity` and `Provenance` are presets,
+and `All` is `-1`. The return
 value is the number of items removed, and a second call removes nothing. IIM makes the
 IPTC envelope's date and number mandatory, so the scrub replaces an existing envelope
 date with a fixed synthetic sentinel (`TIPTC::ScrubbedDate`) and re-derives the number
 from it, instead of letting the next write stamp today's date back in.
+
+Everything the library reads is one of three things to a scrub. It describes the picture, and
+is kept: an exposure time, a color space, an orientation. It is removed by its category,
+from wherever it lies. Or its purpose is not known — an Exif tag no specification lists, a
+property of a namespace nobody has vouched for, a resource of an application's own — and it
+is reported by `getUnreadData()` as an unknown block and removed by a scrub of everything.
+So `clearPrivateData()` with no argument leaves nothing in the file the library cannot
+account for; name the categories to keep what it does not know. The one thing left by
+design is the text inside an ICC profile, which software tells profiles apart by.
 
 #### What a scrub cannot read
 
 A category names a kind of fact, and is removed from everything the library reads. Some of
 a file it does not read, and there it cannot tell a location from an exposure time: it can
 only remove the whole. Three more flags name those, and `All` includes them, so the default
-call leaves nothing in the file unexamined:
+call leaves nothing in the file unexamined but what [the end of this section](#what-a-scrub-leaves) names:
 
 | Flag | What it is | For example |
 |---|---|---|
-| `TrailingData` | What follows the end of the picture, where a decoder of it does not look | A motion photo's video, the images of a Multi-Picture JPEG whose index does not account for them, anything appended |
+| `TrailingData` | What follows the end of the picture, where a decoder of it does not look | A motion photo's video, the images of a Multi-Picture JPEG whose index does not account for them, the bytes after a PNG's last chunk or a RIFF file's stated size, anything appended |
 | `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, a Brotli-compressed JPEG XL box where `ext-brotli` is not loaded, a movie's metadata in a form that is not Apple's keyed list |
 | `UnknownBlock` | A block whose purpose it does not know | A vendor's application segment, a private PNG chunk, an IPTC dataset with no definition |
 
@@ -443,6 +468,43 @@ movies an item's bytes are zeroed where they lie and a box becomes free space of
 length, and in AVI the place is left as padding. If a carrier is cleaned and the container
 then cannot write it back, `clearPrivateData()` throws rather than report a removal the file
 does not show.
+
+The `AVIX` chunks a movie longer than its first RIFF chunk continues in are the movie, and
+not trailing data: `TAVI::getHasMovieSegments()` says a file has them. They are kept by every
+write and every scrub, and since an index addresses them by where they lie, a write that
+would lengthen the first chunk ahead of them, and that no padding can hold, throws.
+
+#### What a scrub leaves
+
+Two things are left by decision, and a scrub of everything does not take them:
+
+- **The text inside an ICC profile** — its description and copyright — which software tells
+  profiles apart by.
+- **What an AVI stream holds for its codec** (a `strd` chunk). Nothing here reads it and some
+  codecs cannot play the stream without it, so a scrubbed movie keeps it.
+  `TAVI::getStreamDataLength()` says how much a file holds, and
+  `TAVI::setRemoveStreamData(true)` has a scrub report it and remove it as an unknown block.
+  Stream data that begins as a camera's does (Fujifilm's, Casio's, Samsung's) is not the
+  codec's and goes with the maker notes.
+
+What a scrub does not reach, and `getUnreadData()` does not report:
+
+- bytes of a media data box that nothing names in a file that **holds a movie**: the movie's
+  own tables address that box too, and they are not read, so nothing is said of it. In a
+  still, where the item location table is every reference there is, such bytes are reported
+  as `media data no item names` and zeroed as an unknown block;
+- the pictures a HEIF **thumbnail is made of**, where it is not one coded image but is derived
+  from others. The thumbnail item itself goes, with its entry, its location, its references
+  and its properties' associations, and with what refers to it alone;
+- bytes no field owns in a TIFF that was **opened lazily**, which is not held to be looked
+  through. They are not written either: such a file is always laid out afresh.
+
+Bytes of a TIFF file or an Exif block that no directory, value, strip or tile accounts for —
+what a vendor's private pointer leads to, or what an editor left when it removed a field by
+unlinking it — are reported as `bytes no field owns`. Nothing says what they are, so a write
+that lays the fields out afresh does not carry them: that is every write of a TIFF file but
+one asked to be `setWriteAsRead()`, and a write of an Exif block that was changed. A scrub of
+unknown blocks counts them and has the block laid out afresh, so they go.
 
 ### Checking and correcting metadata
 
@@ -826,7 +888,7 @@ vendor/bin/php-cs-fixer fix tests                    # (the finder excludes test
 vendor/bin/phpstan analyse --memory-limit=1G         # static analysis (level 5)
 ```
 
-Coverage is gated rather than merely reported, at two depths. **Lines** (99.96%) are checked
+Coverage is gated rather than merely reported, at two depths. **Lines** (99.97%) are checked
 on every push; every source file must be complete except a handful whose remaining lines no
 test can reach, each justified in [AGENTS.md](AGENTS.md):
 
@@ -835,7 +897,7 @@ XDEBUG_MODE=coverage vendor/bin/phpunit --testsuite unit --coverage-clover build
 php tests/test_tools/coverage-gate.php build/logs/clover.xml
 ```
 
-**Branches** (99.7%) are checked on pull requests and on main rather than on every push,
+**Branches** (99.8%) are checked on pull requests and on main rather than on every push,
 because instrumenting every branch takes far longer than the suite itself. It is the stronger measure: a covered line still hides a
 decision that only ever goes one way. The twenty or so branches that remain (the count shifts by one or two with the PHP version) are unreachable by
 construction — mostly edges PHP emits itself, such as the implicit `UnhandledMatchError` of a
