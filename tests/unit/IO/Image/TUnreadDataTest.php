@@ -13,6 +13,7 @@ use Prado\IO\Image\TJXL;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TJFXX;
+use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TPhotoshopIRB;
 use Prado\IO\Image\TPhotoshopResource;
@@ -694,19 +695,190 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 			$box('brob', 'Exif' . 'SECRET-brotli'),
 			$box('jbrd', 'SECRET-jbrd'),
 			$box('vndr', 'SECRET-vendor'),
-			$box('free', 'KEEP-free'),
+			$box('free', 'SECRET-free'),   // what was left where free space is declared
+			$box('free', str_repeat("\0", 12)),
 		);
 		$round = $this->assertUnread($jxl, [
 			'compressed boxes not opened' => TPrivacyCategory::UnreadCarrier,
 			'metadata boxes not read' => TPrivacyCategory::UnreadCarrier,
 			'boxes of unknown purpose' => TPrivacyCategory::UnknownBlock,
-		], ['KEEP-free']);
+			'padding that holds data' => TPrivacyCategory::UnknownBlock,
+		]);
+		self::assertStringContainsString($box('free', str_repeat("\0", 12)), $round->toBinary(), 'free space that is free stays');
 		self::assertInstanceOf(TJXL::class, $round);
 		self::assertSame([64, 48], [$round->getWidth(), $round->getHeight()]);
 		$report = TJXL::fromString($jxl)->getUnreadData();
 		self::assertStringStartsWith('1 box, ', $report['metadata boxes not read']);
 		// Not a Brotli stream where the extension is loaded, and not opened at all where it is not.
 		self::assertMatchesRegularExpression('/^1 box, 17 bytes: (' . TJXL::BrotliNotAStream . '|' . TJXL::BrotliNoExtension . ')$/', $report['compressed boxes not opened']);
+	}
+
+	public function testAMovieHoldsNothingAScrubDoesNotKnow()
+	{
+		// Beside its user data a movie names the handler of each track and the encoder of
+		// its video, states when it, each track and each track's media were made, and has
+		// room at its top, in the movie box and in each track for boxes of anyone's own.
+		$box = [ContainerFixtures::class, 'box'];
+		$full = [ContainerFixtures::class, 'fullBox'];
+		$handler = static fn (string $type, string $name): string => $full('hdlr', pack('N', 0) . $type . str_repeat("\0", 12) . $name);
+		$times = pack('NN', 0xD0000001, 0xD0000002);
+		$entry = static fn (string $name): string => pack('N', 86) . 'avc1' . str_repeat("\0", 6) . pack('n', 1) . str_repeat("\0", 16) . pack('nn', 320, 240)
+			. pack('NN', 0x480000, 0x480000) . pack('N', 0) . pack('n', 1) . str_pad($name, 32, "\0") . pack('nn', 24, 0xFFFF);
+		$samples = static fn (string $name): string => $box('minf', $box('stbl', $full('stsd', pack('N', 1) . $entry($name) . pack('N', 8) . 'none')));
+		$video = $box('trak', $full('tkhd', $times . str_repeat("\0", 72))
+			. $box('mdia', $full('mdhd', $times . str_repeat("\0", 12)) . $handler('vide', "SECRET-trackhandler\0") . $samples("\x11SECRET-compressor"))
+			. $box('uuid', str_repeat("\x55", 16) . 'SECRET-trackuuid'));
+		// A track that is not video has no compressor name where a video's is.
+		$sound = $box('trak', $box('mdia', $handler('soun', "\0") . $samples('KEEP-notaname')));
+		$data = static fn (string $value, int $type = 1): string => $box('data', pack('NN', $type, 0) . $value);
+		$tags = $full('meta', $handler('mdir', "\0") . $box('ilst', $box('covr', $data("\xFF\xD8SECRET-cover\xFF\xD9", 13))
+			. $box('aART', $data('SECRET-albumartist')) . $box('tmpo', $data("\0\x78", 21)) . $box('----', $data('SECRET-freeform'))));
+		$movie = $box('ftyp', 'isom' . pack('N', 0) . 'isommp41')
+			. $box('mdat', str_repeat("\x11", 32))
+			. $box('PICT', 'SECRET-preview')
+			. $box('moov', $full('mvhd', pack('JJ', 0xD0000001, 0xD0000002) . str_repeat("\0", 92), 1) . $video . $sound
+				. $box('uuid', str_repeat("\x66", 16) . 'SECRET-movieuuid') . $box('udta', $tags));
+
+		$unknown = TPrivacyCategory::UnknownBlock;
+		$this->assertUnread($movie, [
+			'user data of unknown purpose' => $unknown,
+			'boxes of unknown purpose' => $unknown,
+			'uuid boxes of unknown purpose' => $unknown,
+		], ['KEEP-notaname']);
+		$report = TBMFF::fromString($movie)->getUnreadData();
+		self::assertStringStartsWith('2 atoms, ', $report['user data of unknown purpose']);
+		self::assertStringStartsWith('2 boxes, ', $report['uuid boxes of unknown purpose']);
+
+		$cases = [
+			TPrivacyCategory::Software => [2, ['SECRET-trackhandler', 'SECRET-compressor']],
+			TPrivacyCategory::Timestamp => [3, [$times, pack('JJ', 0xD0000001, 0xD0000002)]],
+			TPrivacyCategory::Thumbnail => [1, ['SECRET-cover']],
+			TPrivacyCategory::Author => [1, ['SECRET-albumartist']],
+		];
+		foreach ($cases as $flag => [$count, $gone]) {
+			$file = TBMFF::fromString($movie);
+			self::assertSame($count, $file->clearPrivateData($flag), "flag $flag");
+			$out = $file->toBinary();
+			foreach ($gone as $bytes) {
+				self::assertStringNotContainsString($bytes, $out, "flag $flag");
+			}
+			self::assertSame(substr_count($movie, 'SECRET') - ($flag === TPrivacyCategory::Timestamp ? 0 : count($gone)), substr_count($out, 'SECRET'), "flag $flag");
+			self::assertSame(0, TBMFF::fromString($out)->clearPrivateData($flag), "flag $flag");
+		}
+	}
+
+	public function testAnAviHoldsNothingAScrubDoesNotKnow()
+	{
+		// The tags of its lists are kept, removed by a category or unknown; a list of no
+		// known type is unknown; and the header has room for a name for each stream, for
+		// what a codec or a camera keeps for itself, and for anything else.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$list = static fn (string $type, string ...$chunks): string => $chunk('LIST', $type . implode('', $chunks));
+		$header = $list(
+			'hdrl',
+			$chunk('avih', pack('VVVVVVVVVVVVVV', 40000, 0, 0, 0x10, 12, 0, 1, 0, 320, 240, 0, 0, 0, 0)),
+			$list('strl', $chunk('strh', str_repeat("\0", 56)), $chunk('strf', str_repeat("\0", 40)), $chunk('strn', "SECRET-streamname\0"), $chunk('strd', 'SECRET-streamdata'), $chunk('JUNK', 'SECRET-headerjunk'), $chunk('JUNK', "\0\0\0\0")),
+			$list('INFO', $chunk('IART', "SECRET-headerartist\0")),
+		);
+		$body = 'AVI ' . $header
+			. $list('INFO', $chunk('IARL', "SECRET-archive\0"), $chunk('IDIM', "KEEP-dimensions\0"), $chunk('ZZZZ', "SECRET-unknowntag\0"))
+			. $list('exif', $chunk('ever', '0230'), $chunk('ecor', "SECRET-maker\0"), $chunk('emnt', 'SECRET-makernote'), $chunk('eucm', 'SECRET-usercomment!'), $chunk('ezzz', 'SECRET-unknownfield!'))
+			. $list('Tdat', $chunk('tc_O', "SECRET-timecode\0"))
+			. $list('movi', $chunk('00dc', str_repeat("\x11", 64)))
+			. $chunk('idx1', str_repeat("\x22", 16));
+		$avi = 'RIFF' . pack('V', strlen($body)) . $body;
+
+		$unknown = TPrivacyCategory::UnknownBlock;
+		$round = $this->assertUnread($avi, [
+			'lists of unknown purpose' => $unknown,
+			'lists in the header not read' => TPrivacyCategory::UnreadCarrier,
+			'header chunks of unknown purpose' => $unknown,
+			'padding that holds data' => $unknown,
+			'INFO tags of unknown purpose' => $unknown,
+			'exif tags of unknown purpose' => $unknown,
+		], ['KEEP-dimensions']);
+		self::assertSame(strpos($avi, 'movi'), strpos($round->toBinary(), 'movi'), 'the media has not moved');
+		self::assertSame('0230', $round->getRIFF()->getList('exif')->getChunk('ever')->getData());
+
+		// Each category takes its own, in whichever list it lies.
+		$gone = [
+			TPrivacyCategory::Location => ['SECRET-archive'],
+			TPrivacyCategory::CameraModel => ['SECRET-maker'],
+			TPrivacyCategory::MakerNote => ['SECRET-makernote'],
+			TPrivacyCategory::Description => ['SECRET-usercomment', 'SECRET-streamname'],
+		];
+		foreach ($gone as $flag => $markers) {
+			$file = TAVI::fromString($avi);
+			self::assertSame(count($markers), $file->clearPrivateData($flag), "flag $flag");
+			$out = $file->toBinary();
+			$all = ['SECRET-streamname', 'SECRET-streamdata', 'SECRET-headerjunk', 'SECRET-headerartist', 'SECRET-archive', 'SECRET-unknowntag',
+				'SECRET-maker' . "\0", 'SECRET-makernote', 'SECRET-usercomment', 'SECRET-unknownfield', 'SECRET-timecode'];
+			foreach ($all as $marker) {
+				self::assertSame(!in_array(rtrim($marker, "\0"), $markers, true), str_contains($out, $marker), "flag $flag: " . rtrim($marker, "\0"));
+			}
+			self::assertSame(strpos($avi, 'movi'), strpos($out, 'movi'), "flag $flag");
+		}
+	}
+
+	public function testSegmentsBetweenTheScansOfAJpegAreNotRead()
+	{
+		// A picture stored in several scans has tables between them, and room for any
+		// other segment: an Exif block, a packet or a comment placed after the first scan
+		// is one no accessor reaches, though other readers show it.
+		$frame = "\xFF\xC2\x00\x0B\x08\x00\x10\x00\x18\x01\x01\x11\x00";
+		$start = "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00";
+		$table = "\xFF\xC4\x00\x04\x00\x00";
+		$between = $this->segment(0xFE, 'SECRET-midcomment') . $this->segment(0xE1, $this->creditedExif('SECRET-midartist', TEXIF::ExifSignature));
+		$jpeg = "\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $between . $table . "\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9";
+		$round = $this->assertUnread($jpeg, ['segments between the scans' => TPrivacyCategory::UnreadCarrier]);
+		self::assertSame("\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $table . "\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9", $round->toBinary());
+		self::assertStringStartsWith('2 segments, ', TJPEG::fromString($jpeg)->getUnreadData()['segments between the scans']);
+
+		// The images a Multi-Picture index lists lie that much nearer once they are gone,
+		// and the index says so.
+		$second = $this->jpeg($this->segment(0xFE, 'KEEP-second'));
+		$pair = $this->multiPicture('', [$second]);
+		$comment = $this->segment(0xFE, 'SECRET-midcomment');
+		$end = (int) strpos($pair, "\xFF\xD9");
+		$filled = substr($pair, 0, $end) . $comment . substr($pair, $end);
+		$header = (int) strpos($filled, "MPF\0") + 4;
+		foreach ([$header + 50 + 4, $header + 50 + 16 + 8] as $at) {   // the length of the first image, and where the second lies
+			$filled = substr_replace($filled, pack('V', unpack('V', substr($filled, $at, 4))[1] + strlen($comment)), $at, 4);
+		}
+		self::assertSame([$second], array_values($this->multiPictureImages($filled)));
+		$file = TJPEG::fromString($filled);
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame($pair, $file->toBinary());
+	}
+
+	public function testAPngSaysWhenItWasLastChanged()
+	{
+		$time = $this->pngChunk('tIME', pack('n', 2026) . "\x01\x02\x03\x04\x05");
+		$png = $this->png($time);
+		$file = TPNG::fromString($png);
+		self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::Timestamp));
+		self::assertStringContainsString($time, $file->toBinary());
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Timestamp));
+		self::assertStringNotContainsString('tIME', $file->toBinary());
+		self::assertSame(0, TPNG::fromString($file->toBinary())->clearPrivateData());
+	}
+
+	public function testPaddingThatHoldsDataIsNoPadding()
+	{
+		// Free space is where a box or a chunk was vacated, and nothing reads it: what it
+		// held may still be there, or anything may have been put there.
+		$box = [ContainerFixtures::class, 'box'];
+		$movie = ContainerFixtures::movie($box('free', 'SECRET-inudta'), $box('skip', str_repeat("\0", 8)))
+			. $box('free', 'SECRET-attop') . $box('free', str_repeat("\0", 4));
+		$round = $this->assertUnread($movie, ['free space that holds data' => TPrivacyCategory::UnknownBlock]);
+		self::assertSame(strlen($movie), strlen($round->toBinary()), 'zeroed where it lies: nothing in the file has moved');
+		self::assertStringStartsWith('2 boxes, ', TBMFF::fromString($movie)->getUnreadData()['free space that holds data']);
+
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$avi = ContainerFixtures::avi($chunk('JUNK', 'SECRET-junk1'), $chunk('JUNK', str_repeat("\0", 6)));
+		$avi = substr_replace($avi . $chunk('JUNK', 'SECRET-junk2'), pack('V', strlen($avi) + 20 - 8), 4, 4);
+		$this->assertUnread($avi, ['padding that holds data' => TPrivacyCategory::UnknownBlock]);
+		self::assertStringStartsWith('2 chunks, ', TAVI::fromString($avi)->getUnreadData()['padding that holds data']);
 	}
 
 	public function testHeifItemsThatAreNotRead()
@@ -899,6 +1071,30 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$blank = new TTIFF();
 		self::assertSame([], $blank->getUnreadData());
 		self::assertSame(0, $blank->clearPrivateData());
+	}
+
+	public function testTheRecordOfAFilesOwnMakingIsRemovedUnderItsOwnFlag()
+	{
+		// Content credentials say who made a picture and with what, each statement signed:
+		// a scrub of everything removes them, and no other category touches them.
+		$files = [
+			'a JPEG' => TJPEG::fromString($this->jpeg('')),
+			'a JPEG XL' => TJXL::fromString(ContainerFixtures::jxl()),
+		];
+		foreach ($files as $what => $file) {
+			$file->setJumbfBoxes([TJUMBFBox::json('c2pa', '{"author":"SECRET-maker"}'), TJUMBFBox::xml('more', '<a>SECRET-tool</a>')]);
+			$bytes = $file->toBinary();
+			self::assertStringContainsString('SECRET-maker', $bytes, $what);
+
+			$kept = TImageFile::fromString($bytes);
+			self::assertSame(0, $kept->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::ContentCredentials), $what);
+			self::assertSame($bytes, $kept->toBinary(), $what);
+
+			$scrubbed = TImageFile::fromString($bytes);
+			self::assertSame(2, $scrubbed->clearPrivateData(TPrivacyCategory::ContentCredentials), $what);
+			self::assertStringNotContainsString('SECRET', $scrubbed->toBinary(), $what);
+			self::assertSame(0, TImageFile::fromString($scrubbed->toBinary())->clearPrivateData(), $what);
+		}
 	}
 
 	public function testAContainerThatListsNothingOfItsOwnHoldsNothingUnread()

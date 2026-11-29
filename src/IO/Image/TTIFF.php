@@ -230,13 +230,15 @@ class TTIFF extends TImageFile
 		$copy = new (static::TagClass)($tag->getId(), $tag->getType(), $tag->getValues());
 		$copy->setOffset($tag->getOffset());
 		$copy->setPreserveOffset($tag->getPreserveOffset());
-		if ($sub = $tag->getSubIfd()) {
+		$children = [];
+		foreach ($tag->getSubIfds() as $sub) {
 			$ifd = new (static::IfdClass)();
 			foreach ($sub->getTags() as $subTag) {
 				$ifd->setTag(self::copyTag($subTag));
 			}
-			$copy->setSubIfd($ifd);
+			$children[] = $ifd;
 		}
+		$copy->setSubIfds($children);
 		return $copy;
 	}
 

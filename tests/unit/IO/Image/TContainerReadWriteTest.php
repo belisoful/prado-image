@@ -655,14 +655,19 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 	{
 		// An iTXt chunk with the XMP keyword and no packet behind it: an empty text, and a
 		// payload cut off before or inside its two flag bytes.  Each reads as absent, and
-		// the privacy scrub, which asks every carrier, passes over it.
-		$cases = ['empty text' => "\x00\x00" . "\x00" . "\x00", 'no flag bytes' => '', 'one flag byte' => "\x00"];
-		foreach ($cases as $label => $rest) {
+		// a scrub by category, which asks every carrier, passes over it.  One whose text
+		// cannot be got at all is a carrier that was not read, which a scrub of everything
+		// removes whole.
+		$cases = ['empty text' => ["\x00\x00" . "\x00" . "\x00", 0], 'no flag bytes' => ['', 1], 'one flag byte' => ["\x00", 1]];
+		foreach ($cases as $label => [$rest, $unread]) {
 			$png = TPNG::fromString($this->png());
 			$payload = TPNG::XmpKeyword . "\x00" . $rest;
 			$png->setChunk(new TImageChunk('iTXt', strlen($payload), 0, $payload));
 			self::assertNull($png->getXMP(), $label);
-			self::assertSame(0, $png->clearPrivateData(), $label);
+			self::assertSame(0, $png->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::Unread), $label);
+			self::assertCount($unread, $png->getUnreadData(), $label);
+			self::assertSame($unread, $png->clearPrivateData(), $label);
+			self::assertSame([], $png->getUnreadData(), $label);
 		}
 	}
 

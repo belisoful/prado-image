@@ -518,6 +518,64 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testAStillHoldsNothingAScrubDoesNotKnow(): void
+	{
+		// Beside the Exif item and the packet a still has items of any kind of metadata,
+		// a name for each item, and properties in which a user describes one.
+		$parts = ['picture' => 'PICTURE-BYTES!', 'json' => '{"owner":"SECRET-json"}', 'uri' => 'SECRET-uribody', 'jumb' => 'SECRET-credentials'];
+		$ftyp = $this->ftyp();
+		$build = function (int $media) use ($parts): string {
+			$locations = [];
+			foreach (array_values($parts) as $index => $bytes) {
+				$locations[] = [$index + 1, $media, 0, strlen($bytes)];
+				$media += strlen($bytes);
+			}
+			return $this->meta(
+				$this->iinf(
+					$this->infe(1, 'hvc1', 'SECRET-picturename'),
+					$this->infe(2, TBMFFItem::MimeType, 'SECRET-jsonname', 'application/json'),
+					$this->fullBox('infe', pack('n', 3) . pack('n', 0) . 'uri ' . "uri\0" . "urn:SECRET-uritype\0", 2),
+					$this->infe(4, 'jumb', 'jumb'),
+					$this->infe(5, 'zzzz', 'another'),
+				),
+				$this->iloc($locations),
+				$this->fullBox('pitm', pack('n', 1)),
+				$this->box('iprp', $this->box('ipco', $this->fullBox('ispe', pack('NN', 6, 4)) . $this->fullBox('udes', "en\0SECRET-udesname\0SECRET-udestext\0\0"))),
+			);
+		};
+		$bytes = $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', implode('', $parts));
+
+		$report = TBMFF::fromString($bytes)->getUnreadData();
+		self::assertSame(['items of unknown purpose'], array_keys($report));
+		self::assertStringStartsWith('2 items, ', $report['items of unknown purpose']);
+
+		$cases = [
+			TPrivacyCategory::Description => [4, ['SECRET-picturename', 'SECRET-jsonname', 'another', 'SECRET-udesname', 'SECRET-udestext']],
+			TPrivacyCategory::ContentCredentials => [1, ['SECRET-credentials']],
+			TPrivacyCategory::UnknownBlock => [1, ['SECRET-json"', 'SECRET-uribody', 'SECRET-jsonname', 'SECRET-uritype', 'application/json']],
+			TPrivacyCategory::All => [5, ['SECRET', 'another']],
+		];
+		foreach ($cases as $flag => [$count, $gone]) {
+			$file = TBMFF::fromString($bytes);
+			self::assertSame($count, $file->clearPrivateData($flag), "flag $flag");
+			$out = $file->toBinary();
+			self::assertSame(strlen($bytes), strlen($out), "flag $flag: nothing in the file has moved");
+			foreach ($gone as $text) {
+				self::assertStringNotContainsString($text, $out, "flag $flag");
+			}
+			self::assertStringContainsString('PICTURE-BYTES!', $out, "flag $flag");
+			$round = TBMFF::fromString($out);
+			self::assertCount(5, $round->getItems(), "flag $flag");
+			self::assertSame(0, $round->clearPrivateData($flag), "flag $flag");
+			self::assertSame($flag === TPrivacyCategory::All || $flag === TPrivacyCategory::UnknownBlock ? [] : ['items of unknown purpose'], array_keys($round->getUnreadData()), "flag $flag");
+		}
+		// A name that only says what kind of item it is stays; an item of a kind this
+		// class has no name for is a picture for all it knows, and stays whole.
+		$file = TBMFF::fromString($bytes);
+		$file->clearPrivateData();
+		self::assertSame(['', '', '', 'jumb', ''], array_map(static fn (TBMFFItem $item): string => trim($item->getName()), $file->getItems()));
+	}
+
 	public function testSharedBytesAreOverwrittenWhereThatIsAskedFor(): void
 	{
 		$entry = fn (int $base, array $extents) => pack('n', 2) . pack('n', 0) . pack('N', $base) . pack('n', count($extents))

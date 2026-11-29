@@ -4,6 +4,7 @@ use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\Meta\TXMPSchemas;
 use Prado\IO\Image\TJPEG;
 use Prado\IO\Image\TPNG;
+use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\TRIFFChunkType;
 use Prado\IO\Image\TWebP;
 
@@ -476,6 +477,96 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame('Oslo', TXMP::parse($target->toXml())->getProperty(TXMP::NS_PHOTOSHOP, 'City'));
 	}
 
+	public function testEveryPropertyIsOneOfTheThreeThingsAScrubKnows()
+	{
+		// A property describes the picture and is kept, or identifies someone or something
+		// and is removed by its category, or is of no known purpose: reported, and removed
+		// when that is asked for.
+		$private = [];
+		foreach (TOpenXMP::PrivacyProperties as $flag => $properties) {
+			foreach ($properties as [$namespace, $name]) {
+				self::assertArrayNotHasKey("$namespace $name", $private, 'a property is removed by one category');
+				$private["$namespace $name"] = $flag;
+				self::assertSame($flag, TOpenXMP::category($namespace, $name));
+			}
+		}
+		foreach (TOpenXMP::PictureProperties as $namespace => $names) {
+			foreach ($names === true ? ['AnyOfThem'] : $names as $name) {
+				self::assertArrayNotHasKey("$namespace $name", $private, 'and is not kept as well');
+				self::assertSame(0, TOpenXMP::category($namespace, $name), $name);
+			}
+		}
+		self::assertSame(TPrivacyCategory::Description, TOpenXMP::category(TXMP::NS_CRS, 'RawFileName'), 'named in a namespace that is otherwise kept');
+		self::assertSame(TPrivacyCategory::Location, TOpenXMP::category(TXMP::NS_EXIF, 'GPSSatellites'));
+		self::assertSame(TPrivacyCategory::SerialNumber, TOpenXMP::category(TXMP::NS_MM, 'PreservedFileName'));
+		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenXMP::category(TXMP::NS_EXIF, 'NoSuchProperty'));
+		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenXMP::category('http://vendor.example/ns/', 'Owner'));
+		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenXMP::category(null, 'bare'));
+	}
+
+	public function testAScrubLeavesNothingInAPacketItDoesNotKnow()
+	{
+		$text = '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><!-- before --><?vendor before?>'
+			. '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="A toolkit 1.0" x:other="stray">'
+			. 'text<!-- in the wrapper --><other xmlns="u:other"/>'
+			. '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:v="http://vendor.example/ns/" v:onrdf="stray">'
+			. 'text<!-- in rdf -->'
+			. '<v:Typed rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:City="a typed node"/>'
+			. '<rdf:Description rdf:about="uuid:1234" rdf:ID="an id" bare="stray" xml:lang="en"'
+			. ' xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"'
+			. ' exif:ExposureTime="1/60" photoshop:City="a city" v:Owner="an owner">'
+			. 'text<!-- in the description --><?vendor inside?>'
+			. '<v:Serial>a serial</v:Serial>'
+			. '<exif:Flash rdf:parseType="Resource" photoshop:Country="a country"><exif:Fired>True</exif:Fired><dc:creator>a creator</dc:creator><!-- in a property --><v:Field>its own</v:Field></exif:Flash>'
+			. '</rdf:Description>'
+			. '<rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:City="the city again"/>'
+			. '</rdf:RDF></x:xmpmeta><!-- after --><?xpacket end="w"?>';
+		$unknown = 19;   // three about the wrapper, four in it, one on rdf:RDF and three in it, seven in the description and one in a property
+		$xmp = TXMP::parse($text);
+		self::assertSame(['properties of unknown purpose' => "$unknown items: properties this library does not know, or markup that is no property"], $xmp->getUnreadData());
+		self::assertSame([], $xmp->getUnreadData(TPrivacyCategory::UnreadCarrier));
+
+		// Each category takes what is its own, wherever it lies, and nothing else.
+		$scrub = static function (int $flag) use ($text): array {
+			$xmp = TXMP::parse($text);
+			return [$xmp->clearPrivateData($flag), $xmp->toXml()];
+		};
+		[$count, $out] = $scrub(TPrivacyCategory::Location);
+		self::assertSame(2, $count, 'the city, stated twice, is one; and the country held in a property that is kept');
+		self::assertStringNotContainsString('a city', $out);
+		self::assertStringNotContainsString('the city again', $out);
+		self::assertStringNotContainsString('a country', $out);
+		self::assertStringContainsString('a typed node', $out, 'which is no property, and so not a place');
+		self::assertStringContainsString('an owner', $out);
+		[$count, $out] = $scrub(TPrivacyCategory::Author);
+		self::assertSame(1, $count);
+		self::assertStringNotContainsString('a creator', $out);
+		self::assertStringContainsString('<exif:Fired>True</exif:Fired>', $out);
+		[$count, $out] = $scrub(TPrivacyCategory::Software);
+		self::assertSame(1, $count);
+		self::assertStringNotContainsString('A toolkit', $out);
+		[$count, $out] = $scrub(TPrivacyCategory::SerialNumber);
+		self::assertSame(1, $count);
+		self::assertStringNotContainsString('uuid:1234', $out);
+		self::assertStringContainsString('rdf:about=""', $out, 'the attribute stays, and names nothing');
+		[$count, $out] = $scrub(TPrivacyCategory::UnknownBlock);
+		self::assertSame($unknown, $count);
+		foreach (['before', 'stray', 'in the wrapper', 'u:other', 'in rdf', 'a typed node', 'an id', 'an owner', 'in the description', 'vendor inside', 'a serial', 'in a property', 'after'] as $gone) {
+			self::assertStringNotContainsString($gone, $out, $gone);
+		}
+		self::assertStringContainsString('its own', $out, 'what a property that is kept holds is its own');
+		self::assertStringContainsString('a city', $out);
+
+		// Everything: what describes the picture is what is left, and a second scrub finds nothing.
+		$xmp = TXMP::parse($text);
+		self::assertSame($unknown + 5, $xmp->clearPrivateData());
+		$round = TXMP::parse($xmp->toPacketText());
+		self::assertSame('1/60', $round->getProperty(TXMP::NS_EXIF, 'ExposureTime'));
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData());
+		self::assertStringNotContainsString('text', preg_replace('/<[^>]*>/', '', $round->toXml()));
+	}
+
 	public function testMergeCopiesEachDescriptionWithTheNamespacesItDeclares()
 	{
 		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"';
@@ -790,5 +881,18 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$listed->setProperty(TXMP::NS_MM, 'DerivedFrom', ['one', 'two'], 'Bag');
 		self::assertSame(['one', 'two'], $listed->getProperty(TXMP::NS_MM, 'DerivedFrom'));
 		self::assertSame('expected a structure', $listed->validate()['xmpMM:DerivedFrom']);
+	}
+}
+
+/** A packet that shows what it takes each property for. */
+class TOpenXMP extends TXMP
+{
+	public const PrivacyProperties = parent::PrivacyProperties;
+
+	public const PictureProperties = parent::PictureProperties;
+
+	public static function category(?string $namespace, string $name): int
+	{
+		return static::propertyCategory($namespace, $name);
 	}
 }

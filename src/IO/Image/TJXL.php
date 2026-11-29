@@ -898,6 +898,8 @@ class TJXL extends TImageFile
 				$unread[$index] = ['compressed boxes not opened', TPrivacyCategory::UnreadCarrier, (string) $refused];
 			} elseif ($type === self::JpegReconstructionBox || (isset($seen[$type]) && !isset($further[$index]))) {
 				$unread[$index] = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or the segments of the JPEG the picture came from'];
+			} elseif (in_array($box->getType(), ['free', 'skip'], true) && trim($box->getPayload(), "\0") !== '') {
+				$unread[$index] = ['padding that holds data', TPrivacyCategory::UnknownBlock, 'bytes left where free space is declared'];
 			} elseif (!in_array($type, self::ReadOnceBoxes, true) && !in_array($type, self::KnownBoxes, true)) {
 				$unread[$index] = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows'];
 			}

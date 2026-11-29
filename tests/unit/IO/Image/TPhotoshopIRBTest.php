@@ -7,9 +7,64 @@ use Prado\IO\Image\TJPEG;
 use Prado\IO\Image\TPhotoshopIRB;
 use Prado\IO\Image\TPhotoshopResource;
 use Prado\IO\Image\TPhotoshopResourceNames;
+use Prado\IO\Image\TPrivacyCategory;
 
 class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 {
+	public function testEveryResourceIsOneOfTheThreeThingsAScrubKnows()
+	{
+		// A resource says how the picture is shown and printed, and is kept; or identifies
+		// someone or something, and is removed by its category; or is one this class can
+		// say nothing of, reported and removed when that is asked for.
+		$private = array_merge(...array_values(TOpenIRB::PrivacyResources));
+		self::assertSame($private, array_values(array_unique($private)));
+		self::assertSame(TOpenIRB::KeptResources, array_values(array_unique(TOpenIRB::KeptResources)));
+		self::assertSame([], array_intersect($private, TOpenIRB::KeptResources));
+		$carriers = [TPhotoshopResource::IptcNaa, ...TPhotoshopIRB::CarrierCopyResources];
+		foreach ((new \ReflectionClass(TPhotoshopResource::class))->getConstants() as $name => $id) {
+			if (is_int($id) && $id >= 0x03E8) {
+				$lists = (int) in_array($id, $private, true) + (int) in_array($id, TOpenIRB::KeptResources, true) + (int) in_array($id, $carriers, true);
+				self::assertSame(1, $lists, "$name is in one list");
+				self::assertTrue(TOpenIRB::known($id), $name);
+			}
+		}
+		self::assertTrue(TOpenIRB::known(2000));
+		self::assertTrue(TOpenIRB::known(2997), 'a saved path');
+		self::assertFalse(TOpenIRB::known(2998));
+		self::assertFalse(TOpenIRB::known(0x0FA0), 'what a plug-in keeps for itself');
+
+		$build = static function (): TPhotoshopIRB {
+			$irb = new TPhotoshopIRB();
+			$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ResolutionInfo, str_repeat("\0", 16), 'a name of its own'));
+			$irb->setResource(new TPhotoshopResource(0x03EE, "\x05Alpha"));
+			$irb->setResource(new TPhotoshopResource(TPhotoshopResource::DocumentIds, pack('N', 77)));
+			$irb->setResource(new TPhotoshopResource(0x03E9, 'a print record'));
+			$irb->setResource(new TPhotoshopResource(0x0FA0, 'a plug-in resource'));
+			$irb->setResource(new TPhotoshopResource(2000, 'a path', 'the name of the path'));
+			return TPhotoshopIRB::parse($irb->toBinary());
+		};
+		$ids = static fn (TPhotoshopIRB $irb): array => array_map(static fn (TPhotoshopResource $r): int => $r->getId(), $irb->getResources());
+		$names = static fn (TPhotoshopIRB $irb): array => array_values(array_filter(array_map(static fn (TPhotoshopResource $r): string => $r->getName(), $irb->getResources())));
+		self::assertSame(['resources with no known purpose'], array_keys($build()->getUnreadData()));
+
+		$cases = [
+			TPrivacyCategory::Description => [3, [0x03EE], []],   // the channel names, and the two names resources were given
+			TPrivacyCategory::SerialNumber => [1, [TPhotoshopResource::DocumentIds], ['a name of its own', 'the name of the path']],
+			TPrivacyCategory::Software => [1, [0x03E9], ['a name of its own', 'the name of the path']],
+			TPrivacyCategory::UnknownBlock => [1, [0x0FA0], ['a name of its own', 'the name of the path']],
+		];
+		foreach ($cases as $flag => [$count, $gone, $named]) {
+			$irb = $build();
+			self::assertSame($count, $irb->clearPrivateData($flag), "flag $flag");
+			self::assertSame(array_values(array_diff($ids($build()), $gone)), $ids($irb), "flag $flag");
+			self::assertSame($named, $names($irb), "flag $flag");
+		}
+		$irb = $build();
+		self::assertSame(6, $irb->clearPrivateData());
+		self::assertSame([TPhotoshopResource::ResolutionInfo, 2000], $ids($irb));
+		self::assertSame(0, TPhotoshopIRB::parse($irb->toBinary())->clearPrivateData());
+	}
+
 	private function jpegBytes(int $w = 24, int $h = 16): string
 	{
 		$im = imagecreatetruecolor($w, $h);
@@ -244,5 +299,18 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		$exif->setIRB($irb);
 		$reparsed = Prado\IO\Image\Meta\TEXIF::fromSegment($exif->toBinary());
 		self::assertSame('https://embedded.example', $reparsed->getIRB()->getResource(TPhotoshopResource::Url)->decodeText());
+	}
+}
+
+/** A resource block that shows the lists a scrub goes by. */
+class TOpenIRB extends TPhotoshopIRB
+{
+	public const PrivacyResources = parent::PrivacyResources;
+
+	public const KeptResources = parent::KeptResources;
+
+	public static function known(int $id): bool
+	{
+		return static::isKnownResource($id);
 	}
 }

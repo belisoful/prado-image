@@ -915,6 +915,14 @@ class TJPEG extends TImageFile
 			$trailing = 0;
 		}
 		$read = $this->findReadCopies();
+		$between = $this->findScanSegments();
+		if ($between !== []) {
+			$found['segments between the scans'] = [
+				TPrivacyCategory::UnreadCarrier,
+				self::describeUnread(count($between), 'segment', array_sum(array_column($between, 1)), 'application and comment segments after the first scan began, where none is read'),
+				fn () => $this->removeScanSegments(),
+			];
+		}
 		foreach ($this->getSegmentsDirect() as $place => $segment) {
 			if ($segment['kind'] !== 'raw') {
 				continue;
@@ -950,6 +958,69 @@ class TJPEG extends TImageFile
 			}];
 		}
 		return $found;
+	}
+
+	/**
+	 * Finds the application and comment segments that lie after the first scan began and
+	 * before the end of the image.  A picture stored in several scans has tables between
+	 * them, and may have anything else a segment can hold: the segments are read up to the
+	 * first scan, so an Exif block, a packet or a comment placed after it is one no
+	 * accessor reaches, though other readers show it.  A file opened lazily does not hold
+	 * its scan, and none are found in it.
+	 * @return array<int, array{0: int, 1: int}> Where each begins in the scan, and its length.
+	 */
+	protected function findScanSegments(): array
+	{
+		$scan = $this->getScanDirect();
+		$len = strlen($scan);
+		$found = [];
+		$i = 0;
+		while ($i + 3 < $len) {
+			$marker = ord($scan[$i + 1]);
+			if (ord($scan[$i]) !== self::MARKER_PREFIX || $marker === self::MARKER_PREFIX) {
+				$i++;   // not a marker, or a fill byte before one
+				continue;
+			}
+			if ($marker === self::EOI) {
+				break;
+			}
+			if (!self::markerHasLength($marker)) {
+				$i += 2;
+				continue;
+			}
+			$length = 2 + ((ord($scan[$i + 2]) << 8) | ord($scan[$i + 3]));
+			if (($marker >= self::APP0 && $marker <= self::APP15) || $marker === self::COM) {
+				$found[] = [$i, min($length, $len - $i)];
+			}
+			$i += $length;
+			if ($marker === self::SOS) {
+				$i = $this->skipEntropyData($scan, $i);
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Takes the {@see findScanSegments() segments between the scans} out of the scan.
+	 * The images a Multi-Picture index lists then lie that much nearer, which the index
+	 * is told as it is for any other change to the first image.
+	 */
+	protected function removeScanSegments(): void
+	{
+		$scan = $this->getScanDirect();
+		$parts = [];
+		$at = 0;
+		$cut = 0;
+		foreach ($this->findScanSegments() as [$from, $length]) {
+			$parts[] = substr($scan, $at, $from - $at);
+			$at = $from + $length;
+			$cut += $length;
+		}
+		$parts[] = substr($scan, $at);
+		$this->setScanDirect(implode('', $parts));
+		if ($this->_mpOrigin !== null) {
+			$this->_mpOrigin += $cut;
+		}
 	}
 
 	/**

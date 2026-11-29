@@ -38,7 +38,8 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertSame(8, TTIFFDataType::getSize(TTIFFDataType::Double));
 		self::assertSame(8, TTIFFDataType::getSize(TTIFFDataType::SRational));
 		self::assertFalse(TTIFFDataType::isValid(0));
-		self::assertFalse(TTIFFDataType::isValid(13));
+		self::assertSame(4, TTIFFDataType::getSize(TTIFFDataType::Ifd));
+		self::assertFalse(TTIFFDataType::isValid(14));
 	}
 
 	public function testDataTypePackUnpackRoundTrip()
@@ -73,13 +74,14 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 	public function testEveryKnownDataTypeIsPackable()
 	{
 		// Every type getSize() admits is handled: the three string types by the early
-		// return, the other ten by an arm of the pack/unpack match, so no value set that
+		// return, the other eleven by an arm of the pack/unpack match, so no value set that
 		// clears getSize() can fall through the codec.
 		$samples = [
 			TTIFFDataType::UByte => [1],
 			TTIFFDataType::Ascii => "a\0",
 			TTIFFDataType::UShort => [1],
 			TTIFFDataType::ULong => [1],
+			TTIFFDataType::Ifd => [8],
 			TTIFFDataType::URational => [[1, 2]],
 			TTIFFDataType::SByte => [-1],
 			TTIFFDataType::Undefined => "\x01\x02",
@@ -234,9 +236,86 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertNull($tiff->getIfd(0)->getTag(271));
 	}
 
+	public function testThePicturesUnderAPictureAreWrittenBack()
+	{
+		// A small picture in the first directory and the real one under its SubIFDs field
+		// is how a DNG and most camera raw files are laid out.  The field was read as a
+		// number, so a write left it pointing where the directory had been, and the
+		// directory, its strips and a JPEG preview behind tags 513 and 514 were gone.
+		$picture = static function (string $strip, int $kind): TTIFFIfd {
+			$ifd = new TTIFFIfd();
+			$ifd->setTagValues(254, TTIFFDataType::ULong, [$kind]);
+			$ifd->setTagValues(256, TTIFFDataType::ULong, [1]);
+			$ifd->setTagValues(273, TTIFFDataType::ULong, [0])->setExternalData([$strip]);
+			$ifd->setTagValues(279, TTIFFDataType::ULong, [strlen($strip)]);
+			return $ifd;
+		};
+		foreach ([TTIFFDataType::ULong, TTIFFDataType::Ifd] as $type) {
+			$tiff = new TTIFFDocument();
+			$first = $picture('SMALL', 1);
+			$first->setTagValues(TTIFFDocument::SubIfdsTag, $type, [0, 0])->setSubIfds([$picture('FULL-PICTURE', 0), $picture('ANOTHER-LEVEL', 1)]);
+			$first->setTagValues(513, TTIFFDataType::ULong, [0])->setExternalData(['A-JPEG-PREVIEW']);
+			$first->setTagValues(514, TTIFFDataType::ULong, [14]);
+			$tiff->addIfd($first);
+			$bytes = $tiff->toBinary();
+
+			$read = TTIFFDocument::fromString($bytes);
+			self::assertSame([], $read->getWarnings());
+			$field = $read->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag);
+			self::assertSame($type, $field->getType());
+			self::assertCount(2, $field->getSubIfds());
+			self::assertSame($field->getSubIfds()[0], $field->getSubIfd());
+			self::assertSame(['FULL-PICTURE'], $field->getSubIfds()[0]->getTag(273)->getExternalData());
+			self::assertSame(['ANOTHER-LEVEL'], $field->getSubIfds()[1]->getTag(273)->getExternalData());
+			self::assertSame(['A-JPEG-PREVIEW'], $read->getIfd(0)->getTag(513)->getExternalData());
+			self::assertSame($bytes, $read->toBinary(), 'and a write gives the file back');
+
+			// Each offset leads to its directory, wherever a write puts it.
+			$read->getIfd(0)->setTagValues(270, TTIFFDataType::Ascii, str_repeat('moved ', 20) . "\0");
+			$again = TTIFFDocument::fromString($read->toBinary());
+			self::assertSame(['FULL-PICTURE'], $again->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds()[0]->getTag(273)->getExternalData());
+			self::assertSame(['ANOTHER-LEVEL'], $again->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds()[1]->getTag(273)->getExternalData());
+
+			// Read without its strips, they are carried through a write all the same.
+			$scanned = TTIFFDocument::scanStream(TStream::fromString($bytes), null, 16777216, true);
+			self::assertCount(2, $scanned->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds());
+			$target = fopen('php://temp', 'r+b');
+			$scanned->streamTo($target);
+			rewind($target);
+			self::assertSame($bytes, stream_get_contents($target));
+			fclose($target);
+		}
+
+		// One directory is read once, however many offsets lead to it, and an offset that
+		// leads to none is left out: the field keeps the directories that were read.
+		$at = strpos($bytes, pack('nnN', TTIFFDocument::SubIfdsTag, TTIFFDataType::Ifd, 2));
+		$offsets = unpack('N', substr($bytes, $at + 8, 4))[1];
+		$same = substr_replace($bytes, substr($bytes, $offsets, 4), $offsets + 4, 4);
+		$read = TTIFFDocument::fromString($same);
+		self::assertCount(1, $read->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds());
+		self::assertStringContainsString('already read', implode(' ', $read->getWarnings()));
+		$none = substr_replace($bytes, pack('N', strlen($bytes) + 100), $offsets + 4, 4);
+		self::assertCount(1, TTIFFDocument::fromString($none)->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds());
+
+		// A field with no directory read for it is a plain value again.
+		$field = new TTIFFTag(TTIFFDocument::SubIfdsTag, TTIFFDataType::ULong, [8]);
+		$field->setSubIfd(new TTIFFIfd());
+		$field->setSubIfd(null);
+		self::assertSame([], $field->getSubIfds());
+		self::assertNull($field->getSubIfd());
+
+		// The thumbnail of an Exif block is the block's own to keep: the second directory
+		// of the chain is where it lies, and its pair is not captured there.
+		$exif = new \Prado\IO\Image\Meta\TEXIF();
+		$exif->setThumbnail("\xFF\xD8thumb\xFF\xD9");
+		$block = \Prado\IO\Image\Meta\TEXIF::fromSegment($exif->toBinary());
+		self::assertNull($block->getTiff()->getIfd(1)->getTag(513)->getExternalData());
+		self::assertSame("\xFF\xD8thumb\xFF\xD9", $block->getThumbnail());
+	}
+
 	public function testDataTypeSizeRejectsAnUnknownType()
 	{
-		foreach ([0, 13, 128] as $type) {
+		foreach ([0, 14, 128] as $type) {
 			try {
 				TTIFFDataType::getSize($type);
 				self::fail("getSize accepted data type $type");

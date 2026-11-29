@@ -187,14 +187,40 @@ class TBMFF extends TImageFile
 	 */
 	protected const PrivacyKeys = [
 		TPrivacyCategory::Location => [self::KeyLocation, 'loci'],
-		TPrivacyCategory::Author => [self::KeyArtist, self::KeyCopyright, self::KeyWriter, "\xA9aut", "\xA9prd", "\xA9dir", 'auth', 'cprt', 'perf'],
+		TPrivacyCategory::Author => [
+			self::KeyArtist, self::KeyCopyright, self::KeyWriter, "\xA9aut", "\xA9prd", "\xA9dir", 'auth', 'cprt', 'perf',
+			'aART', 'apID', 'ownr',   // the album's artist, and the account and the name of who bought it
+		],
 		TPrivacyCategory::Description => [
 			self::KeyTitle, self::KeyComment, self::KeyDescription, self::KeyAlbum, self::KeyGenre,
-			"\xA9inf", "\xA9key", 'titl', 'dscp', 'kywd', 'albm', 'gnre',
+			"\xA9inf", "\xA9key", 'titl', 'dscp', 'kywd', 'albm', 'gnre', 'desc', 'ldes',
 		],
 		TPrivacyCategory::CameraModel => ["\xA9mak", "\xA9mod"],
-		TPrivacyCategory::Timestamp => [self::KeyDate, 'yrrc'],
+		TPrivacyCategory::Timestamp => [self::KeyDate, 'yrrc', 'purd'],
 		TPrivacyCategory::Software => [self::KeyEncoder, "\xA9swr"],
+		TPrivacyCategory::Thumbnail => ['covr'],   // the cover picture
+	];
+
+	/**
+	 * @var string[] The item types the format gives to metadata of any kind: an item
+	 *   typed by a MIME content type, and one typed by a URI.  One of these that is not
+	 *   the packet is of unknown purpose.  An item of any other type is left as it is: it
+	 *   is a picture or a part of one, in a coding this class may have no name for, and a
+	 *   scrub that emptied it would have taken the picture.
+	 */
+	public const MetadataItemTypes = [TBMFFItem::MimeType, 'uri '];
+
+	/** @var string[] The item types that hold the record of a file's own making: a JUMBF box, the manifest of content credentials. */
+	public const CredentialsItemTypes = ['jumb', 'c2pa'];
+
+	/**
+	 * @var string[] The boxes a file holds at its top level that this class knows: what
+	 *   the format defines there.  One of any other type is of unknown purpose -- a
+	 *   preview picture, a vendor's own -- and a `uuid` box is judged by its identifier.
+	 */
+	public const KnownBoxes = [
+		self::FileTypeBox, 'styp', self::MovieBox, 'moof', 'mfra', self::MediaDataBox, self::MetaBox,
+		self::FreeBox, self::SkipBox, 'wide', 'sidx', 'ssix', 'pdin', 'prft', 'uuid',
 	];
 
 	/**
@@ -1466,10 +1492,16 @@ class TBMFF extends TImageFile
 				continue;
 			}
 			foreach ($keys as $key) {
-				if ($this->getUserDataValue($key) !== null) {
-					$this->setUserDataValue($key, null);
-					$removed++;
+				// By the key and not by the text: a tag may hold a picture or a number.
+				$atom = isset($this->getUserDataAtoms()[$key]);
+				$tag = array_filter($this->getItemListBox()?->getChildren() ?? [], static fn (TBMFFBox $item): bool => $item->getType() === $key) !== [];
+				if ($atom) {
+					$this->setUserDataAtom($key, null);
 				}
+				if ($tag) {
+					$this->setItunesTag($key, null);
+				}
+				$removed += (int) ($atom || $tag);
 				// The same atom in the user data of a track, blanked where it lies.
 				foreach ($this->findTrackAtoms() as $atom) {
 					if ($atom->getType() === $key) {
@@ -1479,7 +1511,205 @@ class TBMFF extends TImageFile
 				}
 			}
 		}
+		if ($types & TPrivacyCategory::Software) {
+			$removed += $this->clearHandlerNames() + $this->clearCompressorNames();
+		}
+		if ($types & TPrivacyCategory::Timestamp) {
+			$removed += $this->clearHeaderTimes();
+		}
+		if ($types & TPrivacyCategory::Description) {
+			$removed += $this->overwriteItemText(null, false);
+			// What a user wrote of an item: a name, a description and tags, held as a property.
+			foreach ($this->getMetaBox()?->getChild(self::ItemPropertiesBox)?->getChild(self::ItemPropertyContainerBox)?->getChildren() ?? [] as $property) {
+				if ($property->getType() === 'udes') {
+					$this->blankBox($property);   // the property keeps its place, so none is numbered again
+					$removed++;
+				}
+			}
+		}
+		$credentials = $types & TPrivacyCategory::ContentCredentials ? $this->findItemsOf(TPrivacyCategory::ContentCredentials) : [];
+		if ($credentials !== []) {
+			$this->blankItems($credentials);
+			$removed += count($credentials);
+		}
 		return $removed + $this->clearKeyedMetadata($types & ~TPrivacyCategory::Unread);
+	}
+
+	/**
+	 * Says what an item is to a scrub: the record of the file's own making has a category
+	 * of its own, and metadata that is not the packet ({@see MetadataItemTypes}) is of
+	 * unknown purpose.  Every other item is kept, or is a carrier that is read.
+	 * @param TBMFFItem $item The item.
+	 * @return int 0 for an item that is kept or read, else the {@see TPrivacyCategory} flag.
+	 */
+	protected function itemCategory(TBMFFItem $item): int
+	{
+		$type = $item->getType();
+		if (in_array($type, self::CredentialsItemTypes, true)) {
+			return TPrivacyCategory::ContentCredentials;
+		}
+		return in_array($type, self::MetadataItemTypes, true) && !$item->getIsXmp() ? TPrivacyCategory::UnknownBlock : 0;
+	}
+
+	/**
+	 * Lists the items of a category that hold anything.
+	 * @param int $category What {@see itemCategory()} says of them.
+	 * @return TBMFFItem[] The items.
+	 */
+	protected function findItemsOf(int $category): array
+	{
+		$composed = null;
+		return array_values(array_filter(
+			$this->getItems(),
+			function (TBMFFItem $item) use ($category, &$composed): bool {
+				return $this->itemCategory($item) === $category && trim((string) $this->readItemData($item, $composed), "\0") !== '';
+			},
+		));
+	}
+
+	/**
+	 * Writes spaces over text an item's entry holds, where it lies: the name an item was
+	 * given, unless it is only the name of its kind (`Exif`, `XMP`); or, for an item
+	 * nothing is known of, everything its entry says after its type.  The entry keeps its
+	 * length and each string its end, so nothing in the file moves and what follows a
+	 * name is still read as what it is.
+	 * @param ?int[] $ids The ids of the items, or null for every item.
+	 * @param bool $whole Whether everything after the type is written over, not the name alone.
+	 * @return int The number of entries that were changed.
+	 */
+	protected function overwriteItemText(?array $ids, bool $whole): int
+	{
+		$info = $this->getMetaBox()?->getChild(self::ItemInfoBox);
+		$payload = (string) $info?->getPayload();
+		$changed = 0;
+		$at = strlen($payload) < 6 ? strlen($payload) : 4 + (ord($payload[0]) === 0 ? 2 : 4);
+		foreach (static::BoxClass::parseBoxes(substr($payload, $at)) as $entry) {
+			$body = $entry->getPayload();
+			$length = strlen($entry->toBinary());
+			$idWidth = str_starts_with($body, "\x03") ? 4 : 2;
+			$id = (int) hexdec(bin2hex(substr($body, 4, $idWidth)));
+			// Past the version, the flags, the id, the protection index and the type.
+			$from = 4 + $idWidth + 2 + 4;
+			if ($entry->getType() === self::ItemInfoEntryBox && strlen($body) > $from && ($ids === null || in_array($id, $ids, true))) {
+				$to = $whole ? strlen($body) : $from + strcspn($body, "\0", $from);
+				$text = substr($body, $from, $to - $from);
+				$blank = (string) preg_replace('/[^\x00 ]/', ' ', $text);
+				// A name that only says what kind of item it is names nothing.
+				$plain = !$whole && in_array($text, [trim(substr($body, $from - 4, 4)), 'XMP'], true);
+				if ($blank !== $text && !$plain) {
+					$payload = substr_replace($payload, $blank, $at + $length - strlen($body) + $from, $to - $from);
+					$changed++;
+				}
+			}
+			$at += $length;
+		}
+		if ($changed > 0) {
+			$info->setPayload($payload);
+			$this->_items = null;   // read again, with the names they now have
+		}
+		return $changed;
+	}
+
+	/**
+	 * Zeroes the times the headers of a movie, of each track and of each track's media
+	 * state: when it was made and when it was last changed.  They are numbers in a header
+	 * that says much else, so they are zeroed where they lie, which is how a header says
+	 * it states no time.
+	 * @return int The number of headers whose times were zeroed.
+	 */
+	protected function clearHeaderTimes(): int
+	{
+		$cleared = 0;
+		$pending = $this->_boxes;
+		while ($pending !== []) {
+			$box = array_pop($pending);
+			if (in_array($box->getType(), ['mvhd', 'tkhd', 'mdhd'], true)) {
+				// After the version and the flags: two times of four bytes each, or of eight in version 1.
+				$payload = $box->getPayload();
+				$width = str_starts_with($payload, "\x01") ? 16 : 8;
+				if (trim(substr($payload, 4, $width), "\0") !== '') {
+					$box->setPayload(substr_replace($payload, str_repeat("\0", min($width, strlen($payload) - 4)), 4, $width));
+					$cleared++;
+				}
+			} elseif ($box->getIsContainer()) {
+				array_push($pending, ...$box->getChildren());
+			}
+		}
+		return $cleared;
+	}
+
+	/**
+	 * Empties the name each handler box gives itself: text after the fields that say what
+	 * the handler is, where a writer names itself or its product.  It is zeroed where it
+	 * lies, so the box keeps its length.
+	 * @return int The number of names emptied.
+	 */
+	protected function clearHandlerNames(): int
+	{
+		$cleared = 0;
+		$pending = $this->_boxes;
+		while ($pending !== []) {
+			$box = array_pop($pending);
+			if ($box->getType() === self::HandlerBox) {
+				$payload = $box->getPayload();
+				if (trim(substr($payload, 24), "\0") !== '') {
+					$box->setPayload(substr($payload, 0, 24) . str_repeat("\0", strlen($payload) - 24));
+					$cleared++;
+				}
+			} elseif ($box->getIsContainer()) {
+				array_push($pending, ...$box->getChildren());
+			}
+		}
+		// Keyed metadata as QuickTime writes it has nothing before its children, and is
+		// not read as a box of boxes: its handler is found the way its keys are.
+		foreach ($this->findMovieMetaBoxes() as $meta) {
+			$at = strlen($this->readKeyedMetadata($meta)['lead'] ?? '');
+			foreach ($this->readKeyedMetadata($meta)['children'] ?? [] as $child) {
+				$length = strlen($child->getPayload()) - 24;
+				if ($child->getType() === self::HandlerBox && trim(substr($child->getPayload(), 24), "\0") !== '') {
+					$body = substr($meta->toBinary(), $meta->getUsesLargeSize() ? 16 : 8);
+					$meta->setPayload(substr_replace($body, str_repeat("\0", $length), $at + 32, $length));
+					$cleared++;
+				}
+				$at += strlen($child->toBinary());
+			}
+		}
+		return $cleared;
+	}
+
+	/**
+	 * Empties the compressor name of each description of a video track's samples: 32
+	 * bytes in which an encoder names itself, zeroed where they lie.
+	 * @return int The number of names emptied.
+	 */
+	protected function clearCompressorNames(): int
+	{
+		$cleared = 0;
+		foreach ($this->getBox(self::MovieBox)?->getChildren() ?? [] as $track) {
+			$media = $track->getType() === self::TrackBox ? $track->getChild('mdia') : null;
+			if (substr((string) $media?->getChild(self::HandlerBox)?->getPayload(), 8, 4) !== 'vide') {
+				continue;
+			}
+			$table = $media->getChild('minf')?->getChild('stbl')?->getChild('stsd');
+			$payload = (string) $table?->getPayload();
+			$found = $cleared;
+			// Past the version, the flags and the count: each entry states its length, and
+			// one of a picture is 86 bytes at the least, the name 50 bytes into it.
+			for ($at = 8; $at + 86 <= strlen($payload); $at += $size) {
+				$size = (int) unpack('N', substr($payload, $at, 4))[1];
+				if ($size < 86) {
+					break;
+				}
+				if (trim(substr($payload, $at + 50, 32), "\0") !== '') {
+					$payload = substr_replace($payload, str_repeat("\0", 32), $at + 50, 32);
+					$cleared++;
+				}
+			}
+			if ($cleared > $found) {
+				$table->setPayload($payload);
+			}
+		}
+		return $cleared;
 	}
 
 	/**
@@ -1691,10 +1921,49 @@ class TBMFF extends TImageFile
 				fn () => array_map([$this, 'blankBox'], $this->findUnknownUserData()),
 			];
 		}
-		$foreign = fn (): array => array_values(array_filter(
-			$this->_boxes,
-			static fn (TBMFFBox $box): bool => $box->getUserType() !== null && $box->getUserType() !== self::XmpUuid,
-		));
+		$strangers = $this->findItemsOf(TPrivacyCategory::UnknownBlock);
+		if ($strangers !== []) {
+			$bytes = array_sum(array_map(static fn (TBMFFItem $item): int => $item->getLength(), $strangers));
+			$found['items of unknown purpose'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($strangers), 'item', $bytes, 'not an item this library knows'),
+				function (): void {
+					$items = $this->findItemsOf(TPrivacyCategory::UnknownBlock);
+					$this->blankItems($items);
+					$this->overwriteItemText(array_map(static fn (TBMFFItem $item): int => $item->getId(), $items), true);
+				},
+			];
+		}
+		$filled = $this->findFilledFreeSpace();
+		if ($filled !== []) {
+			$found['free space that holds data'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($filled), 'box', $size($filled), 'bytes left where free space is declared'),
+				function (): void {
+					foreach ($this->findFilledFreeSpace() as $box) {
+						$box->setPayload(str_repeat("\0", strlen($box->getPayload())));   // the same length: nothing moves
+					}
+				},
+			];
+		}
+		// At the top of the file, in the movie box and in each track: a uuid box is whose
+		// its identifier says, and this class knows the one that holds a packet.
+		$foreign = function (): array {
+			$movie = $this->getBox(self::MovieBox)?->getChildren() ?? [];
+			$tracks = array_map(static fn (TBMFFBox $box): array => $box->getType() === self::TrackBox ? $box->getChildren() : [], $movie);
+			return array_values(array_filter(
+				array_merge($this->_boxes, $movie, ...$tracks),
+				static fn (TBMFFBox $box): bool => $box->getUserType() !== null && $box->getUserType() !== self::XmpUuid,
+			));
+		};
+		$strange = fn (): array => array_values(array_filter($this->_boxes, static fn (TBMFFBox $box): bool => !in_array($box->getType(), self::KnownBoxes, true)));
+		if ($strange() !== []) {
+			$found['boxes of unknown purpose'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($strange()), 'box', $size($strange()), 'not a box this library knows at the top of a file'),
+				fn () => array_map([$this, 'blankBox'], $strange()),
+			];
+		}
 		if ($foreign() !== []) {
 			$found['uuid boxes of unknown purpose'] = [
 				TPrivacyCategory::UnknownBlock,
@@ -1703,6 +1972,28 @@ class TBMFF extends TImageFile
 			];
 		}
 		return $found;
+	}
+
+	/**
+	 * Finds the free-space boxes, at any depth, that hold anything but zeros: what was
+	 * left behind where a box was vacated, or put there.
+	 * @return TBMFFBox[] The boxes.
+	 */
+	protected function findFilledFreeSpace(): array
+	{
+		$filled = [];
+		$pending = $this->_boxes;
+		while ($pending !== []) {
+			$box = array_pop($pending);
+			if (in_array($box->getType(), [self::FreeBox, self::SkipBox], true)) {
+				if (trim($box->getPayload(), "\0") !== '') {
+					$filled[] = $box;
+				}
+			} elseif ($box->getIsContainer()) {
+				array_push($pending, ...$box->getChildren());
+			}
+		}
+		return $filled;
 	}
 
 	/**
@@ -1819,7 +2110,8 @@ class TBMFF extends TImageFile
 	protected function findUnknownUserData(): array
 	{
 		$known = array_merge(self::KnownUserData, ...array_values(self::PrivacyKeys));
-		$atoms = array_merge($this->getUserDataBox()?->getChildren() ?? [], $this->findTrackAtoms());
+		// The tags of the iTunes list are user data by another convention.
+		$atoms = array_merge($this->getUserDataBox()?->getChildren() ?? [], $this->findTrackAtoms(), $this->getItemListBox()?->getChildren() ?? []);
 		return array_values(array_filter($atoms, static fn (TBMFFBox $atom): bool => !in_array($atom->getType(), $known, true)));
 	}
 

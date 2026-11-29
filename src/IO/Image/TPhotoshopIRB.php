@@ -422,15 +422,55 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 		TPrivacyCategory::Description => [
 			TPhotoshopResource::CaptionString,
 			TPhotoshopResource::Watermark,
+			0x03EE,   // the names of the alpha channels
+			0x0415,   // the same, in Unicode
+			TPhotoshopResource::Slices,   // each slice with its name, a URL, a message and alternative text
+			0x0BB7,   // the name of the clipping path
+		],
+		TPrivacyCategory::SerialNumber => [
+			TPhotoshopResource::DocumentIds,   // the seed of the identifiers the document gives its layers
 		],
 		TPrivacyCategory::Software => [
 			TPhotoshopResource::VersionInfo,
+			0x03E9,   // the print record of the Macintosh print manager: a printer and its settings
 		],
 		TPrivacyCategory::Thumbnail => [
 			TPhotoshopResource::Thumbnail4,
 			TPhotoshopResource::Thumbnail5,
 		],
 	];
+
+	/**
+	 * @var int[] The resources that stay through a scrub: how the picture is to be shown
+	 *   and printed, in numbers -- resolution, halftones and transfer functions, the
+	 *   quality it was compressed at, guides, the angle and altitude of its lighting, its
+	 *   color profile, and what its indexed colors and extra channels are.  The saved
+	 *   paths (2000 to 2997) are kept with them.  The carriers a block holds (0x0404,
+	 *   {@see CarrierCopyResources}) are read and cleaned; a resource in none of these and
+	 *   not in {@see PrivacyResources} is of no purpose this class knows.
+	 */
+	protected const KeptResources = [
+		TPhotoshopResource::ResolutionInfo, 0x03F3, TPhotoshopResource::GrayscaleHalftone, TPhotoshopResource::ColorHalftone,
+		0x03F6, TPhotoshopResource::GrayscaleTransferFunction, TPhotoshopResource::ColorTransferFunction, 0x03F9, 0x03FA,
+		0x03FB, 0x03FD, 0x03FE, 0x0400, 0x0402, TPhotoshopResource::JpegQuality, TPhotoshopResource::GridAndGuides,
+		TPhotoshopResource::GlobalAngle, TPhotoshopResource::ICCProfile, TPhotoshopResource::ICCUntagged, 0x0412, 0x0413,
+		0x0416, 0x0417, TPhotoshopResource::GlobalAltitude, 0x041D, 0x0426, 0x0428, 0x2710,
+	];
+
+	/**
+	 * Tells whether a resource is one this class can say what it is for: one a category
+	 * removes, one that is kept, a carrier, or a saved path.
+	 * @param int $id The resource id.
+	 * @return bool Whether the resource is known.
+	 */
+	protected static function isKnownResource(int $id): bool
+	{
+		return ($id >= 2000 && $id <= 2997)
+			|| $id === TPhotoshopResource::IptcNaa
+			|| in_array($id, self::CarrierCopyResources, true)
+			|| in_array($id, self::KeptResources, true)
+			|| in_array($id, array_merge(...array_values(self::PrivacyResources)), true);
+	}
 
 	/**
 	 * Reports the resources a scrub does not look inside ({@see findUnreadResources()}),
@@ -462,7 +502,8 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	 * Finds the resources this class does not read: a copy of the Exif block or the XMP
 	 * packet that does not read as one or lies too deep, and the second Exif resource,
 	 * which has no form to read; a resource that repeats the id of an earlier one, where
-	 * only the first is ever read; and a resource with an id this library has no name for.
+	 * only the first is ever read; and a resource that is neither kept nor removed by a
+	 * category ({@see isKnownResource()}), whether or not this library has a name for it.
 	 * @return array<string, array{0: int, 1: string, 2: int[]}> By name: the
 	 *   {@see TPrivacyCategory::Unread} flag, what it is and how much, and the places of
 	 *   the resources in the list.
@@ -472,7 +513,7 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 		$kinds = [
 			'copies of Exif and XMP' => [TPrivacyCategory::UnreadCarrier, 'a carrier held a second time, which does not read as one', []],
 			'resources that repeat an id' => [TPrivacyCategory::UnreadCarrier, 'only the first of an id is read', []],
-			'resources with no known purpose' => [TPrivacyCategory::UnknownBlock, 'an id this library has no name for', []],
+			'resources with no known purpose' => [TPrivacyCategory::UnknownBlock, 'not a resource this library knows the purpose of', []],
 		];
 		$read = [];
 		foreach ($this->findNestedCarriers() as $name => [$carrier]) {
@@ -487,7 +528,7 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 				if (!($read[$id] ?? false)) {
 					$kinds['copies of Exif and XMP'][2][] = $index;
 				}
-			} elseif (TPhotoshopResourceNames::nameOf($id) === null) {
+			} elseif (!self::isKnownResource($id)) {
 				$kinds['resources with no known purpose'][2][] = $index;
 			}
 			$seen[$id] = true;
@@ -537,6 +578,14 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 				if ($this->removeResource($id)) {
 					$removed++;
 				}
+			}
+		}
+		// A resource has a name of its own, which is text: empty as a rule, and whatever
+		// its writer liked otherwise.
+		foreach ($types & TPrivacyCategory::Description ? $this->_resources : [] as $resource) {
+			if ($resource->getName() !== '') {
+				$resource->setName('');
+				$removed++;
 			}
 		}
 		$iptc = $this->getIPTC();

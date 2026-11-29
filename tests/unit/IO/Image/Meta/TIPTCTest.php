@@ -1042,6 +1042,48 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame("\x01\x02\x03", $this->obj[TIPTCTags::ColorCalibrationMatrix]);
 	}
 
+	public function testEveryDatasetIsOneOfTheThreeThingsAScrubKnows()
+	{
+		// A dataset gives the record set its form or describes the picture, and is kept;
+		// or identifies someone or something, and is removed by its category; or is one
+		// this class can say nothing of, reported and removed when that is asked for.
+		$private = array_merge(...array_values(TOpenIPTC::PrivacyDatasets));
+		$lists = ['private' => $private, 'kept' => TOpenIPTC::KeptDatasets, 'unvouched' => TOpenIPTC::UnvouchedDatasets];
+		foreach ($lists as $name => $list) {
+			self::assertSame($list, array_values(array_unique($list)), "$name: each dataset once");
+		}
+		self::assertSame([], array_intersect($private, TOpenIPTC::KeptDatasets));
+		self::assertSame([], array_intersect($private, TOpenIPTC::UnvouchedDatasets));
+		self::assertSame([], array_intersect(TOpenIPTC::KeptDatasets, TOpenIPTC::UnvouchedDatasets));
+		$named = array_filter((new \ReflectionClass(TIPTCTags::class))->getConstants(), static fn ($value): bool => is_string($value) && preg_match('/^\d#\d{3}$/', $value) === 1);
+		$listed = array_merge(...array_values($lists));
+		sort($named);
+		sort($listed);
+		self::assertSame(array_values($named), $listed, 'every dataset this library names is in one list');
+
+		$iptc = new TIPTC('');
+		$iptc[TIPTCTags::ServiceIdentifier] = 'ACME';
+		$iptc[TIPTCTags::Urgency] = '5';
+		$iptc[TIPTCTags::Prefs] = '0:0:0:000001';
+		$iptc[TIPTCTags::CatalogSets] = 'a catalog';
+		$iptc[TIPTCTags::IPTCPictureNumber] = '0123456789012345';
+		self::assertSame(['datasets of unknown purpose' => '1 of them (' . TIPTCTags::Prefs . '): an application\'s own, or the object the record set carries'], $iptc->getUnreadData());
+		self::assertSame([], $iptc->getUnreadData(TPrivacyCategory::UnreadCarrier));
+
+		$scrub = static function (int $flag) use ($iptc): array {
+			$copy = clone $iptc;
+			return [$copy->clearPrivateData($flag), array_values(array_filter(
+				[TIPTCTags::Urgency, TIPTCTags::Prefs, TIPTCTags::CatalogSets, TIPTCTags::IPTCPictureNumber],
+				static fn (string $dataset): bool => $copy->contains($dataset),
+			)), $copy[TIPTCTags::ServiceIdentifier]];
+		};
+		self::assertSame([1, [TIPTCTags::Urgency, TIPTCTags::CatalogSets, TIPTCTags::IPTCPictureNumber], 'ACME'], $scrub(TPrivacyCategory::UnknownBlock));
+		self::assertSame([1, [TIPTCTags::Urgency, TIPTCTags::Prefs, TIPTCTags::IPTCPictureNumber], 'ACME'], $scrub(TPrivacyCategory::Description));
+		self::assertSame([1, [TIPTCTags::Urgency, TIPTCTags::Prefs, TIPTCTags::CatalogSets], 'ACME'], $scrub(TPrivacyCategory::SerialNumber));
+		self::assertSame([1, [TIPTCTags::Urgency, TIPTCTags::Prefs, TIPTCTags::CatalogSets, TIPTCTags::IPTCPictureNumber], TIPTC::ScrubbedServiceIdentifier], $scrub(TPrivacyCategory::Author));
+		self::assertSame([4, [TIPTCTags::Urgency], TIPTC::ScrubbedServiceIdentifier], $scrub(TPrivacyCategory::All));
+	}
+
 	public function testClearPrivateDataRederivesAnInconsistentEnvelopeNumber()
 	{
 		$iptc = new TIPTC('');
@@ -1050,13 +1092,14 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$iptc[TIPTCTags::EnvelopeNumber] = '12345678';   // not derived from the pair above
 		$iptc[TIPTCTags::City] = 'Oslo';
 
-		// The city goes, the envelope date is replaced, and the envelope number that no
-		// longer matches it is re-derived from the scrubbed date.
-		self::assertEquals(3, $iptc->clearPrivateData());
+		// The city goes, the envelope date and the name of the sender are replaced, and the
+		// envelope number that no longer matches them is re-derived from what replaced them.
+		self::assertEquals(4, $iptc->clearPrivateData());
+		self::assertEquals(TIPTC::ScrubbedServiceIdentifier, $iptc[TIPTCTags::ServiceIdentifier]);
 		self::assertFalse($iptc->contains(TIPTCTags::City));
 		self::assertEquals(TIPTC::ScrubbedDate, $iptc[TIPTCTags::DateSent]);
 		self::assertEquals(
-			TIPTC::computeEnvelopeNumber('ACME', TIPTC::ScrubbedDate),
+			TIPTC::computeEnvelopeNumber(TIPTC::ScrubbedServiceIdentifier, TIPTC::ScrubbedDate),
 			$iptc[TIPTCTags::EnvelopeNumber],
 		);
 
@@ -1565,4 +1608,14 @@ class TLatin2IPTC extends TIPTC
 	{
 		return 'ISO-8859-2';
 	}
+}
+
+/** A record set that shows the lists a scrub goes by. */
+class TOpenIPTC extends TIPTC
+{
+	public const PrivacyDatasets = parent::PrivacyDatasets;
+
+	public const KeptDatasets = parent::KeptDatasets;
+
+	public const UnvouchedDatasets = parent::UnvouchedDatasets;
 }

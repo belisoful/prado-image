@@ -73,6 +73,14 @@ class TTIFFDocument extends TComponent
 	public const InteropIfdTag = 40965;
 
 	/**
+	 * @var int The SubIFDs field: the offsets of directories that belong to the one
+	 *   holding it, each a picture of its own with strips or tiles of its own.  It is read
+	 *   as directories whatever fields the caller names as pointers, since a file written
+	 *   without them has lost those pictures.
+	 */
+	public const SubIfdsTag = 330;
+
+	/**
 	 * @var array<int, int> The offsets tag => byte-counts tag pairs whose referenced
 	 *   data (strips, tiles, free blocks) is captured on parse and relocated on compose.
 	 */
@@ -80,7 +88,15 @@ class TTIFFDocument extends TComponent
 		273 => 279,   // StripOffsets => StripByteCounts
 		288 => 289,   // FreeOffsets => FreeByteCounts
 		324 => 325,   // TileOffsets => TileByteCounts
+		513 => 514,   // JPEGInterchangeFormat => JPEGInterchangeFormatLength: a JPEG preview
 	];
+
+	/**
+	 * @var int The offsets tag of the pair that is not captured in the second directory
+	 *   of the chain: there it is the thumbnail of an Exif block, which the class that
+	 *   reads the block keeps and writes back itself.
+	 */
+	public const ThumbnailOffsetsTag = 513;
 
 	/** @var int The maximum IFD chain length / recursion depth honored on parse. */
 	protected const MaxIfds = 64;
@@ -221,11 +237,12 @@ class TTIFFDocument extends TComponent
 	 */
 	protected function captureDeferredExternalData(StreamInterface $stream): void
 	{
-		foreach ($this->_ifds as $ifd) {
+		$second = $this->_ifds[1] ?? null;
+		foreach ($this->getAllIfds() as $ifd) {
 			foreach (self::OffsetPairs as $offsetsId => $countsId) {
 				$offsetsTag = $ifd->getTag($offsetsId);
 				$countsTag = $ifd->getTag($countsId);
-				if ($offsetsTag === null || $countsTag === null) {
+				if ($offsetsTag === null || $countsTag === null || ($ifd === $second && $offsetsId === self::ThumbnailOffsetsTag)) {
 					continue;
 				}
 				$offsets = $offsetsTag->getIntegers();
@@ -359,17 +376,7 @@ class TTIFFDocument extends TComponent
 			}
 			$tag = new (static::TagClass)($tagId, $type, TTIFFDataType::unpack($type, $data, $this->getIsBigEndian()));
 			$tag->setOffset($valueOffset);
-			if (in_array($tagId, $this->_subIfdTags, true) && $depth < static::MaxIfds) {
-				$subOffset = (int) ($tag->getValues()[0] ?? 0);
-				if ($this->claimIfd($subOffset)) {
-					[$subIfd] = $this->scanIfd($binary, $base, $subOffset, $depth + 1, $maxTagBytes);
-					if ($subIfd !== null) {
-						$tag->setSubIfd($subIfd);
-					}
-				} else {
-					$this->addWarning("tag $tagId points at the IFD at offset $subOffset, which was already read");
-				}
-			}
+			$this->readSubIfds($tag, $depth, fn (int $subOffset): ?TTIFFIfd => $this->scanIfd($binary, $base, $subOffset, $depth + 1, $maxTagBytes)[0]);
 			$ifd->setTag($tag);
 		}
 		return [$ifd, $next];
@@ -493,24 +500,78 @@ class TTIFFDocument extends TComponent
 			if ($ifd === null) {
 				break;
 			}
-			$this->captureExternalData($ifd, $bytes);
+			$this->captureExternalData($ifd, $bytes, count($this->_ifds) === 1);
 			$this->_ifds[] = $ifd;
 		}
 	}
 
 	/**
+	 * Reads the directories a field points at, where it is a pointer: the one a field
+	 * the caller named points at, and every one the {@see SubIfdsTag SubIFDs} field does.
+	 * A directory is read once ({@see claimIfd()}), and one that cannot be read is left
+	 * out.
+	 * @param TTIFFTag $tag The field.
+	 * @param int $depth The sub-IFD recursion depth of the directory holding it.
+	 * @param \Closure $read Reads the directory at an offset, or gives null.
+	 */
+	protected function readSubIfds(TTIFFTag $tag, int $depth, \Closure $read): void
+	{
+		$id = $tag->getId();
+		$every = $id === self::SubIfdsTag;
+		if ((!$every && !in_array($id, $this->_subIfdTags, true)) || $depth >= static::MaxIfds) {
+			return;
+		}
+		$offsets = $tag->getIntegers();
+		$children = [];
+		foreach ($every ? $offsets : [$offsets[0] ?? 0] as $subOffset) {
+			if (!$this->claimIfd($subOffset)) {
+				$this->addWarning("tag $id points at the IFD at offset $subOffset, which was already read");
+				continue;
+			}
+			$child = $read($subOffset);
+			if ($child !== null) {
+				$children[] = $child;
+			}
+		}
+		$tag->setSubIfds($children);
+	}
+
+	/**
+	 * Lists every directory of the document: those of the chain, each followed by the
+	 * directories its fields point at, and theirs.
+	 * @return TTIFFIfd[] The directories.
+	 */
+	protected function getAllIfds(): array
+	{
+		$all = [];
+		$pending = array_reverse($this->_ifds);
+		while ($pending !== []) {
+			$ifd = array_pop($pending);
+			$all[] = $ifd;
+			foreach (array_reverse($ifd->getTags()) as $tag) {
+				foreach (array_reverse($tag->getSubIfds()) as $child) {
+					$pending[] = $child;
+				}
+			}
+		}
+		return $all;
+	}
+
+	/**
 	 * Captures the strip/tile/free data an IFD's offset-pair tags reference, so the
 	 * blocks travel with the structure and are re-emitted (offsets rewritten) on compose.
-	 * @param TTIFFIfd $ifd The chain IFD.
+	 * @param TTIFFIfd $ifd The IFD: one of the chain, or one a field of another points at.
 	 * @param string $bytes The TIFF bytes.
+	 * @param bool $second Whether the IFD is the second of the chain, whose
+	 *   {@see ThumbnailOffsetsTag thumbnail} is not captured here. Default false.
 	 */
-	protected function captureExternalData(TTIFFIfd $ifd, string $bytes): void
+	protected function captureExternalData(TTIFFIfd $ifd, string $bytes, bool $second = false): void
 	{
 		$len = strlen($bytes);
 		foreach (self::OffsetPairs as $offsetsId => $countsId) {
 			$offsetsTag = $ifd->getTag($offsetsId);
 			$countsTag = $ifd->getTag($countsId);
-			if ($offsetsTag === null || $countsTag === null) {
+			if ($offsetsTag === null || $countsTag === null || ($second && $offsetsId === self::ThumbnailOffsetsTag)) {
 				continue;
 			}
 			$offsets = $offsetsTag->getIntegers();
@@ -664,17 +725,13 @@ class TTIFFDocument extends TComponent
 			}
 			$tag = new (static::TagClass)($tagId, $type, TTIFFDataType::unpack($type, $data, $this->_bigEndian));
 			$tag->setOffset($valueOffset);
-			if (in_array($tagId, $this->_subIfdTags, true) && $depth < static::MaxIfds) {
-				$subOffset = (int) ($tag->getValues()[0] ?? 0);
-				if ($this->claimIfd($subOffset)) {
-					[$subIfd] = $this->readIfd($bytes, $subOffset, $depth + 1);
-					if ($subIfd !== null) {
-						$tag->setSubIfd($subIfd);
-					}
-				} else {
-					$this->addWarning("tag $tagId points at the IFD at offset $subOffset, which was already read");
+			$this->readSubIfds($tag, $depth, function (int $subOffset) use ($bytes, $depth): ?TTIFFIfd {
+				$subIfd = $this->readIfd($bytes, $subOffset, $depth + 1)[0];
+				if ($subIfd !== null) {
+					$this->captureExternalData($subIfd, $bytes);   // a picture under this one has strips of its own
 				}
-			}
+				return $subIfd;
+			});
 			$ifd->setTag($tag);
 		}
 		$next = $readNext && $offset + 2 + $count * 12 + 4 <= $len ? $this->readULong($bytes, $offset + 2 + $count * 12) : 0;
@@ -789,7 +846,8 @@ class TTIFFDocument extends TComponent
 	{
 		// Normalize the offset-pair tags: byte counts from the captured blocks, and
 		// ULong placeholder offsets (patched after allocation).
-		foreach ($this->_ifds as $ifd) {
+		$all = $this->getAllIfds();
+		foreach ($all as $ifd) {
 			$this->normalizeExternalData($ifd);
 		}
 
@@ -809,7 +867,7 @@ class TTIFFDocument extends TComponent
 
 		// Block pass: place the external data blocks and patch the offsets tags.
 		$blockWrites = [];
-		foreach ($this->_ifds as $ifd) {
+		foreach ($all as $ifd) {
 			foreach (array_keys(self::OffsetPairs) as $offsetsId) {
 				$tag = $ifd->getTag($offsetsId);
 				$blocks = $tag?->getExternalData();
@@ -910,8 +968,8 @@ class TTIFFDocument extends TComponent
 			if ($this->isPinned($tag)) {
 				$pins[] = [$tag->getOffset(), TTIFFDataType::getSize($tag->getType()) * $tag->getCount(), $tag];
 			}
-			if ($tag->getSubIfd() !== null) {
-				$this->collectPins($tag->getSubIfd(), $pins);
+			foreach ($tag->getSubIfds() as $child) {
+				$this->collectPins($child, $pins);
 			}
 		}
 	}
@@ -975,18 +1033,20 @@ class TTIFFDocument extends TComponent
 		$layout['table'] = $this->allocate($cursor, 2 + count($ifd->getTags()) * 12 + 4, $pins);
 		foreach ($ifd->getTags() as $id => $tag) {
 			$size = TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
-			if ($tag->getSubIfd() !== null || $size <= 4) {
+			$children = count($tag->getSubIfds());
+			if ($children > 0) {
+				$size = 4 * $children;   // an offset for each directory the field points at
+			} elseif ($this->isPinned($tag)) {
+				$layout['values'][$id] = $tag->getOffset();
 				continue;
 			}
-			if ($this->isPinned($tag)) {
-				$layout['values'][$id] = $tag->getOffset();
-			} else {
+			if ($size > 4) {
 				$layout['values'][$id] = $this->allocate($cursor, $size, $pins);
 			}
 		}
 		foreach ($ifd->getTags() as $id => $tag) {
-			if ($tag->getSubIfd() !== null) {
-				$layout['subs'][$id] = $this->layoutIfd($tag->getSubIfd(), $cursor, $pins);
+			foreach ($tag->getSubIfds() as $child) {
+				$layout['subs'][$id][] = $this->layoutIfd($child, $cursor, $pins);
 			}
 		}
 		return $layout;
@@ -1005,9 +1065,9 @@ class TTIFFDocument extends TComponent
 		$table = $this->packUShort(count($ifd->getTags()));
 		foreach ($ifd->getTags() as $id => $tag) {
 			if (isset($layout['subs'][$id])) {
-				$type = TTIFFDataType::ULong;
-				$data = $this->packULong($layout['subs'][$id]['table']);
-				$count = 1;
+				$type = $tag->getType() === TTIFFDataType::Ifd ? TTIFFDataType::Ifd : TTIFFDataType::ULong;
+				$data = implode('', array_map(fn (array $sub): string => $this->packULong($sub['table']), $layout['subs'][$id]));
+				$count = count($layout['subs'][$id]);
 			} else {
 				$type = $tag->getType();
 				$data = TTIFFDataType::pack($type, $tag->getValues(), $this->_bigEndian);
@@ -1023,8 +1083,10 @@ class TTIFFDocument extends TComponent
 		}
 		$table .= $this->packULong($nextOffset);
 		$writes[] = [(int) $layout['table'], $table];
-		foreach ($layout['subs'] as $sub) {
-			$this->collectIfdWrites($writes, $sub, 0);
+		foreach ($layout['subs'] as $subs) {
+			foreach ($subs as $sub) {
+				$this->collectIfdWrites($writes, $sub, 0);
+			}
 		}
 	}
 

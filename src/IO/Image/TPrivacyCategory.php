@@ -136,6 +136,15 @@ class TPrivacyCategory extends TEnumerable
 	 */
 	public const Unread = self::TrailingData | self::UnreadCarrier | self::UnknownBlock;
 
+	/**
+	 * The record a file carries of its own making (JUMBF boxes; the manifests of C2PA
+	 * content credentials): who made it and with what, what it was made from, each
+	 * statement signed with a certificate that names its signer.  It is removed whole,
+	 * since a statement that was changed is one its signature no longer covers; a caller
+	 * that publishes pictures with their credentials leaves this flag out.
+	 */
+	public const ContentCredentials = 1 << 13;
+
 	/** Every category (all bits set): the default, and the right choice for an image leaving a user's control. */
 	public const All = -1;
 }

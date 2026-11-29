@@ -111,6 +111,13 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	public const ScrubbedDate = '00010101';
 
+	/**
+	 * @var string The value a scrub leaves in the mandatory envelope's ServiceIdentifier,
+	 *   which names who sent the object: IIM requires the field, so it is replaced, by a
+	 *   word that is plainly no one's.
+	 */
+	public const ScrubbedServiceIdentifier = 'SCRUBBED';
+
 	public const TIMEVALUE_REGEX = '/^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d[-+](?:0\d|1[012])[0-5]\d$/i'; // "HHMMSS±HHMM"
 
 	public const TYPE_UINT8 = 1 << 0;
@@ -917,11 +924,19 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
-		if (($types & TPrivacyCategory::UnknownBlock) === 0 || $this->_unknown === []) {
+		if (($types & TPrivacyCategory::UnknownBlock) === 0) {
 			return [];
 		}
-		$bytes = array_sum(array_map('strlen', $this->getUnknownDatasets()));
-		return ['datasets with no definition' => sprintf('%d of them, %d bytes, kept as read and not interpreted', count($this->_unknown), $bytes)];
+		$unread = [];
+		if ($this->_unknown !== []) {
+			$bytes = array_sum(array_map('strlen', $this->getUnknownDatasets()));
+			$unread['datasets with no definition'] = sprintf('%d of them, %d bytes, kept as read and not interpreted', count($this->_unknown), $bytes);
+		}
+		$unlisted = $this->findUnlistedDatasets();
+		if ($unlisted !== []) {
+			$unread['datasets of unknown purpose'] = sprintf('%d of them (%s): an application\'s own, or the object the record set carries', count($unlisted), implode(', ', $unlisted));
+		}
+		return $unread;
 	}
 
 	/**
@@ -1217,6 +1232,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			TIPTCTags::Keywords, TIPTCTags::SpecialInstructions, TIPTCTags::SubjectReference,
 			TIPTCTags::Category, TIPTCTags::SupplementalCategories, TIPTCTags::EditStatus,
 			TIPTCTags::FixtureIdentifier, TIPTCTags::DocumentNotes, TIPTCTags::DocumentHistory,
+			TIPTCTags::AudioOutcue, TIPTCTags::CatalogSets,
 		],
 		TPrivacyCategory::CameraModel => [
 			TIPTCTags::ExifCameraInfo,
@@ -1226,6 +1242,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			TIPTCTags::UniqueDocumentID, TIPTCTags::OwnerID, TIPTCTags::UniqueObjectName,
 			TIPTCTags::OriginalTransmissionReference,
 			TIPTCTags::ReferenceService, TIPTCTags::ReferenceNumber,
+			TIPTCTags::IPTCPictureNumber,   // the maker and the device of the picture, a date and a sequence number
 		],
 		TPrivacyCategory::Timestamp => [
 			TIPTCTags::DateCreated, TIPTCTags::TimeCreated,
@@ -1242,6 +1259,53 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			TIPTCTags::RasterizedCaption,
 		],
 	];
+
+	/**
+	 * @var string[] The datasets that stay through a scrub: the ones that give a record
+	 *   set its form, and the ones that describe the picture or the recording.  The three
+	 *   of the envelope that IIM requires are among them, and are
+	 *   {@see clearPrivateData() replaced} where they identify someone.
+	 */
+	protected const KeptDatasets = [
+		TIPTCTags::EnvelopeRecordVersion, TIPTCTags::FileFormat, TIPTCTags::FileVersion, TIPTCTags::ServiceIdentifier,
+		TIPTCTags::EnvelopeNumber, TIPTCTags::EnvelopePriority, TIPTCTags::DateSent, TIPTCTags::CodedCharacterSet,
+		TIPTCTags::ARMIdentifier, TIPTCTags::ARMVersion, TIPTCTags::ApplicationRecordVersion,
+		TIPTCTags::ObjectTypeReference, TIPTCTags::ObjectAttributeReference, TIPTCTags::EditorialUpdate, TIPTCTags::Urgency,
+		TIPTCTags::ActionAdvised, TIPTCTags::ObjectCycle, TIPTCTags::ImageType, TIPTCTags::ImageOrientation,
+		TIPTCTags::LanguageIdentifier, TIPTCTags::AudioType, TIPTCTags::AudioSamplingRate,
+		TIPTCTags::AudioSamplingResolution, TIPTCTags::AudioDuration,
+		TIPTCTags::NewsPhotoVersion, TIPTCTags::IPTCImageWidth, TIPTCTags::IPTCImageHeight, TIPTCTags::IPTCPixelWidth,
+		TIPTCTags::IPTCPixelHeight, TIPTCTags::SupplementalType, TIPTCTags::ColorRepresentation,
+		TIPTCTags::InterchangeColorSpace, TIPTCTags::ColorSequence, TIPTCTags::ICC_Profile,
+		TIPTCTags::ColorCalibrationMatrix, TIPTCTags::LookupTable, TIPTCTags::NumIndexEntries, TIPTCTags::ColorPalette,
+		TIPTCTags::IPTCBitsPerSample, TIPTCTags::SampleStructure, TIPTCTags::ScanningDirection, TIPTCTags::IPTCImageRotation,
+		TIPTCTags::DataCompressionMethod, TIPTCTags::QuantizationMethod, TIPTCTags::EndPoints, TIPTCTags::ExcursionTolerance,
+		TIPTCTags::BitsPerComponent, TIPTCTags::MaximumDensityRange, TIPTCTags::GammaCompensatedValue,
+		TIPTCTags::SizeMode, TIPTCTags::MaxSubfileSize, TIPTCTags::ObjectSizeAnnounced, TIPTCTags::MaximumObjectSize,
+		TIPTCTags::ConfirmedObjectSize,
+	];
+
+	/**
+	 * @var string[] The datasets this class has a name for and can say nothing more of:
+	 *   what an application keeps for itself, and the object a record set carries.  They
+	 *   are of unknown purpose like a dataset with no definition, reported as such and
+	 *   removed when that is asked for.  With {@see PrivacyDatasets} and
+	 *   {@see KeptDatasets} they are every dataset {@see TIPTCTags} names.
+	 */
+	protected const UnvouchedDatasets = [
+		TIPTCTags::Prefs, TIPTCTags::ClassifyState, TIPTCTags::SimilarityIndex, TIPTCTags::SubFile,
+	];
+
+	/**
+	 * Lists the datasets held that are neither kept nor removed by a category: the
+	 * {@see UnvouchedDatasets} and any other in no list.
+	 * @return string[] Their tag ids.
+	 */
+	protected function findUnlistedDatasets(): array
+	{
+		$listed = array_merge(self::KeptDatasets, ...array_values(self::PrivacyDatasets));
+		return array_values(array_diff(array_keys($this->_d), $listed));
+	}
 
 	/**
 	 * Removes identifying information from the record set by category — the IIM homes of
@@ -1264,6 +1328,11 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$this->_raw = null;
 			$removed++;
 		}
+		foreach ($types & TPrivacyCategory::UnknownBlock ? $this->findUnlistedDatasets() : [] as $dataset) {
+			$this->_raw = null;
+			unset($this->_d[$dataset]);
+			$removed++;
+		}
 		foreach (self::PrivacyDatasets as $flag => $datasets) {
 			if (($types & $flag) === 0) {
 				continue;
@@ -1284,6 +1353,12 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		// re-derived from it -- replaced, never minted: a set built from nothing is left for
 		// the writer to stamp as freshly sent, which it is, and a set read from bytes with no
 		// envelope is written back without one.
+		// The service identifier names who sent the object: it is replaced likewise, by a
+		// word that is plainly no one's.
+		if (($types & TPrivacyCategory::Author) && $this->contains(TIPTCTags::ServiceIdentifier) && $this[TIPTCTags::ServiceIdentifier] !== self::ScrubbedServiceIdentifier) {
+			$this[TIPTCTags::ServiceIdentifier] = self::ScrubbedServiceIdentifier;
+			$removed++;
+		}
 		if (($types & TPrivacyCategory::Timestamp) && $this->contains(TIPTCTags::DateSent) && $this[TIPTCTags::DateSent] !== self::ScrubbedDate) {
 			$this[TIPTCTags::DateSent] = self::ScrubbedDate;
 			$removed++;

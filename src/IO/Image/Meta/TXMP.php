@@ -1079,6 +1079,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_PHOTOSHOP, 'City'], [self::NS_PHOTOSHOP, 'State'], [self::NS_PHOTOSHOP, 'Country'],
 			[self::NS_IPTC_CORE, 'Location'], [self::NS_IPTC_CORE, 'CountryCode'],
 			[self::NS_IPTC_EXT, 'LocationCreated'], [self::NS_IPTC_EXT, 'LocationShown'],
+			[self::NS_DC, 'coverage'],
 		],
 		TPrivacyCategory::Author => [
 			[self::NS_DC, 'creator'], [self::NS_DC, 'rights'], [self::NS_DC, 'publisher'], [self::NS_DC, 'contributor'],
@@ -1093,6 +1094,10 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			// Face regions name the people in the picture: the MWG regions (mwg-rs:Name)
 			// and Microsoft's People Tagging (MPRI:PersonDisplayName) beneath MP:RegionInfo.
 			[self::NS_MWG_RS, 'Regions'], [self::NS_MP, 'RegionInfo'],
+			[self::NS_TIFF, 'Artist'], [self::NS_TIFF, 'Copyright'],
+			[self::NS_EXIF, 'CameraOwnerName'], [self::NS_EXIFEX, 'CameraOwnerName'],
+			[self::NS_EXIFEX, 'Photographer'], [self::NS_EXIFEX, 'ImageEditor'],
+			[self::NS_EXIF_AUX, 'OwnerName'], [self::NS_XMP, 'Author'], [self::NS_PDF, 'Author'],
 		],
 		TPrivacyCategory::Description => [
 			[self::NS_DC, 'title'], [self::NS_DC, 'description'], [self::NS_DC, 'subject'],
@@ -1102,6 +1107,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_IPTC_EXT, 'Event'], [self::NS_IPTC_EXT, 'AdditionalModelInformation'],
 			[self::NS_XMP, 'Label'], [self::NS_XMP, 'Rating'], [self::NS_XMP, 'Nickname'],
 			[self::NS_EXIF, 'UserComment'], [self::NS_TIFF, 'ImageDescription'],
+			[self::NS_EXIF, 'RelatedSoundFile'], [self::NS_EXIFEX, 'Title'], [self::NS_CRS, 'RawFileName'],
+			[self::NS_DC, 'relation'], [self::NS_DC, 'source'], [self::NS_XMP, 'BaseURL'],
+			[self::NS_PDF, 'Keywords'], [self::NS_PDF, 'Title'], [self::NS_PDF, 'Subject'],
 		],
 		TPrivacyCategory::CameraModel => [
 			[self::NS_TIFF, 'Make'], [self::NS_TIFF, 'Model'],
@@ -1118,6 +1126,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_MM, 'Pantry'], [self::NS_MM, 'ManageTo'], [self::NS_MM, 'ManageUI'], [self::NS_MM, 'Manager'],
 			[self::NS_MM, 'ManagedFrom'], [self::NS_MM, 'RenditionOf'], [self::NS_MM, 'VersionID'], [self::NS_MM, 'Versions'],
 			[self::NS_IPTC_EXT, 'DigitalImageGUID'], [self::NS_IPTC_EXT, 'RegistryId'],
+			[self::NS_DC, 'identifier'], [self::NS_XMP, 'Identifier'],
 		],
 		TPrivacyCategory::Timestamp => [
 			[self::NS_XMP, 'CreateDate'], [self::NS_XMP, 'ModifyDate'], [self::NS_XMP, 'MetadataDate'],
@@ -1125,12 +1134,20 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_EXIF, 'OffsetTime'], [self::NS_EXIF, 'OffsetTimeOriginal'], [self::NS_EXIF, 'OffsetTimeDigitized'],
 			[self::NS_EXIFEX, 'OffsetTime'], [self::NS_EXIFEX, 'OffsetTimeOriginal'], [self::NS_EXIFEX, 'OffsetTimeDigitized'],
 			[self::NS_TIFF, 'DateTime'], [self::NS_PHOTOSHOP, 'DateCreated'],
+			[self::NS_DC, 'date'], [self::NS_GPANO, 'FirstPhotoDate'], [self::NS_GPANO, 'LastPhotoDate'],
 		],
 		TPrivacyCategory::Software => [
 			[self::NS_XMP, 'CreatorTool'], [self::NS_TIFF, 'Software'],
 			[self::NS_EXIF, 'CameraFirmware'], [self::NS_EXIFEX, 'CameraFirmware'],
 			[self::NS_EXIF_AUX, 'Firmware'],
 			[self::NS_PDF, 'Producer'], [self::NS_PDF, 'Creator'],
+			[self::NS_TIFF, 'HostComputer'], [self::NS_PHOTOSHOP, 'History'],
+			[self::NS_EXIFEX, 'RAWDevelopingSoftware'], [self::NS_EXIFEX, 'ImageEditingSoftware'], [self::NS_EXIFEX, 'MetadataEditingSoftware'],
+			[self::NS_GPANO, 'CaptureSoftware'], [self::NS_GPANO, 'StitchingSoftware'],
+			[self::NS_X, 'xmptk'],   // the toolkit that wrote the packet, on its outermost element
+		],
+		TPrivacyCategory::MakerNote => [
+			[self::NS_EXIF, 'MakerNote'],
 		],
 		TPrivacyCategory::Thumbnail => [
 			[self::NS_XMP, 'Thumbnails'],
@@ -1138,14 +1155,198 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	];
 
 	/**
-	 * Reports nothing: a packet is read whole, so there is no part of one a scrub cannot
-	 * look inside.
+	 * @var array<string, string[]|true> The properties that describe the picture and stay
+	 *   through a scrub, by namespace: the ones named, or every one of a namespace that
+	 *   holds nothing else -- but for those {@see PrivacyProperties} names, which a
+	 *   category removes all the same.  With the properties of that list they are every
+	 *   property this class knows: any other is of unknown purpose, reported as such and
+	 *   removed when that is asked for.
+	 */
+	protected const PictureProperties = [
+		self::NS_TIFF => [
+			'ImageWidth', 'ImageLength', 'BitsPerSample', 'Compression', 'PhotometricInterpretation', 'Orientation',
+			'SamplesPerPixel', 'PlanarConfiguration', 'YCbCrSubSampling', 'YCbCrPositioning', 'XResolution', 'YResolution',
+			'ResolutionUnit', 'TransferFunction', 'WhitePoint', 'PrimaryChromaticities', 'YCbCrCoefficients',
+			'ReferenceBlackWhite', 'NativeDigest',
+		],
+		self::NS_EXIF => [
+			'ExifVersion', 'FlashpixVersion', 'ColorSpace', 'ComponentsConfiguration', 'CompressedBitsPerPixel',
+			'PixelXDimension', 'PixelYDimension', 'ExposureTime', 'FNumber', 'ExposureProgram', 'SpectralSensitivity',
+			'ISOSpeedRatings', 'OECF', 'ShutterSpeedValue', 'ApertureValue', 'BrightnessValue', 'ExposureBiasValue',
+			'MaxApertureValue', 'SubjectDistance', 'MeteringMode', 'LightSource', 'Flash', 'FocalLength', 'SubjectArea',
+			'FlashEnergy', 'SpatialFrequencyResponse', 'FocalPlaneXResolution', 'FocalPlaneYResolution',
+			'FocalPlaneResolutionUnit', 'SubjectLocation', 'ExposureIndex', 'SensingMethod', 'FileSource', 'SceneType',
+			'CFAPattern', 'CustomRendered', 'ExposureMode', 'WhiteBalance', 'DigitalZoomRatio', 'FocalLengthIn35mmFilm',
+			'SceneCaptureType', 'GainControl', 'Contrast', 'Saturation', 'Sharpness', 'DeviceSettingDescription',
+			'SubjectDistanceRange', 'NativeDigest',
+		],
+		self::NS_EXIFEX => [
+			'PhotographicSensitivity', 'SensitivityType', 'StandardOutputSensitivity', 'RecommendedExposureIndex',
+			'ISOSpeed', 'ISOSpeedLatitudeyyy', 'ISOSpeedLatitudezzz', 'Gamma', 'CompositeImage',
+			'SourceImageNumberOfCompositeImage', 'SourceExposureTimesOfCompositeImage', 'InteroperabilityIndex',
+		],
+		self::NS_EXIF_AUX => [
+			'ApproximateFocusDistance', 'FlashCompensation', 'DistortionCorrectionAlreadyApplied',
+			'LateralChromaticAberrationCorrectionAlreadyApplied', 'VignetteCorrectionAlreadyApplied',
+			'IsMergedHDR', 'IsMergedPanorama',
+		],
+		self::NS_CRS => true,     // how a raw converter renders the picture
+		self::NS_GPANO => true,   // how a panorama is projected
+		self::NS_PHOTOSHOP => ['ColorMode', 'ICCProfile', 'LegacyIPTCDigest', 'Urgency'],
+		self::NS_DC => ['format'],
+		self::NS_NOTE => ['HasExtendedXMP'],
+	];
+
+	/** @var ?array<string, int> The category that removes each property of {@see PrivacyProperties}, by namespace, a space and name; built when first asked. */
+	private static ?array $_propertyCategories = null;
+
+	/**
+	 * Reports what the packet holds that is of no purpose this class knows: properties
+	 * in no list of it, and markup that is no property at all ({@see classifyNodes()}).
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report.
-	 * @return array<string, string> Always empty.
+	 * @return array<string, string> What is unread, by name.
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
-		return [];
+		$unknown = array_filter($this->classifyNodes(), static fn (array $found): bool => $found[1] === TPrivacyCategory::UnknownBlock);
+		if ($unknown === [] || ($types & TPrivacyCategory::UnknownBlock) === 0) {
+			return [];
+		}
+		$count = count($unknown);
+		return ['properties of unknown purpose' => sprintf('%d item%s: properties this library does not know, or markup that is no property', $count, $count === 1 ? '' : 's')];
+	}
+
+	/**
+	 * Says what a property is to a scrub.  Every property is one of three things: one
+	 * that describes the picture, which is kept; one that identifies someone or
+	 * something, which its category removes; or one of no purpose this class knows,
+	 * which is reported and removed when that is asked for.  A list of what to remove
+	 * alone leaves whatever it does not name in the packet, and says nothing of it.
+	 * @param ?string $namespace The property's namespace URI.
+	 * @param string $name Its local name.
+	 * @return int 0 for a property that is kept, else the {@see TPrivacyCategory} flag.
+	 */
+	protected static function propertyCategory(?string $namespace, string $name): int
+	{
+		if (self::$_propertyCategories === null) {
+			self::$_propertyCategories = [];
+			foreach (self::PrivacyProperties as $flag => $properties) {
+				foreach ($properties as [$uri, $local]) {
+					self::$_propertyCategories["$uri $local"] = $flag;
+				}
+			}
+		}
+		$category = self::$_propertyCategories["$namespace $name"] ?? null;
+		if ($category !== null) {
+			return $category;
+		}
+		if ($namespace === self::NS_EXIF && str_starts_with($name, 'GPS')) {
+			return TPrivacyCategory::Location;   // every field of the GPS directory
+		}
+		if ($namespace === self::NS_MM) {
+			return TPrivacyCategory::SerialNumber;   // the identifiers and the history of a document
+		}
+		$kept = self::PictureProperties[$namespace] ?? [];
+		return $kept === true || in_array($name, $kept, true) ? 0 : TPrivacyCategory::UnknownBlock;
+	}
+
+	/**
+	 * Finds everything in the packet that a scrub removes, with the category that
+	 * removes it.  A packet is the element that wraps it, `rdf:RDF`, the
+	 * `rdf:Description` elements under that and their properties; whatever else it holds
+	 * is markup of no known purpose -- a comment, a processing instruction, text between
+	 * the elements, an element or an attribute where none belongs -- and is found here
+	 * with the properties.  A property that is kept is gone through for properties that
+	 * are not, held in it as fields of a structure.
+	 * @return array<int, array{0: \DOMNode, 1: int, 2: ?string}> For each: the node; the
+	 *   {@see TPrivacyCategory} flag; and, for a property of an `rdf:Description`, its
+	 *   namespace, a space and its name, which one property stated twice shares.
+	 */
+	protected function classifyNodes(): array
+	{
+		$found = [];
+		$unknown = TPrivacyCategory::UnknownBlock;
+		$stray = static fn (\DOMNode $node): bool => $node instanceof \DOMComment
+			|| ($node instanceof \DOMProcessingInstruction && $node->target !== 'xpacket')
+			|| ($node instanceof \DOMCharacterData && trim($node->data) !== '');
+		$rdf = $this->getRdf();
+		// Around rdf:RDF: the document itself, and each element that wraps it.
+		for ($inner = $rdf, $outer = $rdf->parentNode; $outer !== null; $inner = $outer, $outer = $outer->parentNode) {
+			foreach ($outer->attributes ?? [] as $attribute) {
+				$found[] = [$attribute, $attribute->namespaceURI === self::NS_X && $attribute->localName === 'xmptk' ? self::propertyCategory(self::NS_X, 'xmptk') : $unknown, null];
+			}
+			foreach ($outer->childNodes as $child) {
+				if ($child !== $inner && ($child instanceof \DOMElement || $stray($child))) {
+					$found[] = [$child, $unknown, null];
+				}
+			}
+		}
+		foreach ($rdf->attributes as $attribute) {
+			$found[] = [$attribute, $unknown, null];
+		}
+		foreach ($rdf->childNodes as $description) {
+			if (!$description instanceof \DOMElement || $description->namespaceURI !== self::NS_RDF || $description->localName !== 'Description') {
+				if ($description instanceof \DOMElement || $stray($description)) {
+					$found[] = [$description, $unknown, null];   // a typed node is no rdf:Description
+				}
+				continue;
+			}
+			foreach ($description->attributes as $attribute) {
+				if ($attribute->namespaceURI === self::NS_XML) {
+					continue;
+				}
+				if ($attribute->namespaceURI === self::NS_RDF) {
+					if ($attribute->localName !== 'about') {
+						$found[] = [$attribute, $unknown, null];
+					} elseif ($attribute->value !== '') {
+						$found[] = [$attribute, TPrivacyCategory::SerialNumber, null];   // the name of the resource: an identifier
+					}
+					continue;
+				}
+				$category = self::propertyCategory($attribute->namespaceURI, $attribute->localName);
+				if ($category !== 0) {
+					$found[] = [$attribute, $category, $attribute->namespaceURI . ' ' . $attribute->localName];
+				}
+			}
+			foreach ($description->childNodes as $property) {
+				if (!$property instanceof \DOMElement) {
+					if ($stray($property)) {
+						$found[] = [$property, $unknown, null];
+					}
+					continue;
+				}
+				$category = self::propertyCategory($property->namespaceURI, $property->localName);
+				if ($category !== 0) {
+					$found[] = [$property, $category, $property->namespaceURI . ' ' . $property->localName];
+					continue;
+				}
+				// Kept: what it holds is its own, but for a field that is a property a
+				// category removes, and a comment.
+				$pending = [$property];
+				while ($pending !== []) {
+					$node = array_pop($pending);
+					foreach ($node->attributes ?? [] as $attribute) {
+						$held = self::propertyCategory($attribute->namespaceURI, $attribute->localName);
+						if ($held !== 0 && $held !== $unknown) {
+							$found[] = [$attribute, $held, null];
+						}
+					}
+					foreach ($node->childNodes as $child) {
+						if ($child instanceof \DOMElement) {
+							$held = self::propertyCategory($child->namespaceURI, $child->localName);
+							if ($held !== 0 && $held !== $unknown) {
+								$found[] = [$child, $held, null];
+							} else {
+								$pending[] = $child;
+							}
+						} elseif ($child instanceof \DOMComment || $child instanceof \DOMProcessingInstruction) {
+							$found[] = [$child, $unknown, null];
+						}
+					}
+				}
+			}
+		}
+		return $found;
 	}
 
 	/**
@@ -1156,23 +1357,29 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * listed property is removed (element or attribute form, in any `rdf:Description`).
 	 * Properties that describe the picture — exposure, colour, dimensions, rendering
 	 * settings — are left, so the packet remains a useful description of the image.
+	 * Whatever is neither ({@see propertyCategory()}), and markup that is no property at
+	 * all, goes under {@see TPrivacyCategory::UnknownBlock}, which the default includes.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
-	 * @return int The number of properties removed.
+	 * @return int The number of properties and pieces of markup removed; a property
+	 *   stated in more than one `rdf:Description` is one.
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
-		$removed = 0;
-		foreach (self::PrivacyProperties as $flag => $properties) {
-			if (($types & $flag) === 0) {
+		$removed = [];
+		foreach ($this->classifyNodes() as $index => [$node, $category, $property]) {
+			if (($category & $types) === 0) {
 				continue;
 			}
-			foreach ($properties as [$namespace, $name]) {
-				if ($this->removeProperty($namespace, $name)) {
-					$removed++;
-				}
+			$removed[$property ?? $index] = true;
+			if (!$node instanceof \DOMAttr) {
+				$node->parentNode->removeChild($node);
+			} elseif ($node->namespaceURI === self::NS_RDF && $node->localName === 'about') {
+				$node->value = '';   // rdf:about stays, and names nothing
+			} else {
+				$node->ownerElement->removeAttributeNode($node);
 			}
 		}
-		return $removed;
+		return count($removed);
 	}
 
 	/**

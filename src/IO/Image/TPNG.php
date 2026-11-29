@@ -778,6 +778,10 @@ class TPNG extends TImageFile
 		];
 		$removed = 0;
 		foreach ($this->_chunks as $index => $chunk) {
+			if ($chunk->getType() === 'tIME' && ($types & TPrivacyCategory::Timestamp)) {
+				unset($this->_chunks[$index]);   // when the picture was last changed
+				$removed++;
+			}
 			if (!in_array($chunk->getType(), self::TextChunks, true)) {
 				continue;
 			}
@@ -864,8 +868,11 @@ class TPNG extends TImageFile
 			}
 			$second = isset($seen[$key]) && !isset($further[$index]);
 			// The first profile of a resource block or of a record set that reads as neither.
+			// And the first packet whose text cannot be got at: one compressed to more than
+			// the inflation ceiling, or compressed at all where zlib is not loaded.
 			$unparsed = !isset($seen[$key])
-				&& (($key === self::IrbKeyword && $this->getPhotoshopIRB() === null) || ($key === self::IptcKeyword && $this->readIptcProfile() === null));
+				&& (($key === self::IrbKeyword && $this->getPhotoshopIRB() === null) || ($key === self::IptcKeyword && $this->readIptcProfile() === null)
+					|| ($key === self::XmpKeyword && $this->getTextChunk(self::XmpKeyword) === null));
 			if ($second || $unparsed || ($type === TPNGChunkType::Exif && $chunk->getData() !== '' && $this->getEXIF() === null)) {
 				$unread[$index] = $carrier;
 			}
