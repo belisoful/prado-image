@@ -16,6 +16,7 @@ jobs:
   composerext:
     name: Image (PHP ${{ matrix.php-versions }}${{ matrix.imagick && ', GD + ImageMagick' || (matrix.nogd && ', no graphics library' || ', GD only') }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30    # the suite takes a few minutes; a job that hangs is ended
 
     strategy:
       fail-fast: false
@@ -33,6 +34,13 @@ jobs:
           - php-versions: '8.3'
             imagick: false
             nogd: true
+          # PHP 8.6 runs with GD alone and measures no coverage: the package archive the
+          # runner installs PHP from has no build of ext-imagick or of pcov for it yet
+          # (checked 2026-11-28; pcov's fix for 8.6 is on its main branch, after its last
+          # release).  The suite and the static checks run as in every other job.  When
+          # both are published, 8.6 moves into the list above and this entry goes.
+          - php-versions: '8.6'
+            imagick: false
 
     defaults:
       run:
@@ -42,6 +50,7 @@ jobs:
       - name: Checkout extension
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false   # nothing here pushes, so no token stays in the checkout
           path: prado-image
 
       - name: Setup PHP, with composer and extensions
@@ -50,16 +59,21 @@ jobs:
           php-version: ${{ matrix.php-versions }}
           extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'brotli, imagick, ' || '' }}intl, json, mbstring, pcre, spl
           tools: php-cs-fixer:3, phpstan:2, cs2pr
-          coverage: pcov
+          # Only the jobs that carry both graphics libraries measure coverage.
+          coverage: ${{ matrix.imagick && 'pcov' || 'none' }}
 
       - name: Validate composer.json and composer.lock
         run: composer validate --strict
 
+      # php-cs-fixer refuses to run on a PHP newer than the last it names as supported,
+      # which is every new PHP for a while after its release, and the refusal reaches
+      # cs2pr as no report at all.  The option lets it run; it changes nothing on a
+      # version it supports.
       - name: Validate code syntax using php-cs-fixer
-        run: php-cs-fixer fix -vvv --dry-run --using-cache=no --format=checkstyle | cs2pr
+        run: php-cs-fixer fix -vvv --dry-run --using-cache=no --allow-unsupported-php-version=yes --format=checkstyle | cs2pr
 
       - name: Validate test syntax using php-cs-fixer
-        run: php-cs-fixer fix tests -vvv --dry-run --using-cache=no --format=checkstyle | cs2pr
+        run: php-cs-fixer fix tests -vvv --dry-run --using-cache=no --allow-unsupported-php-version=yes --format=checkstyle | cs2pr
 
       - name: Get composer cache directory
         id: composer-cache
@@ -86,6 +100,7 @@ jobs:
         if: ${{ matrix.imagick && matrix.php-versions == '8.3' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false   # nothing here pushes, so no token stays in the checkout
           repository: exiftool/exiftool
           ref: 3d7a0538324e9b04aa8930201b007009491321d2
           path: exiftool
@@ -99,6 +114,16 @@ jobs:
       - name: Run Unit Tests
         if: ${{ !matrix.imagick }}
         run: composer unittest
+
+      # iconv and zlib are suggested, not required, and a runner's PHP has zlib compiled in,
+      # so neither can simply be left out.  With their functions disabled the library's own
+      # checks see what they see on a build without them: reads degrade, a write that needs
+      # one is refused, and a test of what the extension itself does is skipped.
+      - name: Run Unit Tests without iconv and zlib
+        if: ${{ matrix.nogd }}
+        run: >-
+          php -d disable_functions=iconv,iconv_strlen,iconv_substr,iconv_strpos,iconv_strrpos,iconv_mime_encode,iconv_mime_decode,gzuncompress,gzcompress,gzinflate,gzdeflate,gzencode,gzdecode,zlib_decode,zlib_encode,inflate_init,deflate_init
+          vendor/bin/phpunit --testsuite unit
 
       # The full-extension jobs carry both raster backends, so this run is the one that
       # reaches every TImageGraphicsGD *and* TImageGraphicsImagick path; the gate then
@@ -121,6 +146,7 @@ jobs:
     # this says the decision on it went both ways.
     name: Branch coverage (GD and ImageMagick)
     runs-on: ubuntu-latest
+    timeout-minutes: 180   # about an hour when it is well; a job that hangs is ended
 
     defaults:
       run:
@@ -130,6 +156,7 @@ jobs:
       - name: Checkout extension
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false   # nothing here pushes, so no token stays in the checkout
           path: prado-image
 
       - name: Setup PHP, with composer and extensions
