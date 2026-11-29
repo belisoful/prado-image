@@ -1363,7 +1363,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * maker note, the IFD1 thumbnail, the Interoperability IFD — and tag-by-tag otherwise,
 	 * so the block stays a well-formed EXIF and the fields that describe the picture
 	 * rather than a person (exposure, colour, dimensions) are untouched.  A tag that is
-	 * absent is simply skipped; the method never fails.
+	 * absent is simply skipped; the method never fails.  Every directory of the chain is
+	 * gone through, not the first alone: the pages of a TIFF file after its first each
+	 * state an author, a camera and a place of their own, as a thumbnail that stays can.
 	 *
 	 * An Exif block inside another format can hold an XMP packet, an IPTC record set and
 	 * a Photoshop resource block as fields of its own; each is cleaned with the same flags
@@ -1393,26 +1395,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			}
 		}
 
-		foreach (self::PrivacyTags as $flag => $tags) {
-			if (($types & $flag) === 0) {
-				continue;
-			}
-			foreach ($tags as [$group, $id]) {
-				if ($this->groupIfd($group)?->removeTag($id) !== null) {
-					$removed++;
-				}
-			}
-		}
-
-		if (($types & TPrivacyCategory::Location) && $this->getIfd0()->removeTag(TTIFFDocument::GpsIfdTag) !== null) {
-			$removed++;   // the pointer tag takes the whole GPS directory with it
-		}
-		if (($types & TPrivacyCategory::MakerNote) && $this->getExifIfd()?->removeTag(self::MakerNoteTag) !== null) {
-			$removed++;
-		}
-		if (($types & TPrivacyCategory::Interoperability) && $this->getExifIfd()?->removeTag(TTIFFDocument::InteropIfdTag) !== null) {
-			$removed++;
-		}
+		$removed += $this->clearDirectory($this->getIfd0(), $types);
 		if ($types & TPrivacyCategory::Thumbnail) {
 			// A thumbnail set and not yet given its directory is one too.
 			$pending = $this->_tiff->getIfd(1) === null && $this->_thumbnail !== null;
@@ -1433,7 +1416,80 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			}
 		}
 
+		// The directories after the first hold fields of their own: the other pages of a
+		// TIFF file, and a thumbnail that was not asked to go.
+		foreach (array_slice($this->_tiff->getIfds(), 1) as $directory) {
+			$removed += $this->clearDirectory($directory, $types);
+		}
+
 		return $removed;
+	}
+
+	/**
+	 * Removes the identifying fields of one directory of the chain, and of the Exif
+	 * directory it points to: the {@see PrivacyTags} of each category asked for, and the
+	 * pointers that take a whole directory with them.
+	 * @param TTIFFIfd $directory The directory: the first, a page after it, or a thumbnail.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @return int The number of fields and directories removed.
+	 */
+	protected function clearDirectory(TTIFFIfd $directory, int $types): int
+	{
+		$removed = 0;
+		$exif = $this->subIfd($directory, TTIFFDocument::ExifIfdTag, false);
+		foreach (self::PrivacyTags as $flag => $tags) {
+			if (($types & $flag) === 0) {
+				continue;
+			}
+			foreach ($tags as [$group, $id]) {
+				if (($group === TEXIFTags::EXIF ? $exif : $directory)?->removeTag($id) !== null) {
+					$removed++;
+				}
+			}
+		}
+		if (($types & TPrivacyCategory::Location) && $directory->removeTag(TTIFFDocument::GpsIfdTag) !== null) {
+			$removed++;   // the pointer tag takes the whole GPS directory with it
+		}
+		if (($types & TPrivacyCategory::MakerNote) && $exif?->removeTag(self::MakerNoteTag) !== null) {
+			$removed++;
+		}
+		if (($types & TPrivacyCategory::Interoperability) && $exif?->removeTag(TTIFFDocument::InteropIfdTag) !== null) {
+			$removed++;
+		}
+		return $removed;
+	}
+
+	/**
+	 * Lists the carriers held as fields of the directories after the first: an XMP
+	 * packet, an IPTC record set and a Photoshop resource block.  In a TIFF file those
+	 * directories are its other pages, each with metadata of its own, which the accessors
+	 * of this class do not reach: they read the first directory.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> For each field: `XMP`,
+	 *   `IPTC` or `Photoshop`, its bytes, and a function that writes new bytes to the field
+	 *   in the type it had or, given null or none, removes it.
+	 */
+	public function getPageCarriers(): array
+	{
+		$carriers = [];
+		foreach (array_slice($this->_tiff->getIfds(), 1) as $page) {
+			foreach ([self::XmpTag => 'XMP', self::IptcTag => 'IPTC', self::IrbTag => 'Photoshop'] as $id => $kind) {
+				$tag = $page->getTag($id);
+				if ($tag === null) {
+					continue;
+				}
+				$bytes = $this->tagBytes($tag);
+				$carriers[] = [$kind, $id === self::XmpTag ? rtrim($bytes, "\0") : $bytes, function (?string $bytes) use ($page, $id, $tag): void {
+					if ($bytes === null || $bytes === '') {
+						$page->removeTag($id);
+						return;
+					}
+					$size = TTIFFDataType::getSize($tag->getType());
+					$bytes .= str_repeat("\0", ($size - strlen($bytes) % $size) % $size);
+					$page->setTagValues($id, $tag->getType(), TTIFFDataType::unpack($tag->getType(), $bytes, $this->_tiff->getIsBigEndian()));
+				}];
+			}
+		}
+		return $carriers;
 	}
 
 	/**

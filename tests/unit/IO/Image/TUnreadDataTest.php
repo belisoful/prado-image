@@ -19,6 +19,7 @@ use Prado\IO\Image\TPhotoshopResource;
 use Prado\IO\Image\TPNG;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\TIFF\TTIFFDataType;
+use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TTIFF;
 use Prado\IO\Image\TWebP;
 
@@ -784,6 +785,99 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $round->getUnreadData());
 		self::assertSame(0, $round->clearPrivateData(TPrivacyCategory::Author));
 		return $round;
+	}
+
+	/**
+	 * Builds a TIFF file of two pages.
+	 * @param \Closure $fill Given the second page and the first, adds the fields of each.
+	 * @return string The file.
+	 */
+	private function twoPages(\Closure $fill): string
+	{
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$first = $exif->getIfd0();
+		$first->setTagValues(256, TTIFFDataType::ULong, [1]);
+		$page = new TTIFFIfd();
+		$exif->getTiff()->addIfd($page);
+		$page->setTagValues(256, TTIFFDataType::ULong, [1]);
+		$fill($page, $first);
+		return $exif->toBinary();
+	}
+
+	public function testTheCarriersOfATiffsOtherPagesAreCleanedByCategory()
+	{
+		// A TIFF's pages after the first each hold carriers of their own, in the same
+		// fields as the first page does, which is the one the accessors read.
+		$datasets = "\x1C\x02\x50\x00\x10SECRET-page2iptc" . "\x1C\x02\x83\x00\x01L";
+		$longs = (new TEXIF())->getTiff()->getIsBigEndian() ? 'N*' : 'V*';   // stored as LONG, in the order of the file
+		$bytes = $this->twoPages(function (TTIFFIfd $page) use ($datasets, $longs): void {
+			$page->setTagValues(TEXIF::XmpTag, TTIFFDataType::UByte, array_map('ord', str_split($this->creditedPacket('SECRET-page2xmp')->toPacketText())));
+			$page->setTagValues(TEXIF::IptcTag, TTIFFDataType::ULong, array_values(unpack($longs, $datasets . str_repeat("\0", -strlen($datasets) & 3))));
+			$page->setTagValues(TEXIF::IrbTag, TTIFFDataType::Undefined, $this->resource(TPhotoshopResource::IptcNaa, "\x1C\x02\x50\x00\x0FSECRET-page2irb" . "\x1C\x02\x83\x00\x01P"));
+		});
+		$round = $this->assertFurtherCopiesAreCleaned($bytes, ['SECRET-page2xmp', 'SECRET-page2iptc', 'SECRET-page2irb']);
+		// Each field is written back in the type it had, with what is not a name still in it.
+		$page = $round->getEXIF()->getTiff()->getIfd(1);
+		self::assertSame(TTIFFDataType::UByte, $page->getTag(TEXIF::XmpTag)->getType());
+		self::assertSame(TTIFFDataType::ULong, $page->getTag(TEXIF::IptcTag)->getType());
+		self::assertSame(TTIFFDataType::Undefined, $page->getTag(TEXIF::IrbTag)->getType());
+		self::assertSame("\x1C\x02\x83\x00\x01L\0\0", pack($longs, ...$page->getTag(TEXIF::IptcTag)->getValues()));
+		self::assertStringContainsString("\x1C\x02\x83\x00\x01P", $page->getTag(TEXIF::IrbTag)->getValues());
+
+		// A record set left holding nothing is no field at all.
+		$only = $this->twoPages(static fn (TTIFFIfd $page) => $page->setTagValues(TEXIF::IptcTag, TTIFFDataType::Undefined, "\x1C\x02\x50\x00\x0CSECRET-alone"));
+		$file = TTIFF::fromString($only);
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertFalse(TTIFF::fromString($file->toBinary())->getEXIF()->getTiff()->getIfd(1)->hasTag(TEXIF::IptcTag));
+	}
+
+	public function testATiffFieldThatDoesNotReadAsItsCarrierIsReported()
+	{
+		$bytes = $this->twoPages(static function (TTIFFIfd $page, TTIFFIfd $first): void {
+			$first->setTagValues(TEXIF::IptcTag, TTIFFDataType::Undefined, 'SECRET-iptc1');
+			$first->setTagValues(TEXIF::IrbTag, TTIFFDataType::Undefined, 'SECRET-irb1');
+			$first->setTagValues(TTIFF::ICCTag, TTIFFDataType::URational, [[0x52434553, 0x49345445]]);
+			$page->setTagValues(TEXIF::XmpTag, TTIFFDataType::UByte, array_map('ord', str_split('SECRET-xmp2')));
+			$page->setTagValues(TEXIF::IptcTag, TTIFFDataType::Undefined, 'SECRET-iptc2');
+			$page->setTagValues(TEXIF::IrbTag, TTIFFDataType::Undefined, 'SECRET-irb2');
+			$page->setTagValues(270, TTIFFDataType::Ascii, "KEEP-described\0");
+		});
+		$carrier = TPrivacyCategory::UnreadCarrier;
+		$round = $this->assertUnread($bytes, [
+			'IPTC field not read' => $carrier,
+			'Photoshop field not read' => $carrier,
+			'ICC profile field not read' => $carrier,
+			'XMP fields of other pages not read' => $carrier,
+			'IPTC fields of other pages not read' => $carrier,
+			'Photoshop fields of other pages not read' => $carrier,
+		]);
+		self::assertCount(2, $round->getEXIF()->getTiff()->getIfds());
+
+		// A file that was not read has no fields to report on.
+		$blank = new TTIFF();
+		self::assertSame([], $blank->getUnreadData());
+		self::assertSame(0, $blank->clearPrivateData());
+	}
+
+	public function testBytesInAProfilesPlaceThatAreNoProfileAreReported()
+	{
+		// A profile says how the picture's colors are shown and stays through a scrub.
+		// Bytes in its place that are no profile say nothing of the kind.
+		$profile = ICCProfileBuilder::sRgb();
+		$split = fn (string $icc): string => $this->segment(0xE2, "ICC_PROFILE\0\x01\x01" . $icc);
+		$tiff = fn (string $icc): string => $this->twoPages(static fn (TTIFFIfd $page, TTIFFIfd $first) => $first->setTagValues(TTIFF::ICCTag, TTIFFDataType::Undefined, $icc));
+		foreach (['a JPEG' => $this->jpeg($split($profile)), 'a TIFF' => $tiff($profile)] as $what => $bytes) {
+			$file = TImageFile::fromString($bytes);
+			self::assertSame([], $file->getUnreadData(), $what);
+			self::assertSame(0, $file->clearPrivateData(), $what);
+			self::assertSame($profile, TImageFile::fromString($file->toBinary())->getICCProfile(), $what);
+		}
+		$none = str_pad('SECRET-noprofile', 200, '.');
+		foreach ([$this->jpeg($split($none)), $tiff($none)] as $bytes) {
+			$round = $this->assertUnread($bytes, ['ICC profile not read' => TPrivacyCategory::UnreadCarrier]);
+			self::assertNull($round->getICCProfile());
+		}
 	}
 
 	public function testASecondCopyOfACarrierIsCleanedByCategoryInEveryContainer()

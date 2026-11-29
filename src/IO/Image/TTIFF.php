@@ -548,6 +548,80 @@ class TTIFF extends TImageFile
 	}
 
 	/**
+	 * @var int The most fields of the pages after the first that are read and cleaned by
+	 *   category.  A field is written back where it lies at the cost of its own bytes, so
+	 *   a file of many pages has each of them cleaned.
+	 */
+	public const MaxFurtherCopies = 1024;
+
+	/**
+	 * Lists the XMP, IPTC and Photoshop fields of the pages after the first, each a
+	 * carrier with identifying data of its own that the accessors, which read the first
+	 * page, do not reach.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The fields, as
+	 *   {@see TImageFile::findFurtherCopies()} gives them.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		return $this->_exif?->getPageCarriers() ?? [];
+	}
+
+	/**
+	 * Finds the fields that are a carrier's and do not read as one: on the first page the
+	 * IPTC, Photoshop and ICC profile fields, and on the pages after it the XMP, IPTC and
+	 * Photoshop fields.  A scrub by category has nothing in them to clean.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$exif = $this->_exif;
+		if ($exif === null) {
+			return [];
+		}
+		// What was set and not yet written is in the fields first, so that it is the
+		// fields as they will be written that are judged.
+		$this->syncIptc();
+		$this->syncIcc();
+		$ifd0 = $exif->getIfd0();
+		$fields = [
+			'IPTC field not read' => [TEXIF::IptcTag, static fn (): bool => $exif->getIPTC() === null],
+			'Photoshop field not read' => [TEXIF::IrbTag, static fn (): bool => $exif->getIRB() === null],
+			'ICC profile field not read' => [self::ICCTag, fn (): bool => $this->getICCProfileDirect() === null],
+		];
+		$found = [];
+		foreach ($fields as $name => [$id, $unread]) {
+			$tag = $ifd0->getTag($id);
+			if ($tag !== null && $unread()) {
+				$found[$name] = [
+					TPrivacyCategory::UnreadCarrier,
+					sprintf('%d bytes that do not read as what the field is for', $tag->getCount() * TTIFFDataType::getSize($tag->getType())),
+					static fn () => $ifd0->removeTag($id),
+				];
+			}
+		}
+		$pages = [];
+		$read = $this->findReadCopies();
+		foreach ($exif->getPageCarriers() as $place => [$kind, $bytes, $write]) {
+			if (!isset($read[$place])) {
+				$pages[$kind][] = [strlen($bytes), $write];
+			}
+		}
+		foreach ($pages as $kind => $unread) {
+			$found["$kind fields of other pages not read"] = [
+				TPrivacyCategory::UnreadCarrier,
+				self::describeUnread(count($unread), 'field', array_sum(array_column($unread, 0)), 'held by a page after the first, and not what the field is for or one more than are read'),
+				static function () use ($unread): void {
+					foreach ($unread as [, $write]) {
+						$write(null);
+					}
+				},
+			];
+		}
+		return $found;
+	}
+
+	/**
 	 * Returns the reserved private spaces within {@see toBinary()}: the maker note and any
 	 * other {@see \Prado\IO\Image\TIFF\TTIFFTag::setPreserveOffset() pinned} value area, as
 	 * `[offset, length]` pairs — the same ranges the writer lays every other field around.

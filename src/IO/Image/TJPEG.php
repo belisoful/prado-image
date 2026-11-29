@@ -914,7 +914,8 @@ class TJPEG extends TImageFile
 			}
 			$trailing = 0;
 		}
-		foreach ($this->getSegmentsDirect() as $segment) {
+		$read = $this->findReadCopies();
+		foreach ($this->getSegmentsDirect() as $place => $segment) {
 			if ($segment['kind'] !== 'raw') {
 				continue;
 			}
@@ -922,7 +923,7 @@ class TJPEG extends TImageFile
 				$indexes += $pictures === null ? 1 : 0;
 				continue;
 			}
-			$kind = $this->classifyUnreadSegment($segment['marker'], $segment['payload']);
+			$kind = $this->classifyUnreadSegment($segment['marker'], $segment['payload'], isset($read[$place]));
 			if ($kind !== null) {
 				[$name, $category, $what] = $kind;
 				$kinds[$name] ??= [$category, $what, 0, 0];
@@ -939,10 +940,12 @@ class TJPEG extends TImageFile
 		}
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, 'segment', $bytes, $what), function () use ($name): void {
+				$read = $this->findReadCopies();
 				$this->setSegmentsDirect(array_values(array_filter(
 					$this->getSegmentsDirect(),
-					fn (array $segment): bool => $segment['kind'] !== 'raw'
-						|| ($this->classifyUnreadSegment($segment['marker'], $segment['payload'])[0] ?? null) !== $name,
+					fn (array $segment, int $place): bool => $segment['kind'] !== 'raw'
+						|| ($this->classifyUnreadSegment($segment['marker'], $segment['payload'], isset($read[$place]))[0] ?? null) !== $name,
+					ARRAY_FILTER_USE_BOTH,
 				)));
 			}];
 		}
@@ -968,8 +971,8 @@ class TJPEG extends TImageFile
 
 	/**
 	 * Lists the Exif, Meta and XMP segments beside the one of each that is read.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies, as
-	 *   {@see TImageFile::findFurtherCopies()} gives them.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 *   of each segment, as {@see TImageFile::findFurtherCopies()} gives them.
 	 */
 	protected function findFurtherCopies(): array
 	{
@@ -978,7 +981,7 @@ class TJPEG extends TImageFile
 			$copy = $segment['kind'] === 'raw' ? $this->furtherCopyOf($segment['marker'], $segment['payload']) : null;
 			if ($copy !== null) {
 				[$kind, $prefix] = $copy;
-				$copies[] = [$kind, substr($segment['payload'], strlen($prefix)), function (string $bytes) use ($index, $prefix): void {
+				$copies[$index] = [$kind, substr($segment['payload'], strlen($prefix)), function (string $bytes) use ($index, $prefix): void {
 					$segments = $this->getSegmentsDirect();
 					$segments[$index]['payload'] = $prefix . $bytes;
 					$this->setSegmentsDirect($segments);
@@ -997,14 +1000,15 @@ class TJPEG extends TImageFile
 	 * reported.
 	 * @param int $marker The marker byte.
 	 * @param string $payload The segment payload.
+	 * @param bool $read Whether the segment is a {@see findReadCopies() further copy that is read}.
 	 * @return ?array{0: string, 1: int, 2: string} The name of its kind, the
 	 *   {@see TPrivacyCategory::Unread} flag, and what it is; null for a segment that is
 	 *   part of the picture.
 	 */
-	protected function classifyUnreadSegment(int $marker, string $payload): ?array
+	protected function classifyUnreadSegment(int $marker, string $payload, bool $read = false): ?array
 	{
-		if ($marker < self::APP0 || $marker > self::APP15 || $marker === self::APP14) {
-			return null;
+		if ($read || $marker < self::APP0 || $marker > self::APP15 || $marker === self::APP14) {
+			return null;   // a second copy that is read is cleaned by category like the first
 		}
 		$carrier = match (true) {
 			$marker === self::APP1 && str_starts_with($payload, TEXIF::ExifSignature) => 'Exif',
@@ -1015,12 +1019,8 @@ class TJPEG extends TImageFile
 			$marker === self::APP13 && $this->isIptc($payload) => 'IPTC',
 			default => null,
 		};
-		$copy = $this->furtherCopyOf($marker, $payload);
-		if ($copy !== null && $this->readFurtherCarrier($copy[0], substr($payload, strlen($copy[1]))) !== null) {
-			return null;   // a second copy that reads is cleaned by category like the first
-		}
 		if ($carrier !== null) {
-			return ["$carrier segments not read", TPrivacyCategory::UnreadCarrier, 'a second copy that did not parse, or one the library does not read twice'];
+			return ["$carrier segments not read", TPrivacyCategory::UnreadCarrier, 'a second copy that did not parse, one more than are read, or one the library does not read twice'];
 		}
 		return ['application segments of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a carrier this library knows'];
 	}

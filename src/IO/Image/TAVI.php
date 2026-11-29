@@ -840,8 +840,8 @@ class TAVI extends TImageFile
 	{
 		$unread = [];
 		$seen = [];
-		// The second copies that read are cleaned by category, and are not unread.
-		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
+		// The second copies that are read are cleaned by category, and are not unread.
+		$further = $this->findReadCopies();
 		foreach ($this->getRIFF()->getChunks() as $index => $chunk) {
 			$type = $chunk->getType();
 			$key = $chunk instanceof TRIFFList ? $type . ':' . $chunk->getListType() : $type;

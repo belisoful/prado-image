@@ -518,6 +518,158 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testSharedBytesAreOverwrittenWhereThatIsAskedFor(): void
+	{
+		$entry = fn (int $base, array $extents) => pack('n', 2) . pack('n', 0) . pack('N', $base) . pack('n', count($extents))
+			. implode('', array_map(fn (array $e) => pack('N', $e[0]) . pack('N', $e[1]), $extents));
+		$sharing = $this->heifSharing(fn (int $m) => $entry($m, [[2, 8]]));
+		$bmff = TBMFF::fromString($sharing);
+		self::assertFalse($bmff->getOverwriteShared());
+		$bmff->setOverwriteShared(true);
+		self::assertTrue($bmff->getOverwriteShared());
+
+		// New bytes that fit are written over the old, shared or not, and the rest zeroed.
+		$bmff->setItemData($bmff->getItem(TBMFFItem::ExifType), 'xy');
+		self::assertStringEndsWith("AAAAxy\0\0CCCC", $bmff->toBinary());
+
+		// Longer ones are appended, and the old ones zeroed where they lay.
+		$bmff = TBMFF::fromString($sharing);
+		$bmff->setOverwriteShared(true);
+		$bmff->setItemData($bmff->getItem(TBMFFItem::ExifType), 'longer');
+		self::assertStringEndsWith($this->box('mdat', "AAAA\0\0\0\0CCCC") . $this->box('mdat', 'longer'), $bmff->toBinary());
+
+		// Old bytes that no media data box holds cannot be zeroed, so the write is refused.
+		$ftyp = $this->ftyp();
+		$outside = fn (int $length): string => $ftyp . $this->meta(
+			$this->iinf($this->infe(1, TBMFFItem::ExifType, 'Exif')),
+			$this->iloc([[1, 8, 0, $length]]),
+		) . $this->box('mdat', 'media');
+		$bmff = TBMFF::fromString($outside(4));
+		$bmff->setOverwriteShared(true);
+		try {
+			$bmff->setItemData($bmff->getItem(TBMFFItem::ExifType), 'xy');
+			self::fail('bytes that could not be taken out of the file were left in it');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('cannot be taken out of the file', $e->getMessage());
+		}
+		self::assertSame($outside(4), $bmff->toBinary(), 'and nothing was changed');
+
+		// An item that held nothing leaves nothing behind, and is written like any other.
+		$bmff = TBMFF::fromString($outside(0));
+		$bmff->setOverwriteShared(true);
+		$bmff->setItemData($bmff->getItem(TBMFFItem::ExifType), 'xy');
+		self::assertStringEndsWith($this->box('mdat', 'media') . $this->box('mdat', 'xy'), $bmff->toBinary());
+	}
+
+	public function testAScrubLeavesNoneOfAnItemsBytesWhereAnotherExtentSharesThem(): void
+	{
+		// One more item, whose extent takes in the bytes of the Exif item: the block was
+		// cleaned, written elsewhere, and the whole of the old one left where it lay.
+		$data = pack('N', 0) . $this->exif('SECRET-artist')->toBinary();
+		$ftyp = $this->ftyp();
+		$build = fn (int $media) => $this->meta(
+			$this->iinf($this->infe(1, TBMFFItem::ExifType, 'Exif'), $this->infe(2, 'hvc1', 'image')),
+			$this->iloc([[1, $media, 0, strlen($data)], [2, $media, 0, strlen($data) + 7]]),
+			$this->fullBox('pitm', pack('n', 2)),
+		);
+		$bytes = $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', $data . 'PICTURE');
+
+		// A rewrite outside a scrub leaves bytes that are shared, as it says it does.
+		$bmff = TBMFF::fromString($bytes);
+		$exif = $bmff->getEXIF();
+		$exif->clearPrivateData(TPrivacyCategory::Author);
+		$bmff->setEXIF($exif);
+		self::assertStringContainsString('SECRET-artist', $bmff->toBinary());
+
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::Author));
+		$out = $bmff->toBinary();
+		self::assertStringNotContainsString('SECRET-artist', $out);
+		self::assertStringContainsString('PICTURE', $out);
+		self::assertSame(strlen($bytes), strlen($out), 'written where it lay');
+		self::assertFalse($bmff->getOverwriteShared(), 'the scrub leaves the setting as it found it');
+		$round = TBMFF::fromString($out);
+		self::assertNotNull($round->getEXIF());
+		self::assertNull($round->getEXIF()->getValueByName('Artist'));
+	}
+
+	/**
+	 * A still with five Exif items: the first reads, and the four after it do not.  The
+	 * second lies in the first media data box behind the first item, the third and the
+	 * fourth name overlapping bytes of the second box, and the fifth lies in the item
+	 * data box.
+	 * @param ?array{0: int, 1: int, 2: int, 3: int, 4: int} $odd One more entry of the
+	 *   location table, for a sixth Exif item: its construction method, base offset,
+	 *   extent count, extent offset and length.
+	 * @return string The file.
+	 */
+	private function heifOfUnreadItems(?array $odd = null): string
+	{
+		$first = pack('N', 0) . $this->exif('KEEP-artist')->toBinary();
+		$ftyp = $this->ftyp();
+		$entry = static fn (int $id, int $method, int $base, int $count, int $offset, int $length): string
+			=> pack('n', $id) . pack('n', $method) . pack('n', 0) . pack('N', $base) . pack('n', $count) . pack('N', $offset) . pack('N', $length);
+		$build = function (int $media) use ($first, $entry, $odd): string {
+			$second = $media + strlen($first) + 8 + 10;   // past the first box's payload and the header of the second
+			$entries = $entry(1, 0, $media, 1, 0, strlen($first))
+				. $entry(2, 0, $media, 1, strlen($first), 10)
+				. $entry(3, 0, $second, 1, 0, 12)
+				. $entry(4, 0, $second, 1, 6, 18)
+				. $entry(5, TBMFFItem::IdatConstruction, 0, 1, 0, 400);
+			$infes = array_map(fn (int $id): string => $this->infe($id, TBMFFItem::ExifType, 'Exif'), range(1, $odd === null ? 5 : 6));
+			if ($odd !== null) {
+				$entries .= $entry(6, ...$odd);
+			}
+			return $this->meta(
+				$this->iinf(...$infes),
+				$this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', count($infes)) . $entries, 1),
+				$this->box('idat', 'SECRET-idat'),
+				$this->fullBox('pitm', pack('n', 1)),
+			);
+		};
+		return $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8)
+			. $this->box('mdat', $first . 'SECRET-two')
+			. $this->box('mdat', 'SECRET-three-SECRET-four');
+	}
+
+	public function testUnreadItemsAreEmptiedInOnePassOverTheFile(): void
+	{
+		// One at a time, each item wrote the media data and the location table again: four
+		// thousand of them in a file of 380 kilobytes did not finish in thirty seconds.
+		$bytes = $this->heifOfUnreadItems();
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame('KEEP-artist', $bmff->getEXIF()->getValueByName('Artist'));
+		$report = $bmff->getUnreadData();
+		self::assertSame(['metadata items not read'], array_keys($report));
+		self::assertStringStartsWith('4 items', $report['metadata items not read']);
+
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out), 'nothing in the file has moved');
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringEndsWith($this->box('mdat', str_repeat("\0", 24)), $out);
+		$round = TBMFF::fromString($out);
+		self::assertSame('KEEP-artist', $round->getEXIF()->getValueByName('Artist'));
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame([0, 0, 0], array_map(static fn (TBMFFItem $item): int => $item->getLength(), array_slice($round->getItems(), 1, 3)));
+
+		// One whose bytes no media data box holds, or that lies in more than one place,
+		// cannot be emptied: the scrub says so, and does not count it done.
+		$refused = [
+			'cannot be taken out of the file' => [TBMFFItem::FileConstruction, 8, 1, 0, 4],
+			'cannot be repointed in place' => [TBMFFItem::FileConstruction, 8, 2, 0, 4],
+		];
+		foreach ($refused as $why => $odd) {
+			$bmff = TBMFF::fromString($this->heifOfUnreadItems($odd) . pack('N', 0) . pack('N', 0));
+			try {
+				$bmff->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+				self::fail('an item that ' . $why . ' was counted as removed');
+			} catch (TIOException $e) {
+				self::assertStringContainsString($why, $e->getMessage());
+			}
+		}
+	}
+
 	public function testBytesOutsideAMediaDataBoxAreLeftAlone(): void
 	{
 		// The Exif item is located inside the ftyp box: bytes no item should be rewriting.

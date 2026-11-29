@@ -4,6 +4,9 @@ use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\Meta\TEXIFTags;
 use Prado\IO\Image\TIFF\TTIFFDataType;
+use Prado\IO\Image\TIFF\TTIFFDocument;
+use Prado\IO\Image\TIFF\TTIFFIfd;
+use Prado\IO\Image\TTIFF;
 use Prado\IO\Image\TJPEG;
 
 /**
@@ -280,6 +283,71 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::Thumbnail));
 		self::assertNull($exif->getThumbnail());
 		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::Thumbnail));
+	}
+
+	public function testEveryDirectoryOfTheChainIsScrubbed()
+	{
+		// The pages of a TIFF file after its first each state an author, a camera and a
+		// place of their own, in directories of their own.
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$exif->getIfd0()->setTagValues(256, TTIFFDataType::ULong, [1]);
+		$page = new TTIFFIfd();
+		$exif->getTiff()->addIfd($page);
+		foreach ([315 => 'author', 270 => 'described', 271 => 'make', 306 => '2026:01:02 03:04:05', 305 => 'software'] as $id => $text) {
+			$page->setTagValues($id, TTIFFDataType::Ascii, $text . "\0");
+		}
+		$page->setTagValues(256, TTIFFDataType::ULong, [1]);
+		$sub = new TTIFFIfd();
+		$page->setTagValues(TTIFFDocument::ExifIfdTag, TTIFFDataType::ULong, [0])->setSubIfd($sub);
+		$sub->setTagValues(42033, TTIFFDataType::Ascii, "serial\0");
+		$sub->setTagValues(TEXIF::MakerNoteTag, TTIFFDataType::Undefined, 'a maker note');
+		$sub->setTagValues(33434, TTIFFDataType::URational, [[1, 60]]);
+		$interop = new TTIFFIfd();
+		$sub->setTagValues(TTIFFDocument::InteropIfdTag, TTIFFDataType::ULong, [0])->setSubIfd($interop);
+		$interop->setTagValues(1, TTIFFDataType::Ascii, "R98\0");
+		$gps = new TTIFFIfd();
+		$page->setTagValues(TTIFFDocument::GpsIfdTag, TTIFFDataType::ULong, [0])->setSubIfd($gps);
+		$gps->setTagValues(1, TTIFFDataType::Ascii, "N\0");
+		$bytes = $exif->toBinary();
+
+		// Where each category's field lies on the second page: in the page, or in its Exif directory.
+		$fields = [
+			TPrivacyCategory::Author => [false, 315],
+			TPrivacyCategory::Description => [false, 270],
+			TPrivacyCategory::CameraModel => [false, 271],
+			TPrivacyCategory::Timestamp => [false, 306],
+			TPrivacyCategory::Software => [false, 305],
+			TPrivacyCategory::Location => [false, TTIFFDocument::GpsIfdTag],
+			TPrivacyCategory::SerialNumber => [true, 42033],
+			TPrivacyCategory::MakerNote => [true, TEXIF::MakerNoteTag],
+			TPrivacyCategory::Interoperability => [true, TTIFFDocument::InteropIfdTag],
+		];
+		$held = static function (string $tiff) use ($fields): array {
+			$second = TTIFF::fromString($tiff)->getEXIF()->getTiff()->getIfd(1);
+			$inner = $second->getTag(TTIFFDocument::ExifIfdTag)->getSubIfd();
+			return array_keys(array_filter($fields, static fn (array $field): bool => ($field[0] ? $inner : $second)->hasTag($field[1])));
+		};
+		self::assertSame(array_keys($fields), $held($bytes));
+		foreach (array_keys($fields) as $flag) {
+			$tiff = TTIFF::fromString($bytes);
+			self::assertSame(1, $tiff->clearPrivateData($flag));
+			self::assertSame(array_values(array_diff(array_keys($fields), [$flag])), $held($tiff->toBinary()));
+		}
+		$tiff = TTIFF::fromString($bytes);
+		self::assertSame(count($fields), $tiff->clearPrivateData());
+		self::assertSame([], $held($tiff->toBinary()));
+		// What describes the picture stays, on that page as on the first.
+		$second = TTIFF::fromString($tiff->toBinary())->getEXIF()->getTiff()->getIfd(1);
+		self::assertSame([[1, 60]], $second->getTag(TTIFFDocument::ExifIfdTag)->getSubIfd()->getTag(33434)->getValues());
+
+		// The thumbnail of an Exif block is a directory too, and one that stays is cleaned.
+		$block = new TEXIF();
+		$block->getThumbnailIfd(true)->setTagValues(271, TTIFFDataType::Ascii, "make\0");
+		self::assertSame(0, $block->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame(1, $block->clearPrivateData(TPrivacyCategory::CameraModel));
+		self::assertNotNull($block->getThumbnailIfd());
+		self::assertFalse($block->getThumbnailIfd()->hasTag(271));
 	}
 
 	public function testMakerNoteRemovalLeavesTheExifIfdIntact()

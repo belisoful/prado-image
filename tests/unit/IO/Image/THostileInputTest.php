@@ -788,6 +788,58 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame('n299', $wide->prefixFor('u:299'));
 	}
 
+	public function testFurtherCopiesAreReadOneAtATimeAndOnlySoMany()
+	{
+		// Every copy of a carrier beside the one that is read was read and held before any
+		// was cleaned: twenty compressed packets of eight megabytes each, in a file of 156
+		// kilobytes, were 160 megabytes at once.  Each is now read, cleaned and let go
+		// before the next, and only so many are read at all.
+		$packet = static function (?string $creator): string {
+			$xmp = new TXMP();
+			$xmp->setProperty(TXMP::NS_TIFF, 'Orientation', '1');
+			if ($creator !== null) {
+				$xmp->setProperty(TXMP::NS_DC, 'creator', [$creator]);
+			}
+			return $xmp->toPacketText();
+		};
+		$chunk = static fn (string $type, string $data): string => pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
+		$png = "\x89PNG\r\n\x1a\n" . $chunk('IHDR', pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0));
+		for ($i = 0; $i < 20; $i++) {
+			// The first is the file's packet and names no one: writing it would leave the file with that one alone.
+			$png .= $chunk('iTXt', "XML:com.adobe.xmp\0\x01\0\0\0" . gzcompress($packet($i === 0 ? null : sprintf('SECRET-%02d', $i))));
+		}
+		$png .= $chunk('IDAT', (string) gzcompress("\0\0")) . $chunk('IEND', '');
+		$creators = static fn (TPNG $file): int => count(array_filter(
+			$file->getChunks(),
+			static fn ($held): bool => str_contains($held->getData(), 'SECRET-') || str_contains((string) @gzuncompress(substr($held->getData(), 22)), 'SECRET-'),
+		));
+
+		// The first packet is the file's; of the nineteen beside it sixteen are read.
+		$file = TLivePNG::fromString($png);
+		self::assertSame(19, $creators($file));
+		$report = $file->getUnreadData();
+		self::assertSame(['metadata chunks not read'], array_keys($report));
+		self::assertStringStartsWith('3 chunks', $report['metadata chunks not read']);
+		self::assertSame(16, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertLessThanOrEqual(3, TLiveXMP::$most, 'the packets are never all held at once');
+		$round = TPNG::fromString($file->toBinary());
+		self::assertSame(3, $creators($round), 'the ones that were not read are as they were');
+		self::assertSame(array_keys($report), array_keys($round->getUnreadData()));
+
+		// A scrub of everything removes whole the ones it did not read.
+		$file = TPNG::fromString($png);
+		$file->clearPrivateData();
+		$round = TPNG::fromString($file->toBinary());
+		self::assertSame(0, $creators($round));
+		self::assertSame([], $round->getUnreadData());
+
+		// A subclass that names a higher number has more of them read.
+		$file = TPatientPNG::fromString($png);
+		self::assertSame([], $file->getUnreadData());
+		$file->clearPrivateData(TPrivacyCategory::Author);
+		self::assertSame(0, $creators(TPNG::fromString($file->toBinary())));
+	}
+
 	public function testAviChunksOfAKindAreRemovedInOnePass()
 	{
 		// Each removal read the whole chunk list again and merged its padding, and a chunk
@@ -1003,6 +1055,41 @@ class TCountingXMP extends TXMP
 		$this->walks++;
 		return parent::getDescriptions();
 	}
+}
+
+/** Counts the packets that are held at one time. */
+class TLiveXMP extends TXMP
+{
+	public static int $live = 0;
+
+	public static int $most = 0;
+
+	public static function parse(string $xml): false|static
+	{
+		$xmp = parent::parse($xml);
+		if ($xmp !== false) {
+			self::$most = max(self::$most, ++self::$live);
+		}
+		return $xmp;
+	}
+
+	public function __destruct()
+	{
+		self::$live--;
+		parent::__destruct();
+	}
+}
+
+/** A PNG whose packets are counted. */
+class TLivePNG extends TPNG
+{
+	public const XmpClass = TLiveXMP::class;
+}
+
+/** A PNG that has more copies of a carrier read than most. */
+class TPatientPNG extends TPNG
+{
+	public const MaxFurtherCopies = 32;
 }
 
 /**

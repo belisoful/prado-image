@@ -326,12 +326,31 @@ class TBMFFItem extends TComponent
 	 */
 	public function writeLocation(string $iloc, int $offset, int $length): string
 	{
-		$stored = $offset - $this->_baseOffset;
-		$iloc = substr_replace($iloc, $this->packField($stored, $this->_offsetWidth), $this->_offsetField, $this->_offsetWidth);
-		$iloc = substr_replace($iloc, $this->packField($length, $this->_lengthWidth), $this->_lengthField, $this->_lengthWidth);
+		$this->writeLocationInto($iloc, $offset, $length);
+		return $iloc;
+	}
+
+	/**
+	 * Does what {@see writeLocation()} does to a payload that is the caller's own, changing
+	 * its bytes where they lie.  Many items are then repointed at the cost of their own
+	 * fields, where a copy of the table for each costs the square of their number.
+	 * @param string &$iloc The `iloc` payload, patched in place.
+	 * @param int $offset The new absolute extent offset.
+	 * @param int $length The new extent length.
+	 */
+	public function writeLocationInto(string &$iloc, int $offset, int $length): void
+	{
+		$fields = [
+			[$this->packField($offset - $this->_baseOffset, $this->_offsetWidth), $this->_offsetField],
+			[$this->packField($length, $this->_lengthWidth), $this->_lengthField],
+		];
+		foreach ($fields as [$packed, $field]) {
+			for ($i = 0; $i < strlen($packed); $i++) {
+				$iloc[$field + $i] = $packed[$i];
+			}
+		}
 		$this->_offset = $offset;
 		$this->_length = $length;
-		return $iloc;
 	}
 
 	/**
