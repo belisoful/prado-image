@@ -214,7 +214,7 @@ class TFileInfo extends TComponent implements \ArrayAccess
 		if (is_array($value)) {
 			$value = array_is_list($value) ? ($value[0] ?? null) : null;
 		}
-		return $value === null ? null : (string) $value;
+		return is_scalar($value) ? (string) $value : null;   // a structure where text belongs is none
 	}
 
 	/**
@@ -244,7 +244,7 @@ class TFileInfo extends TComponent implements \ArrayAccess
 	 */
 	protected function mergeList(string $field, array $values): void
 	{
-		$values = array_values(array_filter(array_map(fn ($v) => trim((string) $v), $values), fn ($v) => $v !== ''));
+		$values = array_values(array_filter(array_map(fn ($v) => trim((string) $v), array_filter($values, 'is_scalar')), fn ($v) => $v !== ''));
 		if ($values === []) {
 			return;
 		}

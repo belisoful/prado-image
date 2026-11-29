@@ -396,6 +396,9 @@ class TImageGraphics
 	 */
 	public static function fromRgbPixels(string $rgb, int $width, int $height, ?string $mode = null): false|\GdImage|\Imagick
 	{
+		if ($width < 1 || $height < 1 || strlen($rgb) < 3 * $width * $height) {
+			return false;   // no picture, or fewer pixels than its dimensions state
+		}
 		return static::getLibrary($mode)->fromRgbPixels($rgb, $width, $height);
 	}
 

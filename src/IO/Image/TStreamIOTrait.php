@@ -52,23 +52,25 @@ trait TStreamIOTrait
 	 */
 	public function writeTo(mixed $target): int
 	{
-		if (is_resource($target)) {
-			$target = TStream::fromResource($target, false);
-		}
-		if (!$target instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
-		}
-		$bytes = (string) $this->toBinary();
-		$length = strlen($bytes);
-		$total = 0;
-		while ($total < $length) {
-			$written = $target->write($total === 0 ? $bytes : substr($bytes, $total));
-			if ($written < 1) {
-				throw new TIOException('streamio_write_failed', $total, $length);
+		return static::guardStream(function () use ($target): int {
+			if (is_resource($target)) {
+				$target = TStream::fromResource($target, false);
 			}
-			$total += $written;
-		}
-		return $total;
+			if (!$target instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
+			}
+			$bytes = (string) $this->toBinary();
+			$length = strlen($bytes);
+			$total = 0;
+			while ($total < $length) {
+				$written = $target->write($total === 0 ? $bytes : substr($bytes, $total));
+				if ($written < 1) {
+					throw new TIOException('streamio_write_failed', $total, $length);
+				}
+				$total += $written;
+			}
+			return $total;
+		});
 	}
 
 	/**
@@ -101,6 +103,9 @@ trait TStreamIOTrait
 	 */
 	protected function writeFile(string $path, string $bytes): int
 	{
+		if (!static::isFilePath($path)) {
+			throw new TIOException('imagefile_unwritable', $path);
+		}
 		if (stripos($path, 'file://') === 0) {
 			$path = substr($path, 7);   // a file by its long name is replaced like any other
 		}
@@ -235,6 +240,35 @@ trait TStreamIOTrait
 	}
 
 	/**
+	 * Tells whether a path can name a file at all: it is not empty, and holds no NUL.
+	 * PHP answers either with an error of another kind than a file that cannot be opened,
+	 * so both are turned away before they are tried.
+	 * @param string $path The path.
+	 * @return bool Whether the path can be opened.
+	 */
+	protected static function isFilePath(string $path): bool
+	{
+		return $path !== '' && !str_contains($path, "\0");
+	}
+
+	/**
+	 * Runs a reading or a writing of a stream, and gives what the framework's stream layer
+	 * throws for a stream that ends before it should, or cannot be read or written, as
+	 * the exception this library answers a file with.
+	 * @param \Closure $work The reading or the writing.
+	 * @throws TIOException When the stream fails under it.
+	 * @return mixed What the work returns.
+	 */
+	protected static function guardStream(\Closure $work): mixed
+	{
+		try {
+			return $work();
+		} catch (\RuntimeException $e) {
+			throw new TIOException('imagefile_stream_failed', $e->getMessage());
+		}
+	}
+
+	/**
 	 * Reads a file whole, within the {@see TImageFile::getMaxFileSize() file ceiling}.
 	 * @param string $path The file path.
 	 * @throws TIOException When the file cannot be read, or is longer than the ceiling.
@@ -242,7 +276,7 @@ trait TStreamIOTrait
 	 */
 	protected static function readFile(string $path): string
 	{
-		$handle = @fopen($path, 'rb');
+		$handle = static::isFilePath($path) && !is_dir($path) ? @fopen($path, 'rb') : false;
 		if ($handle === false) {
 			throw new TIOException('imagefile_unreadable', $path);
 		}

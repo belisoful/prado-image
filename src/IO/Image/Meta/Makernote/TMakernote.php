@@ -268,7 +268,8 @@ class TMakernote extends TComponent
 		if (isset($variant['ifdOffsetPointer'])) {
 			// Fujifilm stores the IFD offset little-endian at a fixed note position.
 			$pointer = $variant['ifdOffsetPointer'];
-			$ifdOffset = unpack('V', substr($note, $pointer['offset'], 4))[1] ?? null;
+			$field = substr($note, $pointer['offset'], 4);
+			$ifdOffset = strlen($field) === 4 ? unpack('V', $field)[1] : null;   // a note cut off before it has none
 		}
 		if ($ifdOffset === null) {
 			return;

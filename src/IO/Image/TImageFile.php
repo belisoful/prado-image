@@ -494,13 +494,15 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public static function fromStream(mixed $stream): self
 	{
-		if (is_resource($stream)) {
-			$stream = TStream::fromResource($stream, false);
-		}
-		if ($stream instanceof StreamInterface && $stream->isSeekable()) {
-			$stream->seek(0);
-		}
-		return static::fromString(static::fileBytes($stream));
+		return static::guardStream(static function () use ($stream): self {
+			if (is_resource($stream)) {
+				$stream = TStream::fromResource($stream, false);
+			}
+			if ($stream instanceof StreamInterface && $stream->isSeekable()) {
+				$stream->seek(0);
+			}
+			return static::fromString(static::fileBytes($stream));
+		});
 	}
 
 	/**

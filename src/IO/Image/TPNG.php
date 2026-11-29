@@ -1374,18 +1374,20 @@ class TPNG extends TImageFile
 	 */
 	public static function fromStreamLazy(mixed $stream): static
 	{
-		if (is_resource($stream)) {
-			$stream = TStream::fromResource($stream, false);
-		}
-		if (!$stream instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
-		}
-		if ($stream->isSeekable()) {
-			$stream->seek(0);
-		}
-		$image = Prado::createComponent(static::class);
-		$image->parseStream($stream);
-		return $image;
+		return static::guardStream(static function () use ($stream): static {
+			if (is_resource($stream)) {
+				$stream = TStream::fromResource($stream, false);
+			}
+			if (!$stream instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
+			}
+			if ($stream->isSeekable()) {
+				$stream->seek(0);
+			}
+			$image = Prado::createComponent(static::class);
+			$image->parseStream($stream);
+			return $image;
+		});
 	}
 
 	/**
@@ -1442,23 +1444,25 @@ class TPNG extends TImageFile
 	 */
 	public function streamTo(mixed $target): int
 	{
-		if (is_resource($target)) {
-			$target = TStream::fromResource($target, false);
-		}
-		if (!$target instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
-		}
-		$written = TStreamHelper::copyToStream(TStream::fromString(self::Signature), $target);
-		foreach ($this->getChunks() as $chunk) {
-			if ($chunk->getIsDeferred()) {
-				$written += $chunk->copyDeferredTo($target);
-				continue;
+		return static::guardStream(function () use ($target): int {
+			if (is_resource($target)) {
+				$target = TStream::fromResource($target, false);
 			}
-			$type = $chunk->getType();
-			$data = $chunk->getData();
-			$written += TStreamHelper::copyToStream(TStream::fromString(pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data))), $target);
-		}
-		return $written;
+			if (!$target instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
+			}
+			$written = TStreamHelper::copyToStream(TStream::fromString(self::Signature), $target);
+			foreach ($this->getChunks() as $chunk) {
+				if ($chunk->getIsDeferred()) {
+					$written += $chunk->copyDeferredTo($target);
+					continue;
+				}
+				$type = $chunk->getType();
+				$data = $chunk->getData();
+				$written += TStreamHelper::copyToStream(TStream::fromString(pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data))), $target);
+			}
+			return $written;
+		});
 	}
 
 	/**

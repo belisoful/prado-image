@@ -1212,15 +1212,17 @@ class TJPEG extends TImageFile
 	 */
 	public static function fromStreamLazy(mixed $stream): static
 	{
-		if (is_resource($stream)) {
-			$stream = TStream::fromResource($stream, false);
-		}
-		if (!$stream instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
-		}
-		$image = Prado::createComponent(static::class);
-		$image->parseStream($stream);
-		return $image;
+		return static::guardStream(static function () use ($stream): static {
+			if (is_resource($stream)) {
+				$stream = TStream::fromResource($stream, false);
+			}
+			if (!$stream instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
+			}
+			$image = Prado::createComponent(static::class);
+			$image->parseStream($stream);
+			return $image;
+		});
 	}
 
 	/**
@@ -1310,22 +1312,24 @@ class TJPEG extends TImageFile
 	 */
 	public function streamTo(mixed $target): int
 	{
-		if (is_resource($target)) {
-			$target = TStream::fromResource($target, false);
-		}
-		if (!$target instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
-		}
-		$head = $this->markerBytes(self::SOI) . $this->composeInjectedHead();
-		$iccEmitted = false;
-		foreach ($this->getSegments() as $segment) {
-			$head .= $this->composeSegment($segment, $iccEmitted);
-		}
-		$written = TStreamHelper::copyToStream(TStream::fromString($head), $target);
-		if ($this->_scanSource !== null) {
-			return $written + TStreamHelper::copyRange($this->_scanSource, $this->_scanOffset, $this->_scanLength, $target);
-		}
-		return $written + TStreamHelper::copyToStream(TStream::fromString($this->_scan), $target);
+		return static::guardStream(function () use ($target): int {
+			if (is_resource($target)) {
+				$target = TStream::fromResource($target, false);
+			}
+			if (!$target instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
+			}
+			$head = $this->markerBytes(self::SOI) . $this->composeInjectedHead();
+			$iccEmitted = false;
+			foreach ($this->getSegments() as $segment) {
+				$head .= $this->composeSegment($segment, $iccEmitted);
+			}
+			$written = TStreamHelper::copyToStream(TStream::fromString($head), $target);
+			if ($this->_scanSource !== null) {
+				return $written + TStreamHelper::copyRange($this->_scanSource, $this->_scanOffset, $this->_scanLength, $target);
+			}
+			return $written + TStreamHelper::copyToStream(TStream::fromString($this->_scan), $target);
+		});
 	}
 
 	/**

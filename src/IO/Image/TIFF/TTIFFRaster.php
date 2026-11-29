@@ -157,18 +157,20 @@ class TTIFFRaster
 	 */
 	protected static function readGeometry(TTIFFIfd $ifd, int $width, int $height, bool $bigEndian): ?array
 	{
-		$bitsTag = $ifd->getTag(258)?->getValues();
-		$bitsList = is_array($bitsTag) ? array_values($bitsTag) : [$bitsTag ?? 1];
-		$bits = (int) ($bitsList[0] ?? 1);
+		// Asked for as whole numbers: a field stored as a float or a rational names none,
+		// and a float that is no number at all cannot be made one.
+		$first = static fn (int $id, int $default): int => $ifd->getTag($id)?->getIntegers()[0] ?? $default;
+		$bitsList = $ifd->getTag(258)?->getIntegers() ?? [];
+		$bits = $bitsList[0] ?? 1;
 		foreach ($bitsList as $depth) {
-			if ((int) $depth !== $bits) {
+			if ($depth !== $bits) {
 				return null;   // mixed sample depths
 			}
 		}
-		$formats = array_values((array) ($ifd->getTag(339)?->getValues() ?? []));
-		$format = (int) ($formats[0] ?? self::FormatUnsigned);
+		$formats = $ifd->getTag(339)?->getIntegers() ?? [];
+		$format = $formats[0] ?? self::FormatUnsigned;
 		foreach ($formats as $each) {
-			if ((int) $each !== $format) {
+			if ($each !== $format) {
 				return null;   // mixed sample formats
 			}
 		}
@@ -178,14 +180,14 @@ class TTIFFRaster
 		if (!in_array($bits, self::FormatDepths[$format] ?? [], true)) {
 			return null;
 		}
-		$photometric = (int) ($ifd->getTagValue(262) ?? self::BlackIsZero);
+		$photometric = $first(262, self::BlackIsZero);
 		if ($photometric === self::Palette && ($format !== self::FormatUnsigned || $bits > 8)) {
 			return null;   // an index is an unsigned byte or less
 		}
 		if (($photometric === self::CieLab || $photometric === self::ICCLab) && $format !== self::FormatUnsigned) {
 			return null;   // the photometric already says which of L*, a*, b* are signed
 		}
-		$predictor = (int) ($ifd->getTagValue(317) ?? 1);
+		$predictor = $first(317, 1);
 		$predictable = match ($predictor) {
 			1 => true,
 			2 => $bits >= 8,                       // differences of whole-byte samples
@@ -195,18 +197,16 @@ class TTIFFRaster
 		if (!$predictable) {
 			return null;
 		}
-		$samples = max(1, (int) ($ifd->getTagValue(277) ?? 1));
-		$planar = (int) ($ifd->getTagValue(284) ?? 1);
+		$samples = max(1, $first(277, 1));
+		$planar = $first(284, 1);
 		if ($planar !== 1 && $planar !== 2) {
 			return null;
 		}
-		$subsampling = $ifd->getTag(530)?->getValues();
-		$subsampling = is_array($subsampling) && count($subsampling) >= 2
-			? [(int) $subsampling[0], (int) $subsampling[1]]
-			: [1, 1];
+		$subsampling = $ifd->getTag(530)?->getIntegers() ?? [];
+		$subsampling = count($subsampling) >= 2 ? [$subsampling[0], $subsampling[1]] : [1, 1];
 
 		return [
-			'compression' => (int) ($ifd->getTagValue(259) ?? 1),
+			'compression' => $first(259, 1),
 			'photometric' => $photometric,
 			'bits' => $bits,
 			'format' => $format,
@@ -214,12 +214,12 @@ class TTIFFRaster
 			'range' => $format === self::FormatFloat ? static::sampleRange($ifd, $samples) : [],
 			'samples' => $samples,
 			'planar' => $planar,
-			'fillOrder' => (int) ($ifd->getTagValue(266) ?? 1),
-			't4options' => (int) ($ifd->getTagValue(292) ?? 0),
+			'fillOrder' => $first(266, 1),
+			't4options' => $first(292, 0),
 			'predictor' => $predictor,
-			'rowsPerStrip' => (int) ($ifd->getTagValue(278) ?? $height),
-			'tileWidth' => (int) ($ifd->getTagValue(322) ?? 0),
-			'tileLength' => (int) ($ifd->getTagValue(323) ?? 0),
+			'rowsPerStrip' => $first(278, $height),
+			'tileWidth' => $first(322, 0),
+			'tileLength' => $first(323, 0),
 			'subsampling' => $subsampling,
 			'maxValue' => $bits >= 8 ? 255 : (1 << $bits) - 1,
 		];

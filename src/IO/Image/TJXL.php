@@ -689,7 +689,9 @@ class TJXL extends TImageFile
 	 */
 	public function streamTo(mixed $target): int
 	{
-		return $this->writeTo($target);
+		return static::guardStream(function () use ($target): int {
+			return $this->writeTo($target);
+		});
 	}
 
 	/**

@@ -367,26 +367,28 @@ class TWebP extends TImageFile
 	 */
 	public static function fromStreamLazy(mixed $stream): static
 	{
-		if (is_resource($stream)) {
-			$stream = TStream::fromResource($stream, false);
-		}
-		if (!$stream instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
-		}
-		$riff = static::RiffClass::fromStreamLazy($stream, [TRIFFChunkType::Vp8, TRIFFChunkType::Vp8Lossless, TRIFFChunkType::AnimationFrame, TRIFFChunkType::Alpha]);
-		if ($riff->getFormType() !== 'WEBP') {
-			throw new TIOException('webp_invalid', 'RIFF form type is not WEBP');
-		}
-		$image = Prado::createComponent(static::class);
-		$image->_riff = $riff;
-		if (($vp8x = $riff->getChunk(TRIFFChunkType::Vp8Extended)) !== null) {
-			$image->readVp8x($vp8x->getData());   // VP8X is small and loaded
-		} elseif (($vp8l = $riff->getChunk(TRIFFChunkType::Vp8Lossless)) !== null) {
-			$image->readVp8l($image->peekDeferred($vp8l, $stream));
-		} elseif (($vp8 = $riff->getChunk(TRIFFChunkType::Vp8)) !== null) {
-			$image->readVp8($image->peekDeferred($vp8, $stream));
-		}
-		return $image;
+		return static::guardStream(static function () use ($stream): static {
+			if (is_resource($stream)) {
+				$stream = TStream::fromResource($stream, false);
+			}
+			if (!$stream instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
+			}
+			$riff = static::RiffClass::fromStreamLazy($stream, [TRIFFChunkType::Vp8, TRIFFChunkType::Vp8Lossless, TRIFFChunkType::AnimationFrame, TRIFFChunkType::Alpha]);
+			if ($riff->getFormType() !== 'WEBP') {
+				throw new TIOException('webp_invalid', 'RIFF form type is not WEBP');
+			}
+			$image = Prado::createComponent(static::class);
+			$image->_riff = $riff;
+			if (($vp8x = $riff->getChunk(TRIFFChunkType::Vp8Extended)) !== null) {
+				$image->readVp8x($vp8x->getData());   // VP8X is small and loaded
+			} elseif (($vp8l = $riff->getChunk(TRIFFChunkType::Vp8Lossless)) !== null) {
+				$image->readVp8l($image->peekDeferred($vp8l, $stream));
+			} elseif (($vp8 = $riff->getChunk(TRIFFChunkType::Vp8)) !== null) {
+				$image->readVp8($image->peekDeferred($vp8, $stream));
+			}
+			return $image;
+		});
 	}
 
 	/**
@@ -413,7 +415,9 @@ class TWebP extends TImageFile
 	 */
 	public function streamTo(mixed $target): int
 	{
-		return $this->_riff === null ? $this->writeTo($target) : $this->_riff->streamTo($target);
+		return static::guardStream(function () use ($target): int {
+			return $this->_riff === null ? $this->writeTo($target) : $this->_riff->streamTo($target);
+		});
 	}
 
 	/**

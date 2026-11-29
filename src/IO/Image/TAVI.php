@@ -429,20 +429,22 @@ class TAVI extends TImageFile
 	 */
 	public static function fromStreamLazy(mixed $stream): static
 	{
-		if (is_resource($stream)) {
-			$stream = TStream::fromResource($stream, false);
-		}
-		if (!$stream instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
-		}
-		$riff = static::RiffClass::fromStreamLazy($stream, [TRIFFChunkType::RiffList . ':' . TRIFFChunkType::MovieList]);
-		if ($riff->getFormType() !== self::FormType) {
-			throw new TIOException('avi_invalid', 'RIFF form type is not AVI');
-		}
-		$avi = Prado::createComponent(static::class);
-		$avi->_riff = $riff;
-		$avi->readMainHeader();
-		return $avi;
+		return static::guardStream(static function () use ($stream): static {
+			if (is_resource($stream)) {
+				$stream = TStream::fromResource($stream, false);
+			}
+			if (!$stream instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
+			}
+			$riff = static::RiffClass::fromStreamLazy($stream, [TRIFFChunkType::RiffList . ':' . TRIFFChunkType::MovieList]);
+			if ($riff->getFormType() !== self::FormType) {
+				throw new TIOException('avi_invalid', 'RIFF form type is not AVI');
+			}
+			$avi = Prado::createComponent(static::class);
+			$avi->_riff = $riff;
+			$avi->readMainHeader();
+			return $avi;
+		});
 	}
 
 	/**
@@ -456,7 +458,9 @@ class TAVI extends TImageFile
 	 */
 	public function streamTo(mixed $target): int
 	{
-		return $this->getRIFF()->streamTo($target);
+		return static::guardStream(function () use ($target): int {
+			return $this->getRIFF()->streamTo($target);
+		});
 	}
 
 	/**

@@ -1628,9 +1628,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		if (is_string($value)) {
 			return [self::DefaultLanguage => $value];
 		}
-		return array_is_list($value)
-			? ($value === [] ? [] : [self::DefaultLanguage => (string) $value[0]])
-			: $value;
+		// Text is what an alternative holds: a structure where one belongs is left out.
+		$texts = array_map('strval', array_filter($value, 'is_scalar'));
+		if (!array_is_list($value)) {
+			return $texts;
+		}
+		return isset($texts[0]) ? [self::DefaultLanguage => $texts[0]] : [];
 	}
 
 	/**

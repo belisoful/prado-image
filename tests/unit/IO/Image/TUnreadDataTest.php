@@ -724,7 +724,8 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$times = pack('NN', 0xD0000001, 0xD0000002);
 		$entry = static fn (string $name): string => pack('N', 86) . 'avc1' . str_repeat("\0", 6) . pack('n', 1) . str_repeat("\0", 16) . pack('nn', 320, 240)
 			. pack('NN', 0x480000, 0x480000) . pack('N', 0) . pack('n', 1) . str_pad($name, 32, "\0") . pack('nn', 24, 0xFFFF);
-		$samples = static fn (string $name): string => $box('minf', $box('stbl', $full('stsd', pack('N', 1) . $entry($name) . pack('N', 8) . 'none')));
+		// After the entry of a picture, one too short to be another: the reading stops there.
+		$samples = static fn (string $name): string => $box('minf', $box('stbl', $full('stsd', pack('N', 2) . $entry($name) . pack('N', 8) . 'none' . str_repeat("\0", 80))));
 		$video = $box('trak', $full('tkhd', $times . str_repeat("\0", 72))
 			. $box('mdia', $full('mdhd', $times . str_repeat("\0", 12)) . $handler('vide', "SECRET-trackhandler\0") . $samples("\x11SECRET-compressor"))
 			. $box('uuid', str_repeat("\x55", 16) . 'SECRET-trackuuid'));
@@ -733,10 +734,14 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$data = static fn (string $value, int $type = 1): string => $box('data', pack('NN', $type, 0) . $value);
 		$tags = $full('meta', $handler('mdir', "\0") . $box('ilst', $box('covr', $data("\xFF\xD8SECRET-cover\xFF\xD9", 13))
 			. $box('aART', $data('SECRET-albumartist')) . $box('tmpo', $data("\0\x78", 21)) . $box('----', $data('SECRET-freeform'))));
+		// Keyed metadata the way QuickTime writes it, with nothing before its handler.
+		$key = 'com.apple.quicktime.live-photo.auto';
+		$keyed = $box('meta', $handler('mdta', "SECRET-keyedhandler\0") . $full('keys', pack('N', 1) . pack('N', 8 + strlen($key)) . 'mdta' . $key)
+			. $box('ilst', $box(pack('N', 1), $data('KEEP-live'))));
 		$movie = $box('ftyp', 'isom' . pack('N', 0) . 'isommp41')
 			. $box('mdat', str_repeat("\x11", 32))
 			. $box('PICT', 'SECRET-preview')
-			. $box('moov', $full('mvhd', pack('JJ', 0xD0000001, 0xD0000002) . str_repeat("\0", 92), 1) . $video . $sound
+			. $box('moov', $full('mvhd', pack('JJ', 0xD0000001, 0xD0000002) . str_repeat("\0", 92), 1) . $video . $sound . $keyed
 				. $box('uuid', str_repeat("\x66", 16) . 'SECRET-movieuuid') . $box('udta', $tags));
 
 		$unknown = TPrivacyCategory::UnknownBlock;
@@ -744,13 +749,13 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 			'user data of unknown purpose' => $unknown,
 			'boxes of unknown purpose' => $unknown,
 			'uuid boxes of unknown purpose' => $unknown,
-		], ['KEEP-notaname']);
+		], ['KEEP-live', 'KEEP-notaname']);
 		$report = TBMFF::fromString($movie)->getUnreadData();
 		self::assertStringStartsWith('2 atoms, ', $report['user data of unknown purpose']);
 		self::assertStringStartsWith('2 boxes, ', $report['uuid boxes of unknown purpose']);
 
 		$cases = [
-			TPrivacyCategory::Software => [2, ['SECRET-trackhandler', 'SECRET-compressor']],
+			TPrivacyCategory::Software => [3, ['SECRET-trackhandler', 'SECRET-compressor', 'SECRET-keyedhandler']],
 			TPrivacyCategory::Timestamp => [3, [$times, pack('JJ', 0xD0000001, 0xD0000002)]],
 			TPrivacyCategory::Thumbnail => [1, ['SECRET-cover']],
 			TPrivacyCategory::Author => [1, ['SECRET-albumartist']],
@@ -829,9 +834,10 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$start = "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00";
 		$table = "\xFF\xC4\x00\x04\x00\x00";
 		$between = $this->segment(0xFE, 'SECRET-midcomment') . $this->segment(0xE1, $this->creditedExif('SECRET-midartist', TEXIF::ExifSignature));
-		$jpeg = "\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $between . $table . "\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9";
+		// A restart marker and a fill byte between the scans are the picture's, and stay.
+		$jpeg = "\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $between . $table . "\xFF\xD1\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9";
 		$round = $this->assertUnread($jpeg, ['segments between the scans' => TPrivacyCategory::UnreadCarrier]);
-		self::assertSame("\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $table . "\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9", $round->toBinary());
+		self::assertSame("\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $table . "\xFF\xD1\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9", $round->toBinary());
 		self::assertStringStartsWith('2 segments, ', TJPEG::fromString($jpeg)->getUnreadData()['segments between the scans']);
 
 		// The images a Multi-Picture index lists lie that much nearer once they are gone,

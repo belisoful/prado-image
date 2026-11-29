@@ -320,16 +320,18 @@ class TTIFF extends TImageFile
 	 */
 	public static function fromStreamLazy(mixed $stream): static
 	{
-		if (is_resource($stream)) {
-			$stream = TStream::fromResource($stream, false);
-		}
-		if ($stream instanceof StreamInterface && $stream->isSeekable()) {
-			$stream->seek(0);
-		}
-		$image = Prado::createComponent(static::class);
-		$image->_exif = static::ExifClass::scanStream($stream, true);   // capture strips as deferred ranges
-		$image->readMetadataFromExif();
-		return $image;
+		return static::guardStream(static function () use ($stream): static {
+			if (is_resource($stream)) {
+				$stream = TStream::fromResource($stream, false);
+			}
+			if ($stream instanceof StreamInterface && $stream->isSeekable()) {
+				$stream->seek(0);
+			}
+			$image = Prado::createComponent(static::class);
+			$image->_exif = static::ExifClass::scanStream($stream, true);   // capture strips as deferred ranges
+			$image->readMetadataFromExif();
+			return $image;
+		});
 	}
 
 	/**
@@ -742,14 +744,16 @@ class TTIFF extends TImageFile
 	 */
 	public function streamTo(mixed $target): int
 	{
-		if ($this->_exif === null) {
-			return $this->writeTo($target);
-		}
-		if ($this->_writeAsRead && $this->getBytesDirect() !== '') {
-			return $this->writeTo($target);
-		}
-		$this->syncIptc();
-		$this->syncIcc();
-		return $this->_exif->streamTo($target);
+		return static::guardStream(function () use ($target): int {
+			if ($this->_exif === null) {
+				return $this->writeTo($target);
+			}
+			if ($this->_writeAsRead && $this->getBytesDirect() !== '') {
+				return $this->writeTo($target);
+			}
+			$this->syncIptc();
+			$this->syncIcc();
+			return $this->_exif->streamTo($target);
+		});
 	}
 }

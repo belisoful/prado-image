@@ -1123,15 +1123,17 @@ class TGIF extends TImageFile
 	 */
 	public static function fromStreamLazy(mixed $stream): static
 	{
-		if (is_resource($stream)) {
-			$stream = TStream::fromResource($stream, false);
-		}
-		if (!$stream instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
-		}
-		$image = Prado::createComponent(static::class);
-		$image->parseStream($stream);
-		return $image;
+		return static::guardStream(static function () use ($stream): static {
+			if (is_resource($stream)) {
+				$stream = TStream::fromResource($stream, false);
+			}
+			if (!$stream instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
+			}
+			$image = Prado::createComponent(static::class);
+			$image->parseStream($stream);
+			return $image;
+		});
 	}
 
 	/**
@@ -1311,21 +1313,23 @@ class TGIF extends TImageFile
 	 */
 	public function streamTo(mixed $target): int
 	{
-		if (is_resource($target)) {
-			$target = TStream::fromResource($target, false);
-		}
-		if (!$target instanceof StreamInterface) {
-			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
-		}
-		$written = TStreamHelper::copyToStream(TStream::fromString($this->headerBytes()), $target);
-		foreach ($this->_blocks as $block) {
-			if ($block instanceof TGIFFrame && $block->getIsDeferred()) {
-				$written += TStreamHelper::copyToStream(TStream::fromString($block->frameHeaderBytes()), $target);
-				$written += $block->copyDeferredTo($target);
-				continue;
+		return static::guardStream(function () use ($target): int {
+			if (is_resource($target)) {
+				$target = TStream::fromResource($target, false);
 			}
-			$written += TStreamHelper::copyToStream(TStream::fromString($block->toBinary()), $target);
-		}
-		return $written + TStreamHelper::copyToStream(TStream::fromString(chr(TGIFBlockType::Trailer) . $this->_trailingBytes), $target);
+			if (!$target instanceof StreamInterface) {
+				throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
+			}
+			$written = TStreamHelper::copyToStream(TStream::fromString($this->headerBytes()), $target);
+			foreach ($this->_blocks as $block) {
+				if ($block instanceof TGIFFrame && $block->getIsDeferred()) {
+					$written += TStreamHelper::copyToStream(TStream::fromString($block->frameHeaderBytes()), $target);
+					$written += $block->copyDeferredTo($target);
+					continue;
+				}
+				$written += TStreamHelper::copyToStream(TStream::fromString($block->toBinary()), $target);
+			}
+			return $written + TStreamHelper::copyToStream(TStream::fromString(chr(TGIFBlockType::Trailer) . $this->_trailingBytes), $target);
+		});
 	}
 }

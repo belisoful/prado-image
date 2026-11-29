@@ -264,28 +264,30 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public static function scanStream(mixed $stream, bool $deferStrips = false): static
 	{
-		if (is_resource($stream)) {
-			$stream = \Prado\IO\TStream::fromResource($stream, false);
-		}
-		$base = $stream instanceof \Psr\Http\Message\StreamInterface ? $stream->tell() : 0;
-		$exif = new static(static::TiffDocumentClass::scanStream($stream, static::subIfdTags(), 16777216, $deferStrips));
-		$exif->_signature = '';
-		$exif->pinMakernote();
-
-		// The IFD1 JPEG thumbnail is metadata-sized: pick it up with one more seek.
-		$ifd1 = $exif->_tiff->getIfd(1);
-		$offset = $ifd1?->getTagValue(self::ThumbnailOffsetTag);
-		$length = $ifd1?->getTagValue(self::ThumbnailLengthTag);
-		if (is_int($offset) && is_int($length) && $length > 0) {
-			try {
-				$binary = new \Prado\IO\Stream\TBinaryStream($stream);
-				$binary->seek($base + $offset);
-				$exif->_thumbnail = $binary->readBytes($length);
-			} catch (TIOException | \RuntimeException $e) {
-				// A dangling thumbnail pointer is tolerated, like the in-memory parse.
+		return static::guardStream(static function () use ($stream, $deferStrips): static {
+			if (is_resource($stream)) {
+				$stream = \Prado\IO\TStream::fromResource($stream, false);
 			}
-		}
-		return $exif;
+			$base = $stream instanceof \Psr\Http\Message\StreamInterface ? $stream->tell() : 0;
+			$exif = new static(static::TiffDocumentClass::scanStream($stream, static::subIfdTags(), 16777216, $deferStrips));
+			$exif->_signature = '';
+			$exif->pinMakernote();
+
+			// The IFD1 JPEG thumbnail is metadata-sized: pick it up with one more seek.
+			$ifd1 = $exif->_tiff->getIfd(1);
+			$offset = $ifd1?->getTagValue(self::ThumbnailOffsetTag);
+			$length = $ifd1?->getTagValue(self::ThumbnailLengthTag);
+			if (is_int($offset) && is_int($length) && $length > 0) {
+				try {
+					$binary = new \Prado\IO\Stream\TBinaryStream($stream);
+					$binary->seek($base + $offset);
+					$exif->_thumbnail = $binary->readBytes($length);
+				} catch (TIOException | \RuntimeException $e) {
+					// A dangling thumbnail pointer is tolerated, like the in-memory parse.
+				}
+			}
+			return $exif;
+		});
 	}
 
 	/**
@@ -296,6 +298,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public static function scanFile(string $path): static
 	{
+		if (!static::isFilePath($path) || is_dir($path)) {
+			throw new TIOException('imagefile_unreadable', $path);
+		}
 		return static::scanStream(\Prado\IO\TStream::fromFile($path, 'rb'));
 	}
 
@@ -1713,10 +1718,12 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function streamTo(mixed $target): int
 	{
-		if ($this->_signature !== '' || $this->_thumbnail !== null) {
-			return $this->writeTo($target);
-		}
-		return $this->_tiff->streamTo($target);
+		return static::guardStream(function () use ($target): int {
+			if ($this->_signature !== '' || $this->_thumbnail !== null) {
+				return $this->writeTo($target);
+			}
+			return $this->_tiff->streamTo($target);
+		});
 	}
 
 	/**

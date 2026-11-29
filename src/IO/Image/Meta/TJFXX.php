@@ -127,6 +127,9 @@ class TJFXX extends TComponent
 		}
 		$jfxx = Prado::createComponent(static::class);
 		$jfxx->_format = ord($bytes[5]);
+		if ($jfxx->_format !== self::JPEG_THUMB && strlen($bytes) < 8) {
+			return false;   // cut off before the two bytes that state the size of a thumbnail of pixels
+		}
 		if ($jfxx->_format === self::JPEG_THUMB) {
 			$jfxx->setThumbnail(substr($bytes, 6), true);
 		} elseif ($jfxx->_format === self::PALETTE_THUMB) {
