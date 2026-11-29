@@ -161,6 +161,16 @@ class TAVI extends TImageFile
 	/** @var string[] The chunks of the header list and of the lists in it that say how the streams are stored and played. */
 	public const KnownHeaderChunks = [TRIFFChunkType::AviHeader, TRIFFChunkType::StreamHeader, TRIFFChunkType::StreamFormat, TRIFFChunkType::OpenDmlIndex, 'dmlh', 'vprp', TRIFFChunkType::Junk];
 
+	/**
+	 * @var string[] How the data a camera keeps for itself in a stream begins: Fujifilm's
+	 *   directory of Exif fields, Casio's and Samsung's.  Stream data that begins any other
+	 *   way is taken for the codec's.
+	 */
+	public const CameraStreamData = ['AVIF', 'CASI', 'Zora'];
+
+	/** @var string What the data a stream holds for its codec is called where it is reported. */
+	public const CodecStreamData = 'stream data held for a codec';
+
 	/** @var string[] The lists the header list holds that are gone into: one for each stream, and the OpenDML header. */
 	public const HeaderLists = [TRIFFChunkType::StreamList, 'odml'];
 
@@ -172,6 +182,9 @@ class TAVI extends TImageFile
 
 	/** @var ?TRIFF The underlying RIFF container, or null before a parse. */
 	private ?TRIFF $_riff = null;
+
+	/** @var bool Whether a scrub removes the data a stream holds for its codec. */
+	private bool $_removeStreamData = false;
 
 	/** @var ?int The total frame count from the main header. */
 	private ?int $_totalFrames = null;
@@ -679,6 +692,48 @@ class TAVI extends TImageFile
 	}
 
 	/**
+	 * Tells whether a scrub removes the data a stream holds for its codec.
+	 * @return bool Whether it does; false unless {@see setRemoveStreamData()} asked for it.
+	 */
+	public function getRemoveStreamData(): bool
+	{
+		return $this->_removeStreamData;
+	}
+
+	/**
+	 * Says whether a scrub removes the data a stream holds for its codec: the `strd` chunk
+	 * of a stream, where it does not begin as a camera's does
+	 * ({@see CameraStreamData}; that goes with the maker notes).  It does not unless this
+	 * is asked for.  What the chunk holds is the codec's to say and nothing here reads it;
+	 * some codecs cannot play the stream without it, and a scrubbed movie is to stay one
+	 * that plays.  It may as well hold what identifies someone -- a licence, the name of a
+	 * device -- so {@see getStreamDataLength()} says how much of it a file holds.  Asked
+	 * for, it is an unknown block like any other: {@see getUnreadData()} reports it and a
+	 * scrub of {@see TPrivacyCategory::UnknownBlock} puts padding in its place.
+	 * @param bool $value Whether a scrub removes it.
+	 */
+	public function setRemoveStreamData(bool $value): void
+	{
+		$this->_removeStreamData = $value;
+	}
+
+	/**
+	 * Returns how much data the streams hold for their codecs, which a scrub leaves unless
+	 * {@see setRemoveStreamData()} says otherwise.
+	 * @return int The bytes of it, zero where there is none.
+	 */
+	public function getStreamDataLength(): int
+	{
+		$length = 0;
+		foreach ($this->classifyHeaderChunks() as [$list, $index, $name]) {
+			if ($name === self::CodecStreamData) {
+				$length += $list->getChunks()[$index]->getHeldSize();
+			}
+		}
+		return $length;
+	}
+
+	/**
 	 * Indicates whether the movie continues in further RIFF chunks after its first, as an
 	 * OpenDML file longer than one chunk may be does: chunks of the form `AVIX`, each
 	 * holding more of the media.  They are the movie as much as the first is -- kept by
@@ -914,7 +969,8 @@ class TAVI extends TImageFile
 	 * itself, and for anything else a writer puts there.
 	 * @return array<int, array{0: TRIFFList, 1: int, 2: string, 3: int, 4: string}> For
 	 *   each: the list holding it, its place there, the name of its kind, the
-	 *   {@see TPrivacyCategory} flag that removes it, and what it is.
+	 *   {@see TPrivacyCategory} flag that removes it (zero for one that is kept), and what
+	 *   it is.
 	 */
 	protected function classifyHeaderChunks(): array
 	{
@@ -936,6 +992,13 @@ class TAVI extends TImageFile
 				} elseif ($type === TRIFFChunkType::Junk) {
 					if (trim($chunk->getData(), "\0") !== '') {
 						$found[] = [$list, $index, 'padding that holds data', TPrivacyCategory::UnknownBlock, 'bytes left where padding is declared'];
+					}
+				} elseif ($type === TRIFFChunkType::StreamData) {
+					if (in_array(substr($chunk->getData(), 0, 4), self::CameraStreamData, true)) {
+						$found[] = [$list, $index, 'camera stream data', TPrivacyCategory::MakerNote, 'what a camera keeps for itself in a stream'];
+					} else {
+						// The codec's, and kept: listed under no flag unless the caller asked.
+						$found[] = [$list, $index, self::CodecStreamData, $this->_removeStreamData ? TPrivacyCategory::UnknownBlock : 0, 'what a stream keeps for its codec'];
 					}
 				} elseif (!in_array($type, self::KnownHeaderChunks, true)) {
 					$found[] = [$list, $index, 'header chunks of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a chunk of the header this library knows'];

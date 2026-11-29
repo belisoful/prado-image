@@ -403,6 +403,24 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $exif->getIfd0()->getTags());
 	}
 
+	public function testPhotoshopLayersGoWithTheThumbnail()
+	{
+		// A layered TIFF holds the picture as it was before it was flattened: what a crop
+		// or a redaction took out of the image is still in its layers.
+		$exif = new TEXIF();
+		$exif->getIfd0()->setTagValues(37724, TTIFFDataType::Undefined, "Adobe Photoshop Document Data Block\0" . '8BIMLayr');
+		$exif->getIfd0()->setTagValues(33434, TTIFFDataType::URational, [[1, 60]]);
+		$bytes = $exif->toBinary();
+
+		$exif = TEXIF::fromSegment($bytes);
+		self::assertSame([], $exif->getUnreadData(), 'a field with a name, and no unknown one');
+		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::Thumbnail));
+		self::assertNotNull($exif->getIfd0()->getTag(37724));
+		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::Thumbnail));
+		self::assertSame([33434], array_keys($exif->getIfd0()->getTags()));
+		self::assertStringNotContainsString('8BIMLayr', $exif->toBinary());
+	}
+
 	public function testAFieldIsRemovedFromWhicheverDirectoryHoldsIt()
 	{
 		// Bound to the directory a field belongs in, a list is one a file gets round by

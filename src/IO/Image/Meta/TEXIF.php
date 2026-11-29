@@ -1324,6 +1324,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			self::MakerNoteTag,
 			50740,   // DNGPrivateData: the maker note, kept by a converter
 		],
+		TPrivacyCategory::Thumbnail => [
+			37724,   // ImageSourceData: Photoshop's layers, the picture as it was before it was flattened
+		],
 		TPrivacyCategory::Interoperability => [
 			TTIFFDocument::InteropIfdTag,
 		],

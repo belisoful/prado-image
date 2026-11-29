@@ -73,6 +73,7 @@ class TRIFFChunkType extends TEnumerable
 	public const AviHeader = 'avih';
 	public const StreamHeader = 'strh';
 	public const StreamFormat = 'strf';
+	public const StreamData = 'strd';
 	public const Index = 'idx1';
 	public const OpenDmlIndex = 'indx';
 
