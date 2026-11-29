@@ -87,16 +87,34 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$this->removeDirectory(self::$assetDir);
 	}
 
+	/**
+	 * The date a test should find where the library has stamped today's.  A test that runs
+	 * through midnight reads two days from the clock, and either is right: this answers the
+	 * stamped date where it is the day the test began on or the day it is now, and the day
+	 * the test began on otherwise, so a date that is neither still fails against a right one.
+	 * @param string $began
+	 * @param mixed $stamped
+	 */
+	private function stampedDay(string $began, mixed $stamped): string
+	{
+		return in_array($stamped, [$began, date('Ymd')], true) ? $stamped : $began;
+	}
+
 	public function testIPTCDate()
 	{
 		self::assertEquals("20000101", TIPTC::formatIPTCDate(946684800));
-		self::assertEquals(date('Ymd'), TIPTC::formatIPTCDate());
+		$began = date('Ymd');
+		$date = TIPTC::formatIPTCDate();
+		self::assertEquals($this->stampedDay($began, $date), $date);
 	}
 
 	public function testIPTCTime()
 	{
 		self::assertEquals("000000+0000", TIPTC::formatIPTCTime(946684800));
-		self::assertEquals(date('HisO'), TIPTC::formatIPTCTime());
+		// The clock is read here and in the call, and a second can end between the two.
+		$began = time();
+		$time = TIPTC::formatIPTCTime();
+		self::assertContains($time, array_map(static fn (int $at): string => date('HisO', $at), range($began, time())));
 	}
 
 	public function testFormatTag()
@@ -339,6 +357,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$this->obj[TIPTCTags::ApplicationRecordVersion] = 4;
 		$this->obj[TIPTCTags::NewsPhotoVersion] = 4;
 		self::assertEquals(3, count($this->obj));
+		$began = date('Ymd');
 		$this->obj->conform(TConformanceCategory::All);
 		self::assertEquals(7, count($this->obj));
 		self::assertEquals(false, $this->obj->contains(TIPTCTags::ApplicationRecordVersion));
@@ -348,7 +367,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		self::assertEquals(1, $this->obj[TIPTCTags::FileFormat]);
 		self::assertEquals(4, $this->obj[TIPTCTags::FileVersion]);
 		self::assertTrue(strncmp('PRADO', $this->obj[TIPTCTags::ServiceIdentifier], 5) === 0);
-		self::assertEquals(date('Ymd'), $this->obj[TIPTCTags::DateSent]);
+		self::assertEquals($this->stampedDay($began, $this->obj[TIPTCTags::DateSent]), $this->obj[TIPTCTags::DateSent]);
 		self::assertEquals(8, strlen($this->obj[TIPTCTags::EnvelopeNumber]));
 
 
@@ -388,9 +407,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$ff = "\x1c\x01\x14\x00\x02\x00\x01";
 		$fv = "\x1c\x01\x16\x00\x02\x00\x04";
 		$svid = "\x1c\x01\x1E\x00\x0A" . 'PRADO' . substr(Prado::getVersion(), 0, 5);
-		$date = "\x1c\x01\x46\x00\x08" . date('Ymd');
-		$val = 'PRADO' . substr(Prado::getVersion(), 0, 5) . date('Ymd');
-		$envNum = "\x1c\x01\x28\x00\x08" . str_pad(crc32($val) % 100000000, 8, '0', STR_PAD_LEFT);
+		$began = date('Ymd');
 
 		$this->obj[TIPTCTags::ByLine] = ['abc', '123'];
 		$this->obj[TIPTCTags::ByLineTitle] = 'def';
@@ -398,7 +415,12 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$bl = "\x1c\x02\x50\x00\x03abc\x1c\x02\x50\x00\x03123";
 		$blt = "\x1c\x02\x55\x00\x03def";
 
-		self::assertEquals($iptcData = $envVer . $ff . $fv . $svid . $envNum . $date . $char . $appRec . $bl . $blt, $this->obj->toBinary(false));
+		$binary = $this->obj->toBinary(false);
+		$day = $this->stampedDay($began, $this->obj[TIPTCTags::DateSent]);
+		$date = "\x1c\x01\x46\x00\x08" . $day;
+		$val = 'PRADO' . substr(Prado::getVersion(), 0, 5) . $day;
+		$envNum = "\x1c\x01\x28\x00\x08" . str_pad(crc32($val) % 100000000, 8, '0', STR_PAD_LEFT);
+		self::assertEquals($iptcData = $envVer . $ff . $fv . $svid . $envNum . $date . $char . $appRec . $bl . $blt, $binary);
 
 		self::assertEquals("Photoshop 3.0\08BIM\x04\x04\0\0" . pack('N', strlen($iptcData)) . $iptcData, $this->obj->toBinary(true));
 	}
@@ -689,13 +711,13 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 	public function testTListAddTypes()
 	{
 		$now = $this->obj[TIPTCTags::TimeSent] = time();
-		self::assertEquals(date('HisO'), $this->obj[TIPTCTags::TimeSent]);
+		self::assertEquals(date('HisO', $now), $this->obj[TIPTCTags::TimeSent]);
 
 		$this->obj[TIPTCTags::TimeSent] = '15:45:11';
 		self::assertEquals('154511+0000', $this->obj[TIPTCTags::TimeSent]);
 
 		$this->obj[TIPTCTags::DateSent] = $now;
-		self::assertEquals(date('Ymd'), $this->obj[TIPTCTags::DateSent]);
+		self::assertEquals(date('Ymd', $now), $this->obj[TIPTCTags::DateSent]);
 
 		$this->obj[TIPTCTags::DateSent] = '12/01/2022';
 		self::assertEquals('20221201', $this->obj[TIPTCTags::DateSent]);
@@ -1303,8 +1325,9 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 	{
 		// Neither an IPTC date nor anything strtotime() understands: the dataset falls
 		// back to today rather than storing the text.
+		$began = date('Ymd');
 		$this->obj['DateCreated'] = 'not a date at all';
-		self::assertSame(date('Ymd'), $this->obj['DateCreated']);
+		self::assertSame($this->stampedDay($began, $this->obj['DateCreated']), $this->obj['DateCreated']);
 
 		// A date it does understand is converted, not replaced.
 		$this->obj['ReleaseDate'] = '17 July 2026';
