@@ -28,6 +28,16 @@ use Prado\Exceptions\TInvalidDataTypeException;
 class TImageGraphicsImagick implements IImageGraphicsLibrary
 {
 	/**
+	 * @var int The most numbers one call hands ImageMagick, or takes from it, as a PHP
+	 *   list.  Its pixel calls speak in lists of numbers, one for every sample, and a
+	 *   number in a list is sixteen bytes and more: a whole raster passed at once was
+	 *   measured at 119 bytes a pixel going in and 108 coming out.  In bands of this many
+	 *   it is 0.2 going in and 3.1 coming out, of which 3 are the string returned, and no
+	 *   slower.
+	 */
+	public const BandValues = 16384;
+
+	/**
 	 * Returns the library's {@see TImageGraphicsMode} name.
 	 * @return string The mode name.
 	 */
@@ -110,10 +120,61 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 */
 	public function rgbPixels(\GdImage|\Imagick $image): string
 	{
-		$image = $this->imagickImage($image);
+		return $this->exportBytes($this->imagickImage($image), 'RGB');
+	}
+
+	/**
+	 * Returns the rectangles a raster is passed to or from ImageMagick in, each of no more
+	 * than {@see BandValues} samples: bands of whole rows where a row fits, and otherwise
+	 * a row at a time in runs of columns.  Either way the samples of a rectangle lie
+	 * together in a row-major raster.
+	 * @param int $width The width in pixels.
+	 * @param int $height The height in pixels.
+	 * @param int $channels The samples a pixel holds.
+	 * @return \Generator<int, array{0: int, 1: int, 2: int, 3: int}> The [x, y, columns,
+	 *   rows] of each rectangle, in the order the raster holds them.
+	 */
+	protected function bands(int $width, int $height, int $channels): \Generator
+	{
+		$columns = max(1, min($width, intdiv(static::BandValues, $channels)));
+		$rows = max(1, intdiv(static::BandValues, max(1, $width) * $channels));
+		for ($y = 0; $y < $height; $y += $rows) {
+			for ($x = 0; $x < $width; $x += $columns) {
+				yield [$x, $y, min($columns, $width - $x), min($rows, $height - $y)];
+			}
+		}
+	}
+
+	/**
+	 * Exports the samples of an image as bytes, one a sample, row-major, a band at a time.
+	 * @param \Imagick $image The source image.
+	 * @param string $map The channels wanted, in ImageMagick's letters: 'RGB', 'CMYK', 'R'.
+	 * @return string The sample bytes.
+	 */
+	protected function exportBytes(\Imagick $image, string $map): string
+	{
 		[$width, $height] = $this->getSize($image);
-		$pixels = $image->exportImagePixels(0, 0, $width, $height, 'RGB', \Imagick::PIXEL_CHAR);
-		return pack('C*', ...$pixels);
+		$bytes = '';
+		foreach ($this->bands($width, $height, strlen($map)) as [$x, $y, $columns, $rows]) {
+			$bytes .= pack('C*', ...$image->exportImagePixels($x, $y, $columns, $rows, $map, \Imagick::PIXEL_CHAR));
+		}
+		return $bytes;
+	}
+
+	/**
+	 * Imports sample bytes into an image, one a sample, row-major, a band at a time.
+	 * @param \Imagick $image The image, written in place.
+	 * @param string $bytes The sample bytes, as many as the image has samples.
+	 * @param string $map The channels given, in ImageMagick's letters: 'RGB', 'CMYK'.
+	 */
+	protected function importBytes(\Imagick $image, string $bytes, string $map): void
+	{
+		[$width, $height] = $this->getSize($image);
+		$channels = strlen($map);
+		foreach ($this->bands($width, $height, $channels) as [$x, $y, $columns, $rows]) {
+			$band = substr($bytes, ($y * $width + $x) * $channels, $columns * $rows * $channels);
+			$image->importImagePixels($x, $y, $columns, $rows, $map, \Imagick::PIXEL_CHAR, array_values(unpack('C*', $band)));
+		}
 	}
 
 	/**
@@ -126,9 +187,43 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	public function fromRgbPixels(string $rgb, int $width, int $height): false|\Imagick
 	{
 		$image = new \Imagick();
-		$image->newImage($width, $height, 'black', 'png');
-		$image->importImagePixels(0, 0, $width, $height, 'RGB', \Imagick::PIXEL_CHAR, array_values(unpack('C*', $rgb)));
+		try {
+			$image->newImage($width, $height, 'black', 'png');
+			$this->importBytes($image, $rgb, 'RGB');
+		} catch (\ImagickException $e) {   // no such size, or fewer bytes than it takes
+			$image->clear();
+			return false;
+		}
 		return $image;
+	}
+
+	/**
+	 * Returns the size of the picture encoded image bytes state, as ImageMagick reads
+	 * them: it is asked for the header alone, which it reads in every format it decodes
+	 * and by the reader that will decode.  ImageMagick decodes every frame the bytes hold,
+	 * so a picture of several is answered as one as wide as the widest and as high as all
+	 * of them one above another, which is no fewer pixels than they are.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?array The [width, height] in pixels, or null when ImageMagick reads no
+	 *   picture in the bytes; a picture of no size is none to it.
+	 */
+	public function getEncodedSize(string $bytes): ?array
+	{
+		$image = new \Imagick();
+		try {
+			$image->pingImageBlob($bytes);
+			$width = 0;
+			$height = 0;
+			foreach ($image as $frame) {
+				$width = max($width, $frame->getImageWidth());
+				$height += $frame->getImageHeight();
+			}
+		} catch (\ImagickException $e) {
+			return null;
+		} finally {
+			$image->clear();
+		}
+		return [$width, $height];
 	}
 
 	/**
@@ -190,18 +285,15 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 */
 	public function cmykPixels(\GdImage|\Imagick $image): false|string
 	{
-		$image = $this->imagickImage($image);
-		[$width, $height] = $this->getSize($image);
-		$separated = clone $image;
+		$separated = clone $this->imagickImage($image);
 		try {
 			$separated->transformImageColorspace(\Imagick::COLORSPACE_CMYK);
-			$values = $separated->exportImagePixels(0, 0, $width, $height, 'CMYK', \Imagick::PIXEL_CHAR);
+			return $this->exportBytes($separated, 'CMYK');
 		} catch (\ImagickException $e) {
 			return false;
 		} finally {
 			$separated->clear();
 		}
-		return pack('C*', ...$values);
 	}
 
 	/**
@@ -218,7 +310,7 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 		try {
 			$image->newImage($width, $height, 'white', 'png');
 			$image->transformImageColorspace(\Imagick::COLORSPACE_CMYK);
-			$image->importImagePixels(0, 0, $width, $height, 'CMYK', \Imagick::PIXEL_CHAR, array_values(unpack('C*', $cmyk)));
+			$this->importBytes($image, $cmyk, 'CMYK');
 			$image->transformImageColorspace(\Imagick::COLORSPACE_SRGB);
 		} catch (\ImagickException $e) {
 			$image->clear();
@@ -315,21 +407,21 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 */
 	public function monoPixels(\GdImage|\Imagick $image, bool $dither = true): false|string
 	{
-		$image = $this->imagickImage($image);
-		[$width, $height] = $this->getSize($image);
-		$mono = clone $image;
+		$mono = clone $this->imagickImage($image);
 		$mono->quantizeImage(2, \Imagick::COLORSPACE_GRAY, 0, $dither, false);
-		$values = $mono->exportImagePixels(0, 0, $width, $height, 'R', \Imagick::PIXEL_CHAR);
+		$values = $this->exportBytes($mono, 'R');
 		$mono->clear();
-		$min = min($values);
-		$max = max($values);
+		// The levels the picture holds, lowest first: an image has a pixel, so one at least.
+		$levels = count_chars($values, 3);
+		$min = ord($levels[0]);
+		$max = ord($levels[strlen($levels) - 1]);
 		// A flat image quantizes to one level; classify it by brightness alone.
 		$threshold = $min === $max ? 128 : ($min + $max) / 2;
-		$data = '';
-		foreach ($values as $value) {
-			$data .= $value >= $threshold ? "\x01" : "\x00";
+		$bits = [];
+		for ($level = 0; $level < 256; $level++) {
+			$bits[chr($level)] = $level >= $threshold ? "\x01" : "\x00";
 		}
-		return $data;
+		return strtr($values, $bits);
 	}
 
 	/**
@@ -340,23 +432,21 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 */
 	public function paletteQuantize(\GdImage|\Imagick $image): array
 	{
-		$image = $this->imagickImage($image);
-		[$width, $height] = $this->getSize($image);
-		$quantized = clone $image;
+		$quantized = clone $this->imagickImage($image);
 		$quantized->quantizeImage(256, \Imagick::COLORSPACE_SRGB, 0, false, false);
-		$values = $quantized->exportImagePixels(0, 0, $width, $height, 'RGB', \Imagick::PIXEL_CHAR);
+		$values = $this->exportBytes($quantized, 'RGB');
 		$quantized->clear();
 		$indexes = [];
 		$palette = '';
 		$pixels = '';
-		for ($i = 0, $count = count($values); $i < $count; $i += 3) {
-			$key = ($values[$i] << 16) | ($values[$i + 1] << 8) | $values[$i + 2];
+		for ($i = 0, $count = strlen($values); $i < $count; $i += 3) {
+			$key = substr($values, $i, 3);
 			if (!isset($indexes[$key])) {
 				if (count($indexes) < 256) {
 					$indexes[$key] = count($indexes);
-					$palette .= chr($values[$i]) . chr($values[$i + 1]) . chr($values[$i + 2]);
+					$palette .= $key;
 				} else {
-					$indexes[$key] = $this->closestPaletteIndex($palette, $values[$i], $values[$i + 1], $values[$i + 2]);
+					$indexes[$key] = $this->closestPaletteIndex($palette, ord($key[0]), ord($key[1]), ord($key[2]));
 				}
 			}
 			$pixels .= chr($indexes[$key]);

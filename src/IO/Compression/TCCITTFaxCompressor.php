@@ -53,6 +53,17 @@ class TCCITTFaxCompressor implements ICompressor
 	/** Group 4 (T.6 MMR): fully two-dimensional, EOFB terminated (TIFF Compression 4). */
 	public const Group4 = 4;
 
+	/**
+	 * @var int The bytes of memory one list of a row's changes of colour takes for each
+	 *   column of the row.  A row is decoded into that list and may change at every pixel:
+	 *   measured there at 15.4 to 31.6 bytes a column in every coding, the most where the
+	 *   list has just grown.  The first row of the data is decoded with one list held and
+	 *   every later row with two, its own and that of the row above (measured at 30.8 to
+	 *   63.7), whatever the number of rows.  A caller that takes the row width from a file
+	 *   counts this before it decodes.
+	 */
+	public const ChangeListBytesPerColumn = 32;
+
 	/** @var array<int, array{0: int, 1: int}> The white run codes: run => [bit length, code]. */
 	protected const WhiteCodes = [
 		0 => [8, 0x35], 1 => [6, 0x07], 2 => [4, 0x07], 3 => [4, 0x08], 4 => [4, 0x0B],
@@ -203,7 +214,9 @@ class TCCITTFaxCompressor implements ICompressor
 			throw new TIOException('ccittfax_data_invalid', strlen($data), $rowBytes);
 		}
 		$rows = intdiv(strlen($data), $rowBytes);
-		$writer = new TBitWriter($out = TStream::fromString(''));
+		// A stream in memory, not the framework's temporary one: that is a file past two
+		// megabytes, and in a full directory it takes part of what it is given.
+		$writer = new TBitWriter($out = TStream::fromMemory());
 		$reference = [];   // imaginary all-white reference line
 		for ($row = 0; $row < $rows; $row++) {
 			$changes = $this->rowChanges($data, $row * $rowBytes);
@@ -256,7 +269,11 @@ class TCCITTFaxCompressor implements ICompressor
 	public function decode(string $data, ?int $rows = null): string
 	{
 		$maxRows = $rows ?? PHP_INT_MAX;
-		$reader = new TBitReader(TStream::fromString($data));
+		// In memory for the reason encode() gives: the reader is to see every byte.
+		$source = TStream::fromMemory();
+		$source->write($data);
+		$source->rewind();
+		$reader = new TBitReader($source);
 		$out = '';
 		$reference = [];
 		$rows = 0;
@@ -312,26 +329,41 @@ class TCCITTFaxCompressor implements ICompressor
 	}
 
 	/**
-	 * Packs a change list back to row bytes.
+	 * Packs a change list back to row bytes.  The list is read and never added to: the row
+	 * edge that ends the last run is supplied here, because appending it to the list copied
+	 * the whole of it, a number for every change of the row.
 	 * @param int[] $changes The change positions.
 	 * @return string The packed row.
 	 */
 	protected function packRow(array $changes): string
 	{
 		$row = str_repeat("\0", $this->getRowBytes());
-		$changes[] = $this->_columns;
 		$black = false;
 		$position = 0;
 		foreach ($changes as $change) {
 			if ($black) {
-				for ($x = $position; $x < $change && $x < $this->_columns; $x++) {
-					$row[$x >> 3] = chr(ord($row[$x >> 3]) | (0x80 >> ($x & 7)));
-				}
+				$this->fillRun($row, $position, $change);
 			}
 			$position = $change;
 			$black = !$black;
 		}
+		if ($black) {
+			$this->fillRun($row, $position, $this->_columns);
+		}
 		return $row;
+	}
+
+	/**
+	 * Sets the bits of one black run in a packed row.
+	 * @param string $row The packed row, by reference.
+	 * @param int $from The first pixel of the run.
+	 * @param int $to The pixel after its last; the run is cut at the row edge.
+	 */
+	protected function fillRun(string &$row, int $from, int $to): void
+	{
+		for ($x = $from; $x < $to && $x < $this->_columns; $x++) {
+			$row[$x >> 3] = chr(ord($row[$x >> 3]) | (0x80 >> ($x & 7)));
+		}
 	}
 
 	/**

@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Compression\TLZWCompressor;
 use Prado\IO\Compression\TLZWFilter;
 use Prado\IO\Compression\TPackBitsCompressor;
@@ -77,6 +78,70 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 	 * @param string $data
 	 * @param int $chunk
 	 */
+	public function testADecodeFilterStopsAtTheLengthItIsGiven()
+	{
+		// A kilobyte of compressed zeros stands for a megabyte: read to its end with no
+		// ceiling, all of it is what the stream holds.
+		$raw = str_repeat("\0", 600000);
+		foreach ([TLZWFilter::DecodeName => TLZWCompressor::compress($raw), TPackBitsFilter::DecodeName => TPackBitsCompressor::compress($raw)] as $name => $encoded) {
+			self::assertLessThan(12000, strlen($encoded), $name);
+			foreach ([null, [], ['maxLength' => null]] as $none) {
+				$whole = TStream::fromString($encoded);
+				$whole->appendFilter($name, STREAM_FILTER_READ, $none);
+				self::assertSame(600000, strlen($whole->getContents()), $name);
+				$whole->close();
+			}
+			foreach ([0, 1, 4096, 599999, 600000, 700000] as $limit) {
+				$bounded = TStream::fromString($encoded);
+				$bounded->appendFilter($name, STREAM_FILTER_READ, ['maxLength' => $limit]);
+				self::assertSame(str_repeat("\0", min($limit, 600000)), $bounded->getContents(), "$name to $limit");
+				$bounded->close();
+			}
+		}
+	}
+
+	public function testAFilterRefusesParametersItCannotUse()
+	{
+		set_error_handler(static function (int $level, string $message): bool {
+			throw new \ErrorException($message, 0, $level);
+		});
+		try {
+			$refused = [
+				[TLZWFilter::DecodeName, 4096],
+				[TLZWFilter::DecodeName, 'a length'],
+				[TLZWFilter::DecodeName, ['maxLength' => -1]],
+				[TLZWFilter::DecodeName, ['maxLength' => '4096']],
+				[TLZWFilter::DecodeName, ['maxLength' => 1.5]],
+				[TPackBitsFilter::DecodeName, 4096],
+				[TPackBitsFilter::DecodeName, ['maxLength' => -1]],
+				[TPackBitsFilter::DecodeName, ['maxLength' => [4096]]],
+				// Nothing is bounded in what is compressed: a ceiling there would be believed in.
+				[TLZWFilter::EncodeName, ['maxLength' => 4096]],
+				[TPackBitsFilter::EncodeName, ['maxLength' => 4096]],
+			];
+			foreach ($refused as $index => [$name, $params]) {
+				$stream = TStream::fromString('abc');
+				try {
+					$stream->appendFilter($name, STREAM_FILTER_READ, $params);
+					self::fail("case $index was attached");
+				} catch (TInvalidDataValueException $e) {
+					// The library's own exception, where a filter that answers false is
+					// PHP's warning and so an application's handler's exception.
+					self::assertSame('compressionfilter_parameters_invalid', $e->getErrorCode(), "case $index");
+					self::assertStringContainsString($name, $e->getMessage());
+				}
+				$stream->close();
+			}
+			// An encoder attached with an empty array has been given no ceiling.
+			$stream = TStream::fromString('ABC');
+			$stream->appendFilter(TPackBitsFilter::EncodeName, STREAM_FILTER_READ, []);
+			self::assertSame(TPackBitsCompressor::compress('ABC'), $stream->getContents());
+			$stream->close();
+		} finally {
+			restore_error_handler();
+		}
+	}
+
 	private function runFilter(string $name, string $data, int $chunk): string
 	{
 		$h = fopen('php://temp', 'r+b');

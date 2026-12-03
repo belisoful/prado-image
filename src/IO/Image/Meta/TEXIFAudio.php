@@ -13,8 +13,11 @@ namespace Prado\IO\Image\Meta;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TImageChunk;
 use Prado\IO\Image\TRIFF;
+use Prado\IO\Image\TRIFFList;
 use Prado\IO\Image\TStreamIOTrait;
+use Prado\IO\TStream;
 use Prado\TComponent;
+use Psr\Http\Message\StreamInterface;
 
 /**
  * TEXIFAudio class.
@@ -30,9 +33,10 @@ use Prado\TComponent;
  * version, {@see getRelatedImage() erel}, the {@see getRecordingTime() etim} start of
  * recording, {@see getManufacturer() ecor}, {@see getModel() emdl}, the
  * {@see getMakerNote() emnt} maker block, and the {@see getUserComment() eucm} user
- * comment with its eight-byte character-code prefix.  Editing any of them and calling
- * {@see toBinary()} rewrites only the `exif` list: the `fmt ` and `data` chunks — the
- * audio itself — are carried through untouched.
+ * comment with its eight-byte character-code prefix.  Editing one changes that chunk of
+ * the `exif` list and nothing else: the other attributes, the file's other lists and the
+ * `fmt ` and `data` chunks — the audio itself — are carried through untouched, so a file
+ * that was only read is written back as the bytes it was read from.
  *
  * ```php
  * $audio = TEXIFAudio::fromFile('SND00001.WAV');
@@ -59,6 +63,12 @@ class TEXIFAudio extends TComponent
 	 *   A subclass names its own here to have that created instead.
 	 */
 	public const RiffClass = TRIFF::class;
+
+	/**
+	 * @var class-string<TRIFFList> The class created for the Exif attribute list.
+	 *   A subclass names its own here to have that created instead.
+	 */
+	public const ListClass = TRIFFList::class;
 
 	/** The RIFF form type of a WAVE audio file. */
 	public const FormType = 'WAVE';
@@ -90,7 +100,7 @@ class TEXIFAudio extends TComponent
 	/** @var TRIFF The underlying RIFF container. */
 	private TRIFF $_riff;
 
-	/** @var array<string, string> The Exif list sub-chunks, keyed by id, in order. */
+	/** @var array<string, string> The Exif list sub-chunks, keyed by id, in order: the first of each id. */
 	private array $_attributes = [];
 
 	/**
@@ -119,7 +129,9 @@ class TEXIFAudio extends TComponent
 	}
 
 	/**
-	 * Indicates whether bytes are a WAVE file carrying the Exif attribute list.
+	 * Indicates whether bytes are a WAVE file carrying the Exif attribute list.  Bytes that
+	 * would be refused as a file -- no RIFF container, or one of more parts than may be
+	 * read -- are not one.
 	 * @param string $bytes The candidate bytes.
 	 * @return bool Whether an Exif audio file.
 	 */
@@ -128,8 +140,11 @@ class TEXIFAudio extends TComponent
 		if (!self::isWave($bytes)) {
 			return false;
 		}
-		$audio = static::fromString($bytes);
-		return $audio->getHasExifList();
+		try {
+			return static::fromString($bytes)->getHasExifList();
+		} catch (TIOException $e) {
+			return false;
+		}
 	}
 
 	/**
@@ -149,14 +164,24 @@ class TEXIFAudio extends TComponent
 	}
 
 	/**
-	 * Parses an Exif audio file from a PSR-7 stream or stream resource.
+	 * Parses an Exif audio file from a PSR-7 stream or stream resource.  A seekable stream
+	 * is read from its start, wherever it stands, as every other reader of a file does.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @throws TIOException When the bytes are not a WAVE RIFF container.
 	 * @return static The parsed audio.
 	 */
 	public static function fromStream(mixed $stream): static
 	{
-		return static::fromString(static::fileBytes($stream));
+		if (static::isStreamResource($stream)) {
+			$stream = TStream::fromResource($stream, false);
+		}
+		$bytes = static::guardStream(static function () use ($stream): string {
+			if ($stream instanceof StreamInterface && $stream->isSeekable()) {
+				$stream->seek(0);
+			}
+			return static::fileBytes($stream);
+		});
+		return static::fromString($bytes);
 	}
 
 	/**
@@ -171,38 +196,37 @@ class TEXIFAudio extends TComponent
 	}
 
 	/**
-	 * Reads the Exif list's sub-chunks from the container.
+	 * Reads the Exif list's sub-chunks from the container: the list as the container read
+	 * it, so its chunks count against the part ceiling of the file like any others.  Where
+	 * an id occurs twice the first is the attribute, as it is to any reader that stops at
+	 * the one it finds.
+	 * @throws TIOException When the list holds more chunks than may be read.
 	 */
 	protected function readAttributes(): void
 	{
 		$this->_attributes = [];
-		$list = $this->findExifList();
-		if ($list === null) {
-			return;
-		}
-		$data = $list->getData();
-		$len = strlen($data);
-		$pos = 4;   // past the 'exif' list type
-		while ($pos + 8 <= $len) {
-			$id = substr($data, $pos, 4);
-			$size = unpack('V', substr($data, $pos + 4, 4))[1];
-			$this->_attributes[$id] = substr($data, $pos + 8, $size);
-			$pos += 8 + $size + ($size & 1);
+		foreach ($this->findExifList()?->getChunks() ?? [] as $chunk) {
+			$this->_attributes[$chunk->getType()] ??= $chunk->getData();
 		}
 	}
 
 	/**
-	 * Returns the LIST chunk whose list type is `exif`.
-	 * @return ?TImageChunk The chunk, or null when absent.
+	 * Returns the list whose list type is `exif`.
+	 * @return ?TRIFFList The list, or null when absent.
 	 */
-	protected function findExifList(): ?TImageChunk
+	protected function findExifList(): ?TRIFFList
 	{
-		foreach ($this->_riff->getChunks() as $chunk) {
-			if ($chunk->getType() === 'LIST' && str_starts_with($chunk->getData(), self::ExifListType)) {
-				return $chunk;
-			}
-		}
-		return null;
+		return $this->_riff->getList(self::ExifListType);
+	}
+
+	/**
+	 * Gives an attribute id the four characters a chunk id has.
+	 * @param string $id The id as a caller gave it.
+	 * @return string The id, padded with spaces or cut to four characters.
+	 */
+	protected static function chunkId(string $id): string
+	{
+		return substr(str_pad($id, 4), 0, 4);
 	}
 
 	/**
@@ -239,21 +263,56 @@ class TEXIFAudio extends TComponent
 	 */
 	public function getAttribute(string $id): ?string
 	{
-		return $this->_attributes[$id] ?? null;
+		return $this->_attributes[static::chunkId($id)] ?? null;
 	}
 
 	/**
-	 * Sets (or removes, when null) one Exif attribute chunk's raw payload.
+	 * Sets (or removes, when null) one Exif attribute chunk's raw payload, in the list
+	 * itself: the first chunk of that id is replaced where it stands and any after it is
+	 * dropped, since two that disagree would be read differently by different readers; an
+	 * id the list lacks is added at its end, in a new list where the file has none; and
+	 * the list goes with its last attribute.  Every other chunk of the list keeps its
+	 * place and its bytes.  Setting the payload an attribute already has, or removing one
+	 * the list lacks, changes nothing.
 	 * @param string $id The four-character chunk id.
 	 * @param ?string $value The payload, or null to remove the chunk.
 	 */
 	public function setAttribute(string $id, ?string $value): void
 	{
+		$id = static::chunkId($id);
+		if (($this->_attributes[$id] ?? null) === $value) {
+			return;
+		}
+		$list = $this->findExifList();
+		$chunks = [];
+		$placed = $value === null;
+		foreach ($list?->getChunks() ?? [] as $chunk) {
+			if ($chunk->getType() !== $id) {
+				$chunks[] = $chunk;
+			} elseif (!$placed) {
+				$chunk->setData($value);
+				$chunks[] = $chunk;
+				$placed = true;
+			}
+		}
+		if (!$placed) {
+			$chunks[] = new (static::ChunkClass)($id, strlen($value), 0, $value);
+		}
 		if ($value === null) {
 			unset($this->_attributes[$id]);
 		} else {
 			$this->_attributes[$id] = $value;
 		}
+		if ($chunks === []) {
+			// Only the list that was found: the file's other lists are not this class's.
+			$this->_riff->setChunks(array_values(array_filter($this->_riff->getChunks(), static fn (TImageChunk $chunk): bool => $chunk !== $list)));
+			return;
+		}
+		if ($list === null) {
+			$list = new (static::ListClass)('LIST', 4, 0, self::ExifListType, 0, $this->_riff->getIsBigEndian());
+			$this->_riff->addChunk($list);
+		}
+		$list->setChunks($chunks);
 	}
 
 	/**
@@ -472,31 +531,12 @@ class TEXIFAudio extends TComponent
 	}
 
 	/**
-	 * Rebuilds the WAVE file, rewriting the Exif attribute list and carrying every
-	 * other chunk (the format and audio data included) through untouched.
+	 * Composes the WAVE file from its container: the Exif attribute list as the setters
+	 * left it, and every other chunk (the format and audio data included) as it was read.
 	 * @return string The composed WAVE bytes.
 	 */
 	public function toBinary(): string
 	{
-		$list = $this->findExifList();
-		if ($this->_attributes === []) {
-			if ($list !== null) {
-				$this->_riff->removeChunk('LIST');
-			}
-			return $this->_riff->toBinary();
-		}
-		$data = self::ExifListType;
-		foreach ($this->_attributes as $id => $payload) {
-			$data .= substr(str_pad($id, 4), 0, 4) . pack('V', strlen($payload)) . $payload;
-			if (strlen($payload) & 1) {
-				$data .= "\0";   // chunks pad to an even length
-			}
-		}
-		if ($list === null) {
-			$this->_riff->addChunk(new (static::ChunkClass)('LIST', strlen($data), 0, $data));
-		} else {
-			$list->setData($data);
-		}
 		return $this->_riff->toBinary();
 	}
 }

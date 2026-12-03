@@ -389,7 +389,14 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		$entries = fn (int $n) => "MM\x00\x2A\x00\x00\x00\x08" . pack('n', $n) . str_repeat(pack('nnNN', 0x0100, 4, 1, 1), $n) . pack('N', 0);
 		TImageFile::setMaxParts(8);
 		try {
-			self::assertCount(1, TTIFFDocument::fromString($entries(8))->getIfds());
+			// The directory is a part as each of its fields is: seven fields make eight.
+			self::assertCount(1, TTIFFDocument::fromString($entries(7))->getIfds());
+			try {
+				TTIFFDocument::fromString($entries(8));
+				self::fail('eight entries and their directory are over a ceiling of eight');
+			} catch (\Prado\Exceptions\TIOException $e) {
+				self::assertStringContainsString('parts', $e->getMessage());
+			}
 			try {
 				TTIFFDocument::fromString($entries(12));
 				self::fail('twelve entries are over a ceiling of eight');
@@ -410,6 +417,314 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		} finally {
 			TImageFile::setMaxParts(null);
 		}
+	}
+
+	/**
+	 * Builds a TIFF whose one field is SubIFDs, pointing at empty directories.
+	 * @param int $children How many offsets the field holds, two or more.
+	 * @param bool $distinct Whether each names a directory of its own, or all name the one.
+	 */
+	private function fanOutTiff(int $children, bool $distinct): string
+	{
+		$values = 8 + 2 + 12 + 4;
+		$first = $values + 4 * $children;
+		$offsets = '';
+		for ($i = 0; $i < $children; $i++) {
+			$offsets .= pack('N', $distinct ? $first + 6 * $i : $first);
+		}
+		return "MM\x00\x2A\x00\x00\x00\x08" . pack('n', 1) . pack('nnNN', TTIFFDocument::SubIfdsTag, 4, $children, $values) . pack('N', 0)
+			. $offsets . str_repeat(pack('n', 0) . pack('N', 0), $distinct ? $children : 1);
+	}
+
+	public function testEveryDirectoryAFieldPointsAtIsAPart()
+	{
+		// An empty directory added nothing to the count and cost an object and its place
+		// in two lists; an offset already read cost a line among the warnings.  Either was
+		// had for five bytes of file, and 750 KB of them passed a limit of 128 MiB.
+		TImageFile::setMaxParts(40);
+		try {
+			foreach ([true, false] as $distinct) {
+				$which = $distinct ? 'distinct' : 'repeated';
+				$small = $this->fanOutTiff(30, $distinct);
+				$read = [TTIFFDocument::fromString($small), TTIFFDocument::scanStream(TestIOHelper::dataResource($small))];
+				foreach ($read as $tiff) {
+					self::assertCount($distinct ? 30 : 1, $tiff->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds(), $which);
+					self::assertCount($distinct ? 0 : 29, $tiff->getWarnings(), $which);
+				}
+				$large = $this->fanOutTiff(60, $distinct);
+				$readers = [
+					'whole' => static fn () => TTIFFDocument::fromString($large),
+					'scanned' => static fn () => TTIFFDocument::scanStream(TestIOHelper::dataResource($large)),
+				];
+				foreach ($readers as $how => $reader) {
+					try {
+						$reader();
+						self::fail("sixty $which directories are over a ceiling of forty, $how");
+					} catch (\Prado\Exceptions\TIOException $e) {
+						self::assertStringContainsString('parts', $e->getMessage(), "$which, $how");
+					}
+				}
+				// Inside a JPEG the block is a segment that is not interpreted, and the file opens.
+				$jpeg = TJPEG::fromString("\xFF\xD8\xFF\xE1" . pack('n', 8 + strlen($large)) . "Exif\0\0" . $large . "\xFF\xD9");
+				self::assertNull($jpeg->getEXIF(), $which);
+				self::assertStringContainsString($large, $jpeg->toBinary(), $which);
+			}
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+	}
+
+	public function testAChainIsAsLongAsItIsAndEachOfItsDirectoriesIsAPart()
+	{
+		// The chain stopped at sixty-four directories without a word: the pages after that
+		// were not read, and a rewrite of the file did not have them.
+		$tiff = new TTIFFDocument();
+		for ($page = 1; $page <= 70; $page++) {
+			$ifd = new TTIFFIfd();
+			$ifd->setTagValues(256, TTIFFDataType::ULong, [$page]);
+			$tiff->addIfd($ifd);
+		}
+		$bytes = $tiff->toBinary();
+		$whole = TTIFFDocument::fromString($bytes);
+		$scanned = TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes));
+		foreach ([$whole, $scanned] as $read) {
+			self::assertCount(70, $read->getIfds());
+			self::assertSame(70, $read->getIfd(69)->getTagValue(256));
+			self::assertSame([], $read->getWarnings());
+		}
+		self::assertSame($bytes, $whole->toBinary());
+
+		// What bounds it is the ceiling every other record is counted against.
+		TImageFile::setMaxParts(100);
+		try {
+			foreach (['whole', 'scanned'] as $how) {
+				try {
+					$how === 'whole' ? TTIFFDocument::fromString($bytes) : TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes));
+					self::fail("seventy directories of one field each are over a ceiling of a hundred, $how");
+				} catch (\Prado\Exceptions\TIOException $e) {
+					self::assertStringContainsString('parts', $e->getMessage(), $how);
+				}
+			}
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+	}
+
+	public function testUnpackedValuesAreHeldToTheCeilingWhateverTheLengthOfTheData()
+	{
+		// A rational is 8 bytes in the file and 256 unpacked.  Counted against the part
+		// ceiling with its allowance for the length of the data, every 256 bytes of file
+		// bought 2,048 bytes of arrays: padding alone made room for any number of them.
+		$rationals = static fn (int $count, int $padding): string => "II*\0" . pack('V', 8) . pack('v', 1)
+			. pack('vvVV', 0x9999, TTIFFDataType::URational, $count, 26) . pack('V', 0)
+			. str_repeat(pack('VV', 1, 3), $count) . str_repeat("\0", $padding);
+		TImageFile::setMaxParts(8);
+		try {
+			// Eight parts of 2,048 bytes hold seventy-one rationals, and not one more.
+			foreach ([0, 1048576] as $padding) {
+				$held = $rationals(71, $padding);
+				self::assertCount(71, TTIFFDocument::fromString($held)->getIfd(0)->getTagValue(0x9999), "padding $padding");
+				self::assertCount(71, TTIFFDocument::scanStream(TestIOHelper::dataResource($held))->getIfd(0)->getTagValue(0x9999), "padding $padding");
+				$over = $rationals(72, $padding);
+				foreach (['whole', 'scanned'] as $how) {
+					try {
+						$how === 'whole' ? TTIFFDocument::fromString($over) : TTIFFDocument::scanStream(TestIOHelper::dataResource($over));
+						self::fail("seventy-two rationals are held, $how, padding $padding");
+					} catch (\Prado\Exceptions\TIOException $e) {
+						self::assertStringContainsString('more than the 8 parts', $e->getMessage(), "$how, padding $padding");
+					}
+				}
+			}
+
+			// A directory inside metadata that is over a ceiling reads as absent, and says so.
+			$reader = new TTIFFDocument();
+			$reader->setIsBigEndian(false);
+			self::assertSame([null, 0], $reader->readIfdAt($rationals(72, 0), 8));
+			self::assertCount(1, $reader->getWarnings());
+			self::assertStringStartsWith('IFD at 8 was not read: The data holds more than the 8 parts', $reader->getWarnings()[0]);
+			[$ifd] = $reader->readIfdAt($rationals(71, 0), 8);
+			self::assertCount(71, $ifd->getTagValue(0x9999));
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+	}
+
+	/**
+	 * Builds a little-endian TIFF of one directory: a width, strip offsets, and byte counts
+	 * as given, with the strips after the values.
+	 * @param ?int[] $counts The byte counts the file states, or null for no such field.
+	 * @param string ...$strips The strips.
+	 */
+	private function stripsTiff(?array $counts, string ...$strips): string
+	{
+		$fields = [256 => [2], 273 => array_fill(0, count($strips), 0)] + ($counts === null ? [] : [279 => $counts]);
+		$at = 8 + 2 + 12 * count($fields) + 4;
+		$areas = [];
+		foreach ($fields as $id => $values) {
+			if (count($values) > 1) {
+				$areas[$id] = $at;
+				$at += 4 * count($values);
+			}
+		}
+		foreach ($strips as $index => $strip) {
+			$fields[273][$index] = $at;
+			$at += strlen($strip);
+		}
+		$table = '';
+		$data = '';
+		foreach ($fields as $id => $values) {
+			$packed = implode('', array_map(static fn (int $value): string => pack('V', $value), $values));
+			$table .= pack('vvV', $id, TTIFFDataType::ULong, count($values)) . (isset($areas[$id]) ? pack('V', $areas[$id]) : str_pad($packed, 4, "\0"));
+			$data .= isset($areas[$id]) ? $packed : '';
+		}
+		return "II*\0" . pack('V', 8) . pack('v', count($fields)) . $table . pack('V', 0) . $data . implode('', $strips);
+	}
+
+	public function testStripsThatCannotBeToldApartAreReportedAndTheWriteRefused()
+	{
+		// Two offsets and one byte count: nothing says where a strip ends, so none is held.
+		// The file was written all the same, twelve bytes shorter, its offsets naming
+		// places in the new layout where the strips no longer were.
+		$cases = [
+			'tag 273 has 2 offsets but 1 byte counts' => $this->stripsTiff([12], 'STRIP-ONE!!!', 'STRIP-TWO!!!'),
+			'tag 273 has 2 offsets but 0 byte counts' => $this->stripsTiff([], 'STRIP-ONE!!!', 'STRIP-TWO!!!'),
+			'tag 273 has 2 offsets and no byte counts (tag 279)' => $this->stripsTiff(null, 'STRIP-ONE!!!', 'STRIP-TWO!!!'),
+		];
+		foreach ($cases as $why => $bytes) {
+			$readers = [
+				'whole' => static fn (): TTIFFDocument => TTIFFDocument::fromString($bytes),
+				'scanned' => static fn (): TTIFFDocument => TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes), null, null, true),
+			];
+			foreach ($readers as $how => $read) {
+				$tiff = $read();
+				$ifd = $tiff->getIfd(0);
+				$offsets = $ifd->getTag(273)->getValues();
+				self::assertSame([$why], $tiff->getWarnings(), $how);
+				self::assertSame([[$ifd, 273, $why]], $tiff->getUnplacedBlocks(), $how);
+				$writes = [
+					'toBinary' => static fn () => $tiff->toBinary(),
+					'streamTo' => static fn () => $tiff->streamTo(TestIOHelper::memoryResource()),
+					'getComposedLength' => static fn () => $tiff->getComposedLength(),
+				];
+				foreach ($writes as $name => $write) {
+					try {
+						$write();
+						self::fail("$name wrote a document that names strips it does not hold, $how");
+					} catch (\Prado\Exceptions\TIOException $e) {
+						self::assertSame("TIFF data is invalid: $why, so the blocks it names cannot be told apart and a write would lose them.", $e->getMessage(), "$name, $how");
+					}
+				}
+				self::assertSame($offsets, $ifd->getTag(273)->getValues(), "nothing was changed by the refusal, $how");
+				self::assertNull($ifd->getTag(273)->getExternalData(), $how);
+
+				// The caller may write it without them, and says so.
+				self::assertSame(1, $tiff->removeUnplacedBlocks(), $how);
+				self::assertSame([256], array_keys($ifd->getTags()), $how);
+				self::assertSame([], $tiff->getUnplacedBlocks(), $how);
+				self::assertSame(0, $tiff->removeUnplacedBlocks(), $how);
+				self::assertSame([256], array_keys(TTIFFDocument::fromString($tiff->toBinary())->getIfd(0)->getTags()), $how);
+			}
+		}
+
+		// A scan that leaves the strips where they are captures none, and has none to lose.
+		$bytes = $this->stripsTiff([12], 'STRIP-ONE!!!', 'STRIP-TWO!!!');
+		$scanned = TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes));
+		self::assertSame([], $scanned->getUnplacedBlocks());
+		self::assertSame([], $scanned->getWarnings());
+		self::assertSame([256, 273, 279], array_keys(TTIFFDocument::fromString($scanned->toBinary())->getIfd(0)->getTags()));
+
+		// Offsets that are no numbers name no blocks: there is nothing to lose.
+		$none = "II*\0" . pack('V', 8) . pack('v', 1) . pack('vvVV', 273, TTIFFDataType::URational, 1, 26) . pack('V', 0) . pack('VV', 8, 1);
+		$tiff = TTIFFDocument::fromString($none);
+		self::assertSame([], $tiff->getUnplacedBlocks());
+		self::assertSame([], $tiff->getWarnings());
+		self::assertSame(strlen($none), strlen($tiff->toBinary()));
+	}
+
+	public function testAFieldOfUnplacedBlocksIsNoLongerOneOnceItIsChanged()
+	{
+		$bytes = $this->stripsTiff([12], 'STRIP-ONE!!!', 'STRIP-TWO!!!');
+
+		// Given its blocks, the field is written with them and the lengths that are true.
+		$tiff = TTIFFDocument::fromString($bytes);
+		$tiff->getIfd(0)->getTag(273)->setExternalData(['STRIP-ONE!!!', 'STRIP-TWO!!!']);
+		self::assertSame([], $tiff->getUnplacedBlocks());
+		$round = TTIFFDocument::fromString($tiff->toBinary());
+		self::assertSame(['STRIP-ONE!!!', 'STRIP-TWO!!!'], $round->getIfd(0)->getTag(273)->getExternalData());
+		self::assertSame([12, 12], $round->getIfd(0)->getTagValue(279));
+		self::assertSame([], $round->getWarnings());
+
+		// Replaced by a field of the caller's own, it is the caller's.
+		$tiff = TTIFFDocument::fromString($bytes);
+		$tiff->getIfd(0)->setTagValues(273, TTIFFDataType::ULong, [1, 2]);
+		self::assertSame([], $tiff->getUnplacedBlocks());
+		self::assertSame([1, 2], TTIFFDocument::fromString($tiff->toBinary())->getIfd(0)->getTagValue(273));
+
+		// Removed, or gone with its directory, it is no field at all.
+		$tiff = TTIFFDocument::fromString($bytes);
+		$tiff->getIfd(0)->removeTag(273);
+		self::assertSame([], $tiff->getUnplacedBlocks());
+		self::assertSame([256, 279], array_keys(TTIFFDocument::fromString($tiff->toBinary())->getIfd(0)->getTags()));
+		$tiff = TTIFFDocument::fromString($bytes);
+		$tiff->removeIfd(0);
+		self::assertSame([], $tiff->getUnplacedBlocks());
+		self::assertSame("II*\0\0\0\0\0", $tiff->toBinary());
+	}
+
+	public function testAStripThatRunsPastTheDataIsWhatTheDataHoldsOfIt()
+	{
+		// One strip stated longer than the data used to cost the field every strip it had:
+		// none was held, and the rewrite had none.  The strip is what there is of it.
+		$bytes = $this->stripsTiff([12, 500], 'STRIP-ONE!!!', 'STRIP-TWO!!!');
+		$why = 'tag 273 has 1 of its blocks cut short: each runs past the data, or has a negative offset or byte count';
+		$whole = TTIFFDocument::fromString($bytes);
+		self::assertSame(['STRIP-ONE!!!', 'STRIP-TWO!!!'], $whole->getIfd(0)->getTag(273)->getExternalData());
+		self::assertSame([$why], $whole->getWarnings());
+		self::assertSame([], $whole->getUnplacedBlocks());
+		self::assertSame([], $whole->getUnownedRanges());
+
+		$source = TestIOHelper::dataResource($bytes);
+		$scanned = TTIFFDocument::scanStream($source, null, null, true);
+		self::assertSame([$why], $scanned->getWarnings());
+		self::assertSame(24, $scanned->getDeferredLength());
+		self::assertSame(0, $whole->getDeferredLength());
+		self::assertSame($whole->toBinary(), $scanned->toBinary());
+
+		// The write states the lengths that are true of the strips.
+		$round = TTIFFDocument::fromString($whole->toBinary());
+		self::assertSame([12, 12], $round->getIfd(0)->getTagValue(279));
+		self::assertSame(['STRIP-ONE!!!', 'STRIP-TWO!!!'], $round->getIfd(0)->getTag(273)->getExternalData());
+		self::assertSame([], $round->getWarnings());
+
+		// A strip that begins past the end of the data is no bytes at all.
+		$past = substr_replace($bytes, pack('V', strlen($bytes) + 100), 8 + 2 + 12 * 3 + 4 + 4, 4);
+		foreach ([TTIFFDocument::fromString($past), TTIFFDocument::scanStream(TestIOHelper::dataResource($past), null, null, true)] as $tiff) {
+			self::assertSame([$why], $tiff->getWarnings());
+			self::assertSame(['STRIP-ONE!!!', ''], array_map(static fn ($block): string => is_string($block) ? $block : $block->read(), $tiff->getIfd(0)->getTag(273)->getExternalData()));
+		}
+		fclose($source);
+	}
+
+	public function testTheLengthOfAWriteIsKnownWithoutWritingIt()
+	{
+		$tiff = $this->sampleDocument(true);
+		self::assertSame(strlen($tiff->toBinary()), $tiff->getComposedLength());
+		// A value pinned past everything else is where the document ends.
+		$note = $tiff->getIfd(0)->setTagValues(37500, TTIFFDataType::Undefined, str_repeat("\xAB", 64));
+		$note->setOffset(0x400);
+		$note->setPreserveOffset(true);
+		self::assertSame(0x440, $tiff->getComposedLength());
+		self::assertSame(0x440, strlen($tiff->toBinary()));
+		self::assertSame(8, (new TTIFFDocument())->getComposedLength());
+
+		// And the zeros ahead of a pinned value are written a piece at a time.
+		$small = new TSmallGapDocument();
+		$small->addIfd($tiff->getIfd(0));
+		$target = TestIOHelper::memoryResource();
+		self::assertSame(0x440, $small->streamTo($target));
+		rewind($target);
+		self::assertSame($small->toBinary(), stream_get_contents($target));
+		fclose($target);
 	}
 
 	public function testParseWarnsOnAnIfdOutsideTheData()
@@ -545,4 +860,13 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertFalse($ifd->hasTag(305));
 		self::assertNull($ifd->getTagValue(305));
 	}
+}
+
+/**
+ * A document that fills the gap ahead of a pinned value seven bytes at a time, so that a
+ * gap of a few hundred bytes is written the way one of gigabytes is.
+ */
+class TSmallGapDocument extends TTIFFDocument
+{
+	protected const GapPiece = 7;
 }

@@ -319,7 +319,9 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 				self::assertNotContains($id, TOpenEXIF::PictureTags, "$group field $id is known already");
 			}
 		}
-		// What stores the raster of a TIFF file is the picture.
+		// What stores the raster of a TIFF file is the picture, and each field kept as the
+		// picture's stays with it when the file's EXIF is replaced.
+		self::assertSame([], array_values(array_diff(TOpenEXIF::PictureTags, TTIFF::ImageTags)));
 		foreach ([...TTIFF::ImageTags, ...TTIFF::ResolutionTags, ...TOpenEXIF::PictureTags] as $id) {
 			self::assertSame(0, TOpenEXIF::category(TOpenEXIF::MainSpace, $id), "field $id");
 		}
@@ -329,7 +331,10 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category(TEXIFTags::GPS, 315));
 		self::assertSame(0, TOpenEXIF::category(TEXIFTags::Interoperability, 4096));
 		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category(TEXIFTags::Interoperability, 3));
-		self::assertSame(0, TOpenEXIF::category('', 0x7777), 'a directory behind any other pointer is left as it is');
+		// A directory behind any other pointer holds ids there is no table for: none of its
+		// fields is known, whatever its id would be in a directory that has one.
+		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category('', 0x7777));
+		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category('', 315));
 	}
 
 	public function testTheTimeAPositionWasFixedGoesWithTheOtherTimes()
@@ -399,6 +404,103 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame("an artist, by its id\0", $private->getTag(315)->getValues());
 		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::Location));
 		self::assertSame(['fields of unknown purpose' => '1 field, 4 bytes: not a field this library knows'], $exif->getUnreadData());
+		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame([], $exif->getIfd0()->getTags());
+	}
+
+	public function testTheFieldsOfADirectoryThereIsNoTableForAreOfUnknownPurpose()
+	{
+		// The two Kodak pointers are known and kept, and lead to directories whose ids this
+		// library has no table for.  Every field there was kept whatever it was, by a scrub
+		// of everything too, and nothing was said of it: an artist and a copyright line by
+		// their ids in the first directory stayed in the file with an empty report.
+		$build = static function (): TEXIF {
+			$exif = new TEXIF();
+			$exif->getIfd0()->setTagValues(33434, TTIFFDataType::URational, [[1, 60]]);
+			$kodak = new TTIFFIfd();
+			$exif->getIfd0()->setTagValues(50030, TTIFFDataType::ULong, [0])->setSubIfd($kodak);
+			$kodak->setTagValues(315, TTIFFDataType::Ascii, "SECRET-kodak.Artist\0");
+			$kodak->setTagValues(33432, TTIFFDataType::Ascii, "SECRET-kodak.Copyright\0");
+			return TEXIF::fromSegment($exif->toBinary());
+		};
+		$exif = $build();
+		self::assertNotNull($exif->getIfd0()->getTag(50030)->getSubIfd(), 'the directory is read');
+		$report = ['fields of unknown purpose' => '2 fields, 43 bytes: not a field this library knows'];
+		self::assertSame($report, $exif->getUnreadData());
+		self::assertSame($report, $exif->getUnreadData(TPrivacyCategory::UnknownBlock));
+		self::assertSame([], $exif->getUnreadData(TPrivacyCategory::UnreadCarrier));
+
+		// Their ids say nothing of them: no category but the unknown removes one.
+		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+		self::assertStringContainsString('SECRET-kodak.Artist', $exif->toBinary());
+		self::assertSame(2, $exif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$round = TEXIF::fromSegment($exif->toBinary());
+		self::assertStringNotContainsString('SECRET', $round->toBinary());
+		self::assertSame([33434], array_keys($round->getIfd0()->getTags()), 'the pointer goes with the directory it emptied');
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData());
+
+		// A scrub of everything through a container is the same.
+		$segment = $build()->toSegment();
+		$jpeg = TJPEG::fromString("\xFF\xD8\xFF\xE1" . pack('n', 2 + strlen($segment)) . $segment . "\xFF\xD9");
+		self::assertSame(['EXIF fields of unknown purpose' => $report['fields of unknown purpose']], $jpeg->getUnreadData());
+		self::assertSame(2, $jpeg->clearPrivateData());
+		self::assertStringNotContainsString('SECRET', $jpeg->toBinary());
+		self::assertSame([], TJPEG::fromString($jpeg->toBinary())->getUnreadData());
+	}
+
+	public function testACarrierFieldInADirectoryItIsNotReadFromIsAnUnreadCarrier()
+	{
+		// An XMP packet, an IPTC record set and a Photoshop resource block are read from
+		// the fields of the first directory, and by a TIFF file from those of its pages.
+		// In any other directory the field is the picture's by its id and was kept, with
+		// whatever its carrier held: read by nothing, cleaned by nothing, and unreported.
+		$build = static function (): TEXIF {
+			$exif = new TEXIF();
+			$exif->getIfd0()->setTagValues(33434, TTIFFDataType::URational, [[1, 60]]);
+			$under = new TTIFFIfd();
+			$exif->getIfd0()->setTagValues(TTIFFDocument::SubIfdsTag, TTIFFDataType::ULong, [0])->setSubIfd($under);
+			$under->setTagValues(256, TTIFFDataType::ULong, [1]);
+			$under->setTagValues(TEXIF::XmpTag, TTIFFDataType::Undefined, 'SECRET-underxmp');
+			$under->setTagValues(TEXIF::IptcTag, TTIFFDataType::Undefined, 'SECRET-underiptc');
+			$second = new TTIFFIfd();
+			$exif->getTiff()->addIfd($second);
+			$second->setTagValues(256, TTIFFDataType::ULong, [1]);
+			$second->setTagValues(TEXIF::IrbTag, TTIFFDataType::Undefined, 'SECRET-secondirb');
+			return TEXIF::fromSegment($exif->toBinary());
+		};
+		$what = 'an XMP packet, an IPTC record set or a Photoshop resource block in a directory it is not read from';
+		$exif = $build();
+		self::assertSame(['carrier fields not read' => "3 fields, 47 bytes: $what"], $exif->getUnreadData());
+		self::assertSame([], $exif->getUnreadData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnreadCarrier & ~TPrivacyCategory::Thumbnail));
+		self::assertSame(3, $exif->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertStringNotContainsString('SECRET', $exif->toBinary());
+		self::assertSame([], TEXIF::fromSegment($exif->toBinary())->getUnreadData());
+
+		// In a TIFF file the fields of a page are the file's, which answers for them; the
+		// ones of a picture under a page are still read by nothing.
+		$exif = $build();
+		$exif->setIsTiffFile(true);
+		self::assertSame(['carrier fields not read' => "2 fields, 31 bytes: $what"], $exif->getUnreadData());
+		$exif->setSignature('');
+		$file = TTIFF::fromString($exif->toBinary());
+		self::assertSame(['EXIF carrier fields not read', 'Photoshop fields of other pages not read'], array_keys($file->getUnreadData()));
+		self::assertSame(3, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertStringNotContainsString('SECRET', $file->toBinary());
+		self::assertSame([], TTIFF::fromString($file->toBinary())->getUnreadData());
+
+		// Behind a pointer of unknown purpose the id says nothing, of a carrier either: the
+		// directory goes with its pointer, which is the one thing counted.
+		$exif = new TEXIF();
+		$private = new TTIFFIfd();
+		$exif->getIfd0()->setTagValues(0x7778, TTIFFDataType::ULong, [0])->setSubIfd($private);
+		$private->setTagValues(TEXIF::XmpTag, TTIFFDataType::Undefined, 'SECRET-privatexmp');
+		$deeper = new TTIFFIfd();
+		$private->setTagValues(0x7779, TTIFFDataType::ULong, [0])->setSubIfd($deeper);
+		$deeper->setTagValues(TEXIF::IptcTag, TTIFFDataType::Undefined, 'SECRET-deeperiptc');
+		self::assertSame(['fields of unknown purpose' => '1 field, 4 bytes: not a field this library knows'], $exif->getUnreadData());
+		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::UnreadCarrier));
 		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::UnknownBlock));
 		self::assertSame([], $exif->getIfd0()->getTags());
 	}

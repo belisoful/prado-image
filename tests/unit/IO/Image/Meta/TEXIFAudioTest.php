@@ -310,4 +310,106 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		self::expectException(TIOException::class);
 		TEXIFAudio::fromString($riff);
 	}
+
+	public function testAFileThatWasOnlyReadIsWrittenAsItWasRead()
+	{
+		// Other lists beside an Exif list that holds nothing, an attribute id used twice,
+		// and a last attribute with no byte to pad it: all of it is the file's.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$fmt = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8));
+		$info = $chunk('LIST', 'INFO' . $chunk('INAM', "Title\0"));
+		$cues = $chunk('LIST', 'adtl' . $chunk('labl', pack('V', 1) . "a cue\0"));
+		$data = $chunk('data', str_repeat("\x80", 100));
+		$wave = static fn (string ...$chunks): string => 'RIFF' . pack('V', 4 + strlen(implode('', $chunks))) . 'WAVE' . implode('', $chunks);
+
+		$empty = $wave($fmt, $info, $chunk('LIST', 'exif'), $cues, $data);
+		$audio = TEXIFAudio::fromString($empty);
+		self::assertTrue($audio->getHasExifList());
+		self::assertSame([], $audio->getAttributes());
+		self::assertSame($empty, $audio->toBinary());
+
+		$list = 'exif' . $chunk('ever', '0230') . $chunk('ecor', "first\0") . $chunk('ecor', "second\0") . 'emdl' . pack('V', 5) . 'model';
+		$twice = $wave($fmt, 'LIST' . pack('V', strlen($list)) . $list . "\0", $data);
+		$audio = TEXIFAudio::fromString($twice);
+		self::assertSame('first', $audio->getManufacturer(), 'the first of an id is the attribute');
+		self::assertSame($twice, $audio->toBinary());
+
+		// Setting what an attribute already holds, or removing one the list lacks, is no change.
+		$audio->setManufacturer('first');
+		$audio->setRelatedImage(null);
+		self::assertSame($twice, $audio->toBinary());
+
+		// A changed attribute is replaced where it stands, and the second of its id goes;
+		// the others keep their place and their bytes.
+		$audio->setManufacturer('other');
+		$round = TRIFF::fromString($audio->toBinary());
+		self::assertSame(['ever', 'ecor', 'emdl'], array_map(static fn ($c) => $c->getType(), $round->getList('exif')->getChunks()));
+		self::assertSame("other\0", $round->getList('exif')->getChunk('ecor')->getData());
+		self::assertSame('model', $round->getList('exif')->getChunk('emdl')->getData());
+
+		// Removing the last attribute takes the Exif list, and that list alone.
+		$audio = TEXIFAudio::fromString($wave($fmt, $info, $chunk('LIST', 'exif' . $chunk('ever', '0230')), $cues, $data));
+		$audio->setAttribute('ever', null);
+		self::assertSame($wave($fmt, $info, $cues, $data), $audio->toBinary());
+
+		// An id is four characters, however it is given.
+		$audio->setAttribute('ab', 'short id');
+		self::assertSame('short id', $audio->getAttribute('ab'));
+		self::assertSame(['ab  ' => 'short id'], $audio->getAttributes());
+		self::assertSame('short id', TEXIFAudio::fromString($audio->toBinary())->getAttribute('ab  '));
+	}
+
+	public function testABigEndianFileKeepsItsByteOrder()
+	{
+		$chunk = static fn (string $id, string $data): string => $id . pack('N', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+		$body = 'WAVE' . $chunk('fmt ', pack('nnNNnn', 1, 1, 8000, 8000, 1, 8)) . $chunk('LIST', 'exif' . $chunk('ever', '0230') . $chunk('ecor', "Maker\0")) . $chunk('data', str_repeat("\x80", 10));
+		$bytes = 'RIFX' . pack('N', strlen($body)) . $body;
+		$audio = TEXIFAudio::fromString($bytes);
+		self::assertSame('Maker', $audio->getManufacturer());
+		self::assertSame($bytes, $audio->toBinary());
+
+		$audio->setModel('Model');
+		$round = TEXIFAudio::fromString($audio->toBinary());
+		self::assertSame(['0230', 'Maker', 'Model'], [$round->getVersion(), $round->getManufacturer(), $round->getModel()]);
+		self::assertStringContainsString('emdl' . pack('N', 6) . "Model\0", $audio->toBinary());
+
+		// A list made where the file had none is in the file's byte order as well.
+		$plain = 'WAVE' . $chunk('data', str_repeat("\x80", 10));
+		$audio = TEXIFAudio::fromString('RIFX' . pack('N', strlen($plain)) . $plain);
+		$audio->setVersion('0230');
+		self::assertStringContainsString('LIST' . pack('N', 16) . 'exif' . 'ever' . pack('N', 4) . '0230', $audio->toBinary());
+	}
+
+	public function testTheAttributesCountAgainstThePartCeiling()
+	{
+		// Each attribute is eight bytes on disk and a part in memory: read uncounted, a
+		// file under the file ceiling ended the process.
+		$list = 'exif';
+		for ($i = 0; $i < 400; $i++) {
+			$list .= sprintf('e%03d', $i) . pack('V', 0);
+		}
+		$body = 'WAVE' . 'LIST' . pack('V', strlen($list)) . $list;
+		$bytes = 'RIFF' . pack('V', strlen($body)) . $body;
+		self::assertCount(400, TEXIFAudio::fromString($bytes)->getAttributes());
+
+		\Prado\IO\Image\TImageFile::setMaxParts(100);
+		try {
+			self::assertFalse(TEXIFAudio::isExifAudio($bytes), 'a file that is refused is not one');
+			TEXIFAudio::fromString($bytes);
+			self::fail('more attributes than the part ceiling allows were read');
+		} catch (\Prado\Exceptions\TIOException $e) {
+			self::assertStringContainsString('parts', $e->getMessage());
+		} finally {
+			\Prado\IO\Image\TImageFile::setMaxParts(null);
+		}
+	}
+
+	public function testAStreamIsReadFromItsStart()
+	{
+		$bytes = $this->waveBytes(['ever' => '0300']);
+		$stream = TestIOHelper::dataResource($bytes);
+		fseek($stream, 0, SEEK_END);
+		self::assertSame('0300', TEXIFAudio::fromStream($stream)->getVersion());
+		fclose($stream);
+	}
 }

@@ -10,6 +10,8 @@
 
 namespace Prado\IO\Compression;
 
+use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Filter\TStreamCodecFilter;
 
 /**
@@ -21,7 +23,8 @@ use Prado\IO\Filter\TStreamCodecFilter;
  * differences and {@see DecodeName} accumulates.  {@see registerOnce()} registers both.
  *
  * The row geometry is passed as the attach-time parameter array: `columns` (pixels per
- * row, required) and `samples` (channels per pixel, default 1).  The filter holds no
+ * row, required) and `samples` (channels per pixel, default 1), each a whole number.  A
+ * geometry the filter cannot use is refused when it is attached.  The filter holds no
  * algorithm of its own: it drives the same incremental
  * {@see THorizontalPredictorEncoder}/{@see THorizontalPredictorDecoder} engine that
  * {@see THorizontalPredictor} uses, so it carries at most one partial row between chunks
@@ -73,17 +76,21 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 
 	/**
 	 * Picks the engine from the filter name and the row geometry from the attach-time
-	 * parameters when PHP creates the filter.  Invalid geometry fails the attach rather
-	 * than throwing, so the geometry is validated here before the engine is built.
-	 * @return bool Whether `columns` (and any `samples`) form a valid positive geometry.
+	 * parameters when PHP creates the filter.  A geometry that cannot be used is thrown
+	 * from here: answered with false, PHP reports it with a warning of its own.
+	 * @throws TInvalidDataValueException When the parameters are not an array with a
+	 *   whole-number `columns` and, if it has one, a whole-number `samples`.
+	 * @throws TIOException When the columns or the samples are not positive, or a row of
+	 *   them is longer than a length can be.
+	 * @return bool Always true.
 	 */
 	public function onCreate(): bool
 	{
-		$params = is_array($this->params) ? $this->params : [];
-		$columns = (int) ($params['columns'] ?? 0);
-		$samples = (int) ($params['samples'] ?? 1);
-		if ($columns < 1 || $samples < 1) {
-			return false;
+		$params = $this->params;
+		$columns = is_array($params) ? ($params['columns'] ?? null) : null;
+		$samples = is_array($params) ? ($params['samples'] ?? 1) : null;
+		if (!is_int($columns) || !is_int($samples)) {
+			throw new TInvalidDataValueException('compressionfilter_parameters_invalid', $this->filtername, get_debug_type($params));
 		}
 		$this->_codec = ($this->filtername === static::DecodeName)
 			? THorizontalPredictor::decoder($columns, $samples)

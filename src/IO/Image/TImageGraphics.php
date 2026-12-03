@@ -10,7 +10,6 @@
 
 namespace Prado\IO\Image;
 
-use Prado\Exceptions\TConfigurationException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 
@@ -243,7 +242,7 @@ class TImageGraphics
 	 * Sets (or clears, when null) the default graphics library mode.
 	 * @param ?string $mode A {@see TImageGraphicsMode} name, or null to auto-select.
 	 * @throws TInvalidDataValueException When the name is not a graphics library.
-	 * @throws TConfigurationException When the library's extension is not loaded.
+	 * @throws TIOException When the library's extension is not loaded.
 	 */
 	public static function setDefaultMode(?string $mode): void
 	{
@@ -257,7 +256,7 @@ class TImageGraphics
 	 * Resolves a mode name to a loaded library, applying the default for null.
 	 * @param ?string $mode A {@see TImageGraphicsMode} name, or null for the default.
 	 * @throws TInvalidDataValueException When the name is not a graphics library.
-	 * @throws TConfigurationException When no graphics library is available or the named
+	 * @throws TIOException When no graphics library is available or the named
 	 *   library's extension is not loaded.
 	 * @return string The resolved {@see TImageGraphicsMode} name.
 	 */
@@ -266,7 +265,7 @@ class TImageGraphics
 		if ($mode === null) {
 			$mode = static::getDefaultMode();
 			if ($mode === null) {
-				throw new TConfigurationException('imagegraphics_library_required');
+				throw new TIOException('imagegraphics_library_required');
 			}
 			return $mode;
 		}
@@ -274,7 +273,7 @@ class TImageGraphics
 			throw new TInvalidDataValueException('imagegraphics_mode_invalid', $mode);
 		}
 		if (!static::hasMode($mode)) {
-			throw new TConfigurationException('imagegraphics_mode_unavailable', $mode);
+			throw new TIOException('imagegraphics_mode_unavailable', $mode);
 		}
 		return $mode;
 	}
@@ -284,7 +283,7 @@ class TImageGraphics
 	 * implementations are stateless and shared.
 	 * @param ?string $mode A {@see TImageGraphicsMode} name, or null for the default.
 	 * @throws TInvalidDataValueException When the name is not a graphics library.
-	 * @throws TConfigurationException When the library is not available.
+	 * @throws TIOException When the library is not available.
 	 * @return IImageGraphicsLibrary The library.
 	 */
 	public static function getLibrary(?string $mode = null): IImageGraphicsLibrary
@@ -297,7 +296,7 @@ class TImageGraphics
 	/**
 	 * Returns the library an image object belongs to.
 	 * @param \GdImage|\Imagick $image The image.
-	 * @throws TConfigurationException When the image's own library is not available.
+	 * @throws TIOException When the image's own library is not available.
 	 * @return IImageGraphicsLibrary The image's library.
 	 */
 	public static function getLibraryOf(\GdImage|\Imagick $image): IImageGraphicsLibrary
@@ -391,27 +390,53 @@ class TImageGraphics
 	 * @param int $height The height in pixels.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to build in; null for the default.
 	 * @throws TInvalidDataValueException When the mode name is not a graphics library.
-	 * @throws TConfigurationException When no graphics library is available.
+	 * @throws TIOException When no graphics library is available.
 	 * @return false|\GdImage|\Imagick The image, or false on failure.
 	 */
 	public static function fromRgbPixels(string $rgb, int $width, int $height, ?string $mode = null): false|\GdImage|\Imagick
 	{
-		if (strlen($rgb) < 3 * $width * $height) {
-			return false;   // fewer pixels than the dimensions state
+		if ($width < 1 || $height < 1 || strlen($rgb) < 3 * $width * $height) {
+			return false;   // no picture, or fewer pixels than the dimensions state
 		}
 		return static::getLibrary($mode)->fromRgbPixels($rgb, $width, $height);
 	}
 
 	/**
-	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  The dimensions the
-	 * bytes state are read first, and a picture of more pixels than the
-	 * {@see getMaxDecodedPixels() ceiling} is not given to the library at all.
+	 * Returns the size of the picture encoded image bytes state, as the library that
+	 * would decode them reads it and without decoding a pixel.  It is what
+	 * {@see decode()} asks of the library before it decodes, so it tells a caller
+	 * beforehand what that will do: a size over the
+	 * {@see getMaxDecodedPixels() ceiling} is refused there, and bytes that state none
+	 * are not decoded.
+	 * @param string $bytes The encoded image bytes.
+	 * @param ?string $mode The {@see TImageGraphicsMode} that would decode; null for the default.
+	 * @throws TInvalidDataValueException When the mode name is not a graphics library.
+	 * @throws TIOException When no graphics library is available.
+	 * @return ?array The [width, height] in pixels, or null when the library cannot tell
+	 *   before it decodes.  ImageMagick decodes every frame of a picture that has several
+	 *   and answers for them together: the width of the widest and the heights added up.
+	 */
+	public static function getEncodedSize(string $bytes, ?string $mode = null): ?array
+	{
+		return static::getLibrary($mode)->getEncodedSize($bytes);
+	}
+
+	/**
+	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  The size the bytes
+	 * state is asked first, twice over, and a picture of more pixels than the
+	 * {@see getMaxDecodedPixels() ceiling} is not given to a library to decode at all.
+	 * PHP's own reading of the header needs no library, so what it reads as too large is
+	 * refused the same on every installation.  Then the library that would decode is
+	 * asked ({@see getEncodedSize()}), because it sizes the picture it holds from the
+	 * header as it reads it, which is not always as PHP does; and bytes whose size it
+	 * cannot tell beforehand are not decoded, since what cannot be asked cannot be refused.
 	 * @param string $bytes The encoded image bytes.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to decode in; null for the default.
 	 * @throws TInvalidDataValueException When the mode name is not a graphics library.
-	 * @throws TConfigurationException When no graphics library is available.
+	 * @throws TIOException When no graphics library is available.
 	 * @throws TIOException When the picture states more pixels than the ceiling.
-	 * @return false|\GdImage|\Imagick The decoded image, or false when undecodable.
+	 * @return false|\GdImage|\Imagick The decoded image, or false when undecodable or of
+	 *   no size the library can tell before decoding.
 	 */
 	public static function decode(string $bytes, ?string $mode = null): false|\GdImage|\Imagick
 	{
@@ -419,7 +444,13 @@ class TImageGraphics
 		if ($size !== false) {
 			self::assertDecodedPixelCount($size[0], $size[1]);
 		}
-		return static::getLibrary($mode)->decode($bytes);
+		$library = static::getLibrary($mode);
+		$size = $library->getEncodedSize($bytes);
+		if ($size === null) {
+			return false;
+		}
+		self::assertDecodedPixelCount($size[0], $size[1]);
+		return $library->decode($bytes);
 	}
 
 	/**
@@ -465,11 +496,14 @@ class TImageGraphics
 	 * @param int $height The height in pixels.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to build in; null for the default.
 	 * @throws TInvalidDataValueException When the mode name is not a graphics library.
-	 * @throws TConfigurationException When no graphics library is available.
+	 * @throws TIOException When no graphics library is available.
 	 * @return false|\GdImage|\Imagick The image, or false on failure.
 	 */
 	public static function fromCmykPixels(string $cmyk, int $width, int $height, ?string $mode = null): false|\GdImage|\Imagick
 	{
+		if ($width < 1 || $height < 1 || strlen($cmyk) < 4 * $width * $height) {
+			return false;   // no picture, or fewer pixels than the dimensions state
+		}
 		return static::getLibrary($mode)->fromCmykPixels($cmyk, $width, $height);
 	}
 
@@ -523,6 +557,9 @@ class TImageGraphics
 	 */
 	public static function resampled(\GdImage|\Imagick $image, int $width, int $height): false|\GdImage|\Imagick
 	{
+		if ($width < 1 || $height < 1) {
+			return false;   // no picture of that size exists
+		}
 		return static::getLibraryOf($image)->resampled($image, $width, $height);
 	}
 

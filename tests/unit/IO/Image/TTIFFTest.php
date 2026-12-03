@@ -4,6 +4,7 @@ use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\TIFF\TTIFFDataType;
+use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TIFF\TTIFFTag;
 use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TPrivacyCategory;
@@ -439,4 +440,125 @@ class TTIFFTest extends PHPUnit\Framework\TestCase
 		$round = TTIFF::fromString($odd->toBinary());
 		self::assertSame(TTIFFDataType::URational, $round->getEXIF()->getIfd0()->getTag(TTIFF::ICCTag)->getType());
 	}
+
+	public function testNoMoreFieldsOfTheOtherPagesAreListedThanAreRead()
+	{
+		// Five pages after the first, each with a record set of its own; the first of them
+		// holds bytes that are no record set.  Every field of every page was listed, with
+		// a copy of its bytes and a function to write it, before the limit on how many are
+		// read was looked at: a file of small pages cost many times its length.
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$exif->getIfd0()->setTagValues(TTIFF::WidthTag, TTIFFDataType::ULong, [1]);
+		foreach ([1, 2, 3, 4, 5] as $number) {
+			$page = new TTIFFIfd();
+			$exif->getTiff()->addIfd($page);
+			$page->setTagValues(TTIFF::WidthTag, TTIFFDataType::ULong, [1]);
+			$page->setTagValues(TEXIF::IptcTag, TTIFFDataType::Undefined, $number === 1 ? 'SECRET-junk1' : "\x1C\x02\x50\x00\x0CSECRET-page$number\x1C\x02\x83\x00\x01L");
+		}
+		$bytes = $exif->toBinary();
+		$held = static fn (string $tiff): array => array_keys(array_filter(
+			TTIFF::fromString($tiff)->getTiff()->getIfds(),
+			static fn (TTIFFIfd $page): bool => $page->hasTag(TEXIF::IptcTag),
+		));
+		$rest = 'fields of other pages past those read';
+		$report = [
+			$rest => '3 fields, 69 bytes: XMP, IPTC and Photoshop fields of the pages after the first, past the 2 that are read',
+			'IPTC fields of other pages not read' => '1 field, 12 bytes: held by a page after the first, and not what the field is for or one more than are read',
+		];
+
+		$few = TFewCopiesTIFF::fromString($bytes);
+		self::assertSame($report, $few->getUnreadData());
+		self::assertSame([], $few->getUnreadData(TPrivacyCategory::UnknownBlock));
+		// A scrub of one category cleans the one that is read, and leaves and reports the rest.
+		self::assertSame(1, $few->clearPrivateData(TPrivacyCategory::Author));
+		$out = $few->toBinary();
+		self::assertStringNotContainsString('SECRET-page2', $out);
+		self::assertStringContainsString('SECRET-page5', $out);
+		self::assertSame($report, TFewCopiesTIFF::fromString($out)->getUnreadData());
+		self::assertSame([1, 2, 3, 4, 5], $held($out));
+
+		// The unread go whole, each kind by its place: the ones past those read, and the
+		// one among those read that is no record set.  The one that was read stays.
+		$few = TFewCopiesTIFF::fromString($bytes);
+		self::assertSame(2, $few->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		$out = $few->toBinary();
+		self::assertSame([2], $held($out));
+		self::assertStringContainsString('SECRET-page2', $out);
+		self::assertSame([], TFewCopiesTIFF::fromString($out)->getUnreadData());
+
+		// Everything leaves nothing, and a second scrub finds nothing.
+		$few = TFewCopiesTIFF::fromString($bytes);
+		self::assertSame(3, $few->clearPrivateData());
+		$out = $few->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame([2], $held($out));
+		$round = TFewCopiesTIFF::fromString($out);
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData());
+
+		// A file with no more fields than are read has none past them.
+		$all = TTIFF::fromString($bytes);
+		self::assertSame(['IPTC fields of other pages not read'], array_keys($all->getUnreadData()));
+		self::assertSame(4, $all->clearPrivateData(TPrivacyCategory::Author));
+	}
+
+	public function testAFileThatNamesStripsItCannotTellApartIsNotWrittenWithoutThem()
+	{
+		// The second page has two strip offsets and one byte count.  Its strips are not
+		// held, and the file was written all the same: shorter, with offsets that named
+		// places where the strips no longer were, and nothing said so.
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 1) . pack('vvVV', 256, 4, 1, 2) . pack('V', 26)
+			. pack('v', 3) . pack('vvVV', 256, 4, 1, 2) . pack('vvVV', 273, 4, 2, 68) . pack('vvVV', 279, 4, 1, 12)
+			. pack('V', 0) . pack('VV', 76, 88) . 'STRIP-ONE!!!STRIP-TWO!!!';
+		$why = 'tag 273 has 2 offsets but 1 byte counts';
+
+		$file = TTIFF::fromString($tiff);
+		self::assertSame([$why], $file->getTiff()->getWarnings());
+		self::assertCount(1, $file->getTiff()->getUnplacedBlocks());
+		$file->setWriteAsRead(true);
+		$source = TestIOHelper::dataResource($tiff);
+		$lazy = TTIFF::fromStreamLazy($source);
+		$target = TestIOHelper::memoryResource();
+		$writes = [
+			'toBinary' => static fn () => $file->toBinary(),
+			'getIsAsRead' => static fn () => $file->getIsAsRead(),
+			'streamTo' => static fn () => $file->streamTo(TestIOHelper::memoryResource()),
+			'a lazy streamTo' => static fn () => $lazy->streamTo($target),
+			'a lazy toBinary' => static fn () => $lazy->toBinary(),
+		];
+		foreach ($writes as $name => $write) {
+			try {
+				$write();
+				self::fail("$name wrote the file without its strips");
+			} catch (\Prado\Exceptions\TIOException $e) {
+				self::assertStringContainsString($why, $e->getMessage(), $name);
+			}
+		}
+		self::assertSame(0, ftell($target), 'nothing was written before the refusal');
+		// A scrub changes nothing of that: the file is refused, not written without them.
+		$file->clearPrivateData();
+		try {
+			$file->toBinary();
+			self::fail('a scrubbed file was written without its strips');
+		} catch (\Prado\Exceptions\TIOException $e) {
+			self::assertStringContainsString($why, $e->getMessage());
+		}
+
+		// Writing it without them is the caller's to choose.
+		foreach ([$file, $lazy] as $which) {
+			self::assertSame(1, $which->getTiff()->removeUnplacedBlocks());
+			$round = TTIFF::fromString($which->toBinary());
+			self::assertSame([256], array_keys($round->getTiff()->getIfd(1)->getTags()));
+			self::assertSame([], $round->getTiff()->getWarnings());
+		}
+		fclose($source);
+		fclose($target);
+	}
+}
+
+/** A TIFF that reads the carrier fields of fewer of its pages than most. */
+class TFewCopiesTIFF extends TTIFF
+{
+	public const MaxFurtherCopies = 2;
 }

@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\THorizontalPredictor;
 use Prado\IO\Compression\THorizontalPredictorFilter;
@@ -131,22 +132,67 @@ class THorizontalPredictorTest extends PHPUnit\Framework\TestCase
 		self::assertSame($expected, $this->runFilter(THorizontalPredictorFilter::EncodeName, $raw, 128, ['columns' => 64]));
 	}
 
-	public function testFilterRejectsMissingColumns()
+	public function testFilterRejectsAGeometryItCannotUse()
 	{
-		$h = fopen('php://temp', 'r+b');
-		$filter = @stream_filter_append($h, THorizontalPredictorFilter::EncodeName, STREAM_FILTER_READ, []);
-		self::assertFalse($filter, 'A filter without columns fails to attach.');
-		fclose($h);
+		set_error_handler(static function (int $level, string $message): bool {
+			throw new \ErrorException($message, 0, $level);
+		});
+		try {
+			// The geometry arrives as an array of named whole numbers.  Refused with an
+			// exception of the library's: a filter that answers false is PHP's warning, and
+			// so whatever an application's handler makes of one.
+			$unusable = [null, [], 64, 'columns', ['samples' => 3], ['columns' => '64'], ['columns' => 64.0], ['columns' => 64, 'samples' => '3']];
+			foreach ($unusable as $index => $params) {
+				$h = fopen('php://temp', 'r+b');
+				try {
+					stream_filter_append($h, THorizontalPredictorFilter::EncodeName, STREAM_FILTER_READ, $params);
+					self::fail("case $index was attached");
+				} catch (TInvalidDataValueException $e) {
+					self::assertSame('compressionfilter_parameters_invalid', $e->getErrorCode(), "case $index");
+				}
+				fclose($h);
+			}
+			// Whole numbers that are no geometry are the engine's to refuse, as it does
+			// when it is made directly.
+			foreach ([['columns' => 0], ['columns' => -4], ['columns' => 64, 'samples' => 0], ['columns' => 1 << 62, 'samples' => 4]] as $index => $params) {
+				foreach ([THorizontalPredictorFilter::EncodeName, THorizontalPredictorFilter::DecodeName] as $name) {
+					$h = fopen('php://temp', 'r+b');
+					try {
+						stream_filter_append($h, $name, STREAM_FILTER_READ, $params);
+						self::fail("geometry $index was attached");
+					} catch (TIOException $e) {
+						self::assertSame('horizontalpredictor_geometry_invalid', $e->getErrorCode(), "geometry $index");
+					}
+					fclose($h);
+				}
+			}
+		} finally {
+			restore_error_handler();
+		}
 	}
 
-	public function testFilterRejectsNonArrayParameters()
+	public function testARowLongerThanALengthCanBeIsNoGeometry()
 	{
-		// The geometry arrives as an array of named values; a bare number is not read as a
-		// column count, so the filter has no geometry and refuses to attach.
-		$h = fopen('php://temp', 'r+b');
-		$filter = @stream_filter_append($h, THorizontalPredictorFilter::EncodeName, STREAM_FILTER_READ, 64);
-		self::assertFalse($filter, 'A scalar parameter is not a row geometry.');
-		fclose($h);
+		// Columns and samples that are each a number and together are none: the row was
+		// measured as a float, and the engine failed on it with an error of PHP's.
+		$calls = [
+			static fn () => THorizontalPredictor::encode('abcdefgh', 1 << 62, 4),
+			static fn () => THorizontalPredictor::decode('abcdefgh', PHP_INT_MAX, 2),
+			static fn () => THorizontalPredictor::encoder(1 << 62, 4),
+			static fn () => THorizontalPredictor::decoder(PHP_INT_MAX, 2),
+		];
+		foreach ($calls as $index => $call) {
+			try {
+				$call();
+				self::fail("call $index took the geometry");
+			} catch (TIOException $e) {
+				self::assertStringContainsString('no longer than a length can be', $e->getMessage(), "call $index");
+			}
+		}
+		// The longest row there can be is still one.
+		self::assertSame('abcdefgh', THorizontalPredictor::decode(THorizontalPredictor::encode('abcdefgh', intdiv(PHP_INT_MAX, 4), 4), intdiv(PHP_INT_MAX, 4), 4));
+		$engine = THorizontalPredictor::decoder(intdiv(PHP_INT_MAX, 4), 4);
+		self::assertSame('abcdefgh', $engine->add(THorizontalPredictor::encode('abcdefgh', intdiv(PHP_INT_MAX, 4), 4)) . $engine->finish());
 	}
 
 	public function testBothNamesRegistered()

@@ -10,6 +10,7 @@
 
 namespace Prado\IO\Compression;
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Filter\TStreamCodecFilter;
 
 /**
@@ -31,6 +32,15 @@ use Prado\IO\Filter\TStreamCodecFilter;
  * $s = TStream::fromString($raw);
  * $s->appendFilter(TPackBitsFilter::EncodeName, STREAM_FILTER_READ);
  * $encoded = $s->getContents();
+ * ```
+ *
+ * The decoding direction takes one attach-time parameter, `maxLength`: the most bytes it
+ * decodes, after which the data counts as ended.  A few bytes of compressed data can
+ * stand for megabytes, and a caller that reads a stream to its end has no other limit to
+ * set.  Parameters the filter cannot use are refused when it is attached.
+ *
+ * ```php
+ * $s->appendFilter(TPackBitsFilter::DecodeName, STREAM_FILTER_READ, ['maxLength' => $rowBytes * $rows]);
  * ```
  *
  * Attach in read mode: the encoder's final packet is emitted when the input ends, which
@@ -74,15 +84,46 @@ class TPackBitsFilter extends TStreamCodecFilter
 	}
 
 	/**
-	 * Picks the engine from the filter name when PHP creates the filter.
+	 * Picks the engine from the filter name when PHP creates the filter, and gives the
+	 * decoder the ceiling the attach-time parameters state.
+	 * @throws TInvalidDataValueException When the parameters are not ones the filter takes.
 	 * @return bool Always true.
 	 */
 	public function onCreate(): bool
 	{
-		$this->_codec = ($this->filtername === static::DecodeName)
-			? TPackBitsCompressor::decoder()
-			: TPackBitsCompressor::encoder();
+		$limit = $this->readLimit();
+		if ($this->filtername === static::DecodeName) {
+			$this->_codec = TPackBitsCompressor::decoder($limit);
+			return true;
+		}
+		if ($limit !== null) {
+			// There is nothing to bound in what is compressed, and a parameter taken and
+			// not used is a ceiling the caller believes in.
+			throw new TInvalidDataValueException('compressionfilter_parameters_invalid', $this->filtername, get_debug_type($this->params));
+		}
+		$this->_codec = TPackBitsCompressor::encoder();
 		return true;
+	}
+
+	/**
+	 * Reads the most bytes to decode from the attach-time parameters.  Thrown from here,
+	 * a refusal is an exception of the library's; answered with false, PHP reports it
+	 * with a warning of its own.
+	 * @throws TInvalidDataValueException When the parameters are neither absent nor an
+	 *   array whose `maxLength`, if it has one, is a whole number of zero or more.
+	 * @return ?int The ceiling, or null when none was given.
+	 */
+	private function readLimit(): ?int
+	{
+		$params = $this->params;
+		if ($params === null || $params === '') {
+			return null;   // attached with no parameters
+		}
+		$limit = is_array($params) ? ($params['maxLength'] ?? null) : false;
+		if ($limit !== null && (!is_int($limit) || $limit < 0)) {
+			throw new TInvalidDataValueException('compressionfilter_parameters_invalid', $this->filtername, get_debug_type($params));
+		}
+		return $limit;
 	}
 
 	/**

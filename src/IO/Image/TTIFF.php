@@ -109,16 +109,33 @@ class TTIFF extends TImageFile
 	public const CompressionPackBits = 32773;
 
 	/**
-	 * The IFD0 tags a TIFF keeps when its EXIF is replaced: the raster and its layout
-	 * (dimensions, sampling, compression, photometrics, strips, tiles, colour tables,
-	 * YCbCr and JPEG fields, sub-images) and the carriers written through their own
-	 * setters — XMP (700), IPTC (33723), the Photoshop IRB (34377), and the ICC profile
-	 * (34675).  Every other IFD0 tag is the TIFF's EXIF metadata.
+	 * The IFD0 tags a TIFF keeps when its EXIF is replaced: the raster and whatever it is
+	 * read with (dimensions, sampling, compression and its options, photometrics, strips,
+	 * tiles, colour tables, inks, YCbCr and JPEG fields, sub-images; the fields TIFF/EP
+	 * and DNG add for a raw picture) and the carriers written through their own setters
+	 * — XMP (700), IPTC (33723), the Photoshop IRB (34377), and the ICC profile (34675).
+	 * Every other IFD0 tag is the TIFF's EXIF metadata.  Each field a scrub keeps as the
+	 * picture's ({@see TEXIF::PictureTags}) is one of these: removed with the metadata, a
+	 * fax-coded raster lost the options it is decoded by and a raw one all a converter
+	 * develops it from.
 	 */
 	public const ImageTags = [
+		// TIFF 6.0 and its supplements: the raster, its layout and its color
 		254, 255, 256, 257, 258, 259, 262, 263, 264, 265, 266, 273, 277, 278, 279, 280,
-		281, 284, 290, 291, 317, 318, 319, 320, 321, 322, 323, 324, 325, 330, 338, 339,
-		340, 341, 513, 514, 529, 530, 531, 532, 700, 33723, 34377, 34675,
+		281, 284, 286, 287, 288, 289, 290, 291, 292, 293, 297, 301, 317, 318, 319, 320,
+		321, 322, 323, 324, 325, 330, 332, 333, 334, 336, 338, 339, 340, 341, 342, 346,
+		347, 512, 513, 514, 515, 517, 518, 519, 520, 521, 529, 530, 531, 532, 559,
+		32995, 32996, 32997, 32998,   // Matteing, DataType, ImageDepth, TileDepth
+		33421, 33422, 37398, 37399,   // TIFF/EP: CFARepeatPatternDim, CFAPattern, TIFF/EPStandardID, SensingMethod
+		// DNG: the version, the mosaic, the levels, the crop, the color and the profiles
+		50706, 50707, 50710, 50711, 50712, 50713, 50714, 50715, 50716, 50717, 50718, 50719,
+		50720, 50721, 50722, 50723, 50724, 50725, 50726, 50727, 50728, 50729, 50730, 50731,
+		50732, 50733, 50734, 50737, 50738, 50739, 50741, 50778, 50779, 50780, 50829, 50830,
+		50831, 50832, 50833, 50834, 50879, 50931, 50932, 50934, 50935, 50936, 50937, 50938,
+		50939, 50940, 50941, 50964, 50965, 50969, 50970, 50972, 50973, 50974, 50975, 50981,
+		50982, 51008, 51009, 51022, 51041, 51044, 51058, 51089, 51090, 51091, 51107, 51108,
+		51109, 51110, 51111, 51112, 51125,
+		700, 33723, 34377, 34675,   // the carriers
 	];
 
 	/**
@@ -128,6 +145,25 @@ class TTIFF extends TImageFile
 	 * states them itself replaces them.
 	 */
 	public const ResolutionTags = [282, 283, 296];
+
+	/**
+	 * The IFD0 tags that say what form a raster is stored in, beside the ones
+	 * {@see encodeImage()} writes.  It writes strips of 8-bit RGB, or of one bit a pixel,
+	 * in one plane, in the fill order and the sample format that are the defaults; any of
+	 * these that the file held describes the raster that was replaced, and left in place
+	 * is read as describing the new one: its tiles (322 to 325) in place of the strips,
+	 * the picture they held still in the file; its planes (284), fill order (266), sample
+	 * format and range (339 to 341), palette (320), extra samples (338), inks (332 to
+	 * 337), fax options and counts (292, 293, 326 to 328), YCbCr fields (529 to 532),
+	 * JPEG fields (347, 512 to 521), mosaic (33421, 33422) and what was measured of its
+	 * samples.  {@see setImage()} removes each.
+	 */
+	public const RasterFormTags = [
+		263, 264, 265, 266, 280, 281, 284, 290, 291, 292, 293, 301, 320, 321, 322, 323,
+		324, 325, 326, 327, 328, 332, 333, 334, 336, 337, 338, 339, 340, 341, 342, 346,
+		347, 512, 513, 514, 515, 517, 518, 519, 520, 521, 529, 530, 531, 532, 559, 32995,
+		32996, 32997, 32998, 33421, 33422,
+	];
 
 	/** @var ?TEXIF The parsed metadata. */
 	private ?TEXIF $_exif = null;
@@ -278,6 +314,9 @@ class TTIFF extends TImageFile
 	 * bytes the file it was read from does, read again.  This is the comparison a write
 	 * makes when {@see setWriteAsRead()} asks for it, at the same cost, and it changes
 	 * nothing.
+	 * @throws TIOException When the file cannot be laid out at all: it names
+	 *   strips or tiles that cannot be told apart
+	 *   ({@see TTIFFDocument::getUnplacedBlocks()}).
 	 * @return bool Whether nothing in the file has changed since it was read; false for a
 	 *   file that was not read from bytes that are held.
 	 */
@@ -324,7 +363,7 @@ class TTIFF extends TImageFile
 	public static function fromStreamLazy(mixed $stream): static
 	{
 		return static::guardStream(static function () use ($stream): static {
-			if (is_resource($stream)) {
+			if (static::isStreamResource($stream)) {
 				$stream = TStream::fromResource($stream, false);
 			}
 			if ($stream instanceof StreamInterface && $stream->isSeekable()) {
@@ -342,6 +381,7 @@ class TTIFF extends TImageFile
 	 */
 	protected function readMetadataFromExif(): void
 	{
+		$this->_exif->setIsTiffFile(true);   // its first directory is the file's, strips in it or not
 		$ifd0 = $this->_exif->getIfd0();
 		$width = $ifd0->getTagValue(self::WidthTag);
 		$height = $ifd0->getTagValue(self::HeightTag);
@@ -361,8 +401,16 @@ class TTIFF extends TImageFile
 	 * strips or tiles, either planar configuration, either byte order and fill order,
 	 * unsigned, signed, and floating-point samples of 1 to 64 bits, the
 	 * uncompressed/PackBits/LZW/CCITT codings with either predictor, and the grayscale,
-	 * RGB, palette, CMYK, YCbCr, and L*a*b* photometrics.
+	 * RGB, palette, CMYK, YCbCr, and L*a*b* photometrics.  A file opened with
+	 * {@see fromStreamLazy()} is decoded like any other, each strip or tile read from the
+	 * source as its turn comes, so the source must still be open.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to build in; null for the default.
+	 * @throws TIOException When the raster is over the
+	 *   {@see TImageGraphics::getMaxPixels() pixel ceiling}, or a strip or tile left in the
+	 *   source is longer than the {@see TImageFile::getMaxFileSize() file ceiling} lets be
+	 *   read whole.
+	 * @throws TIOException When a strip or tile left in the source can no longer be
+	 *   read from it.
 	 * @return false|\GdImage|\Imagick The image, or false when the raster form is unsupported.
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
@@ -394,7 +442,10 @@ class TTIFF extends TImageFile
 	}
 
 	/**
-	 * Replaces the raster with an image, keeping the other metadata tags.
+	 * Replaces the raster with an image, keeping the other metadata tags.  The fields
+	 * that said what form the old raster was stored in ({@see RasterFormTags}) go with it,
+	 * and its data with them.  The file's other pages and sub-images are not touched: a
+	 * reduced copy of the old picture among them is still the old picture.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param int $compression A Compression* constant. Default {@see CompressionLzw}.
 	 */
@@ -472,6 +523,10 @@ class TTIFF extends TImageFile
 		$offsets = $ifd0->setTagValues(273, TTIFFDataType::ULong, [0]);
 		$ifd0->setTagValues(279, TTIFFDataType::ULong, [strlen($strip)]);
 		$offsets->setExternalData([$strip]);
+		// What said how the old raster was stored says nothing of this one.
+		foreach (static::RasterFormTags as $id) {
+			$ifd0->removeTag($id);
+		}
 
 		$x = $ifd0->getTag(282)?->getValues();
 		$y = $ifd0->getTag(283)?->getValues();
@@ -564,19 +619,33 @@ class TTIFF extends TImageFile
 	/**
 	 * Lists the XMP, IPTC and Photoshop fields of the pages after the first, each a
 	 * carrier with identifying data of its own that the accessors, which read the first
-	 * page, do not reach.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The fields, as
+	 * page, do not reach.  No more are listed than {@see MaxFurtherCopies} are read, and
+	 * none with its bytes: a file may have a page for every few dozen of its bytes, and a
+	 * row and a copy for each cost many times the file.  The fields past those are
+	 * counted, reported and removed by {@see findUnreadData()} without a row for any.
+	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure}> The fields, as
 	 *   {@see TImageFile::findFurtherCopies()} gives them.
 	 */
 	protected function findFurtherCopies(): array
 	{
-		return $this->_exif?->getPageCarriers() ?? [];
+		return $this->_exif?->getPageCarriers(static::MaxFurtherCopies) ?? [];
+	}
+
+	/**
+	 * Tells how many bytes of strips and tiles a lazy read left in the source.
+	 * @return int The bytes left in the source: none for a file that was read whole.
+	 */
+	protected function getDeferredSize(): int
+	{
+		return $this->_exif?->getTiff()->getDeferredLength() ?? 0;
 	}
 
 	/**
 	 * Finds the fields that are a carrier's and do not read as one: on the first page the
 	 * IPTC, Photoshop and ICC profile fields, and on the pages after it the XMP, IPTC and
-	 * Photoshop fields.  A scrub by category has nothing in them to clean.
+	 * Photoshop fields -- those that do not read, and all of those past the
+	 * {@see MaxFurtherCopies} that are read at all, which are counted and removed without
+	 * being listed.  A scrub by category has nothing in them to clean.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
 	 *   it is and how much, and a function that removes it.
 	 */
@@ -607,11 +676,22 @@ class TTIFF extends TImageFile
 				];
 			}
 		}
+		// The fields past the ones that are read come first: they are told from the others
+		// by their place among them, which removing one of the others would change.
+		$limit = static::MaxFurtherCopies;
+		[$more, $bytes] = $exif->countPageCarriers($limit);
+		if ($more > 0) {
+			$found['fields of other pages past those read'] = [
+				TPrivacyCategory::UnreadCarrier,
+				self::describeUnread($more, 'field', $bytes, sprintf('XMP, IPTC and Photoshop fields of the pages after the first, past the %d that are read', $limit)),
+				static fn () => $exif->removePageCarriers($limit),
+			];
+		}
 		$pages = [];
 		$read = $this->findReadCopies();
-		foreach ($exif->getPageCarriers() as $place => [$kind, $bytes, $write]) {
+		foreach ($this->findFurtherCopies() as $place => [$kind, $bytes, $write]) {
 			if (!isset($read[$place])) {
-				$pages[$kind][] = [strlen($bytes), $write];
+				$pages[$kind][] = [strlen($bytes()), $write];
 			}
 		}
 		foreach ($pages as $kind => $unread) {
@@ -641,27 +721,34 @@ class TTIFF extends TImageFile
 
 	/**
 	 * Returns the composed TIFF as a {@see TReservedSpaceStream}: the file stays
-	 * addressable at its own offsets while the reserved private spaces are protected on
-	 * write according to $mode.
+	 * addressable at its own offsets while the reserved private spaces are protected
+	 * according to $mode -- from a read as from a write, which is the framework's doing.
+	 * No mode reads the file back whole: Clip stops before the first maker note, Fail
+	 * throws there, and Skip returns the file without it, so `(string) $stream` or a copy
+	 * of the stream is not the edited file.  That is `$stream->getStream()`, the stream
+	 * underneath.  The stream is over a copy of the composed bytes: nothing written to it
+	 * reaches this object.
 	 * @param string $mode A {@see TReservedSpaceMode} constant. Default Clip.
+	 * @throws TIOException When the stream does not take every byte.
 	 * @return TReservedSpaceStream The reserved-space view of the composed bytes.
 	 */
 	public function toReservedSpaceStream(string $mode = TReservedSpaceMode::Clip): TReservedSpaceStream
 	{
 		$bytes = $this->toBinary();
-		return new TReservedSpaceStream(TStream::fromString($bytes), $this->getReservedSpaces(), $mode);
+		return new TReservedSpaceStream(static::streamOf($bytes), $this->getReservedSpaces(), $mode);
 	}
 
 	/**
 	 * Returns the composed TIFF as a {@see TFreeSpaceStream}: only the non-reserved bytes
 	 * appear as one contiguous stream, so a consumer edits around the maker notes without
 	 * seeing them.
+	 * @throws TIOException When the stream does not take every byte.
 	 * @return TFreeSpaceStream The free-space view of the composed bytes.
 	 */
 	public function toFreeSpaceStream(): TFreeSpaceStream
 	{
 		$bytes = $this->toBinary();
-		return new TFreeSpaceStream(TStream::fromString($bytes), $this->getReservedSpaces());
+		return new TFreeSpaceStream(static::streamOf($bytes), $this->getReservedSpaces());
 	}
 
 	/**
@@ -709,6 +796,10 @@ class TTIFF extends TImageFile
 	/**
 	 * Lays the file out afresh: the live IPTC and ICC profile are synced into their tags,
 	 * every offset is recomputed, and the captured strip/tile data is re-emitted.
+	 * @throws TIOException When a directory names strips or tiles that cannot
+	 *   be told apart ({@see TTIFFDocument::getUnplacedBlocks()}): written without them the
+	 *   picture would be lost, so the file is not written until that field is removed or
+	 *   given its blocks.
 	 * @return string The composed TIFF bytes.
 	 */
 	protected function composeDocument(): string
@@ -743,6 +834,8 @@ class TTIFF extends TImageFile
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
 	 * @throws \Prado\Exceptions\TInvalidDataTypeException When the target is neither.
 	 * @throws TIOException When the target stops accepting bytes.
+	 * @throws TIOException When a directory names strips or tiles that cannot
+	 *   be told apart ({@see TTIFFDocument::getUnplacedBlocks()}); nothing is written then.
 	 * @return int The number of bytes written.
 	 */
 	public function streamTo(mixed $target): int

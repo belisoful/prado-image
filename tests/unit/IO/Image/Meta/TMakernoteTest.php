@@ -1,5 +1,6 @@
 <?php
 
+use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\Meta\Makernote\TCanonMakernote;
 use Prado\IO\Image\Meta\Makernote\TKonicaMinoltaMakernote;
 use Prado\IO\Image\Meta\Makernote\TMakernote;
@@ -72,6 +73,35 @@ class TMakernoteTest extends PHPUnit\Framework\TestCase
 		self::assertSame('3 seconds', $settings['Self Timer Length']);
 		self::assertSame('Fine', $settings['Quality']);
 		self::assertSame('Slow Synchro', $settings['Flash Mode']);
+	}
+
+	public function testANoteWithMoreFieldsThanTheCeilingAllowsReadsAsNotDecoded()
+	{
+		// A maker note is metadata inside metadata.  One over the part ceiling raised the
+		// exception a file is refused with, from getMakernote() and from everything that
+		// asks for it, where metadata that cannot be read is to read as absent.
+		$exif = $this->exifWithNote('Canon', fn (int $base) => $this->packIfd(
+			array_map(static fn (int $i): array => [0x7000 + $i, TTIFFDataType::UShort, 1, pack('n', $i)], range(0, 11)),
+			true,
+		));
+		$bytes = $exif->toBinary();
+		self::assertCount(12, $exif->getMakernote()->getIfd()->getTags());
+
+		TImageFile::setMaxParts(4);
+		try {
+			$note = $exif->getMakernote();
+			self::assertInstanceOf(TCanonMakernote::class, $note);
+			self::assertFalse($note->getIsDecoded());
+			self::assertNull($note->getIfd());
+			self::assertSame([], $note->getValues());
+			self::assertCount(1, $note->getWarnings());
+			self::assertStringContainsString('was not read: The data holds more than', $note->getWarnings()[0]);
+			// The block that holds it is none the worse.
+			self::assertSame($bytes, $exif->toBinary());
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		self::assertTrue($exif->getMakernote()->getIsDecoded());
 	}
 
 	public function testSonyInlineNote()

@@ -235,12 +235,12 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * position to the end and auto-detecting the form: a segment payload when an
 	 * `Exif`/`Meta` signature leads, a bare TIFF structure otherwise.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
-	 * @throws TIOException When the bytes are neither form.
+	 * @throws TIOException When the bytes are neither form, or the stream fails.
 	 * @return static The parsed EXIF.
 	 */
 	public static function fromStream(mixed $stream): static
 	{
-		$bytes = static::sourceBytes($stream);
+		$bytes = static::guardStream(static fn (): string => static::sourceBytes($stream));
 		if (static::isExifSegment($bytes)) {
 			$exif = static::fromSegment($bytes);
 			if ($exif !== false) {
@@ -265,27 +265,33 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * still-open source, for {@see streamTo()} to copy straight through.
 	 * @param mixed $stream The seekable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @param bool $deferStrips Whether to capture strip/tile data as deferred ranges (for streaming). Default false.
-	 * @throws TIOException When the stream is not seekable or not a TIFF.
+	 * @throws TIOException When the stream is not seekable or not a TIFF, or its
+	 *   thumbnail is longer than may be {@see TImageFile::assertHeldSize() read whole}.
 	 * @return static The scanned EXIF.
 	 */
 	public static function scanStream(mixed $stream, bool $deferStrips = false): static
 	{
 		return static::guardStream(static function () use ($stream, $deferStrips): static {
-			if (is_resource($stream)) {
+			if (static::isStreamResource($stream)) {
 				$stream = \Prado\IO\TStream::fromResource($stream, false);
 			}
 			$base = $stream instanceof \Psr\Http\Message\StreamInterface ? $stream->tell() : 0;
-			$exif = new static(static::TiffDocumentClass::scanStream($stream, static::subIfdTags(), 16777216, $deferStrips));
+			$exif = new static(static::TiffDocumentClass::scanStream($stream, static::subIfdTags(), deferStrips: $deferStrips));
 			$exif->_signature = '';
 			$exif->pinMakernote();
 
-			// The IFD1 JPEG thumbnail is metadata-sized: pick it up with one more seek.
+			// The IFD1 JPEG thumbnail is picked up with one more seek, where it lies inside the
+			// stream as the in-memory parse requires.  It is read whole and written back by
+			// this class, so its length is asked of the ceiling first: the second directory
+			// of a long file can state any length, and that many bytes would be allocated.
 			$ifd1 = $exif->_tiff->getIfd(1);
 			$offset = $ifd1?->getTagValue(self::ThumbnailOffsetTag);
 			$length = $ifd1?->getTagValue(self::ThumbnailLengthTag);
-			if (is_int($offset) && is_int($length) && $length > 0) {
+			$binary = new \Prado\IO\Stream\TBinaryStream($stream);
+			$binary->seek(0, SEEK_END);
+			if (is_int($offset) && is_int($length) && $offset >= 0 && $length > 0 && $offset + $length <= $binary->tell() - $base) {
+				TImageFile::assertHeldSize($length);
 				try {
-					$binary = new \Prado\IO\Stream\TBinaryStream($stream);
 					$binary->seek($base + $offset);
 					$exif->_thumbnail = $binary->readBytes($length);
 				} catch (TIOException | \RuntimeException $e) {
@@ -304,10 +310,16 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public static function scanFile(string $path): static
 	{
-		if (!static::isFilePath($path) || is_dir($path)) {
+		if (!static::isFilePath($path) || @is_dir($path)) {
 			throw new TIOException('imagefile_unreadable', $path);
 		}
-		return static::scanStream(\Prado\IO\TStream::fromFile($path, 'rb'));
+		try {
+			$stream = TStream::fromFile($path, 'rb');
+		} catch (TIOException $e) {
+			// In this library's words, as every other reader of a file says it.
+			throw new TIOException('imagefile_unreadable', $path);
+		}
+		return static::scanStream($stream);
 	}
 
 	/**
@@ -427,26 +439,33 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Returns the composed EXIF as a {@see TReservedSpaceStream}: the whole block stays
 	 * addressable at its own offsets (so internal pointers remain valid), while the
-	 * reserved private spaces are protected on write according to $mode.
+	 * reserved private spaces are protected according to $mode -- from a read as from a
+	 * write, which is the framework's doing.  No mode reads the block back whole: Clip
+	 * stops before the first maker note, Fail throws there, and Skip returns the block
+	 * without it, so `(string) $stream` or a copy of the stream is not the edited block.
+	 * That is `$stream->getStream()`, the stream underneath.  The stream is over a copy of
+	 * the composed bytes: nothing written to it reaches this object.
 	 * @param string $mode A {@see TReservedSpaceMode} constant. Default Clip.
+	 * @throws TIOException When the stream does not take every byte.
 	 * @return TReservedSpaceStream The reserved-space view of the composed bytes.
 	 */
 	public function toReservedSpaceStream(string $mode = TReservedSpaceMode::Clip): TReservedSpaceStream
 	{
 		$bytes = $this->toBinary();
-		return new TReservedSpaceStream(TStream::fromString($bytes), $this->getReservedSpaces(), $mode);
+		return new TReservedSpaceStream(static::streamOf($bytes), $this->getReservedSpaces(), $mode);
 	}
 
 	/**
 	 * Returns the composed EXIF as a {@see TFreeSpaceStream}: only the non-reserved bytes
 	 * appear as one contiguous stream, so a consumer reads and edits around the maker
 	 * notes without ever seeing them.
+	 * @throws TIOException When the stream does not take every byte.
 	 * @return TFreeSpaceStream The free-space view of the composed bytes.
 	 */
 	public function toFreeSpaceStream(): TFreeSpaceStream
 	{
 		$bytes = $this->toBinary();
-		return new TFreeSpaceStream(TStream::fromString($bytes), $this->getReservedSpaces());
+		return new TFreeSpaceStream(static::streamOf($bytes), $this->getReservedSpaces());
 	}
 
 	/**
@@ -814,7 +833,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * Corrects what {@see validate()} reports: rewrites the IPTC tag as LONG, its datasets
 	 * unchanged, and adds each missing required field with the value the specification
 	 * gives it.  The pixel dimensions are the image's to state, so they are added by the
-	 * container that holds both ({@see \Prado\IO\Image\ImageFile::conform()}).
+	 * container that holds both ({@see \Prado\IO\Image\TImageFile::conform()}).
 	 * @param int $types The {@see TConformanceCategory} flags to correct. Default {@see TConformanceCategory::Safe}.
 	 * @return int The number of fields rewritten or added.
 	 */
@@ -1364,7 +1383,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * @var array<int, string> The directory a pointer of the {@see MainSpace main} fields
 	 *   leads to, where its fields are the same run of ids or a known run of their own.
-	 *   A directory behind any other pointer is left as it is.
+	 *   A directory behind any other pointer holds a run of ids this class has no table
+	 *   for -- the two Kodak pointers lead to such -- and each of its fields is of unknown
+	 *   purpose, whatever its id would be elsewhere.
 	 */
 	protected const PointerSpaces = [
 		TTIFFDocument::ExifIfdTag => self::MainSpace,
@@ -1372,6 +1393,15 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		TTIFFDocument::GpsIfdTag => TEXIFTags::GPS,
 		TTIFFDocument::InteropIfdTag => TEXIFTags::Interoperability,
 	];
+
+	/**
+	 * @var int[] The fields that hold a carrier of their own: an XMP packet, an IPTC record
+	 *   set and a Photoshop resource block.  Each is read, and cleaned by category, where
+	 *   the block or its container reads it: in the first directory, and in the pages of a
+	 *   TIFF file after its first.  In any other directory nothing reads it, and it is an
+	 *   unread carrier.
+	 */
+	protected const CarrierTags = [self::XmpTag, self::IptcTag, self::IrbTag];
 
 	/** @var ?array<int, int> What each known field of the main run is to a scrub, by tag id; built when first asked. */
 	private static ?array $_fieldCategories = null;
@@ -1389,22 +1419,33 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
 		$unread = [];
-		if ($types & TPrivacyCategory::UnknownBlock) {
-			$count = 0;
-			$bytes = 0;
-			foreach ($this->classifyFields() as [, $tag, $category]) {
-				if ($category === TPrivacyCategory::UnknownBlock) {
-					$count++;
-					$bytes += TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
-				}
+		$kinds = [
+			TPrivacyCategory::UnknownBlock => ['fields of unknown purpose', 'not a field this library knows'],
+			TPrivacyCategory::UnreadCarrier => ['carrier fields not read', 'an XMP packet, an IPTC record set or a Photoshop resource block in a directory it is not read from'],
+		];
+		// A field that points at directories takes them with it when it goes, so what they
+		// hold is not counted beside it: a scrub does not count it either.
+		$found = [];
+		$under = [];
+		foreach ($this->classifyFields() as [$directory, $tag, $category]) {
+			$below = isset($under[spl_object_id($directory)]);
+			if (isset($kinds[$category]) && !$below) {
+				$found[$category][0] = ($found[$category][0] ?? 0) + 1;
+				$found[$category][1] = ($found[$category][1] ?? 0) + TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
 			}
-			if ($count > 0) {
-				$unread['fields of unknown purpose'] = sprintf('%d field%s, %d bytes: not a field this library knows', $count, $count === 1 ? '' : 's', $bytes);
+			foreach ($below || isset($kinds[$category]) ? $tag->getSubIfds() : [] as $child) {
+				$under[spl_object_id($child)] = true;
 			}
-			$runs = $this->_tiff->getUnownedRanges();
-			if ($runs !== []) {
-				$unread['bytes no field owns'] = sprintf('%d run%s, %d bytes: what no directory, value or block accounts for, and a write that lays the fields out afresh does not carry', count($runs), count($runs) === 1 ? '' : 's', array_sum(array_column($runs, 1)));
+		}
+		foreach ($kinds as $category => [$name, $what]) {
+			if (($types & $category) && isset($found[$category])) {
+				[$count, $bytes] = $found[$category];
+				$unread[$name] = sprintf('%d field%s, %d bytes: %s', $count, $count === 1 ? '' : 's', $bytes, $what);
 			}
+		}
+		$runs = $this->_tiff->getUnownedRanges();
+		if (($types & TPrivacyCategory::UnknownBlock) && $runs !== []) {
+			$unread['bytes no field owns'] = sprintf('%d run%s, %d bytes: what no directory, value or block accounts for, and a write that lays the fields out afresh does not carry', count($runs), count($runs) === 1 ? '' : 's', array_sum(array_column($runs, 1)));
 		}
 		foreach ($this->findNestedCarriers() as $name => [$tag, $carrier]) {
 			if ($carrier === null) {
@@ -1586,28 +1627,35 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * points at it.
 	 * @return array<int, array{0: TTIFFIfd, 1: TTIFFTag, 2: int}> For each field: the
 	 *   directory holding it, the field, and what it is -- 0 for one that describes the
-	 *   picture and is kept, the {@see TPrivacyCategory} flag that removes it, or
-	 *   {@see TPrivacyCategory::UnknownBlock} for one of no known purpose.
+	 *   picture and is kept, the {@see TPrivacyCategory} flag that removes it,
+	 *   {@see TPrivacyCategory::UnknownBlock} for one of no known purpose, or
+	 *   {@see TPrivacyCategory::UnreadCarrier} for a {@see CarrierTags carrier} in a
+	 *   directory it is not read from.
 	 */
 	protected function classifyFields(): array
 	{
 		$fields = [];
 		$pending = [];
-		foreach (array_reverse($this->_tiff->getIfds()) as $ifd) {
-			$pending[] = [$ifd, self::MainSpace];
+		// The carriers of the first directory are read by this class or by the container
+		// of a TIFF file, which reads those of its other pages as well.
+		$pages = $this->describesTiffFile();
+		foreach (array_reverse($this->_tiff->getIfds(), true) as $index => $ifd) {
+			$pending[] = [$ifd, self::MainSpace, $index === 0 || $pages];
 		}
 		while ($pending !== []) {
-			[$directory, $space] = array_pop($pending);
+			[$directory, $space, $read] = array_pop($pending);
 			foreach ($directory->getTags() as $id => $tag) {
 				$category = static::fieldCategory($space, $id);
-				if ($category === 0 && is_string($tag->getValues()) && $tag->getCount() > 4 && static::isEnumeration($space, $id)) {
+				if ($category === 0 && !$read && in_array($id, static::CarrierTags, true)) {
+					$category = TPrivacyCategory::UnreadCarrier;
+				} elseif ($category === 0 && is_string($tag->getValues()) && $tag->getCount() > 4 && static::isEnumeration($space, $id)) {
 					// One of a few numbered values is what the field is for: text in its
 					// place is not that field, whatever its id says.
 					$category = TPrivacyCategory::UnknownBlock;
 				}
 				$fields[] = [$directory, $tag, $category];
 				foreach ($tag->getSubIfds() as $child) {
-					$pending[] = [$child, $space === self::MainSpace ? (self::PointerSpaces[$id] ?? '') : ''];
+					$pending[] = [$child, $space === self::MainSpace ? (self::PointerSpaces[$id] ?? '') : '', false];
 				}
 			}
 		}
@@ -1638,7 +1686,8 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * for.  A list of what to remove alone leaves whatever it does not name in the file,
 	 * and says nothing of it.
 	 * @param string $space {@see MainSpace}, {@see TEXIFTags::GPS} or
-	 *   {@see TEXIFTags::Interoperability}; the fields of any other directory are kept.
+	 *   {@see TEXIFTags::Interoperability}; the fields of any other directory are of no
+	 *   known purpose, there being no table to know them by.
 	 * @param int $id The tag id.
 	 * @return int 0 for a field that is kept, else the {@see TPrivacyCategory} flag.
 	 */
@@ -1650,7 +1699,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			return TPrivacyCategory::Timestamp;
 		}
 		if ($space !== self::MainSpace) {
-			return isset(TEXIFTags::Definitions[$space]) && !isset(TEXIFTags::Definitions[$space][$id]) ? TPrivacyCategory::UnknownBlock : 0;
+			return isset(TEXIFTags::Definitions[$space][$id]) ? 0 : TPrivacyCategory::UnknownBlock;
 		}
 		if (self::$_fieldCategories === null) {
 			$categories = [];
@@ -1666,25 +1715,49 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * Goes through the carriers held as fields of the directories after the first: an XMP
+	 * packet, an IPTC record set and a Photoshop resource block, a page at a time and in
+	 * that order within a page.  Nothing is read or copied to list them.
+	 * @return \Generator<int, array{0: TTIFFIfd, 1: TTIFFTag, 2: string}> For each field: the
+	 *   page holding it, the field, and `XMP`, `IPTC` or `Photoshop`.
+	 */
+	protected function pageCarrierFields(): \Generator
+	{
+		foreach ($this->_tiff->getIfds() as $index => $page) {
+			foreach ($index === 0 ? [] : [self::XmpTag => 'XMP', self::IptcTag => 'IPTC', self::IrbTag => 'Photoshop'] as $id => $kind) {
+				$tag = $page->getTag($id);
+				if ($tag !== null) {
+					yield [$page, $tag, $kind];
+				}
+			}
+		}
+	}
+
+	/**
 	 * Lists the carriers held as fields of the directories after the first: an XMP
 	 * packet, an IPTC record set and a Photoshop resource block.  In a TIFF file those
 	 * directories are its other pages, each with metadata of its own, which the accessors
-	 * of this class do not reach: they read the first directory.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> For each field: `XMP`,
-	 *   `IPTC` or `Photoshop`, its bytes, and a function that writes new bytes to the field
-	 *   in the type it had or, given null or none, removes it.
+	 * of this class do not reach: they read the first directory.  A file has as many
+	 * pages as it has, so the list is as long as the caller says and no longer, and the
+	 * bytes of a field are had by asking: listed with its bytes, every field was held
+	 * twice for as long as the list was.
+	 * @param int $limit The most fields to list. Default all of them.
+	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure}> For each field: `XMP`,
+	 *   `IPTC` or `Photoshop`, a function that returns its bytes, and a function that
+	 *   writes new bytes to the field in the type it had or, given null or none, removes it.
 	 */
-	public function getPageCarriers(): array
+	public function getPageCarriers(int $limit = PHP_INT_MAX): array
 	{
 		$carriers = [];
-		foreach (array_slice($this->_tiff->getIfds(), 1) as $page) {
-			foreach ([self::XmpTag => 'XMP', self::IptcTag => 'IPTC', self::IrbTag => 'Photoshop'] as $id => $kind) {
-				$tag = $page->getTag($id);
-				if ($tag === null) {
-					continue;
-				}
-				$bytes = $this->tagBytes($tag);
-				$carriers[] = [$kind, $id === self::XmpTag ? rtrim($bytes, "\0") : $bytes, function (?string $bytes) use ($page, $id, $tag): void {
+		foreach ($this->pageCarrierFields() as [$page, $tag, $kind]) {
+			if (count($carriers) >= $limit) {
+				break;
+			}
+			$id = $tag->getId();
+			$carriers[] = [
+				$kind,
+				fn (): string => $id === self::XmpTag ? rtrim($this->tagBytes($tag), "\0") : $this->tagBytes($tag),
+				function (?string $bytes) use ($page, $id, $tag): void {
 					if ($bytes === null || $bytes === '') {
 						$page->removeTag($id);
 						return;
@@ -1692,10 +1765,49 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 					$size = TTIFFDataType::getSize($tag->getType());
 					$bytes .= str_repeat("\0", ($size - strlen($bytes) % $size) % $size);
 					$page->setTagValues($id, $tag->getType(), TTIFFDataType::unpack($tag->getType(), $bytes, $this->_tiff->getIsBigEndian()));
-				}];
-			}
+				},
+			];
 		}
 		return $carriers;
+	}
+
+	/**
+	 * Counts the {@see getPageCarriers() carrier fields of the pages after the first} that
+	 * lie past the first of them, without listing or reading any.
+	 * @param int $skip How many of the first to leave out. Default none.
+	 * @return array{0: int, 1: int} How many fields there are past those, and their bytes together.
+	 */
+	public function countPageCarriers(int $skip = 0): array
+	{
+		$count = 0;
+		$bytes = 0;
+		foreach ($this->pageCarrierFields() as $place => [, $tag]) {
+			if ($place >= $skip) {
+				$count++;
+				$bytes += TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
+			}
+		}
+		return [$count, $bytes];
+	}
+
+	/**
+	 * Removes the {@see getPageCarriers() carrier fields of the pages after the first} that
+	 * lie past the first of them: the ones a holder that reads only so many has not read.
+	 * @param int $skip How many of the first to leave. Default none.
+	 * @return int How many fields were removed.
+	 */
+	public function removePageCarriers(int $skip = 0): int
+	{
+		$removed = 0;
+		// A field is asked for by its id as its turn comes, so removing the one in hand
+		// disturbs nothing that is still to come, and no list of them is made.
+		foreach ($this->pageCarrierFields() as $place => [$page, $tag]) {
+			if ($place >= $skip) {
+				$page->removeTag($tag->getId());
+				$removed++;
+			}
+		}
+		return $removed;
 	}
 
 	/**
@@ -1743,44 +1855,92 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * Writes the EXIF to a target.  A bare TIFF document (no APP1 signature and no re-linked
-	 * thumbnail) streams through the TIFF document's own {@see TTIFFDocument::streamTo()}, so
-	 * a scanned TIFF's deferred strips are copied straight through; a segment form (which must
-	 * lead with its signature) composes in full first.
+	 * Writes the EXIF to a target.  A bare TIFF document (no APP1 signature) streams
+	 * through the TIFF document's own {@see TTIFFDocument::streamTo()}, so a scanned TIFF's
+	 * deferred strips are copied straight through, the re-linked IFD1 thumbnail after it; a
+	 * segment form (which must lead with its signature) is metadata-sized and composes in
+	 * full first.
 	 * @param mixed $target A writable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @throws \Prado\Exceptions\TInvalidDataTypeException When the target is neither.
 	 * @throws TIOException When the target stops accepting bytes.
+	 * @throws TIOException When this is the directory of a TIFF file and a
+	 *   field of it names strips or tiles the read could not tell apart
+	 *   ({@see TTIFFDocument::getUnplacedBlocks()}); nothing is written.
 	 * @return int The number of bytes written.
 	 */
 	public function streamTo(mixed $target): int
 	{
 		return static::guardStream(function () use ($target): int {
-			if ($this->_signature !== '' || $this->_thumbnail !== null) {
+			if ($this->_signature !== '') {
 				return $this->writeTo($target);
 			}
-			return $this->_tiff->streamTo($target);
+			if (static::isStreamResource($target)) {
+				$target = TStream::fromResource($target, false);
+			}
+			$this->leaveOutUnplaced();
+			$pad = $this->linkThumbnail();
+			$written = $this->_tiff->streamTo($target);   // refuses a target that is no stream
+			if ($this->_thumbnail !== null) {
+				$written += static::writeBytes($target, str_repeat("\0", $pad) . $this->_thumbnail);
+			}
+			return $written;
 		});
 	}
 
 	/**
 	 * Composes the EXIF back to bytes: the signature (for a segment form), the TIFF
 	 * structure with recomputed offsets, and the re-linked IFD1 thumbnail.
+	 * @throws TIOException When this is the directory of a TIFF file and a
+	 *   field of it names strips or tiles the read could not tell apart
+	 *   ({@see TTIFFDocument::getUnplacedBlocks()}), which a write would lose.
 	 * @return string The EXIF bytes.
 	 */
 	public function toBinary(): string
 	{
+		$this->leaveOutUnplaced();
+		$pad = $this->linkThumbnail();
+		$bytes = $this->_tiff->toBinary();
 		if ($this->_thumbnail !== null) {
-			$ifd1 = $this->getThumbnailIfd(true);
-			$ifd1->setTagValues(self::ThumbnailLengthTag, TTIFFDataType::ULong, [strlen($this->_thumbnail)]);
-			$ifd1->setTagValues(self::ThumbnailOffsetTag, TTIFFDataType::ULong, [0]);
-			$length = strlen($this->_tiff->toBinary());
-			$length += $length & 1;
-			$ifd1->getTag(self::ThumbnailOffsetTag)->setValues([$length]);
-			$bytes = str_pad($this->_tiff->toBinary(), $length, "\0") . $this->_thumbnail;
-		} else {
-			$bytes = $this->_tiff->toBinary();
+			$bytes .= str_repeat("\0", $pad) . $this->_thumbnail;
 		}
 		return $this->_signature . $bytes;
+	}
+
+	/**
+	 * Leaves out of an Exif block the fields that name strips or tiles the read could not
+	 * tell apart ({@see TTIFFDocument::getUnplacedBlocks()}).  Their bytes were never the
+	 * block's to carry -- they are among the {@see TTIFFDocument::getUnownedRanges() bytes no
+	 * field owns}, and reported as such -- so the field alone would be written, naming a
+	 * place in the new layout where something else lies.  A block that was only read
+	 * composes the same way read again, and its holder writes it as it was read.  In a
+	 * TIFF file such a field is the picture's, and the write is refused instead.
+	 */
+	protected function leaveOutUnplaced(): void
+	{
+		if (!$this->describesTiffFile()) {
+			$this->_tiff->removeUnplacedBlocks();
+		}
+	}
+
+	/**
+	 * Gives the thumbnail its directory and points the directory at where the thumbnail is
+	 * written: after the structure, on an even offset.  The length of the structure is
+	 * asked for, not composed: laid out once to be measured and once to be written, a
+	 * block was held twice, and a lazily read file was read whole to be measured.
+	 * @return int The padding between the structure and the thumbnail, 0 or 1 byte; 0
+	 *   where there is no thumbnail.
+	 */
+	protected function linkThumbnail(): int
+	{
+		if ($this->_thumbnail === null) {
+			return 0;
+		}
+		$ifd1 = $this->getThumbnailIfd(true);
+		$ifd1->setTagValues(self::ThumbnailLengthTag, TTIFFDataType::ULong, [strlen($this->_thumbnail)]);
+		$offset = $ifd1->setTagValues(self::ThumbnailOffsetTag, TTIFFDataType::ULong, [0]);
+		$length = $this->_tiff->getComposedLength();
+		$offset->setValues([$length + ($length & 1)]);
+		return $length & 1;
 	}
 
 	/**

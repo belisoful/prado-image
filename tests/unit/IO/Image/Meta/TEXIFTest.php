@@ -7,6 +7,7 @@ use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFDocument;
+use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TJPEG;
 use Prado\IO\TStream;
 
@@ -430,5 +431,121 @@ class TEXIFTest extends PHPUnit\Framework\TestCase
 		self::assertSame('34° 3\' 30"', $reparsed->getTextByName('GPSLatitude'));
 		self::assertSame(TTIFFDataType::ULong, $reparsed->getTagByName('BitsPerSample')->getType());
 		self::assertSame([8, 8, 8], $reparsed->getTagByName('BitsPerSample')->getValues());
+	}
+
+	public function testTheCarrierFieldsOfTheOtherPagesAreListedCountedAndRemovedByPlace()
+	{
+		// Three pages after the first, each with a packet and a record set of its own.
+		$exif = new TEXIF();
+		$exif->getIfd0()->setTagValues(TEXIF::XmpTag, TTIFFDataType::Undefined, 'first-page');
+		foreach (['one', 'two', 'three'] as $name) {
+			$page = new TTIFFIfd();
+			$exif->getTiff()->addIfd($page);
+			$page->setTagValues(TEXIF::XmpTag, TTIFFDataType::UByte, array_map('ord', str_split("xmp-$name\0\0")));
+			$page->setTagValues(TEXIF::IptcTag, TTIFFDataType::ULong, [0x61626364]);
+		}
+		$all = $exif->getPageCarriers();
+		self::assertSame(['XMP', 'IPTC', 'XMP', 'IPTC', 'XMP', 'IPTC'], array_column($all, 0));
+		self::assertSame('xmp-one', $all[0][1](), 'a packet is given without the padding its field ends in');
+		self::assertSame(4, strlen($all[1][1]()));
+		self::assertCount(2, $exif->getPageCarriers(2));
+		self::assertSame([], $exif->getPageCarriers(0));
+
+		// Counted past the first so many, with nothing listed or read for it.
+		self::assertSame([6, 9 + 9 + 11 + 3 * 4], $exif->countPageCarriers());
+		self::assertSame([4, 9 + 11 + 2 * 4], $exif->countPageCarriers(2));
+		self::assertSame([0, 0], $exif->countPageCarriers(6));
+
+		// Written back in the type the field had, padded to a whole number of its values.
+		$all[1][2]('abcdefg');
+		self::assertSame(TTIFFDataType::ULong, $exif->getTiff()->getIfd(1)->getTag(TEXIF::IptcTag)->getType());
+		self::assertSame(2, $exif->getTiff()->getIfd(1)->getTag(TEXIF::IptcTag)->getCount());
+		$all[0][2](null);
+		self::assertFalse($exif->getTiff()->getIfd(1)->hasTag(TEXIF::XmpTag));
+		$all[2][2]('');
+		self::assertFalse($exif->getTiff()->getIfd(2)->hasTag(TEXIF::XmpTag));
+
+		// Removed past the first so many, and the first page is no part of any of it.
+		self::assertSame(['IPTC', 'IPTC', 'XMP', 'IPTC'], array_column($exif->getPageCarriers(), 0));
+		self::assertSame(2, $exif->removePageCarriers(2));
+		self::assertSame(['IPTC', 'IPTC'], array_column($exif->getPageCarriers(), 0));
+		self::assertSame(2, $exif->removePageCarriers());
+		self::assertSame([], $exif->getPageCarriers());
+		self::assertSame(0, $exif->removePageCarriers());
+		self::assertSame('first-page', $exif->getIfd0()->getTagValue(TEXIF::XmpTag));
+	}
+
+	public function testABareBlockWithAThumbnailStreamsTheBytesItComposes()
+	{
+		// The thumbnail goes after the structure, on an even offset.  Streaming composed
+		// the whole of it first whenever there was one, a lazily read file with it.
+		foreach (['odd' => 'abcde', 'even' => 'abcd'] as $which => $text) {
+			$exif = $this->sampleExif();
+			$exif->getIfd0()->setTagValues(270, TTIFFDataType::Ascii, $text . "\0");
+			$exif->setThumbnail("\xFF\xD8THUMBNAIL\xFF\xD9");
+			foreach (['', TEXIF::ExifSignature] as $signature) {
+				$exif->setSignature($signature);
+				$bytes = $exif->toBinary();
+				$target = TestIOHelper::memoryResource();
+				self::assertSame(strlen($bytes), $exif->streamTo($target), $which);
+				rewind($target);
+				self::assertSame(bin2hex($bytes), bin2hex((string) stream_get_contents($target)), $which);
+				fclose($target);
+				$round = $signature === '' ? TEXIF::fromTiffString($bytes) : TEXIF::fromSegment($bytes);
+				self::assertSame("\xFF\xD8THUMBNAIL\xFF\xD9", $round->getThumbnail(), $which);
+				self::assertSame(strlen($bytes) - strlen($signature), $exif->getThumbnailIfd()->getTagValue(TEXIF::ThumbnailOffsetTag) + 13, $which);
+			}
+		}
+		// With none, the structure is all there is.
+		$exif = $this->sampleExif();
+		$exif->setSignature('');
+		$target = TestIOHelper::memoryResource();
+		self::assertSame(strlen($exif->toBinary()), $exif->streamTo($target));
+		fclose($target);
+	}
+
+	public function testStripsThatCannotBeToldApartAreLeftOutOfABlockAndRefusedOfAFile()
+	{
+		// Two strip offsets and one byte count: the strips are not held.
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvVV', 256, 4, 1, 2) . pack('vvVV', 273, 4, 2, 50) . pack('vvVV', 279, 4, 1, 12)
+			. pack('V', 0) . pack('VV', 58, 70) . 'STRIP-ONE!!!STRIP-TWO!!!';
+
+		// In a block inside another format they were never carried: they are bytes no
+		// field owns, and reported.  The field is left out with them, where it used to
+		// be written naming a place in the new layout that holds something else.
+		$block = TEXIF::fromSegment(TEXIF::ExifSignature . $tiff);
+		self::assertCount(1, $block->getTiff()->getUnplacedBlocks());
+		self::assertSame(['bytes no field owns'], array_keys($block->getUnreadData()));
+		$round = TEXIF::fromSegment($block->toBinary());
+		self::assertSame([256], array_keys($round->getIfd0()->getTags()));
+		self::assertSame([], $round->getTiff()->getWarnings());
+		$target = TestIOHelper::memoryResource();
+		$bare = TEXIF::fromSegment(TEXIF::ExifSignature . $tiff);
+		$bare->setSignature('');
+		$bare->setIsTiffFile(false);
+		self::assertSame(26, $bare->streamTo($target));
+		fclose($target);
+
+		// A file that was only read is still written as it was read.
+		$jpeg = "\xFF\xD8\xFF\xE1" . pack('n', 2 + 6 + strlen($tiff)) . TEXIF::ExifSignature . $tiff . "\xFF\xD9";
+		self::assertSame(bin2hex($jpeg), bin2hex(TJPEG::fromString($jpeg)->toBinary()));
+		$edited = TJPEG::fromString($jpeg);
+		$exif = $edited->getEXIF();
+		$exif->setValueByName('Artist', 'Somebody');
+		$edited->setEXIF($exif);
+		self::assertSame([256, 315], array_keys(TJPEG::fromString($edited->toBinary())->getEXIF()->getIfd0()->getTags()));
+
+		// In a TIFF file they are the picture, and the write is refused: nothing is lost.
+		$file = TEXIF::fromTiffString($tiff);
+		foreach ([fn () => $file->toBinary(), fn () => $file->streamTo(TestIOHelper::memoryResource()), fn () => $file->toSegment()] as $write) {
+			try {
+				$write();
+				self::fail('a TIFF file was written without the strips it names');
+			} catch (\Prado\Exceptions\TIOException $e) {
+				self::assertStringContainsString('tag 273 has 2 offsets but 1 byte counts', $e->getMessage());
+			}
+		}
+		self::assertSame([256, 273, 279], array_keys($file->getIfd0()->getTags()));
 	}
 }

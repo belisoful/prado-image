@@ -119,6 +119,18 @@ interface IImageGraphicsLibrary
 	public function fromRgbPixels(string $rgb, int $width, int $height): false|\GdImage|\Imagick;
 
 	/**
+	 * Returns the size of the picture encoded image bytes state, as this library reads
+	 * them and without decoding a pixel: what {@see decode()} would be asked to hold.  The
+	 * library answers for itself because it is the one that decodes: a size read by anything
+	 * else is the size of what that reader takes the bytes for.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?array The [width, height] in pixels, or null when the library cannot tell
+	 *   before it decodes: bytes in no format it reads, or in one whose header it has no
+	 *   reader for.
+	 */
+	public function getEncodedSize(string $bytes): ?array;
+
+	/**
 	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.
 	 * @param string $bytes The encoded image bytes.
 	 * @return false|\GdImage|\Imagick The decoded image, or false when undecodable.

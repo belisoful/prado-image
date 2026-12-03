@@ -866,4 +866,253 @@ class TICCProfileTest extends PHPUnit\Framework\TestCase
 		self::assertSame(20, strlen((string) $profile->getTag('bkpt')));
 		self::assertCount(1, (array) $profile->getTagXYZAll('bkpt'));
 	}
+
+	public function testTheIntentAndTheFlagsOfAProfileOnlyReadAreWritten()
+	{
+		// Neither field is part of what the profile id is a digest of, so setting one
+		// neither clears a stored id nor lays the profile out afresh: the profile is the
+		// bytes it was read from with that one field changed.  Set alone on a profile that
+		// was only read, the intent was once left out of what was written.
+		$read = ICCProfileBuilder::build(
+			['desc' => ICCProfileBuilder::descTag('Identified'), 'cprt' => ICCProfileBuilder::textTag('x')],
+			['id' => str_repeat("\x22", 16)],
+		) . "\0\0\0";   // bytes after the last tag, which a fresh layout would not write
+
+		$profile = TICCProfile::parse($read);
+		$profile->setRenderingIntent(TICCProfile::IntentSaturation);
+		self::assertSame(TICCProfile::IntentSaturation, $profile->getRenderingIntent());
+		$written = $profile->toBinary();
+		self::assertSame(bin2hex(substr_replace($read, pack('N', 2), 64, 4)), bin2hex($written));
+		$again = TICCProfile::parse($written);
+		self::assertSame(TICCProfile::IntentSaturation, $again->getRenderingIntent());
+		self::assertSame(str_repeat("\x22", 16), $again->getProfileId());
+
+		$profile = TICCProfile::parse($read);
+		$profile->setFlags(3);
+		self::assertSame(bin2hex(substr_replace($read, pack('N', 3), 44, 4)), bin2hex($profile->toBinary()));
+		self::assertSame(3, TICCProfile::parse($profile->toBinary())->getFlags());
+		self::assertSame(str_repeat("\x22", 16), TICCProfile::parse($profile->toBinary())->getProfileId());
+
+		// On a profile that has been changed already, both are written with the rest, and
+		// the id that change cleared stays cleared.
+		$profile = TICCProfile::parse($read);
+		$profile->setCopyright('Edited');
+		$profile->setRenderingIntent(TICCProfile::IntentAbsoluteColorimetric);
+		$profile->setFlags(1);
+		$again = TICCProfile::parse($profile->toBinary());
+		self::assertSame(TICCProfile::IntentAbsoluteColorimetric, $again->getRenderingIntent());
+		self::assertSame(1, $again->getFlags());
+		self::assertSame('Edited', $again->getCopyright());
+		self::assertNull($again->getProfileId());
+
+		// And an id computed for the profile is still its digest after either is set.
+		$profile = TICCProfile::parse($read);
+		$digest = $profile->computeProfileId();
+		$profile->setRenderingIntent(TICCProfile::IntentRelativeColorimetric);
+		$profile->setFlags(2);
+		$again = TICCProfile::parse($profile->toBinary());
+		self::assertSame(bin2hex($digest), bin2hex((string) $again->getProfileId()));
+		self::assertSame(bin2hex($digest), bin2hex($again->computeProfileId()));
+	}
+
+	public function testEverySetterAloneOnAProfileOnlyReadReachesTheBytes()
+	{
+		// A profile that was only read is written as the bytes it was read from, so each
+		// setter has to say that the profile has changed.  Each is called here on its
+		// own, on a profile nothing else has touched.
+		$setters = [
+			'setCMMType' => [['appl'], 'getCMMType', 'appl'],
+			'setVersion' => [[0x04300000], 'getVersion', 0x04300000],
+			'setVersionString' => [['4.2.0'], 'getVersionString', '4.2.0'],
+			'setDeviceClass' => [[TICCProfile::ClassOutput], 'getDeviceClass', TICCProfile::ClassOutput],
+			'setColorSpace' => [[TICCProfile::SpaceGray], 'getColorSpace', TICCProfile::SpaceGray],
+			'setConnectionSpace' => [[TICCProfile::SpaceLab], 'getConnectionSpace', TICCProfile::SpaceLab],
+			'setDateTime' => [['2026-07-30 12:34:56'], 'getDateTime', '2026-07-30 12:34:56'],
+			'setPlatform' => [['MSFT'], 'getPlatform', 'MSFT'],
+			'setFlags' => [[3], 'getFlags', 3],
+			'setManufacturer' => [['ACME'], 'getManufacturer', 'ACME'],
+			'setModel' => [['MDL1'], 'getModel', 'MDL1'],
+			'setAttributes' => [[5], 'getAttributes', 5],
+			'setRenderingIntent' => [[TICCProfile::IntentSaturation], 'getRenderingIntent', TICCProfile::IntentSaturation],
+			'setIlluminant' => [[[0.5, 0.25, 0.125]], 'getIlluminant', [0.5, 0.25, 0.125]],
+			'setCreator' => [['PRDO'], 'getCreator', 'PRDO'],
+			'setDescription' => [['Renamed'], 'getDescription', 'Renamed'],
+			'setCopyright' => [['Mine'], 'getCopyright', 'Mine'],
+			'setWhitePoint' => [[[0.5, 0.25, 0.125]], 'getWhitePoint', [0.5, 0.25, 0.125]],
+		];
+		foreach ($setters as $setter => [$arguments, $getter, $expected]) {
+			$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->$setter(...$arguments);
+			$written = $profile->toBinary();
+			self::assertNotSame(bin2hex(ICCProfileBuilder::sRgb()), bin2hex($written), $setter);
+			self::assertSame($expected, TICCProfile::parse($written)->$getter(), $setter);
+		}
+
+		// The tag setters that have no getter of one value to compare.
+		$tagSetters = [
+			'setTag' => ['tech', ICCProfileBuilder::textTag('CRT ')],
+			'setTagText' => ['dmnd', 'A device'],
+			'setLocalizedTexts' => ['dmdd', ['enUS' => 'A model']],
+			'setTagXYZ' => ['bkpt', [0.0, 0.0, 0.0]],
+			'setTagCurve' => ['kTRC', 2.0],
+			'setTagParametricCurve' => ['kTRC', 0, [2.0]],
+			'setTagS15Fixed16Array' => ['chad', [1.0, 0.0, 0.0]],
+			'aliasTag' => ['kTRC', 'rTRC'],
+		];
+		foreach ($tagSetters as $setter => $arguments) {
+			$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->$setter(...$arguments);
+			$again = TICCProfile::parse($profile->toBinary());
+			self::assertTrue($again->hasTag($arguments[0]), $setter);
+			self::assertSame($profile->getTag($arguments[0]), $again->getTag($arguments[0]), $setter);
+		}
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		self::assertTrue($profile->removeTag('cprt'));
+		self::assertFalse(TICCProfile::parse($profile->toBinary())->hasTag('cprt'));
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setMatrix([[0.5, 0.25, 0.125], [0.25, 0.5, 0.125], [0.125, 0.25, 0.5]]);
+		self::assertSame([[0.5, 0.25, 0.125], [0.25, 0.5, 0.125], [0.125, 0.25, 0.5]], TICCProfile::parse($profile->toBinary())->getMatrix());
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setToneCurves(2.0);
+		self::assertSame('gamma', TICCProfile::parse($profile->toBinary())->getToneCurves()[2]['type']);
+	}
+
+	/**
+	 * Builds a `mluc` tag whose records name stretches of one run of text.
+	 * @param array<int, array{0: string, 1: int, 2: int}> $records For each record its
+	 *   locale, and where in the text its string starts and how long it is, in bytes.
+	 * @param string $utf16 The UTF-16BE text the records name.
+	 * @return string The tag content.
+	 */
+	private function mlucNaming(array $records, string $utf16): string
+	{
+		$table = '';
+		$strings = 16 + count($records) * 12;
+		foreach ($records as [$locale, $from, $length]) {
+			$table .= $locale . pack('N2', $length, $strings + $from);
+		}
+		return 'mluc' . "\0\0\0\0" . pack('N2', count($records), 12) . $table . $utf16;
+	}
+
+	public function testMlucRecordsThatNameTheSameBytesShareOneDecoding()
+	{
+		// A hundred and fifty records each name the one string of 400 characters.  Decoded
+		// afresh for each, a tag of 68 kilobytes with three thousand records naming 16,000
+		// characters was 144 megabytes of text; the string is decoded once and the records
+		// share it.  (The sizes here are what shows it cheaply: a branch coverage run pays
+		// for every turn of the decoding loop.)
+		$text = str_repeat("\x4E\x00", 400);
+		$records = [];
+		for ($i = 0; $i < 150; $i++) {
+			$records[] = [sprintf('%04d', $i), 0, strlen($text)];
+		}
+		$profile = TICCProfile::parse(ICCProfileBuilder::build(['desc' => $this->mlucNaming($records, $text)]));
+		$profile->getLocalizedTexts('desc');   // what the first reading loads
+		$before = memory_get_usage();
+		$texts = $profile->getLocalizedTexts('desc');
+		self::assertLessThan(64 * 1024, memory_get_usage() - $before, 'held once, where 150 copies are 180 kilobytes');
+		self::assertSame(150, count($texts));   // counted here: an assertion on the list would print all of it
+		self::assertSame(str_repeat("\u{4E00}", 400), $texts['0000']);
+		self::assertSame($texts['0000'], $texts['0149']);
+		self::assertSame($texts['0000'], $profile->getDescription());
+
+		// Records that name different stretches are each decoded, where those are together
+		// no longer than the tag ...
+		$profile = TICCProfile::parse(ICCProfileBuilder::build(['desc' => $this->mlucNaming(
+			[['enUS', 0, 4], ['frFR', 4, 4], ['deDE', 0, 4]],
+			"\x00A\x00B\x00C\x00D",
+		)]));
+		self::assertSame(['enUS' => 'AB', 'frFR' => 'CD', 'deDE' => 'AB'], $profile->getLocalizedTexts('desc'));
+
+		// ... and a tag whose records name more than it holds, each a stretch of its own
+		// over the same bytes, is malformed: read as absent, nothing decoded past the tag's
+		// own length.
+		$text = str_repeat("\x4E\x00", 300);
+		$records = [];
+		for ($i = 0; $i < 40; $i++) {
+			$records[] = [sprintf('%04d', $i), 0, strlen($text) - 2 * $i];
+		}
+		$profile = TICCProfile::parse(ICCProfileBuilder::build(['desc' => $this->mlucNaming($records, $text)]));
+		self::assertNull($profile->getLocalizedTexts('desc'));
+		self::assertNull($profile->getDescription());
+	}
+
+	public function testUnpackedTagValuesAreCountedAgainstThePartCeiling()
+	{
+		// A tag is as long as its profile says, and a few bytes of it become a PHP value of
+		// twenty times as many: the triplets of an XYZ tag, the numbers of an sf32 tag and
+		// the records of a mluc tag are counted before they are unpacked, at what each was
+		// measured to take.  Over the ceiling the tag reads as absent.
+		$profile = TICCProfile::parse(ICCProfileBuilder::build([
+			'wtpt' => 'XYZ ' . "\0\0\0\0" . str_repeat(ICCProfileBuilder::s15(0.5) . ICCProfileBuilder::s15(0.25) . ICCProfileBuilder::s15(0.125), 16),
+			'bkpt' => 'XYZ ' . "\0\0\0\0" . str_repeat(ICCProfileBuilder::s15(0.5) . ICCProfileBuilder::s15(0.25) . ICCProfileBuilder::s15(0.125), 15),
+			'chad' => 'sf32' . "\0\0\0\0" . str_repeat(ICCProfileBuilder::s15(1.0), 128),
+			'chrm' => 'sf32' . "\0\0\0\0" . str_repeat(ICCProfileBuilder::s15(1.0), 127),
+			'desc' => $this->mlucNaming(array_map(static fn (int $i): array => [sprintf('%04d', $i), 0, 2], range(0, 31)), "\x00A"),
+			'dmnd' => $this->mlucNaming(array_map(static fn (int $i): array => [sprintf('%04d', $i), 0, 2], range(0, 30)), "\x00A"),
+		]));
+		self::assertCount(16, $profile->getTagXYZAll('wtpt'));
+		self::assertCount(128, $profile->getTagS15Fixed16Array('chad'));
+		self::assertCount(32, $profile->getLocalizedTexts('desc'));
+		try {
+			\Prado\IO\Image\TImageFile::setMaxParts(1);   // room for 2,048 bytes of unpacked values and no more
+			self::assertNull($profile->getTagXYZAll('wtpt'));
+			self::assertCount(15, $profile->getTagXYZAll('bkpt'));
+			self::assertNull($profile->getTagS15Fixed16Array('chad'));
+			self::assertCount(127, $profile->getTagS15Fixed16Array('chrm'));
+			self::assertNull($profile->getLocalizedTexts('desc'));
+			self::assertNull($profile->getDescription());
+			self::assertCount(31, $profile->getLocalizedTexts('dmnd'));
+
+			// The first triplet is read on its own, however many follow it.
+			self::assertSame([0.5, 0.25, 0.125], $profile->getTagXYZ('wtpt'));
+			self::assertSame([0.5, 0.25, 0.125], $profile->getWhitePoint());
+		} finally {
+			\Prado\IO\Image\TImageFile::setMaxParts(null);
+		}
+		self::assertNull($profile->getTagXYZ('chad'));
+		self::assertNull($profile->getTagXYZ('none'));
+		// A tag too short for one triplet holds none.
+		$short = TICCProfile::parse(ICCProfileBuilder::build(['bkpt' => 'XYZ ' . "\0\0\0\0" . str_repeat("\0", 8)]));
+		self::assertNull($short->getTagXYZ('bkpt'));
+		self::assertSame([], $short->getTagXYZAll('bkpt'));
+	}
+
+	public function testTagsOfDifferentContentAreNeverWrittenAsOne()
+	{
+		// Tags of equal content share one copy when a profile is laid out.  Equal was once
+		// told by a digest, and these two strings of 128 bytes differ in six of them and
+		// have the same MD5 (the collision Wang and Yu published in 2004): the second tag
+		// was written as the first.
+		$one = hex2bin(
+			'd131dd02c5e6eec4693d9a0698aff95c2fcab58712467eab4004583eb8fb7f89'
+			. '55ad340609f4b30283e488832571415a085125e8f7cdc99fd91dbdf280373c5b'
+			. 'd8823e3156348f5bae6dacd436c919c6dd53e2b487da03fd02396306d248cda0'
+			. 'e99f33420f577ee8ce54b67080a80d1ec69821bcb6a8839396f9652b6ff72a70',
+		);
+		$other = hex2bin(
+			'd131dd02c5e6eec4693d9a0698aff95c2fcab50712467eab4004583eb8fb7f89'
+			. '55ad340609f4b30283e4888325f1415a085125e8f7cdc99fd91dbd7280373c5b'
+			. 'd8823e3156348f5bae6dacd436c919c6dd53e23487da03fd02396306d248cda0'
+			. 'e99f33420f577ee8ce54b67080280d1ec69821bcb6a8839396f965ab6ff72a70',
+		);
+		self::assertNotSame(bin2hex($one), bin2hex($other));
+		self::assertSame(md5($one), md5($other));
+
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setTag('aaaa', $one);
+		$profile->setTag('bbbb', $other);
+		$profile->setTag('cccc', $one);
+		// Content that reads as a whole number is a key like any other.
+		$profile->setTag('dddd', '1234');
+		$profile->setTag('eeee', '1234');
+		$written = $profile->toBinary();
+		$again = TICCProfile::parse($written);
+		self::assertSame(bin2hex($one), bin2hex((string) $again->getTag('aaaa')));
+		self::assertSame(bin2hex($other), bin2hex((string) $again->getTag('bbbb')));
+		self::assertSame(bin2hex($one), bin2hex((string) $again->getTag('cccc')));
+		self::assertSame('1234', $again->getTag('eeee'));
+		self::assertSame(1, substr_count($written, $one), 'tags of equal content still share one copy');
+		self::assertSame(1, substr_count($written, '1234'));
+	}
 }

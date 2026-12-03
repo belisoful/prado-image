@@ -10,11 +10,14 @@
 
 namespace Prado\IO\Image\TIFF;
 
+use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\TCCITTFaxCompressor;
 use Prado\IO\Compression\THorizontalPredictor;
 use Prado\IO\Compression\TLZWCompressor;
 use Prado\IO\Compression\TPackBitsCompressor;
+use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TImageGraphics;
+use Prado\IO\Image\TSourceRange;
 
 /**
  * TTIFFRaster class.
@@ -40,6 +43,14 @@ use Prado\IO\Image\TImageGraphics;
  * rather than guessing: complex samples, samples of mixed formats or depths, a palette
  * index that is not an unsigned byte or less, and an L*a*b* sample that is not unsigned,
  * since that photometric already defines the signs of a* and b*.
+ *
+ * Nothing is sized from what the file states before the
+ * {@see TImageGraphics::getMaxPixels() pixel ceiling} has been asked about it, and what is
+ * built afterwards is built from the blocks and the values the file holds: a plane for
+ * each plane a block supplies, a sample range for each value of the range tags.  A block
+ * may be the bytes themselves or, in a file opened lazily, the {@see TSourceRange} they
+ * were left in, which is read only once the
+ * {@see TImageFile::assertHeldSize() file ceiling} allows its length.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  */
@@ -106,6 +117,9 @@ class TTIFFRaster
 		self::FormatFloat => [16, 24, 32, 64],
 	];
 
+	/** The Compression values of the CCITT fax codings: Modified Huffman, Group 3, Group 4. */
+	public const FaxCompressions = [2, 3, 4];
+
 	/**
 	 * Decodes an IFD's raster to RGB24 pixels, row-major, three bytes per pixel.
 	 * @param TTIFFIfd $ifd The image IFD, carrying its strip or tile data as the
@@ -114,8 +128,11 @@ class TTIFFRaster
 	 * @param int $height The image height in pixels.
 	 * @param bool $bigEndian Whether the document is big-endian (MM), the order its
 	 *   multi-byte samples are stored in.
-	 * @throws \Prado\Exceptions\TIOException When the declared dimensions exceed the
-	 *   {@see TImageGraphics::getMaxPixels() pixel ceiling}.
+	 * @throws TIOException When the declared dimensions, samples, tiles or fax rows exceed
+	 *   the {@see TImageGraphics::getMaxPixels() pixel ceiling}, when a block left in the
+	 *   source of a lazily opened file is longer than the
+	 *   {@see TImageFile::getMaxFileSize() file ceiling} lets be read whole, or when that
+	 *   source ends before the block does or cannot be read.
 	 * @return ?string The RGB pixel bytes, or null when the raster form is unsupported.
 	 */
 	public static function toRgb(TTIFFIfd $ifd, int $width, int $height, bool $bigEndian): ?string
@@ -132,8 +149,20 @@ class TTIFFRaster
 		// a tile far larger than the picture, sizes a buffer just as a huge picture does.
 		$sampleBytes = $geometry['samples'] * max(1, intdiv($geometry['bits'], 8));
 		static::GraphicsClass::assertSampleCount($width, $height, $sampleBytes);
-		if ($geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0) {
+		$tiled = $geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0;
+		if ($tiled) {
 			static::GraphicsClass::assertSampleCount($geometry['tileWidth'], $geometry['tileLength'], $sampleBytes);
+		}
+		if (in_array($geometry['compression'], self::FaxCompressions, true)) {
+			static::assertFaxColumns(
+				$tiled ? $geometry['tileWidth'] : $width,
+				$tiled ? $geometry['tileLength'] : min($height, max(1, $geometry['rowsPerStrip'])),
+				$width,
+				$height,
+			);
+		}
+		if ($geometry['format'] === self::FormatFloat) {
+			$geometry['range'] = static::sampleRange($ifd, $geometry['samples']);
 		}
 
 		if ($geometry['photometric'] === self::YCbCr && $geometry['subsampling'] !== [1, 1]) {
@@ -148,12 +177,40 @@ class TTIFFRaster
 	}
 
 	/**
+	 * Refuses a fax-coded raster whose rows are too wide to decode within the
+	 * {@see TImageGraphics::getMaxPixels() pixel ceiling}.  The fax codec decodes a row
+	 * through the list of its changes of colour, held beside the list of the row above it
+	 * where the block has one, and where a row changes at every pixel each list is
+	 * {@see TCCITTFaxCompressor::ChangeListBytesPerColumn} bytes a column: more than the
+	 * {@see TImageFile::BudgetBytesPerPixel} the ceiling allows a pixel, and for one row,
+	 * however many the picture has.  So each column of a row is counted as that many pixels
+	 * more than the picture's own, and a picture of two rows a million pixels wide is
+	 * refused where one of a thousand rows of a thousand is not.
+	 * @param int $columns The width of a coded row: the picture's, or a tile's.
+	 * @param int $rows The rows of a block: those of a strip, or of a tile.
+	 * @param int $width The image width in pixels.
+	 * @param int $height The image height in pixels.
+	 * @throws TIOException When the rows are over the ceiling.
+	 */
+	protected static function assertFaxColumns(int $columns, int $rows, int $width, int $height): void
+	{
+		$ceiling = static::GraphicsClass::getMaxPixels();
+		$lists = $rows > 1 ? 2 : 1;
+		$perColumn = intdiv($lists * static::FaxCompressorClass::ChangeListBytesPerColumn + TImageFile::BudgetBytesPerPixel - 1, TImageFile::BudgetBytesPerPixel);
+		if ($width * $height + $columns * $perColumn > $ceiling) {
+			throw new TIOException('imagegraphics_faxrows_too_large', $width, $height, $columns, $ceiling, $perColumn);
+		}
+	}
+
+	/**
 	 * Reads the raster geometry tags, rejecting the forms this decoder does not model.
 	 * @param TTIFFIfd $ifd The image IFD.
 	 * @param int $width The image width.
 	 * @param int $height The image height.
 	 * @param bool $bigEndian Whether multi-byte samples are big-endian.
-	 * @return ?array The geometry, or null when unsupported.
+	 * @return ?array The geometry, or null when unsupported.  Nothing in it is sized by a
+	 *   number the file states; the sample range of a floating-point raster is left empty
+	 *   for {@see toRgb()} to read after the ceilings.
 	 */
 	protected static function readGeometry(TTIFFIfd $ifd, int $width, int $height, bool $bigEndian): ?array
 	{
@@ -211,7 +268,7 @@ class TTIFFRaster
 			'bits' => $bits,
 			'format' => $format,
 			'bigEndian' => $bigEndian,
-			'range' => $format === self::FormatFloat ? static::sampleRange($ifd, $samples) : [],
+			'range' => [],   // read by toRgb() once the ceilings have been asked
 			'samples' => $samples,
 			'planar' => $planar,
 			'fillOrder' => $first(266, 1),
@@ -229,16 +286,22 @@ class TTIFFRaster
 	 * Reads the range each floating-point sample is scaled from: `SMinSampleValue` and
 	 * `SMaxSampleValue`, one value per sample or one for all, else 0.0 to 1.0.  A range
 	 * that is empty or inverted scales nothing, so it too falls back to 0.0 to 1.0.
+	 *
+	 * There is a pair for each sample the two tags hold a value for and no more, the first
+	 * standing for every sample past them: the tags are as long as the file made them,
+	 * where the samples per pixel are a number it only states, and a pair for each of two
+	 * thousand million stated samples is what a file of 138 bytes ended the process with.
 	 * @param TTIFFIfd $ifd The image IFD.
 	 * @param int $samples The samples per pixel.
-	 * @return array<int, array{float, float}> The [low, high] pair of each sample.
+	 * @return non-empty-array<int, array{float, float}> The [low, high] pair of each sample
+	 *   the tags name, the first being that of every sample they do not.
 	 */
 	protected static function sampleRange(TTIFFIfd $ifd, int $samples): array
 	{
 		$lows = array_values((array) ($ifd->getTag(340)?->getValues() ?? []));
 		$highs = array_values((array) ($ifd->getTag(341)?->getValues() ?? []));
 		$range = [];
-		for ($sample = 0; $sample < $samples; $sample++) {
+		for ($sample = 0, $named = min($samples, max(1, count($lows), count($highs))); $sample < $named; $sample++) {
 			$low = (float) ($lows[$sample] ?? $lows[0] ?? 0.0);
 			$high = (float) ($highs[$sample] ?? $highs[0] ?? 1.0);
 			$range[] = $high > $low ? [$low, $high] : [0.0, 1.0];
@@ -254,6 +317,10 @@ class TTIFFRaster
 	 * so their rows are appended; narrower tiles are written into place.  Neither copies
 	 * the buffer to add to it, which a replacement in the middle of a string would do once
 	 * for every row.
+	 *
+	 * A separate plane is made when a block supplies it, never for the count the file
+	 * states: the blocks are as many as the file holds, and a plane none of them supplies
+	 * is the zeros the interleaved buffer starts as.
 	 * @param TTIFFIfd $ifd The image IFD.
 	 * @param array $geometry The {@see readGeometry()} geometry.
 	 * @param int $width The image width.
@@ -272,32 +339,28 @@ class TTIFFRaster
 		$size = $width * $height * $perPlane;
 		$tiled = $geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0;
 		$inRows = !$tiled || $geometry['tileWidth'] >= $width;
-		$planeData = array_fill(0, $planes, $inRows ? '' : str_repeat("\0", $size));
+		$planeData = [];
 		foreach ($blocks as $block) {
 			$decoded = static::decodeBlock($block['data'], $geometry, $block['width'], $block['rows'], $perPlane, $block['plane']);
 			if ($decoded === null) {
 				return null;
 			}
+			$planeData[$block['plane']] ??= $inRows ? '' : str_repeat("\0", $size);
 			if ($inRows) {
 				static::appendRows($planeData[$block['plane']], $decoded, $block, $width, $height, $perPlane);
 			} else {
 				static::blit($planeData[$block['plane']], $decoded, $block, $width, $height, $perPlane);
 			}
 		}
-		if ($inRows) {
-			foreach ($planeData as $plane => $data) {
-				$planeData[$plane] = str_pad($data, $size, "\0");   // rows no block supplied
-			}
-		}
 		if ($planes === 1) {
-			return $planeData[0];
+			return str_pad($planeData[0] ?? '', $size, "\0");   // rows no block supplied
 		}
 
-		// Interleave the separate planes into chunky samples.
+		// Interleave the separate planes into chunky samples, each as far as its rows go.
 		$out = str_repeat("\0", $width * $height * $geometry['samples']);
-		for ($plane = 0; $plane < $planes; $plane++) {
-			for ($i = 0, $pixels = $width * $height; $i < $pixels; $i++) {
-				$out[$i * $geometry['samples'] + $plane] = $planeData[$plane][$i];
+		foreach ($planeData as $plane => $data) {
+			for ($i = 0, $pixels = strlen($data); $i < $pixels; $i++) {
+				$out[$i * $geometry['samples'] + $plane] = $data[$i];
 			}
 		}
 		return $out;
@@ -363,23 +426,58 @@ class TTIFFRaster
 	}
 
 	/**
+	 * Returns a block's bytes.  A file that was read whole holds each block as a string; one
+	 * opened lazily left them in its source, and a block is read from there only when the
+	 * {@see TImageFile::assertHeldSize() file ceiling} allows its length, since the length
+	 * is the file's word and a block is read whole to be decoded.  Blocks are read one at
+	 * a time and let go, so each is asked about on its own.
+	 * @param mixed $block The block: its bytes, or the {@see TSourceRange} they lie in.
+	 * @param ?int $needed How many of its leading bytes the decoding takes; null for all.
+	 * @throws TIOException When a block left in its source is longer than may be read
+	 *   whole, or the source ends before the block does or cannot be read.
+	 * @return ?string The bytes, or null when the block is neither of the two.
+	 */
+	protected static function blockBytes(mixed $block, ?int $needed = null): ?string
+	{
+		if (is_string($block)) {
+			return $block;
+		}
+		if (!$block instanceof TSourceRange) {
+			return null;
+		}
+		if ($needed !== null) {
+			$block = $block->withLength($needed);
+		}
+		TImageFile::assertHeldSize($block->getLength());
+		return $block->read();
+	}
+
+	/**
 	 * Decompresses one block and normalizes it to one byte per sample.
 	 *
 	 * Decompression stops at the length the block's own rows come to, and the rows worked
 	 * on afterwards are the ones the data reaches: a block that decodes to more than it
 	 * has room for is cut off, and one holding a few bytes costs a few bytes.
-	 * @param string $data The block bytes.
+	 * @param mixed $data The block: its bytes, or the {@see TSourceRange} a lazily opened
+	 *   file left them in.
 	 * @param array $geometry The geometry.
 	 * @param int $blockWidth The block width in pixels.
 	 * @param int $rows The block height in rows.
 	 * @param int $perPlane The samples per pixel in this plane.
 	 * @param int $plane The plane, which is the first sample's index within the pixel.
+	 * @throws TIOException When a block left in its source is longer than may be read
+	 *   whole.
 	 * @return ?string The block's sample bytes, or null when unsupported.
 	 */
-	protected static function decodeBlock(string $data, array $geometry, int $blockWidth, int $rows, int $perPlane, int $plane = 0): ?string
+	protected static function decodeBlock(mixed $data, array $geometry, int $blockWidth, int $rows, int $perPlane, int $plane = 0): ?string
 	{
 		$bits = $geometry['bits'];
 		$rowBytes = intdiv($blockWidth * $bits * $perPlane + 7, 8);
+		// An uncompressed block is its rows and nothing else, so no more of one is read.
+		$data = static::blockBytes($data, $geometry['compression'] === 1 ? $rowBytes * $rows : null);
+		if ($data === null) {
+			return null;
+		}
 
 		switch ($geometry['compression']) {
 			case 1:
@@ -520,7 +618,7 @@ class TTIFFRaster
 		for ($i = 0; $i < $count; $i++) {
 			$sample = substr($data, $i * $bytes, $bytes);
 			$value = static::floatSample($geometry['bigEndian'] ? $sample : strrev($sample));
-			[$low, $high] = $geometry['range'][$plane + $i % $perPlane] ?? [0.0, 1.0];
+			[$low, $high] = $geometry['range'][$plane + $i % $perPlane] ?? $geometry['range'][0];
 			$scaled = ($value - $low) / ($high - $low);
 			$out .= chr(is_nan($scaled) ? 0 : (int) round(max(0.0, min(1.0, $scaled)) * 255));
 		}
@@ -879,8 +977,12 @@ class TTIFFRaster
 			if ($room < 1) {
 				break;
 			}
+			$strip = static::blockBytes($strip, $geometry['compression'] === 1 ? $room : null);
+			if ($strip === null) {
+				return null;
+			}
 			$decoded = match ($geometry['compression']) {
-				1 => $strip,
+				1 => substr($strip, 0, $room),
 				5 => TLZWCompressor::decompress($strip, $room),
 				32773 => TPackBitsCompressor::decompress($strip, $room),
 				default => null,

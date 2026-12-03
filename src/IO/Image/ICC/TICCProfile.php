@@ -11,6 +11,7 @@
 namespace Prado\IO\Image\ICC;
 
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\IO\Image\TImageFile;
 
 /**
  * TICCProfile class.
@@ -79,6 +80,24 @@ class TICCProfile
 	 *   256, 1024 or 4096; the transform reads a curve at 256 points whatever it holds.
 	 */
 	public const MaxCurveSamples = 65536;
+
+	/**
+	 * @var int The bytes one XYZ triplet of a tag takes once it is unpacked into an array of
+	 *   three numbers: measured at 233 to 243, twenty times the twelve bytes it is in the tag.
+	 */
+	public const UnpackedTripletSize = 256;
+
+	/**
+	 * @var int The bytes one number of an `sf32` tag takes once it is unpacked: measured at
+	 *   17 to 27 for the four bytes it is in the tag.
+	 */
+	public const UnpackedNumberSize = 32;
+
+	/**
+	 * @var int The bytes one record of a `mluc` tag takes in the map of its locales, its text
+	 *   apart: measured at 84 to 131 for the twelve bytes it is in the tag.
+	 */
+	public const UnpackedRecordSize = 128;
 
 	/** @var string[] The tag signatures whose content is a multi-dimensional lookup table. */
 	public const LutTags = ['A2B0', 'A2B1', 'A2B2', 'B2A0', 'B2A1', 'B2A2', 'gamt', 'pre0', 'pre1', 'pre2'];
@@ -181,12 +200,13 @@ class TICCProfile
 		$data = '';
 		$placed = [];
 		foreach ($this->_tags as $signature => $content) {
-			$key = md5($content);
-			if (isset($placed[$key])) {
-				$table .= $signature . pack('N', $placed[$key][0]) . pack('N', $placed[$key][1]);
+			// Keyed by the content itself and not by a digest of it: two tags whose bytes
+			// differ and whose digests agree would otherwise be written as one.
+			if (isset($placed[$content])) {
+				$table .= $signature . pack('N', $placed[$content][0]) . pack('N', $placed[$content][1]);
 				continue;
 			}
-			$placed[$key] = [$offset, strlen($content)];
+			$placed[$content] = [$offset, strlen($content)];
 			$table .= $signature . pack('N', $offset) . pack('N', strlen($content));
 			$padding = (4 - strlen($content) % 4) % 4;
 			$data .= $content . str_repeat("\0", $padding);
@@ -321,7 +341,9 @@ class TICCProfile
 	}
 
 	/**
-	 * Sets the rendering intent.
+	 * Sets the rendering intent.  The profile id is not a digest of this field, so a stored
+	 * id is kept, and a profile that was only read is still written as the bytes it was read
+	 * from, with the new intent in them.
 	 * @param int $value One of the `Intent*` constants.
 	 * @throws TInvalidDataValueException When the intent is not 0-3.
 	 */
@@ -330,7 +352,7 @@ class TICCProfile
 		if ($value < self::IntentPerceptual || $value > self::IntentAbsoluteColorimetric) {
 			throw new TInvalidDataValueException('iccprofile_intent_invalid', $value);
 		}
-		$this->_header = substr($this->_header, 0, 64) . pack('N', $value) . substr($this->_header, 68);
+		$this->writeUndigestedHeader(64, pack('N', $value));
 	}
 
 	/**
@@ -362,6 +384,23 @@ class TICCProfile
 		$this->_header = substr_replace($this->_header, $bytes, $offset, strlen($bytes));
 		$this->_edited = true;
 		$this->_asRead = null;
+	}
+
+	/**
+	 * Writes one of the two header fields the profile id is not a digest of: the flags and
+	 * the rendering intent, which the specification has zeroed before the digest is taken.
+	 * A stored id is as true of the profile afterwards as it was before, so the profile is
+	 * not marked edited; and a profile that was only read stays the bytes it was read from
+	 * with this one field changed, which are still the bytes its id is the digest of.
+	 * @param int $offset The byte offset within the 128-byte header.
+	 * @param string $bytes The bytes to write.
+	 */
+	protected function writeUndigestedHeader(int $offset, string $bytes): void
+	{
+		$this->_header = substr_replace($this->_header, $bytes, $offset, strlen($bytes));
+		if ($this->_asRead !== null) {
+			$this->_asRead = substr_replace($this->_asRead, $bytes, $offset, strlen($bytes));
+		}
 	}
 
 	/**
@@ -517,12 +556,13 @@ class TICCProfile
 	}
 
 	/**
-	 * Sets the profile flags field.
+	 * Sets the profile flags field.  Like the rendering intent it is no part of what the
+	 * profile id is a digest of, so a stored id is kept.
 	 * @param int $value The flags.
 	 */
 	public function setFlags(int $value): void
 	{
-		$this->writeHeader(44, pack('N', $value & 0xFFFFFFFF));
+		$this->writeUndigestedHeader(44, pack('N', $value & 0xFFFFFFFF));
 	}
 
 	/**
@@ -997,13 +1037,21 @@ class TICCProfile
 	 */
 	public function getTagXYZ(string $signature): ?array
 	{
-		return $this->getTagXYZAll($signature)[0] ?? null;
+		$data = $this->getTag(static::padSignature($signature));
+		if ($data === null || strlen($data) < 20 || substr($data, 0, 4) !== 'XYZ ') {
+			return null;
+		}
+		return static::readXyzNumber(substr($data, 8, 12));   // the first alone, however many follow
 	}
 
 	/**
-	 * Returns every XYZNumber of an `XYZ ` tag.
+	 * Returns every XYZNumber of an `XYZ ` tag.  A tag of more triplets than the
+	 * {@see TImageFile::getMaxParts() part ceiling} allows for, at
+	 * {@see UnpackedTripletSize} bytes each, is not unpacked: a tag is as long as its profile
+	 * says, and each twelve bytes of it become an array.
 	 * @param string $signature The four-character tag signature.
-	 * @return ?array The list of [X, Y, Z] triplets, or null when absent or of another type.
+	 * @return ?array The list of [X, Y, Z] triplets, or null when absent, of another type, or
+	 *   of more triplets than are unpacked.
 	 */
 	public function getTagXYZAll(string $signature): ?array
 	{
@@ -1011,8 +1059,12 @@ class TICCProfile
 		if ($data === null || strlen($data) < 8 || substr($data, 0, 4) !== 'XYZ ') {
 			return null;
 		}
+		$count = intdiv(strlen($data) - 8, 12);
+		if (!static::allowsValues($count, static::UnpackedTripletSize)) {
+			return null;
+		}
 		$triplets = [];
-		for ($i = 0, $count = intdiv(strlen($data) - 8, 12); $i < $count; $i++) {
+		for ($i = 0; $i < $count; $i++) {
 			$triplets[] = static::readXyzNumber(substr($data, 8 + $i * 12, 12));
 		}
 		return $triplets;
@@ -1122,9 +1174,12 @@ class TICCProfile
 
 	/**
 	 * Returns an `sf32` (s15Fixed16ArrayType) tag's values, such as the `chad`
-	 * chromatic-adaptation matrix.
+	 * chromatic-adaptation matrix.  A tag of more numbers than the
+	 * {@see TImageFile::getMaxParts() part ceiling} allows for, at
+	 * {@see UnpackedNumberSize} bytes each, is not unpacked.
 	 * @param string $signature The four-character tag signature.
-	 * @return ?array The values, or null when absent or of another type.
+	 * @return ?array The values, or null when absent, of another type, or of more numbers
+	 *   than are unpacked.
 	 */
 	public function getTagS15Fixed16Array(string $signature): ?array
 	{
@@ -1132,8 +1187,12 @@ class TICCProfile
 		if ($data === null || strlen($data) < 8 || substr($data, 0, 4) !== 'sf32') {
 			return null;
 		}
+		$count = intdiv(strlen($data) - 8, 4);
+		if (!static::allowsValues($count, static::UnpackedNumberSize)) {
+			return null;
+		}
 		$values = [];
-		for ($i = 0, $count = intdiv(strlen($data) - 8, 4); $i < $count; $i++) {
+		for ($i = 0; $i < $count; $i++) {
 			$values[] = static::readS15Fixed16(substr($data, 8 + $i * 4, 4));
 		}
 		return $values;
@@ -1151,6 +1210,21 @@ class TICCProfile
 			$data .= static::packS15Fixed16((float) $value);
 		}
 		$this->setTag($signature, $data);
+	}
+
+	/**
+	 * Indicates whether a tag's values may be unpacked into PHP values.  What they take
+	 * unpacked is counted against the {@see TImageFile::getMaxParts() part
+	 * ceiling}, one part for every {@see TImageFile::BudgetBytesPerPart}
+	 * bytes, as the numbers of a TIFF field are: a tag is bounded only by the length of its
+	 * profile, and a few bytes of it become a value of twenty times as many.
+	 * @param int $count The values the tag holds.
+	 * @param int $bytesEach The bytes one of them takes unpacked.
+	 * @return bool Whether they are unpacked.
+	 */
+	protected static function allowsValues(int $count, int $bytesEach): bool
+	{
+		return TImageFile::allowsPartCount(intdiv($count * $bytesEach, TImageFile::BudgetBytesPerPart));
 	}
 
 	/**
@@ -1192,6 +1266,13 @@ class TICCProfile
 
 	/**
 	 * Decodes a `mluc` element's records.
+	 *
+	 * Records that name the same bytes share one decoding of them, as a profile's tags share
+	 * the bytes they name, and the bytes the records name may together be no longer than the
+	 * tag: a record is twelve bytes and nothing stops thousands of them naming one long
+	 * string, each of which was decoded afresh.  The records themselves are counted against
+	 * the {@see TImageFile::getMaxParts() part ceiling} at
+	 * {@see UnpackedRecordSize} bytes each.  A tag past either reads as malformed.
 	 * @param string $data The tag content.
 	 * @return ?array The locale to UTF-8 text map, or null when malformed.
 	 */
@@ -1202,10 +1283,12 @@ class TICCProfile
 		}
 		$count = unpack('N', substr($data, 8, 4))[1];
 		$recordSize = unpack('N', substr($data, 12, 4))[1];
-		if ($recordSize < 12 || strlen($data) < 16 + $count * $recordSize) {
+		if ($recordSize < 12 || strlen($data) < 16 + $count * $recordSize || !static::allowsValues($count, static::UnpackedRecordSize)) {
 			return null;
 		}
 		$records = [];
+		$decoded = [];
+		$held = 0;
 		for ($i = 0; $i < $count; $i++) {
 			$record = 16 + $i * $recordSize;
 			$length = unpack('N', substr($data, $record + 4, 4))[1];
@@ -1213,7 +1296,14 @@ class TICCProfile
 			if ($offset + $length > strlen($data)) {
 				return null;
 			}
-			$records[substr($data, $record, 4)] = static::utf16BeToUtf8(substr($data, $offset, $length));
+			if (!isset($decoded["$offset:$length"])) {
+				$held += $length;
+				if ($held > strlen($data)) {
+					return null;
+				}
+				$decoded["$offset:$length"] = static::utf16BeToUtf8(substr($data, $offset, $length));
+			}
+			$records[substr($data, $record, 4)] = $decoded["$offset:$length"];
 		}
 		return $records;
 	}

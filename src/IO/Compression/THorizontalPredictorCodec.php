@@ -41,11 +41,12 @@ abstract class THorizontalPredictorCodec implements IStreamCodec
 	/**
 	 * @param int $columns The pixels per row.
 	 * @param int $samples The interleaved channels per pixel. Default 1.
-	 * @throws TIOException When columns or samples is not positive.
+	 * @throws TIOException When columns or samples is not positive, or a row of them is longer than a length can be.
 	 */
 	public function __construct(int $columns, int $samples = 1)
 	{
-		if ($columns < 1 || $samples < 1) {
+		// A row is that many bytes: more of them than a length can state is no geometry.
+		if ($columns < 1 || $samples < 1 || $columns > intdiv(PHP_INT_MAX, $samples)) {
 			throw new TIOException('horizontalpredictor_geometry_invalid', $columns, $samples);
 		}
 		$this->_columns = $columns;

@@ -43,7 +43,7 @@ class THorizontalPredictor
 	 * whole rows of the given geometry.
 	 * @param int $columns The pixels per row.
 	 * @param int $samples The interleaved channels per pixel. Default 1.
-	 * @throws TIOException When columns or samples is not positive.
+	 * @throws TIOException When columns or samples is not positive, or a row of them is longer than a length can be.
 	 * @return THorizontalPredictorEncoder The encoder engine.
 	 */
 	public static function encoder(int $columns, int $samples = 1): THorizontalPredictorEncoder
@@ -56,7 +56,7 @@ class THorizontalPredictor
 	 * whole rows of the given geometry.
 	 * @param int $columns The pixels per row.
 	 * @param int $samples The interleaved channels per pixel. Default 1.
-	 * @throws TIOException When columns or samples is not positive.
+	 * @throws TIOException When columns or samples is not positive, or a row of them is longer than a length can be.
 	 * @return THorizontalPredictorDecoder The decoder engine.
 	 */
 	public static function decoder(int $columns, int $samples = 1): THorizontalPredictorDecoder
@@ -69,7 +69,7 @@ class THorizontalPredictor
 	 * @param string $data The raw sample bytes, in row-major order.
 	 * @param int $columns The pixels per row.
 	 * @param int $samples The interleaved channels per pixel. Default 1.
-	 * @throws TIOException When columns or samples is not positive.
+	 * @throws TIOException When columns or samples is not positive, or a row of them is longer than a length can be.
 	 * @return string The differenced bytes.
 	 */
 	public static function encode(string $data, int $columns, int $samples = 1): string
@@ -94,7 +94,7 @@ class THorizontalPredictor
 	 * @param string $data The differenced bytes, in row-major order.
 	 * @param int $columns The pixels per row.
 	 * @param int $samples The interleaved channels per pixel. Default 1.
-	 * @throws TIOException When columns or samples is not positive.
+	 * @throws TIOException When columns or samples is not positive, or a row of them is longer than a length can be.
 	 * @return string The raw sample bytes.
 	 */
 	public static function decode(string $data, int $columns, int $samples = 1): string
@@ -116,11 +116,12 @@ class THorizontalPredictor
 	 * Validates the row geometry.
 	 * @param int $columns The pixels per row.
 	 * @param int $samples The channels per pixel.
-	 * @throws TIOException When either is not positive.
+	 * @throws TIOException When either is not positive, or a row of them is longer than a length can be.
 	 */
 	private static function assertGeometry(int $columns, int $samples): void
 	{
-		if ($columns < 1 || $samples < 1) {
+		// A row is that many bytes: more of them than a length can state is no geometry.
+		if ($columns < 1 || $samples < 1 || $columns > intdiv(PHP_INT_MAX, $samples)) {
 			throw new TIOException('horizontalpredictor_geometry_invalid', $columns, $samples);
 		}
 	}

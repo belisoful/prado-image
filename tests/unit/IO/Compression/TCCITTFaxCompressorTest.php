@@ -280,4 +280,41 @@ class TCCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 			self::assertSame('ccittfax_code_invalid', $e->getErrorCode());
 		}
 	}
+
+	public function testARowThatChangesAtEveryPixelCostsWhatTheConstantSays()
+	{
+		// A row is decoded into the list of its changes of colour, and a row of alternate
+		// pixels has one for every column.  A caller that takes the width from a file
+		// counts ChangeListBytesPerColumn for each list before it decodes: one list for
+		// the first row and two from then on.  Packing a row once copied its list as well,
+		// which this holds it to not doing.  The rows are as short as shows it: a branch
+		// coverage run pays for every turn of a loop.
+		$columns = 1200;
+		$row = str_repeat("\x55", intdiv($columns, 8));
+		foreach ([[TCCITTFaxCompressor::ModifiedHuffman, 1], [TCCITTFaxCompressor::Group4, 2]] as [$mode, $rows]) {
+			$codec = new TCCITTFaxCompressor($columns, $mode);
+			$data = str_repeat($row, $rows);
+			$encoded = $codec->encode($data);
+			$codec->decode($codec->encode(str_repeat("\0", strlen($row))), 1);   // what the first use of the codec loads
+			$held = memory_get_usage();
+			memory_reset_peak_usage();
+			$decoded = $codec->decode($encoded, $rows);
+			$peak = memory_get_peak_usage() - $held;
+			self::assertSame(bin2hex($data), bin2hex($decoded), "mode $mode");
+			self::assertLessThan($rows * $columns * TCCITTFaxCompressor::ChangeListBytesPerColumn + strlen($data) + 2048, $peak, "mode $mode, $rows rows");
+		}
+	}
+
+	public function testARowIsPackedWhereverItsLastRunEnds()
+	{
+		// The last run of a row ends at the row edge, which no change in the list says:
+		// white to the edge leaves the bits clear and black to the edge sets them.
+		foreach ([TCCITTFaxCompressor::ModifiedHuffman, TCCITTFaxCompressor::Group4] as $mode) {
+			$codec = new TCCITTFaxCompressor(12, $mode);
+			foreach (['000000000000', '111111111111', '000011110000', '000000001111', '111100001111', '101010101011'] as $bits) {
+				$data = $this->packBits([$bits]);
+				self::assertSame(bin2hex($data), bin2hex($codec->decode($codec->encode($data))), "mode $mode row $bits");
+			}
+		}
+	}
 }

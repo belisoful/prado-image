@@ -45,6 +45,14 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 	public const ICCTransformClass = TICCTransform::class;
 
 	/**
+	 * @var int[] The image types PHP's size helper reads by the same header GD decodes
+	 *   from: GIF, JPEG, PNG, BMP, WBMP, WebP and AVIF, by the numbers of PHP's
+	 *   `IMAGETYPE_*` constants (the last two are spelled out because a build may lack
+	 *   the constant).  A size it reads for any other type is not one GD goes by.
+	 */
+	public const SizedTypes = [1, 2, 3, 6, 15, 18, 19];
+
+	/**
 	 * Returns the library's {@see TImageGraphicsMode} name.
 	 * @return string The mode name.
 	 */
@@ -166,6 +174,80 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 			}
 		}
 		return $image;
+	}
+
+	/**
+	 * Returns the size of the picture encoded image bytes state, in the formats GD decodes
+	 * from a string and by the header GD itself goes by.  PHP's own size helper answers
+	 * for {@see SizedTypes those it reads as GD does}; a WBMP past the 2,048 pixels a side
+	 * that helper stops at, and GD's own GD2 format, which it does not know, are read here
+	 * ({@see wbmpSize()}, {@see gd2Size()}).  GD allocates from those headers alone: a
+	 * WBMP of sixteen bytes that states 16,384 by 16,384 was given all of it.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?array The [width, height] in pixels, or null when the bytes state none GD
+	 *   would go by.
+	 */
+	public function getEncodedSize(string $bytes): ?array
+	{
+		$size = @getimagesizefromstring($bytes);
+		if ($size !== false) {
+			// A type GD does not decode is not sized as that type: GD may yet take the
+			// bytes for something else, and a size of nothing is no size.
+			return in_array($size[2], self::SizedTypes, true) && $size[0] > 0 && $size[1] > 0 ? [$size[0], $size[1]] : null;
+		}
+		return static::wbmpSize($bytes) ?? static::gd2Size($bytes);
+	}
+
+	/**
+	 * Reads the size a WBMP states, by the grammar GD reads one with: a type byte of zero,
+	 * the bytes of a fixed header up to the first without its high bit, then the width and
+	 * the height as multi-byte integers of seven bits a byte.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?array The [width, height] in pixels, or null when the bytes are no WBMP.
+	 */
+	protected static function wbmpSize(string $bytes): ?array
+	{
+		if (($bytes[0] ?? '') !== "\0") {
+			return null;
+		}
+		$at = 1;
+		$length = strlen($bytes);
+		while ($at < $length && (ord($bytes[$at]) & 0x80) !== 0) {
+			$at++;
+		}
+		$at++;   // the byte that ended the fixed header
+		$size = [];
+		for ($field = 0; $field < 2; $field++) {
+			$value = 0;
+			// Five bytes hold any number GD's own thirty-two bits do.
+			for ($count = 0; ; $count++) {
+				if ($at >= $length || $count === 5) {
+					return null;
+				}
+				$byte = ord($bytes[$at++]);
+				$value = ($value << 7) | ($byte & 0x7F);
+				if (($byte & 0x80) === 0) {
+					break;
+				}
+			}
+			$size[] = $value;
+		}
+		return $size[0] > 0 && $size[1] > 0 ? $size : null;
+	}
+
+	/**
+	 * Reads the size GD's own GD2 format states: the signature, a version, then the width
+	 * and the height as sixteen-bit numbers, most significant byte first.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?array The [width, height] in pixels, or null when the bytes are no GD2 image.
+	 */
+	protected static function gd2Size(string $bytes): ?array
+	{
+		if (strlen($bytes) < 10 || !str_starts_with($bytes, "gd2\0")) {
+			return null;
+		}
+		$size = array_values(unpack('n2', substr($bytes, 6, 4)));
+		return $size[0] > 0 && $size[1] > 0 ? $size : null;
 	}
 
 	/**
