@@ -12,6 +12,7 @@ namespace Prado\IO\Image;
 
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TIOException;
+use Prado\IO\Stream\TBinaryStream;
 use Prado\IO\TStream;
 use Prado\IO\Util\TStreamHelper;
 use Prado\Prado;
@@ -86,14 +87,36 @@ class TRIFF extends TComponent
 	/** @var string|TSourceRange The whole RIFF chunks of one form type that follow the first, as the `AVIX` segments of an OpenDML movie do: held, or where a lazy read left them in its source. */
 	private TSourceRange|string $_segments = '';
 
+	/**
+	 * @var ?TImageChunk The last chunk as it was read, where its length is odd and the
+	 *   container ended on it with no byte to pad it ({@see findUnpadded()}).
+	 */
+	private ?TImageChunk $_unpadded = null;
+
 	/** @var ?string The form type of those, or null when none follows. */
 	private ?string $_segmentForm = null;
 
 	/** @var string|TSourceRange The bytes after all of that: held, or where a lazy read left them in its source. */
 	private TSourceRange|string $_trailing = '';
 
-	/** @var array<string, true> The ids whose real size a 64-bit container keeps in `ds64`, as the write in progress found them. */
-	private array $_size64Ids = [];
+	/**
+	 * @var array<int, true> The chunks whose headers state the sentinel in the write under
+	 *   way, by object id, as {@see updateSize64()} found them.
+	 */
+	private array $_sentinelChunks = [];
+
+	/** @var bool Whether the container's own header states the sentinel in the write under way. */
+	private bool $_sentinelSize = false;
+
+	/**
+	 * @var array<int, TImageChunk> The chunks of a 64-bit container that were read stating
+	 *   their own size in their header and not the sentinel, by object id: a file under four
+	 *   gigabytes may be written so, and is written back so.
+	 */
+	private array $_plainChunks = [];
+
+	/** @var bool Whether a 64-bit container was read stating its own size in its header. */
+	private bool $_plainSize = false;
 
 	/**
 	 * Creates a reader from a raw byte string.
@@ -118,13 +141,16 @@ class TRIFF extends TComponent
 	 */
 	public static function fromStream(mixed $stream): static
 	{
-		if (is_resource($stream)) {
-			$stream = \Prado\IO\TStream::fromResource($stream, false);
+		if (static::isStreamResource($stream)) {
+			$stream = TStream::fromResource($stream, false);
 		}
-		if ($stream instanceof StreamInterface && $stream->isSeekable()) {
-			$stream->seek(0);
-		}
-		return static::fromString(static::fileBytes($stream));
+		$bytes = static::guardStream(static function () use ($stream): string {
+			if ($stream instanceof StreamInterface && $stream->isSeekable()) {
+				$stream->seek(0);
+			}
+			return static::fileBytes($stream);
+		});
+		return static::fromString($bytes);
 	}
 
 	/**
@@ -137,19 +163,39 @@ class TRIFF extends TComponent
 	 * form, so AVI can stream its `LIST movi` past while still reading `LIST hdrl` and
 	 * `LIST INFO`.  A deferred list stays an opaque {@see TImageChunk}; one that is read
 	 * becomes a {@see TRIFFList} exactly as an eager parse would make it.
-	 * @param StreamInterface $stream The seekable source.
+	 * @param mixed $stream The seekable {@see StreamInterface} or PHP stream resource.
 	 * @param string[] $deferTypes The chunk ids to keep deferred (the large payloads), each a
 	 *   four-character id or, for a list, the qualified `LIST:<listType>`.
+	 * @throws TInvalidDataTypeException When the source is neither a stream nor a stream resource.
+	 * @throws TIOException When the stream is not seekable, lacks a RIFF header, or fails.
+	 * @return static The lazily parsed container.
+	 */
+	public static function fromStreamLazy(mixed $stream, array $deferTypes): static
+	{
+		if (static::isStreamResource($stream)) {
+			$stream = TStream::fromResource($stream, false);
+		}
+		if (!$stream instanceof StreamInterface) {
+			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
+		}
+		return static::guardStream(static fn (): static => self::readLazily($stream, $deferTypes));
+	}
+
+	/**
+	 * Reads a container lazily, as {@see fromStreamLazy()} describes.
+	 * @param StreamInterface $stream The source.
+	 * @param string[] $deferTypes The chunk ids to keep deferred.
 	 * @throws TIOException When the stream is not seekable or lacks a RIFF header.
 	 * @return static The lazily parsed container.
 	 */
-	public static function fromStreamLazy(StreamInterface $stream, array $deferTypes): static
+	private static function readLazily(StreamInterface $stream, array $deferTypes): static
 	{
 		if (!$stream->isSeekable()) {
-			throw new TIOException('imagefile_stream_not_seekable');
+			throw new TIOException('imagefile_stream_not_seekable', 'a RIFF container');
 		}
-		$stream->seek(0);
-		$header = TStreamHelper::copyToString($stream, 12);
+		$binary = new TBinaryStream($stream);
+		$binary->seek(0);
+		$header = TStreamHelper::copyToString($binary, 12);
 		if (strlen($header) < 12 || !in_array(substr($header, 0, 4), self::Signatures, true)) {
 			throw new TIOException('riff_invalid', 'missing RIFF header');
 		}
@@ -157,37 +203,51 @@ class TRIFF extends TComponent
 		$riff->_signature = substr($header, 0, 4);
 		$riff->_formType = substr($header, 8, 4);
 		$big = $riff->getIsBigEndian();
+		$riff->_plainSize = self::unpackSize(substr($header, 4, 4), $big) !== TRIFFChunkType::Size64Sentinel;
 		$sizes64 = [];
 		$count = 0;
-		$walked = 0;
-		$held = 0;
-		$length = (int) $stream->getSize();
+		$kept = 0;
+		// The end of the file is where a seek to it lands: a stream need not know its own
+		// length, and one that reads ahead of itself says only how far it has read.
+		$binary->seek(0, SEEK_END);
+		$length = $binary->tell();
+		$binary->seek(12);
 		$end = $riff->bodyEnd(substr($header, 4, 4), $sizes64, $length);
 		while (true) {
-			$start = $stream->tell();
+			$start = $binary->tell();
 			if ($start + 8 > $end) {
 				break;   // no more chunks
 			}
-			$chunkHeader = TStreamHelper::copyToString($stream, 8);
+			$chunkHeader = $binary->readBytes(8);
 			$id = substr($chunkHeader, 0, 4);
 			$size = self::unpackSize(substr($chunkHeader, 4, 4), $big);
+			$plain = $size !== TRIFFChunkType::Size64Sentinel && $riff->getIsSize64();
 			if ($size === TRIFFChunkType::Size64Sentinel && isset($sizes64[$id])) {
 				$size = $sizes64[$id];
 			}
-			$whole = 8 + $size + ($size & 1); // header + payload + even-length pad
-			$walked = $start + $whole;
-			TImageFile::assertPartCount(++$count, $walked);
-			$isList = $id === TRIFFChunkType::RiffList && $size >= 4;
-			$qualified = $isList ? $id . ':' . TStreamHelper::copyToString($stream, 4) : $id;
+			// The size is the file's word.  What a chunk holds is what lies before the end of
+			// the container, as the eager reader has it: a chunk that states more is cut
+			// there, and nothing is counted, held or sought by a number no file backs.
+			$room = $end - $start - 8;
+			$held = min($size, $room);
+			$whole = 8 + $held + (($held & 1) && $held < $room ? 1 : 0); // header + payload + even-length pad
+			$isList = $id === TRIFFChunkType::RiffList && $held >= 4;
+			$qualified = $isList ? $id . ':' . $binary->readBytes(4) : $id;
 			if ($isList) {
-				$stream->seek($start + 8); // the list type was only peeked at
+				$binary->seek($start + 8); // the list type was only peeked at
 			}
-			if (in_array($id, $deferTypes, true) || ($isList && in_array($qualified, $deferTypes, true))) {
-				$riff->_chunks[] = static::ChunkClass::deferred($id, $size, $start + 8, $stream, $start, $whole);
+			$deferred = in_array($id, $deferTypes, true) || ($isList && in_array($qualified, $deferTypes, true));
+			if (!$deferred) {
+				TImageFile::assertHeldSize($kept += $held);   // before it is read
+			}
+			// Counted against what is held and not the length of the source: a chunk left
+			// there costs its record and nothing more, however long it is.
+			TImageFile::assertPartCount(++$count, $kept, $length);
+			if ($deferred) {
+				$riff->_chunks[] = static::ChunkClass::deferred($id, $held, $start + 8, new TSourceRange($stream, $start, $whole));
 			} else {
-				TImageFile::assertHeldSize($held += $size);   // before it is read: the size is the file's word
-				$payload = TStreamHelper::copyToString($stream, $size);
-				if ($id === TRIFFChunkType::DataSize64) {
+				$payload = $binary->readBytes($held);
+				if ($id === TRIFFChunkType::DataSize64 && $count === 1 && $riff->getIsSize64()) {
 					$sizes64 = self::readSize64Chunk($payload);   // the first chunk sizes the rest
 					$end = $riff->bodyEnd(substr($header, 4, 4), $sizes64, $length);
 				}
@@ -195,24 +255,29 @@ class TRIFF extends TComponent
 					? new (static::ListClass)($id, $size, $start + 8, $payload, 0, $big)
 					: new (static::ChunkClass)($id, $size, $start + 8, $payload);
 				if ($chunk instanceof TRIFFList) {
-					$chunk->sharePartCount($count, $walked);
+					$chunk->sharePartCount($count, $kept, $length);
 				}
 				$riff->_chunks[] = $chunk;
 			}
-			$stream->seek($start + $whole);
+			if ($plain) {
+				$last = end($riff->_chunks);
+				$riff->_plainChunks[spl_object_id($last)] = $last;
+			}
+			$binary->seek($start + $whole);
 		}
 		// What follows the last whole chunk: the few bytes the container counts as its own,
 		// then what stays in the source and is copied from there -- the RIFF chunks that
 		// follow the container, and the rest.
-		$riff->_remainder = $start < $end ? TStreamHelper::copyToString($stream, $end - $start) : '';
+		$riff->_remainder = $start < $end ? $binary->readBytes($end - $start) : '';
+		$riff->_unpadded = self::findUnpadded($riff->_chunks, $end);
 		$from = $at = max($start, $end);
 		while ($at + 12 <= $length) {
-			$stream->seek($at);
-			$segment = $riff->readSegmentHeader(TStreamHelper::copyToString($stream, 12), $length - $at);
+			$binary->seek($at);
+			$segment = $riff->readSegmentHeader($binary->readBytes(12), $length - $at);
 			if ($segment === null) {
 				break;
 			}
-			TImageFile::assertPartCount(++$count, $length);
+			TImageFile::assertPartCount(++$count, $kept, $length);
 			$riff->_segmentForm = $segment[0];
 			$at += $segment[1];
 		}
@@ -313,6 +378,26 @@ class TRIFF extends TComponent
 	public function getChunks(): array
 	{
 		return $this->_chunks;
+	}
+
+	/**
+	 * Tells how many bytes of the container a lazy read left in its source: what composing
+	 * it as one string would read.
+	 * @return int The payload bytes of the chunks that were not read, and what follows the
+	 *   container where that was left in the source too.
+	 */
+	public function getDeferredSize(): int
+	{
+		$deferred = 0;
+		foreach ($this->_chunks as $chunk) {
+			if ($chunk->getDeferredRange() !== null) {
+				$deferred += $chunk->getHeldSize();
+			}
+		}
+		foreach ([$this->_segments, $this->_trailing] as $rest) {
+			$deferred += is_string($rest) ? 0 : $rest->getLength();
+		}
+		return $deferred;
 	}
 
 	/**
@@ -458,10 +543,10 @@ class TRIFF extends TComponent
 		$length = strlen($parts[2]);
 		foreach ($this->getChunks() as $chunk) {
 			$data = $chunk->getData();
-			$parts[] = $chunk->getType() . self::packSize($this->storedSize($chunk->getType(), strlen($data)), $big);
+			$parts[] = $chunk->getType() . self::packSize($this->storedSize($chunk, strlen($data)), $big);
 			$parts[] = $data;
-			$parts[] = str_repeat("\0", strlen($data) & 1);   // pad to an even length
-			$length += 8 + strlen($data) + (strlen($data) & 1);
+			$parts[] = str_repeat("\0", $pad = $this->padLength($chunk, strlen($data)));   // pad to an even length
+			$length += 8 + strlen($data) + $pad;
 		}
 		// What the file held past its last chunk goes back where it stood: the bytes the
 		// container counted as its own, the RIFF chunks that follow it, and the rest.
@@ -469,7 +554,7 @@ class TRIFF extends TComponent
 		$parts[] = is_string($this->_segments) ? $this->_segments : $this->_segments->read();
 		$parts[] = is_string($this->_trailing) ? $this->_trailing : $this->_trailing->read();
 		$length += strlen($this->_remainder);
-		$parts[1] = self::packSize($this->storedSize('', $length), $big);
+		$parts[1] = self::packSize($this->storedSize(null, $length), $big);
 		return implode('', $parts);
 	}
 
@@ -485,39 +570,44 @@ class TRIFF extends TComponent
 	 */
 	public function streamTo(mixed $target): int
 	{
-		if (is_resource($target)) {
+		if (static::isStreamResource($target)) {
 			$target = TStream::fromResource($target, false);
 		}
 		if (!$target instanceof StreamInterface) {
 			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
 		}
-		$big = $this->getIsBigEndian();
-		$this->updateSize64();
-		$bodyLength = strlen($this->getFormType());
-		foreach ($this->getChunks() as $chunk) {
-			$dataLength = $chunk->getHeldSize();
-			$bodyLength += 8 + $dataLength + ($dataLength & 1);
-		}
-		$bodyLength += strlen($this->_remainder);
-		$header = $this->_signature . self::packSize($this->storedSize('', $bodyLength), $big) . $this->getFormType();
-		$written = TStreamHelper::copyToStream(TStream::fromString($header), $target);
-		foreach ($this->getChunks() as $chunk) {
-			if ($chunk->getIsDeferred()) {
-				$written += $chunk->copyDeferredTo($target);
-				continue;
+		return static::guardStream(function () use ($target): int {
+			$big = $this->getIsBigEndian();
+			$this->updateSize64();
+			$bodyLength = strlen($this->getFormType());
+			foreach ($this->getChunks() as $chunk) {
+				$dataLength = $chunk->getHeldSize();
+				$bodyLength += 8 + $dataLength + $this->padLength($chunk, $dataLength);
 			}
-			$data = $chunk->getData();
-			$bytes = $chunk->getType() . self::packSize($this->storedSize($chunk->getType(), strlen($data)), $big) . $data;
-			if (strlen($data) & 1) {
-				$bytes .= "\0";
+			$bodyLength += strlen($this->_remainder);
+			$written = static::writeBytes($target, $this->_signature . self::packSize($this->storedSize(null, $bodyLength), $big) . $this->getFormType());
+			foreach ($this->getChunks() as $chunk) {
+				$range = $chunk->getDeferredRange();
+				if ($range !== null) {
+					// The payload is copied from the source under a header written here: the
+					// one in the source may state more than the file held, and the byte that
+					// pads the chunk is written and not copied, since the source may lack it.
+					$held = $chunk->getHeldSize();
+					$written += static::writeBytes($target, $chunk->getType() . self::packSize($this->storedSize($chunk, $held), $big));
+					$written += $range->slice(8, $held)->writeTo($target);
+					$written += static::writeBytes($target, str_repeat("\0", $this->padLength($chunk, $held)));
+					continue;
+				}
+				$data = $chunk->getData();
+				$bytes = $chunk->getType() . self::packSize($this->storedSize($chunk, strlen($data)), $big) . $data;
+				$written += static::writeBytes($target, $bytes . str_repeat("\0", $this->padLength($chunk, strlen($data))));
 			}
-			$written += TStreamHelper::copyToStream(TStream::fromString($bytes), $target);
-		}
-		$written += TStreamHelper::copyToStream(TStream::fromString($this->_remainder), $target);
-		foreach ([$this->_segments, $this->_trailing] as $rest) {
-			$written += is_string($rest) ? TStreamHelper::copyToStream(TStream::fromString($rest), $target) : $rest->writeTo($target);
-		}
-		return $written;
+			$written += static::writeBytes($target, $this->_remainder);
+			foreach ([$this->_segments, $this->_trailing] as $rest) {
+				$written += is_string($rest) ? static::writeBytes($target, $rest) : $rest->writeTo($target);
+			}
+			return $written;
+		});
 	}
 
 	/**
@@ -542,6 +632,14 @@ class TRIFF extends TComponent
 		$count = 0;
 		$total = $len;
 		[$this->_chunks, $this->_remainder] = self::parseChunks($bytes, 12, $end, 0, 0, $this->getIsBigEndian(), $sizes64, $count, $total);
+		$this->_unpadded = self::findUnpadded($this->_chunks, $end);
+		$big = $this->getIsBigEndian();
+		$this->_plainSize = self::unpackSize(substr($bytes, 4, 4), $big) !== TRIFFChunkType::Size64Sentinel;
+		foreach ($this->getIsSize64() ? $this->_chunks : [] as $chunk) {
+			if (self::unpackSize(substr($bytes, $chunk->getOffset() - 4, 4), $big) !== TRIFFChunkType::Size64Sentinel) {
+				$this->_plainChunks[spl_object_id($chunk)] = $chunk;
+			}
+		}
 		$at = $end;
 		while (($segment = $this->readSegmentHeader(substr($bytes, $at, 12), $len - $at)) !== null) {
 			TImageFile::assertPartCount(++$count, $len);
@@ -616,6 +714,27 @@ class TRIFF extends TComponent
 	}
 
 	/**
+	 * Returns the RIFF chunks that follow the first, as they are held: their bytes, or where
+	 * a lazy read left them in its source.
+	 * @return string|TSourceRange The chunks, '' when none follows.
+	 */
+	public function getSegments(): TSourceRange|string
+	{
+		return $this->_segments;
+	}
+
+	/**
+	 * Puts bytes in the place of the RIFF chunks that follow the first, for a caller that
+	 * has blanked a part of them where it lay.  They are written as given, so they are to
+	 * be the chunks they were at the length they had.
+	 * @param string|TSourceRange $value The chunks.
+	 */
+	public function setSegments(TSourceRange|string $value): void
+	{
+		$this->_segments = $value;
+	}
+
+	/**
 	 * Removes the RIFF chunks that follow the first ({@see getSegmentForm()}).
 	 * @return bool Whether anything was removed.
 	 */
@@ -667,6 +786,37 @@ class TRIFF extends TComponent
 	}
 
 	/**
+	 * Finds the last chunk of a walk where the bytes ended on it and its length is odd: a
+	 * chunk with no byte to pad it, as some writers leave the last of a file.  It is
+	 * written back that way while it is still the last ({@see padLength()}), so that a
+	 * file that was only read is written as it was read.
+	 * @param array<int, TImageChunk> $chunks The chunks of the walk, in order.
+	 * @param int $end Where the walk ended, counted as the chunks' offsets are.
+	 * @return ?TImageChunk The chunk, or null where the last one is padded or even.
+	 */
+	public static function findUnpadded(array $chunks, int $end): ?TImageChunk
+	{
+		$last = end($chunks);
+		if ($last === false) {
+			return null;
+		}
+		$held = $last->getHeldSize();
+		return ($held & 1) && $last->getOffset() + $held === $end ? $last : null;
+	}
+
+	/**
+	 * Tells how many bytes pad a chunk to an even length: one after an odd payload, and
+	 * none after the last chunk of the container where it was read without one.
+	 * @param TImageChunk $chunk The chunk.
+	 * @param int $length The length of its payload.
+	 * @return int One or none.
+	 */
+	protected function padLength(TImageChunk $chunk, int $length): int
+	{
+		return ($length & 1) && !($chunk === $this->_unpadded && $chunk === end($this->_chunks)) ? 1 : 0;
+	}
+
+	/**
 	 * Walks a RIFF chunk sequence — the container's own body and, recursively, the payload of
 	 * every {@see TRIFFList} — into chunks in file order.  A `LIST` whose payload can hold a
 	 * list type becomes a {@see TRIFFList} until {@see TRIFFList::MaxDepth} is reached, past
@@ -685,10 +835,12 @@ class TRIFF extends TComponent
 	 * @param int $count The chunks counted so far against the {@see TImageFile::getMaxParts() part
 	 *   ceiling}, by reference; a caller starting a walk leaves it out.  Every list found is joined to it.
 	 * @param ?int $total The length of the data the walk covers, by reference; null for these bytes.
+	 * @param ?int $length The length of the source a lazy read found the data in; null for a
+	 *   read of the whole.
 	 * @throws TIOException When the walk meets more chunks than its ceiling and length allow.
 	 * @return array{0: array<int, TImageChunk>, 1: string} The chunks and the trailing remainder.
 	 */
-	public static function parseChunks(string $bytes, int $start, int $end, int $origin = 0, int $depth = 0, bool $bigEndian = false, array $sizes64 = [], int &$count = 0, ?int &$total = null): array
+	public static function parseChunks(string $bytes, int $start, int $end, int $origin = 0, int $depth = 0, bool $bigEndian = false, array $sizes64 = [], int &$count = 0, ?int &$total = null, ?int $length = null): array
 	{
 		$chunks = [];
 		$total ??= strlen($bytes);
@@ -700,10 +852,10 @@ class TRIFF extends TComponent
 				$size = $sizes64[$id];   // the real size lives in the ds64 chunk
 			}
 			$payload = substr($bytes, $i + 8, max(0, min($size, $end - $i - 8)));
-			TImageFile::assertPartCount(++$count, $total);
+			TImageFile::assertPartCount(++$count, $total, $length);
 			if ($id === TRIFFChunkType::RiffList && strlen($payload) >= 4 && $depth < TRIFFList::MaxDepth) {
 				$list = new (static::ListClass)($id, $size, $origin + $i + 8, $payload, $depth, $bigEndian);
-				$list->sharePartCount($count, $total);
+				$list->sharePartCount($count, $total, $length);
 				$chunks[] = $list;
 			} else {
 				$chunks[] = new (static::ChunkClass)($id, $size, $origin + $i + 8, $payload);
@@ -756,17 +908,26 @@ class TRIFF extends TComponent
 			}
 			$sizes[substr($payload, $entry, 4)] = self::unpackSize64(substr($payload, $entry + 4, 8));
 		}
-		return $sizes;
+		// Eight bytes with the top bit set read as a negative number, which is no size: the
+		// chunk is then as long as its own header says, and ends with the file.
+		return array_filter($sizes, static fn (int $size): bool => $size >= 0);
 	}
 
 	/**
 	 * Rewrites the `ds64` chunk so its sizes are the ones about to be written: the container
 	 * size, the `data` size, and each id the table already names.  The sample count is left
 	 * as it was read, being a fact about the audio rather than about the layout.
+	 *
+	 * It also settles which headers state the sentinel ({@see storedSize()}).  A size in
+	 * `ds64` is keyed by an id and so speaks for one length: the first chunk of that id that
+	 * was not read stating its own size takes it, and so does any later one of the same
+	 * length, as the file that was read had it; every other chunk states its size itself.
+	 * The container's own header states the sentinel unless it was read stating a size.
 	 */
 	protected function updateSize64(): void
 	{
-		$this->_size64Ids = [];
+		$this->_sentinelChunks = [];
+		$this->_sentinelSize = false;
 		$ds64 = $this->getIsSize64() ? $this->getChunk(TRIFFChunkType::DataSize64) : null;
 		if ($ds64 === null) {
 			return;
@@ -775,49 +936,57 @@ class TRIFF extends TComponent
 		if (strlen($payload) < 28) {
 			return;
 		}
-		$lengths = [];
-		foreach ($this->getChunks() as $chunk) {
-			$lengths[$chunk->getType()] = $chunk->getIsDeferred() ? $chunk->getSize() : strlen($chunk->getData());
-		}
-		$body = strlen($this->getFormType());
-		foreach ($lengths as $length) {
-			$body += 8 + $length + ($length & 1);
-		}
-		$payload = substr_replace($payload, self::packSize64($body), 0, 8);
-		if (isset($lengths[TRIFFChunkType::WaveData])) {
-			$payload = substr_replace($payload, self::packSize64($lengths[TRIFFChunkType::WaveData]), 8, 8);
-		}
-		// The table is gone through once, and a size is written into its place: replacing
-		// it by splicing copies the whole table for every entry of it.
+		// Where each id's size lies in the payload: the table is gone through once, and a
+		// size is written into its place -- replacing it by splicing copies the whole
+		// table for every entry of it.  An id the table names twice has the first place.
+		$slots = [TRIFFChunkType::WaveData => 8];
 		$count = min(self::unpackSize(substr($payload, 24, 4), false), intdiv(strlen($payload) - 28, 12));
-		$ids = ['' => true, TRIFFChunkType::WaveData => true];
 		for ($i = 0; $i < $count; $i++) {
-			$entry = 28 + $i * 12;
-			$id = substr($payload, $entry, 4);
-			$ids[$id] = true;
-			if (isset($lengths[$id])) {
-				$size = self::packSize64($lengths[$id]);
-				for ($byte = 0; $byte < 8; $byte++) {
-					$payload[$entry + 4 + $byte] = $size[$byte];
-				}
+			$slots[substr($payload, 28 + $i * 12, 4)] ??= 32 + $i * 12;
+		}
+		// Summed over the chunks, and not over their ids: two chunks of one id are two chunks.
+		$first = [];
+		$taken = [];
+		$body = strlen($this->getFormType()) + strlen($this->_remainder);
+		foreach ($this->getChunks() as $chunk) {
+			$type = $chunk->getType();
+			$length = $chunk->getHeldSize();
+			$body += 8 + $length + $this->padLength($chunk, $length);
+			if (!isset($slots[$type])) {
+				continue;
+			}
+			$first[$type] ??= $length;
+			if (!isset($this->_plainChunks[spl_object_id($chunk)]) && ($taken[$type] ??= $length) === $length) {
+				$this->_sentinelChunks[spl_object_id($chunk)] = true;
 			}
 		}
+		foreach ($taken + $first as $type => $length) {
+			$size = self::packSize64($length);
+			for ($byte = 0; $byte < 8; $byte++) {
+				$payload[$slots[$type] + $byte] = $size[$byte];
+			}
+		}
+		$size = self::packSize64($body);
+		for ($byte = 0; $byte < 8; $byte++) {
+			$payload[$byte] = $size[$byte];
+		}
 		$ds64->setData($payload);
-		$this->_size64Ids = $ids;
+		$this->_sentinelSize = !$this->_plainSize || $body >= TRIFFChunkType::Size64Sentinel;
 	}
 
 	/**
-	 * Returns the size to store in a chunk's 32-bit header: the sentinel when a 64-bit
-	 * container carries that chunk's real size in `ds64`, and the size itself otherwise.
-	 * Which chunks those are is what {@see updateSize64()} found when the write began, so
-	 * the table is read once for the write and not once for every chunk.
-	 * @param string $id The chunk id, or the empty string for the container's own size.
+	 * Returns the size to store in a 32-bit header: the sentinel where a 64-bit container
+	 * carries the real size in `ds64`, and the size itself otherwise.  Which headers those
+	 * are is what {@see updateSize64()} found when the write began, so the table is read
+	 * once for the write and not once for every chunk.
+	 * @param ?TImageChunk $chunk The chunk, or null for the container's own size.
 	 * @param int $size The real size.
 	 * @return int The size to store.
 	 */
-	protected function storedSize(string $id, int $size): int
+	protected function storedSize(?TImageChunk $chunk, int $size): int
 	{
-		return isset($this->_size64Ids[$id]) ? TRIFFChunkType::Size64Sentinel : $size;
+		$sentinel = $chunk === null ? $this->_sentinelSize : isset($this->_sentinelChunks[spl_object_id($chunk)]);
+		return $sentinel ? TRIFFChunkType::Size64Sentinel : $size;
 	}
 
 	/**

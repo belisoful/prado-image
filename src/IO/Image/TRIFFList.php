@@ -58,6 +58,9 @@ class TRIFFList extends TImageChunk
 	/** @var string Trailing payload bytes that are not a whole chunk, kept for a faithful rewrite. */
 	private string $_remainder = '';
 
+	/** @var ?TImageChunk The last child as it was read, where its length is odd and the list ended on it unpadded. */
+	private ?TImageChunk $_unpadded = null;
+
 	/** @var bool Whether the container's sizes are big-endian, as an `RIFX` container's are. */
 	private bool $_bigEndian = false;
 
@@ -66,6 +69,9 @@ class TRIFFList extends TImageChunk
 
 	/** @var ?int The length of the data that walk covers, or null when this list is a walk of its own. */
 	private ?int $_partBytes = null;
+
+	/** @var ?int The length of the source that walk was a lazy read of, or null when it read the whole. */
+	private ?int $_partLength = null;
 
 	/**
 	 * @param string $type The four-character chunk type (`LIST`).
@@ -136,12 +142,15 @@ class TRIFFList extends TImageChunk
 	 * rather than passed: without it every list would start again from nothing, and a file of
 	 * many lists would hold many times the ceiling.
 	 * @param int $count The chunks counted so far, by reference.
-	 * @param int $bytes The length of the data the walk covers, by reference.
+	 * @param int $bytes The length of the data the walk covers, by reference: what a lazy
+	 *   read holds, which grows as it reads.
+	 * @param ?int $length The length of the source of a lazy read; null for a read of the whole.
 	 */
-	public function sharePartCount(int &$count, int &$bytes): void
+	public function sharePartCount(int &$count, int &$bytes, ?int $length = null): void
 	{
 		$this->_partCount = &$count;
 		$this->_partBytes = &$bytes;
+		$this->_partLength = $length;
 	}
 
 	/**
@@ -155,7 +164,8 @@ class TRIFFList extends TImageChunk
 			$payload = parent::getData();
 			$this->_listType = substr($payload, 0, 4);
 			$this->_partBytes ??= strlen($payload);
-			[$this->_children, $this->_remainder] = static::RiffClass::parseChunks($payload, 4, strlen($payload), $this->getOffset(), $this->_depth + 1, $this->_bigEndian, [], $this->_partCount, $this->_partBytes);
+			[$this->_children, $this->_remainder] = static::RiffClass::parseChunks($payload, 4, strlen($payload), $this->getOffset(), $this->_depth + 1, $this->_bigEndian, [], $this->_partCount, $this->_partBytes, $this->_partLength);
+			$this->_unpadded = static::RiffClass::findUnpadded($this->_children, $this->getOffset() + strlen($payload));
 		}
 		return $this->_children;
 	}
@@ -168,6 +178,27 @@ class TRIFFList extends TImageChunk
 	{
 		$this->getChunks();  // materialize, so the list type and remainder are known
 		$this->_children = array_values($value);
+	}
+
+	/**
+	 * Returns the bytes the list ends with that are no whole chunk: fewer than the eight a
+	 * chunk opens with.  They are written back after the chunks.
+	 * @return string The bytes; empty for a list that ends with its last chunk.
+	 */
+	public function getRemainder(): string
+	{
+		$this->getChunks();
+		return $this->_remainder;
+	}
+
+	/**
+	 * Sets the bytes written after the last chunk of the list.
+	 * @param string $value The bytes.
+	 */
+	public function setRemainder(string $value): void
+	{
+		$this->getChunks();
+		$this->_remainder = $value;
 	}
 
 	/**
@@ -253,11 +284,14 @@ class TRIFFList extends TImageChunk
 			return parent::getData();
 		}
 		$parts = [$this->_listType];
+		$last = end($this->_children);
 		foreach ($this->_children as $chunk) {
 			$data = $chunk->getData();
 			$parts[] = $chunk->getType() . TRIFF::packSize(strlen($data), $this->_bigEndian);
 			$parts[] = $data;
-			$parts[] = str_repeat("\0", strlen($data) & 1);   // pad to an even length
+			// Padded to an even length, but for the last child where the list was read
+			// ending on it unpadded: a list that was only read is written as it was.
+			$parts[] = str_repeat("\0", $chunk === $last && $chunk === $this->_unpadded ? 0 : strlen($data) & 1);
 		}
 		$parts[] = $this->_remainder;
 		return implode('', $parts);
@@ -282,6 +316,7 @@ class TRIFFList extends TImageChunk
 	{
 		$this->_children = null;
 		$this->_remainder = '';
+		$this->_unpadded = null;
 		$this->_listType = substr($value, 0, 4);
 		parent::setData($value);
 	}

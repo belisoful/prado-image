@@ -63,7 +63,18 @@ use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
  *
  * The pixel dimensions come from the codestream's bit-packed `SizeHeader`, read by
  * {@see TJXLSizeHeader}; {@see getCodestream()} assembles it from `jxlc`, or from the `jxlp`
- * parts in index order, or from the bare file itself.
+ * parts in index order, or from the bare file itself.  A codestream box that states more
+ * than the file holds -- a download that was cut off -- is read as the box it is, with
+ * what there is of it, and stays the last box of the file.
+ *
+ * To a scrub a box is held to the form the format gives it ({@see classifyUnreadBoxes()}):
+ * a box the file has once and that is found again, a level that is not its one byte, a
+ * codestream box the picture is not read from, an index of frames, a compressed box that
+ * stands for one the format never compresses, a first `Exif` box that does not read, what
+ * an `Exif` box holds ahead of its block, and bytes after the last box
+ * ({@see getTrailingLength()}) are each reported and removed when that is asked.  Which
+ * compressed boxes open is found once for all of them ({@see judgeBoxes()}), and no more
+ * second copies of a carrier are read than a scrub cleans.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @see https://www.iso.org/standard/85253.html ISO/IEC 18181-2 (JPEG XL file format)
@@ -175,11 +186,25 @@ class TJXL extends TImageFile
 
 	/**
 	 * @var string[] The boxes this class knows besides those: the signature and file
-	 *   type, the level, the codestream and its index, JUMBF, and free space.
+	 *   type, the level, the codestream, JUMBF, and free space.  The frame index is not
+	 *   one of them: it holds numbers nothing here can check against the frames, a decoder
+	 *   shows the picture without it, and so it is a box of unknown purpose to a scrub.
 	 */
 	public const KnownBoxes = [
 		self::SignatureBoxType, self::FileTypeBox, self::LevelBox, self::CodestreamBox, self::PartialCodestreamBox,
-		self::FrameIndexBox, self::JumbfBox, 'free', 'skip',
+		self::JumbfBox, 'free', 'skip',
+	];
+
+	/** @var string[] The boxes a file has once: one of them found again is of unknown purpose. */
+	public const OnceBoxes = [self::SignatureBoxType, self::FileTypeBox, self::LevelBox];
+
+	/**
+	 * @var string[] The boxes the format never compresses.  A `brob` box that stands for
+	 *   one of them is no such box, whatever it opens to, and is of unknown purpose.
+	 */
+	public const PlainBoxes = [
+		self::SignatureBoxType, self::FileTypeBox, self::LevelBox, self::CodestreamBox, self::PartialCodestreamBox,
+		self::FrameIndexBox, self::BrotliBox,
 	];
 
 	/** @var array<int, TBMFFBox> The boxes of a container file, in file order. */
@@ -249,12 +274,14 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Replaces the boxes wholesale, which also makes the file a container.
+	 * Replaces the boxes wholesale, which also makes the file a container.  Only the last
+	 * of them may run to the end of the file ({@see TBMFFBox::boundSequence()}).
 	 * @param array<int, TBMFFBox> $value The boxes in file order.
+	 * @throws TIOException When a box follows one that is cut short.
 	 */
 	public function setBoxes(array $value): void
 	{
-		$this->_boxes = array_values($value);
+		$this->_boxes = static::BoxClass::boundSequence(array_values($value));
 		$this->_isBareCodestream = false;
 	}
 
@@ -283,23 +310,35 @@ class TJXL extends TImageFile
 		if ($this->_isBareCodestream) {
 			return $this->_codestream;
 		}
+		$parts = [];
+		foreach ($this->findCodestreamBoxes() as $box) {
+			$parts[] = $box->getType() === self::CodestreamBox ? $box->getPayload() : substr($box->getPayload(), self::PartialCodestreamIndexLength);
+		}
+		return $parts === [] ? null : implode('', $parts);
+	}
+
+	/**
+	 * Lists the boxes the codestream is read from, in its order: the first `jxlc` box
+	 * alone, or else the `jxlp` parts by their index, the last of an index where one is
+	 * stated twice.  A codestream box that is none of these is no part of the picture as
+	 * it is read here, and is of unknown purpose to a scrub.
+	 * @return array<int, TBMFFBox> The boxes.
+	 */
+	protected function findCodestreamBoxes(): array
+	{
 		$whole = $this->getBox(self::CodestreamBox);
 		if ($whole !== null) {
-			return $whole->getPayload();
+			return [$whole];
 		}
 		$parts = [];
 		foreach ($this->_boxes as $box) {
-			if ($box->getType() !== self::PartialCodestreamBox || strlen($box->getPayload()) < self::PartialCodestreamIndexLength) {
-				continue;
+			if ($box->getType() === self::PartialCodestreamBox && strlen($box->getPayload()) >= self::PartialCodestreamIndexLength) {
+				$index = (int) unpack('N', substr($box->getPayload(), 0, self::PartialCodestreamIndexLength))[1];
+				$parts[$index & ~self::PartialCodestreamLastFlag] = $box;
 			}
-			$index = (int) unpack('N', substr($box->getPayload(), 0, self::PartialCodestreamIndexLength))[1];
-			$parts[$index & ~self::PartialCodestreamLastFlag] = substr($box->getPayload(), self::PartialCodestreamIndexLength);
-		}
-		if ($parts === []) {
-			return null;
 		}
 		ksort($parts);
-		return implode('', $parts);
+		return array_values($parts);
 	}
 
 	/**
@@ -450,15 +489,18 @@ class TJXL extends TImageFile
 	 * Tells what a box is and whether it can be read, without reading it: a box that is
 	 * not compressed can, and a `brob` box when {@see judgeBoxes()} found that it opens.
 	 * @param TBMFFBox $box A box of the file.
+	 * @param ?array<int, array{0: bool, 1: ?string}> $judged What {@see judgeBoxes()} found,
+	 *   from a caller that asks of many boxes: found again for each, a file of ten thousand
+	 *   small compressed boxes was gone through ten thousand times.
 	 * @return array{0: string, 1: bool, 2: ?string} The type the box is or stands for,
 	 *   whether it can be read, and why not, one of the `Brotli*` reasons.
 	 */
-	protected function judgeBox(TBMFFBox $box): array
+	protected function judgeBox(TBMFFBox $box, ?array $judged = null): array
 	{
 		if ($box->getType() !== self::BrotliBox) {
 			return [$box->getType(), true, null];
 		}
-		return [$this->standsFor($box), ...$this->judgeBoxes()[spl_object_id($box)]];
+		return [$this->standsFor($box), ...($judged ?? $this->judgeBoxes())[spl_object_id($box)]];
 	}
 
 	/**
@@ -466,16 +508,18 @@ class TJXL extends TImageFile
 	 * bytes naming the type and the rest the compressed payload.  One opened payload is
 	 * held at a time, so a box asked for after another is read again.
 	 * @param TBMFFBox $box A box of the file.
+	 * @param ?array<int, array{0: bool, 1: ?string}> $judged What {@see judgeBoxes()} found,
+	 *   from a caller that asks of many boxes.
 	 * @return array{0: string, 1: ?string, 2: ?string} The type; the payload, null for a
 	 *   compressed box that was not opened; and why it was not, one of the `Brotli*`
 	 *   reasons, null for a box that was read.
 	 */
-	protected function openBox(TBMFFBox $box): array
+	protected function openBox(TBMFFBox $box, ?array $judged = null): array
 	{
 		if ($box->getType() !== self::BrotliBox) {
 			return [$box->getType(), $box->getPayload(), null];
 		}
-		[$type, $opens, $refused] = $this->judgeBox($box);
+		[$type, $opens, $refused] = $this->judgeBox($box, $judged);
 		if (!$opens) {
 			return [$type, null, $refused];
 		}
@@ -486,6 +530,22 @@ class TJXL extends TImageFile
 	}
 
 	/**
+	 * Returns the first box of a type that can be read, compressed or not.
+	 * @param string $type The four-character box type.
+	 * @return ?TBMFFBox The box, or null when no box of the type can be read.
+	 */
+	protected function findMetaBox(string $type): ?TBMFFBox
+	{
+		$judged = $this->judgeBoxes();
+		foreach ($this->_boxes as $box) {
+			if ($this->standsFor($box) === $type && $this->judgeBox($box, $judged)[1]) {
+				return $box;
+			}
+		}
+		return null;
+	}
+
+	/**
 	 * Returns the payload of the first box of a type that can be read, compressed or not.
 	 * Only a box of that type is opened.
 	 * @param string $type The four-character box type.
@@ -493,16 +553,8 @@ class TJXL extends TImageFile
 	 */
 	protected function getMetaBox(string $type): ?string
 	{
-		foreach ($this->_boxes as $box) {
-			if ($this->standsFor($box) !== $type) {
-				continue;
-			}
-			$payload = $this->openBox($box)[1];
-			if ($payload !== null) {
-				return $payload;
-			}
-		}
-		return null;
+		$box = $this->findMetaBox($type);
+		return $box === null ? null : $this->openBox($box)[1];
 	}
 
 	//
@@ -596,9 +648,10 @@ class TJXL extends TImageFile
 	public function getJumbfBoxes(): array
 	{
 		$boxes = [];
+		$judged = $this->judgeBoxes();
 		foreach ($this->_boxes as $box) {
 			$type = $this->standsFor($box);
-			$payload = $type === self::JumbfBox ? $this->openBox($box)[1] : null;
+			$payload = $type === self::JumbfBox ? $this->openBox($box, $judged)[1] : null;
 			if ($payload === null) {
 				continue;
 			}
@@ -628,7 +681,7 @@ class TJXL extends TImageFile
 			}
 		}
 		array_splice($kept, $at, 0, $fresh);
-		$this->_boxes = $kept;
+		$this->setBoxes($kept);
 	}
 
 	/**
@@ -729,6 +782,14 @@ class TJXL extends TImageFile
 			throw new TIOException('jxl_invalid', 'missing the codestream or container signature');
 		}
 		[$this->_boxes, $this->_remainder] = static::BoxClass::parseSequence($bytes);
+		// A codestream box that states more than the file holds -- a download that was cut
+		// off -- is read as the box it is with what there is of it: left among the bytes
+		// that are no box, the picture was trailing data to a scrub.
+		$cut = in_array(substr($this->_remainder, 4, 4), self::CodestreamBoxes, true) ? static::BoxClass::parseCutShort($this->_remainder) : null;
+		if ($cut !== null) {
+			$this->_boxes[] = $cut;
+			$this->_remainder = '';
+		}
 		$this->readDimensions();
 	}
 
@@ -803,7 +864,7 @@ class TJXL extends TImageFile
 		if ($payload !== null && !$replaced) {
 			array_splice($boxes, $this->metaInsertIndex($boxes), 0, [new (static::BoxClass)($type, $payload)]);
 		}
-		$this->_boxes = $boxes;
+		$this->setBoxes($boxes);
 	}
 
 	/**
@@ -820,8 +881,9 @@ class TJXL extends TImageFile
 	}
 
 	/**
-	 * Finds what the container holds that this class does not read
-	 * ({@see classifyUnreadBoxes()}).
+	 * Finds what the container holds that this class does not read: boxes
+	 * ({@see classifyUnreadBoxes()}), what the Exif box holds before its block
+	 * ({@see findExifPrefix()}), and bytes after the last box.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
 	 *   it is and how much (for compressed boxes that were not opened, each reason one of
 	 *   them was not), and a function that removes it.
@@ -842,13 +904,102 @@ class TJXL extends TImageFile
 				$this->_boxes = array_values(array_diff_key($this->_boxes, $unread));
 			}];
 		}
+		$prefix = $this->findExifPrefix();
+		if ($prefix !== null) {
+			$found['bytes before the Exif block'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(1, 'run', strlen($prefix), 'what the Exif box holds between its offset and the block'),
+				fn () => $this->clearExifPrefix(),
+			];
+		}
+		if ($this->getTrailingLength() > 0) {
+			$found['data after the last box'] = [
+				TPrivacyCategory::TrailingData,
+				sprintf('%d bytes that are no box', $this->getTrailingLength()),
+				fn () => $this->removeTrailingData(),
+			];
+		}
 		return $found;
+	}
+
+	/**
+	 * Returns how many bytes the file holds after its last box that are no box, where
+	 * they hold anything.
+	 * @return int The length in bytes; none when there are no such bytes or they are zeros.
+	 */
+	public function getTrailingLength(): int
+	{
+		return trim($this->_remainder, "\0") === '' ? 0 : strlen($this->_remainder);
+	}
+
+	/**
+	 * Returns what the file holds after its last box that is no box: bytes appended to
+	 * it, or the beginning of a box that was cut off.
+	 * @return string The bytes, empty when the file ends with its last box.
+	 */
+	public function getTrailingData(): string
+	{
+		return $this->_remainder;
+	}
+
+	/**
+	 * Removes the bytes after the last box that {@see getTrailingLength()} counts.
+	 * @return bool Whether there were any to remove.
+	 */
+	public function removeTrailingData(): bool
+	{
+		if ($this->getTrailingLength() === 0) {
+			return false;
+		}
+		$this->_remainder = '';
+		return true;
+	}
+
+	/**
+	 * Finds what the Exif box that is read holds between the four-byte offset it opens
+	 * with and the block the offset leads to.  The format allows any offset, and nothing
+	 * defines what lies before the block; the signature of a JPEG segment, which some
+	 * writers put there, says nothing and is no finding.
+	 * @return ?string The bytes, or null when there are none, they are zeros or the
+	 *   signature, or the box does not read as an Exif block at all.
+	 */
+	protected function findExifPrefix(): ?string
+	{
+		$payload = (string) $this->getMetaBox(self::ExifBox);
+		$prefix = substr($payload, 4, (int) unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]);
+		return trim($prefix, "\0") === '' || $prefix === TEXIF::ExifSignature || $this->getEXIF() === null ? null : $prefix;
+	}
+
+	/**
+	 * Zeroes what {@see findExifPrefix()} finds: the box is written, plain, with the same
+	 * offset and zeros before the block, in the place it had.
+	 */
+	protected function clearExifPrefix(): void
+	{
+		$box = $this->findMetaBox(self::ExifBox);
+		$prefix = $this->findExifPrefix();
+		if ($box !== null && $prefix !== null) {
+			$payload = (string) $this->openBox($box)[1];
+			$this->replaceBox($box, new (static::BoxClass)(self::ExifBox, substr($payload, 0, 4) . str_repeat("\0", strlen($prefix)) . substr($payload, 4 + strlen($prefix))));
+		}
+	}
+
+	/**
+	 * Puts a box in the place of another.
+	 * @param TBMFFBox $box The box the file holds.
+	 * @param TBMFFBox $with The box to hold in its place.
+	 */
+	private function replaceBox(TBMFFBox $box, TBMFFBox $with): void
+	{
+		$this->_boxes = array_map(static fn (TBMFFBox $held): TBMFFBox => $held === $box ? $with : $held, $this->_boxes);
 	}
 
 	/**
 	 * Lists the copies of the Exif block and the XMP packet after the first of each that
 	 * can be read.  A compressed one is given as what it opens to, and is written back as
-	 * the plain box in its place.
+	 * the plain box in its place.  No more are listed than a scrub reads
+	 * ({@see TImageFile::MaxFurtherCopies}): every one after those is an unread carrier,
+	 * found as that without a row here ({@see classifyUnreadBoxes()}).
 	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> The copies by the place
 	 *   of each, as {@see TImageFile::findFurtherCopies()} gives them.
 	 */
@@ -856,12 +1007,16 @@ class TJXL extends TImageFile
 	{
 		$copies = [];
 		$seen = [];
+		$judged = $this->judgeBoxes();
 		foreach ($this->_boxes as $index => $box) {
-			[$type, $opens] = $this->judgeBox($box);
+			[$type, $opens] = $this->judgeBox($box, $judged);
 			if (!$opens || !in_array($type, self::ReadOnceBoxes, true)) {
 				continue;
 			}
 			if (isset($seen[$type])) {
+				if (count($copies) >= static::MaxFurtherCopies) {
+					break;
+				}
 				$read = function () use ($box, $type): string {
 					$payload = (string) $this->openBox($box)[1];
 					// An Exif box opens with the four-byte offset of its TIFF header.
@@ -869,8 +1024,7 @@ class TJXL extends TImageFile
 					return substr($payload, $skip);
 				};
 				$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', $read, function (string $bytes) use ($box, $type): void {
-					$plain = new (static::BoxClass)($type, ($type === self::ExifBox ? pack('N', 0) : '') . $bytes);
-					$this->_boxes = array_map(static fn (TBMFFBox $held): TBMFFBox => $held === $box ? $plain : $held, $this->_boxes);
+					$this->replaceBox($box, new (static::BoxClass)($type, ($type === self::ExifBox ? pack('N', 0) : '') . $bytes));
 				}];
 			}
 			$seen[$type] = true;
@@ -880,11 +1034,17 @@ class TJXL extends TImageFile
 
 	/**
 	 * Says which boxes a scrub should know of.  A Brotli-compressed box that was not
-	 * opened is a carrier this library did not read, named apart and with why it was not;
-	 * and the JPEG reconstruction box holds the segments of the JPEG the picture was made
-	 * from, its Exif, IPTC and comments among them: both are unread carriers, as is an
-	 * `Exif` or `xml ` box after the first that does not read.  A compressed box that was opened is the box it stands for.  A box of
-	 * any other type this class does not know is a block of unknown purpose.
+	 * opened is a carrier this library did not read, named apart and with why it was not.
+	 * The JPEG reconstruction box holds the segments of the JPEG the picture was made
+	 * from, its Exif, IPTC and comments among them, and is an unread carrier; so is an
+	 * `Exif` or `xml ` box after the first that is not read and cleaned by category, and
+	 * a first `Exif` box that does not read as a block.  A compressed box that was opened
+	 * is the box it stands for, padding that holds data included -- unless it stands for
+	 * a box the format never compresses ({@see PlainBoxes}).  That, a box the file has
+	 * once and that is found again ({@see OnceBoxes}), a level box that is not the one
+	 * byte it is, a codestream box the codestream is not read from
+	 * ({@see findCodestreamBoxes()}), and a box of any type this class does not know are
+	 * blocks of unknown purpose.
 	 * @return array<int, array{0: string, 1: int, 2: string}> By the box's place in the
 	 *   file: the name of its kind, the {@see TPrivacyCategory::Unread} flag, and what it is.
 	 */
@@ -894,18 +1054,36 @@ class TJXL extends TImageFile
 		$seen = [];
 		// The second copies that are read are cleaned by category, and are not unread.
 		$further = $this->findReadCopies();
+		$judged = $this->judgeBoxes();
+		$isExifRead = $this->getEXIF() !== null;
+		// By object id: looked for in a list, each part of a codestream split into ten
+		// thousand was compared with every other.
+		$codestream = array_fill_keys(array_map('spl_object_id', $this->findCodestreamBoxes()), true);
+		$unknown = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows, or not one in the form the format gives it'];
+		$carrier = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'a second copy, a block that does not read, or the segments of the JPEG the picture came from'];
 		foreach ($this->_boxes as $index => $box) {
-			[$type, $opens, $refused] = $this->judgeBox($box);
-			if (!$opens) {
-				$unread[$index] = ['compressed boxes not opened', TPrivacyCategory::UnreadCarrier, (string) $refused];
-			} elseif ($type === self::JpegReconstructionBox || (isset($seen[$type]) && !isset($further[$index]))) {
-				$unread[$index] = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or the segments of the JPEG the picture came from'];
-			} elseif (in_array($box->getType(), ['free', 'skip'], true) && trim($box->getPayload(), "\0") !== '') {
-				$unread[$index] = ['padding that holds data', TPrivacyCategory::UnknownBlock, 'bytes left where free space is declared'];
-			} elseif (!in_array($type, self::ReadOnceBoxes, true) && !in_array($type, self::KnownBoxes, true)) {
-				$unread[$index] = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows'];
+			[$type, $opens, $refused] = $this->judgeBox($box, $judged);
+			$isRepeat = isset($seen[$type]);
+			$isCarrier = in_array($type, self::ReadOnceBoxes, true);
+			$kind = match (true) {
+				!$opens => ['compressed boxes not opened', TPrivacyCategory::UnreadCarrier, (string) $refused],
+				$box->getType() === self::BrotliBox && in_array($type, self::PlainBoxes, true) => $unknown,
+				$type === self::JpegReconstructionBox,
+				$isCarrier && $isRepeat && !isset($further[$index]),
+				$type === self::ExifBox && !$isRepeat && !$isExifRead => $carrier,
+				in_array($type, ['free', 'skip'], true) => trim((string) $this->openBox($box, $judged)[1], "\0") === ''
+					? null
+					: ['padding that holds data', TPrivacyCategory::UnknownBlock, 'bytes left where free space is declared'],
+				$isRepeat && in_array($type, self::OnceBoxes, true),
+				$type === self::LevelBox && strlen($box->getPayload()) !== 1,
+				in_array($type, self::CodestreamBoxes, true) && !isset($codestream[spl_object_id($box)]),
+				!$isCarrier && !in_array($type, self::KnownBoxes, true) => $unknown,
+				default => null,
+			};
+			if ($kind !== null) {
+				$unread[$index] = $kind;
 			}
-			if ($opens && in_array($type, self::ReadOnceBoxes, true)) {
+			if ($opens) {
 				$seen[$type] = true;
 			}
 		}

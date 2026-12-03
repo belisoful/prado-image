@@ -1,6 +1,7 @@
 <?php
 
 use Prado\Exceptions\TIOException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\BMFF\TBMFFFileBox;
 use Prado\IO\Image\BMFF\TBMFFItem;
 use Prado\IO\Image\Meta\TEXIF;
@@ -365,8 +366,8 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 
 	public function testOddlyShapedItemTablesAreToleratedRatherThanTrusted(): void
 	{
-		// A box inside iinf that is not an infe entry, an infe of a version older than the
-		// one that defines this layout, and an unterminated item name.
+		// A box inside iinf that is not an infe entry, an infe of the older layout that
+		// states no item type, and an unterminated item name.
 		$data = 'payload';
 		$ftyp = $this->ftyp();
 		$entries = $this->box('free', 'pad')
@@ -379,9 +380,10 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		$bytes = $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', $data);
 
 		$items = TBMFF::fromString($bytes)->getItems();
-		self::assertCount(1, $items, 'the stray box and the obsolete entry are skipped');
-		self::assertSame('unterminated', $items[0]->getName());
-		self::assertSame($data, TBMFF::fromString($bytes)->getItemData($items[0]));
+		self::assertCount(2, $items, 'the stray box is skipped');
+		self::assertSame([5, TBMFFItem::UntypedType, 'Exifold'], [$items[0]->getId(), $items[0]->getType(), $items[0]->getName()], 'an entry of the older layout describes an item of no type');
+		self::assertSame('unterminated', $items[1]->getName());
+		self::assertSame($data, TBMFF::fromString($bytes)->getItemData($items[1]));
 	}
 
 	public function testAVersionTwoItemLocationTableIsRead(): void
@@ -716,7 +718,7 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		$entries = [
 			$this->infe(1, 'hvc1'), $this->infe(2, 'hvc1'),
 			$this->box('skip', 'xx'),                              // no entry at all
-			$this->fullBox('infe', str_repeat("\0", 12), 1),       // an entry of a layout long out of use
+			$this->fullBox('infe', "\0\0", 1),                     // an entry too short to describe an item
 		];
 		$thumbnail = $this->box('thmb', pack('n', 2) . pack('n', 5) . pack('n', 1));   // five items said, one named
 		$cases = [
@@ -763,7 +765,7 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 				$file->clearPrivateData(TPrivacyCategory::Thumbnail);
 				self::fail($case . ': a removal the file would not show was reported');
 			} catch (TIOException $e) {
-				self::assertStringContainsString('thumbnail', $e->getMessage(), $case);
+				self::assertStringContainsString('cannot be taken out of the file', $e->getMessage(), $case);
 			}
 			self::assertSame($bytes, $file->toBinary(), $case . ': nothing was changed');
 		}
@@ -784,7 +786,7 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		$still = $this->still($entries, $iloc, '', $media);
 		$bytes = $still . $this->box('mdat', 'SECRET-secondbox');
 
-		$what = 'bytes of a media data box that no item is stored in';
+		$what = 'bytes of a media data box or of the item data box that no item is stored in';
 		$file = TBMFF::fromString($bytes);
 		self::assertSame(['media data no item names' => "2 runs, 33 bytes: $what"], $file->getUnreadData());
 		self::assertSame([], $file->getUnreadData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::TrailingData));
@@ -810,15 +812,24 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 			'extents cut short' => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 1) . substr($this->row(1, null, $at, [0, 4], [21, 4]), 0, 20)), '', $media),
 			'a place that is none in any file' => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x84) . chr(0x40) . pack('n', 1) . pack('n', 1) . pack('n', 0) . pack('N', $at) . pack('n', 1) . pack('J', PHP_INT_MAX) . pack('N', 4)), '', $media),
 			'extents of no stated length' => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x40) . chr(0x40) . pack('n', 1) . pack('n', 1) . pack('n', 0) . pack('N', $at) . pack('n', 1) . pack('N', 0)), '', $media),
-			'no table' => $this->still($entries, static fn (int $at): string => '', '', $media),
 		];
 		foreach ($silent as $case => $file) {
 			self::assertArrayNotHasKey('media data no item names', TBMFF::fromString($file)->getUnreadData(), $case);
 		}
-		// Nor of one with more extents than a file of its length is read for.
-		$file = TBMFF::fromString($bytes);
-		TImageFile::setMaxParts(4);   // the four entries, and not the five extents
+		// With no table at all no item is stored anywhere, and all of it is nobody's.
+		$unlocated = TBMFF::fromString($this->still($entries, static fn (int $at): string => '', '', $media));
+		self::assertStringStartsWith('1 run, ' . strlen($media) . ' bytes', $unlocated->getUnreadData()['media data no item names']);
+		// Nor of one with more extents than a file of its length is read for: the lowest
+		// ceiling the file opens under allows its boxes, its four items and the four rows
+		// that locate them, and not the five extents.
 		try {
+			for ($file = null, $parts = 1; $file === null; $parts++) {
+				TImageFile::setMaxParts($parts);
+				try {
+					$file = TBMFF::fromString($bytes);
+				} catch (TIOException $e) {
+				}
+			}
 			self::assertSame([], $file->getUnreadData());
 		} finally {
 			TImageFile::setMaxParts(null);
@@ -1022,7 +1033,7 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		// cannot be emptied: the scrub says so, and does not count it done.
 		$refused = [
 			'cannot be taken out of the file' => [TBMFFItem::FileConstruction, 8, 1, 0, 4],
-			'cannot be repointed in place' => [TBMFFItem::FileConstruction, 8, 2, 0, 4],
+			'does not say where every item lies' => [TBMFFItem::FileConstruction, 8, 2, 0, 4],
 		];
 		foreach ($refused as $why => $odd) {
 			$bmff = TBMFF::fromString($this->heifOfUnreadItems($odd) . pack('N', 0) . pack('N', 0));
@@ -1118,7 +1129,7 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 				$bmff->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
 				self::fail("$case: a write that has to move the item is refused");
 			} catch (TIOException $e) {
-				self::assertStringContainsString('does not fit', $e->getMessage(), $case);
+				self::assertStringContainsString('does not say where every item lies', $e->getMessage(), $case);
 			}
 			self::assertSame($bytes, $bmff->toBinary(), "$case: the refusal leaves the file as it was");
 		}
@@ -2522,6 +2533,627 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, ord($iinf[0]), 'a fresh version 0 table');
 		self::assertSame(1, (int) unpack('n', substr($iinf, 4, 2))[1], 'naming its one entry');
 		self::assertSame('A. Photographer', $round->getEXIF()?->getValueByName('Artist'));
+	}
+
+	//
+	// ─── Tables, layouts and limits a file can put an edit or a scrub in front of ──
+	//
+
+	/**
+	 * Counts the parts a file is read as: the lowest ceiling it opens under, and what its
+	 * length adds to any ceiling.
+	 * @param string $bytes
+	 */
+	private function countParts(string $bytes): int
+	{
+		try {
+			for ($parts = 1; $parts < 4096; $parts++) {
+				TImageFile::setMaxParts($parts);
+				try {
+					TBMFF::fromString($bytes);
+					return $parts + intdiv(strlen($bytes), 256);
+				} catch (TIOException $e) {
+				}
+			}
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		self::fail('the file opens under no ceiling');
+	}
+
+	/** A movie whose keyed metadata names a number of keys, each with a value. */
+	private function keyedMovie(int $keys, string $ahead = ''): string
+	{
+		$names = $values = '';
+		for ($i = 1; $i <= $keys; $i++) {
+			$names .= $this->box('mdta', "com.vendor.k$i");
+			$values .= $this->box(pack('N', $i), $this->box('data', pack('NN', 1, 0) . "v$i"));
+		}
+		$keyed = $this->box('meta', $this->box('hdlr', str_repeat("\0", 8) . 'mdta' . str_repeat("\0", 13))
+			. $this->box('keys', pack('NN', 0, $keys) . $names) . $this->box('ilst', $values));
+		return $this->ftyp('qt  ', 'qt  ') . $ahead . $this->box('moov', $this->box('mvhd', str_repeat("\0", 100)) . $keyed) . $this->box('mdat', str_repeat("\x11", 32));
+	}
+
+	public function testTheRowsOfEveryTableCountAsPartsOfTheFile(): void
+	{
+		// A row of a table is a few bytes in the file and an array of numbers once read, and
+		// no box counts it: 600,000 rows in six megabytes passed the memory limit of the
+		// process, which no caller can catch.  Each is a part of the file like a box.
+		$entries = [$this->infe(1, 'hvc1', 'image')];
+		$located = fn (int $rows): string => $this->still($entries, fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 1 + $rows)
+			. $this->row(1, null, $at, [0, 5]) . implode('', array_map(fn (int $i): string => $this->row(100 + $i, null, 0, [0, 0]), range(1, $rows)))), '', 'media');
+		$associated = fn (int $rows): string => $this->heifWithProperties([$this->fullBox('ispe', pack('NN', 6, 4))], $this->ipma(1, array_fill(0, $rows, [false, 1])));
+		$referring = fn (int $rows): string => $this->still($entries, fn (int $at): string => $this->iloc([[1, $at, 0, 5]]), $this->reference('dimg', 1, ...range(2, 1 + $rows)), 'media');
+		$tables = ['item locations' => $located, 'property associations' => $associated, 'item references' => $referring, 'keys' => fn (int $rows): string => $this->keyedMovie($rows)];
+		foreach ($tables as $what => $build) {
+			self::assertGreaterThanOrEqual(59, $this->countParts($build(60)) - $this->countParts($build(1)), $what);
+			try {
+				TImageFile::setMaxParts(40);
+				TBMFF::fromString($build(60));
+				self::fail("$what: sixty rows under a ceiling of forty");
+			} catch (TIOException $e) {
+				self::assertStringContainsString('TImageFile::setMaxParts()', $e->getMessage(), $what);
+			} finally {
+				TImageFile::setMaxParts(null);
+			}
+		}
+	}
+
+	public function testItemEntriesAreReadWhereTheyLieAndCountedOnce(): void
+	{
+		// An entry is read in the table and makes one item and no box: read as a box as
+		// well, each was held twice, and under a count of its own that its table's length raised.
+		$entries = array_map(fn (int $id): string => $this->infe($id, 'hvc1', 'image'), range(1, 30));
+		$bytes = $this->still($entries, fn (int $at): string => $this->iloc([[1, $at, 0, 5]]), '', 'media');
+		$one = $this->still([$entries[0]], fn (int $at): string => $this->iloc([[1, $at, 0, 5]]), '', 'media');
+		self::assertSame(29, $this->countParts($bytes) - $this->countParts($one));
+		self::assertCount(30, TBMFF::fromString($bytes)->getItems());
+		self::assertSame([], TBMFF::fromString($bytes)->getBox(TBMFF::MetaBox)?->getChild(TBMFF::ItemInfoBox)?->getChildren());
+	}
+
+	public function testAStillWhoseMediaComesBeforeItsTablesIsEditedWithoutMovingThePicture(): void
+	{
+		// The format fixes no order of the two.  An edit that resizes the tables then moves
+		// nothing that lies ahead of them, and an offset "corrected" for the growth led
+		// into the middle of the picture, which no longer decoded.
+		$ftyp = $this->ftyp();
+		$data = 'picture bytes';
+		$bytes = $ftyp . $this->box('mdat', $data) . $this->meta(
+			$this->iinf($this->infe(1, 'hvc1', 'image')),
+			$this->iloc([[1, strlen($ftyp) + 8, 0, strlen($data)]]),
+			$this->fullBox('pitm', pack('n', 1)),
+		);
+		$bmff = TBMFF::fromString($bytes);
+		$bmff->setEXIF($this->exif());                       // a new item: the tables grow
+		$packet = (new TXMP())->toPacketText();
+		$bmff->setXmpText($packet);                          // and again, now with an item after them
+		$bmff->setICCProfile(ICCProfileBuilder::sRgb());
+		$out = $bmff->toBinary();
+
+		self::assertSame(strlen($ftyp) + 8, strpos($out, $data), 'the picture is where it was');
+		$round = TBMFF::fromString($out);
+		self::assertSame($data, $round->getItemData($this->pictureItem($round)));
+		self::assertSame('A. Photographer', $round->getEXIF()?->getValueByName('Artist'));
+		self::assertSame($packet, $round->getXmpText());
+		self::assertSame(ICCProfileBuilder::sRgb(), $round->getICCProfile());
+		self::assertSame([], $round->getUnreadData());
+	}
+
+	public function testAnItemStoredInTheTablesOrAcrossThemRefusesAResizeOfThem(): void
+	{
+		// An item that lies inside the box that changes its length, or on both sides of
+		// it, has no one correction: the edit is refused and undone.
+		$ftyp = $this->ftyp();
+		$inside = fn (int $from, int $length): string => $ftyp . $this->meta(
+			$this->iinf($this->infe(1, 'hvc1', 'image')),
+			$this->iloc([[1, $from, 0, $length]]),
+			$this->fullBox('pitm', pack('n', 1)),
+		) . $this->box('mdat', 'picture bytes');
+		foreach (['in the tables' => $inside(strlen($ftyp) + 12, 20), 'across their end' => $inside(strlen($ftyp) + 40, 400)] as $what => $bytes) {
+			$bmff = TBMFF::fromString($bytes);
+			try {
+				$bmff->setICCProfile(ICCProfileBuilder::sRgb());
+				self::fail($what);
+			} catch (TIOException $e) {
+				self::assertStringContainsString('would move the hvc1 item, which is not stored wholly after it', $e->getMessage(), $what);
+			}
+			self::assertSame($bytes, $bmff->toBinary(), "$what: the edit is undone");
+		}
+	}
+
+	public function testAMovieWhoseMediaIsCutShortIsReadAsItIsAndNothingIsWrittenAfterIt(): void
+	{
+		// An interrupted download: the media data box states more than the file holds.
+		// Left among the bytes that are no box, it was not seen to follow the movie box,
+		// and an edit pushed the samples the movie's tables address.
+		$media = pack('N', 4096) . 'mdat' . str_repeat("\x11", 32);
+		$bytes = $this->ftyp('isom', 'isom', 'mp41')
+			. $this->box('moov', $this->box('mvhd', str_repeat("\0", 100)) . $this->box('udta', $this->atom("\xA9nam", 'a title') . $this->atom("\xA9xyz", '+48.1+009.5/')))
+			. $media;
+		$bmff = TBMFF::fromString($bytes);
+		$boxes = $bmff->getBoxes();
+		self::assertSame('mdat', end($boxes)->getType());
+		self::assertTrue(end($boxes)->getIsCutShort());
+		self::assertSame(str_repeat("\x11", 32), end($boxes)->getPayload());
+		self::assertSame(0, $bmff->getTrailingLength());
+		self::assertSame($bytes, $bmff->toBinary(), 'a file that was only read is the bytes it was');
+
+		// The movie box may not grow: the media follows it.
+		try {
+			$bmff->setUserDataValue(TBMFF::KeyTitle, 'a title that is longer than the one it had');
+			self::fail('the movie box grew ahead of its media');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('would move the media', $e->getMessage());
+		}
+		// And nothing can follow a box that says the rest of the file is its own.
+		foreach ([fn () => $bmff->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>'), fn () => $bmff->setBoxes([...$bmff->getBoxes(), new TBMFFFileBox('free')])] as $write) {
+			try {
+				$write();
+				self::fail('a box was written after one that is cut short');
+			} catch (TIOException $e) {
+				self::assertStringContainsString('Nothing can be written after the mdat box', $e->getMessage());
+			}
+		}
+		self::assertSame($bytes, $bmff->toBinary(), 'every refused edit is undone');
+
+		// A scrub gives up the place and the media stays where the tables say it is.
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::Location));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame(strpos($bytes, $media), strpos($out, $media));
+		self::assertStringNotContainsString('+48.1', $out);
+
+		// Only a media data box is read so: the beginning of any other box is bytes after the last.
+		$other = TBMFF::fromString($this->movie() . pack('N', 4096) . 'uuid' . 'SECRET');
+		self::assertSame(14, $other->getTrailingLength());
+		self::assertCount(3, $other->getBoxes());
+	}
+
+	public function testBytesAfterTheLastBoxOfAMovieAreNotMovedByAnEdit(): void
+	{
+		// What follows the last box may be the samples of a movie written without a media
+		// data box around them, and its tables address them like any others.
+		$tail = 'bytes that are no box';
+		$bytes = $this->movieWithUserData($this->atom("\xA9nam", 'a title')) . $tail;
+		$bmff = TBMFF::fromString($bytes);
+		foreach ([fn () => $bmff->setUserDataValue(TBMFF::KeyTitle, 'a longer title than before'), fn () => $bmff->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>')] as $what => $write) {
+			try {
+				$write();
+				self::fail("edit $what moved the bytes after the last box");
+			} catch (TIOException $e) {
+				self::assertMatchesRegularExpression('/would move the media|ends in bytes that are no whole box/', $e->getMessage());
+			}
+			self::assertSame($bytes, $bmff->toBinary());
+		}
+		// A still's tables say what is stored there, and nothing of this one is.
+		$still = TBMFF::fromString($this->heif() . $tail);
+		$still->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
+		$round = TBMFF::fromString($still->toBinary());
+		self::assertSame('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>', $round->getXmpText());
+		self::assertStringEndsWith($tail, $round->toBinary());
+	}
+
+	public function testABoxThatRanToTheEndOfTheFileStatesItsLengthOnceSomethingFollowsIt(): void
+	{
+		// A size of zero means "to the end of the file".  A box appended after one that
+		// said so was taken for its payload when the file was next read, and the packet
+		// a setter had accepted read back as none.
+		$media = str_repeat("\x11", 32);
+		$bytes = $this->ftyp('isom', 'isom', 'mp41') . $this->box('moov', $this->box('mvhd', str_repeat("\0", 100))) . pack('N', 0) . 'mdat' . $media;
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame($bytes, $bmff->toBinary());
+		$bmff->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
+		$out = $bmff->toBinary();
+
+		self::assertSame(strpos($bytes, $media), strpos($out, $media), 'the media has not moved');
+		self::assertStringContainsString(pack('N', 8 + strlen($media)) . 'mdat', $out, 'four bytes of its header say what it holds');
+		self::assertSame('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>', TBMFF::fromString($out)->getXmpText());
+	}
+
+	public function testABoxOfBoxesTooShortForItsOwnHeaderIsWrittenBackAsItIs(): void
+	{
+		// A `meta` box of two bytes has no room for its version and flags.  Read as a box
+		// of boxes it was written back with four, two longer than it was, and everything
+		// after it in the file moved without being touched.
+		$media = str_repeat("\x11", 32);
+		$bytes = $this->ftyp('isom', 'isom', 'mp41')
+			. $this->box('moov', $this->box('mvhd', str_repeat("\0", 100)) . $this->box('udta', $this->box('meta', "\0\0")))
+			. $this->box('mdat', $media);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame($bytes, $bmff->toBinary());
+		self::assertSame(1, $bmff->clearPrivateData(), 'it is a box that does not read as its type says');
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame(strpos($bytes, $media), strpos($out, $media));
+		self::assertSame([], TBMFF::fromString($out)->getUnreadData());
+	}
+
+	public function testACountTheFormatStatesInOneByteOrTwoIsNotWrapped(): void
+	{
+		// An item's entry counts its associations in one byte.  A 256th wrote the count as
+		// zero, and the item lost every property it had: the one that says how to decode it too.
+		$ispe = $this->fullBox('ispe', pack('NN', 6, 4));
+		$full = TBMFF::fromString($bytes = $this->heifWithProperties([$ispe], $this->ipma(1, array_fill(0, 255, [false, 1]))));
+		try {
+			$full->setICCProfile(ICCProfileBuilder::sRgb());
+			self::fail('a 256th association was written');
+		} catch (TIOException $e) {
+			self::assertSame('Item 1 already has 255 property associations, the most an entry can state.', $e->getMessage());
+		}
+		self::assertSame($bytes, $full->toBinary(), 'the edit is undone');
+		$room = TBMFF::fromString($this->heifWithProperties([$ispe], $this->ipma(1, array_fill(0, 254, [false, 1]))));
+		$room->setICCProfile(ICCProfileBuilder::sRgb());
+		self::assertSame(ICCProfileBuilder::sRgb(), TBMFF::fromString($room->toBinary())->getICCProfile());
+
+		// A QuickTime text atom states its length in two: one byte more wrote it as zero.
+		$movie = TBMFF::fromString($this->movieWithUserData(''));
+		try {
+			$movie->setUserDataAtom("\xA9nam", str_repeat('a', 65536));
+			self::fail('text longer than its length can state was accepted');
+		} catch (TInvalidDataValueException $e) {
+			self::assertSame('A QuickTime text atom holds at most 65535 bytes of text, and this one holds 65536.', $e->getMessage());
+		}
+		$movie->setUserDataAtom("\xA9nam", str_repeat('a', 65535));
+		self::assertSame(65535, strlen((string) TBMFF::fromString($movie->toBinary())->getUserDataAtoms()["\xA9nam"]));
+	}
+
+	public function testAnAssociationTableCutShortIsWrittenAsLongAsItWas(): void
+	{
+		// An entry that states two hundred associations where the box ends was read as two
+		// hundred of nothing and written back as that: longer than the box, by a padding
+		// of a negative length -- an error of PHP's and none of this library's.
+		$ipma = $this->box('ipma', "\0\0\0\0" . pack('N', 2) . pack('n', 1) . chr(2) . chr(1) . chr(2) . pack('n', 9) . chr(200));
+		$bytes = $this->heifWithProperties([$this->fullBox('ispe', pack('NN', 6, 4)), $this->colr('prof', ICCProfileBuilder::sRgb())], $ipma);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(ICCProfileBuilder::sRgb(), $bmff->getICCProfile());
+		$bmff->setICCProfile(null);
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		$round = TBMFF::fromString($out);
+		self::assertNull($round->getICCProfile());
+		self::assertSame('item bytes', $round->getItemData($this->pictureItem($round)));
+		// The entry that was cut off states what it holds, which is none.
+		self::assertStringContainsString(pack('N', 2) . pack('n', 1) . chr(1) . chr(1) . pack('n', 9) . chr(0), $out);
+	}
+
+	public function testALocationTableTooShortToReadRefusesAnItemAndIsLeftAsItWas(): void
+	{
+		// A table with no payload, or with its version and flags alone, says nothing of
+		// where anything lies.  Adding an item to it read past its end -- a warning, which
+		// an application that turns warnings into exceptions took for a crash -- and left
+		// the entry it had already added in the file.
+		foreach (['none' => '', 'a version and flags' => "\0\0\0\0"] as $what => $payload) {
+			$bytes = $this->ftyp() . $this->meta($this->fullBox('pitm', pack('n', 1)), $this->box('iloc', $payload)) . $this->box('mdat', str_repeat("\x55", 32));
+			$bmff = TBMFF::fromString($bytes);
+			set_error_handler(static function (int $level, string $message): never {
+				throw new \ErrorException($message, 0, $level);
+			});
+			try {
+				for ($attempt = 1; $attempt <= 2; $attempt++) {
+					try {
+						$bmff->setEXIF($this->exif());
+						self::fail("$what: an item was added to a table that locates nothing");
+					} catch (TIOException $e) {
+						self::assertStringContainsString('does not say where every item lies', $e->getMessage(), $what);
+					}
+					self::assertSame($bytes, $bmff->toBinary(), "$what, attempt $attempt: nothing of the edit is left");
+					self::assertSame([], $bmff->getItems());
+				}
+			} finally {
+				restore_error_handler();
+			}
+		}
+	}
+
+	public function testBytesAfterTheLastBoxAreTrailingDataUnlessAnItemIsStoredThere(): void
+	{
+		// A still may keep an item's bytes after its last box, with no media data box
+		// around them, and those are the item's.
+		$ftyp = $this->ftyp();
+		$data = 'picture bytes';
+		$build = function (callable $iloc) use ($ftyp, $data): string {
+			$tables = fn (int $at): string => $this->meta($this->iinf($this->infe(1, 'hvc1', 'image')), $iloc($at), $this->fullBox('pitm', pack('n', 1)));
+			return $ftyp . $tables(strlen($ftyp) + strlen($tables(0))) . $data;
+		};
+		$named = TBMFF::fromString($bytes = $build(fn (int $at): string => $this->iloc([[1, $at, 0, strlen($data)]])));
+		self::assertSame($data, $named->getTrailingData());
+		self::assertSame(0, $named->getTrailingLength());
+		self::assertFalse($named->removeTrailingData());
+		self::assertSame([], $named->getUnreadData());
+		self::assertSame(0, $named->clearPrivateData(TPrivacyCategory::Unread));
+		self::assertSame($bytes, $named->toBinary());
+		// And nothing is put ahead of them, which would move them.
+		try {
+			$named->setEXIF($this->exif());
+			self::fail('a box was added ahead of an item stored after the last box');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('it ends in bytes that are no whole box', $e->getMessage());
+		}
+		self::assertSame($bytes, $named->toBinary(), 'the item that was added with it is gone again');
+
+		// A table whose extents state no length does not say where anything ends, and
+		// shows nothing of the bytes: they are counted, and removed when that is asked.
+		$unsaid = TBMFF::fromString($build(fn (int $at): string => $this->fullBox('iloc', chr(0x40) . chr(0x40) . pack('n', 1)
+			. pack('n', 1) . pack('n', 0) . pack('N', $at) . pack('n', 1) . pack('N', 0))));
+		self::assertSame(strlen($data), $unsaid->getTrailingLength());
+		self::assertSame(strlen($data) . ' bytes that are no box', $unsaid->getUnreadData(TPrivacyCategory::TrailingData)['data after the last box']);
+		self::assertSame(0, $unsaid->clearPrivateData(TPrivacyCategory::Location));
+		self::assertStringEndsWith($data, $unsaid->toBinary());
+		self::assertTrue($unsaid->removeTrailingData());
+		self::assertSame('', $unsaid->getTrailingData());
+
+		// Zeros after the last box are nothing.
+		$padded = TBMFF::fromString($this->heif() . "\0\0\0");
+		self::assertSame(0, $padded->getTrailingLength());
+		self::assertSame("\0\0\0", $padded->getTrailingData());
+	}
+
+	/**
+	 * A still of a picture, an XMP item and a third item, the third stored in bytes of
+	 * the second's.
+	 * @param string $packet The bytes of the XMP item.
+	 * @param string $type The type of the third item.
+	 * @param int $from Where in the packet the third item begins.
+	 */
+	private function stillSharingAPacket(string $packet, string $type, int $from): string
+	{
+		$data = 'picture bytes';
+		return $this->still(
+			[$this->infe(1, 'hvc1', 'image'), $this->infe(2, TBMFFItem::MimeType, 'XMP', TBMFFItem::XmpContentType), $this->infe(3, $type, $type)],
+			fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 3) . $this->row(1, null, $at, [0, strlen($data)])
+				. $this->row(2, null, $at + strlen($data), [0, strlen($packet)]) . $this->row(3, null, $at + strlen($data) + $from, [0, strlen($packet) - $from])),
+			'',
+			$data . $packet,
+		);
+	}
+
+	public function testAnItemThatIsNotReadTakesNoBytesOfTheOnesThatAre(): void
+	{
+		// An item that does not read is emptied before the carriers are cleaned.  Emptied
+		// of bytes the XMP packet is stored in too, it left the packet as text that no
+		// longer parsed: nothing after cleaned it, and the names in it stayed in the file.
+		$xmp = new TXMP();
+		$xmp->setProperty(TXMP::NS_DC, 'creator', ['SECRET-creator']);
+		$xmp->setProperty(TXMP::NS_TIFF, 'Orientation', '1');
+		$packet = $xmp->toPacketText();
+		$bytes = $this->stillSharingAPacket($packet, TBMFFItem::ExifType, 40);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(['metadata items not read'], array_keys($bmff->getUnreadData()));
+		self::assertGreaterThanOrEqual(2, $bmff->clearPrivateData());
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringNotContainsString('SECRET-creator', $out);
+		$round = TBMFF::fromString($out);
+		self::assertSame('1', $round->getXMP()?->getProperty(TXMP::NS_TIFF, 'Orientation'), 'the packet was cleaned by category, and is still one');
+		self::assertSame('picture bytes', $round->getItemData($this->pictureItem($round)));
+		self::assertSame(0, $round->getItem(TBMFFItem::ExifType)?->getLength(), 'the item that did not read holds nothing now');
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData());
+
+		// A packet that does not read is emptied the same way: of what is its own.
+		$bytes = $this->stillSharingAPacket('SECRET-notapacket and the grid', 'grid', 22);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(['XMP packet not read'], array_keys($bmff->getUnreadData()));
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		$round = TBMFF::fromString($bmff->toBinary());
+		self::assertStringNotContainsString('SECRET-notapacket', $round->toBinary());
+		self::assertSame('the grid', $round->getItemData($round->getItem('grid')), 'the bytes an item that stays is stored in are that item\'s');
+		self::assertSame([], $round->getUnreadData());
+	}
+
+	public function testAnItemOfSeveralExtentsOrOfNoStatedLengthIsNotEmptiedInPlace(): void
+	{
+		// The length of an item is written as none where it has one extent that states
+		// one.  An item of two extents, in a table that is otherwise sound, has no such
+		// field: the scrub is refused before anything is changed.
+		$data = 'picture bytes';
+		$bytes = $this->still(
+			[$this->infe(1, 'hvc1', 'image'), $this->infe(2, 'abcd', 'strange')],
+			fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 2) . $this->row(1, null, $at, [0, strlen($data)])
+				. $this->row(2, null, $at + strlen($data), [0, 4], [4, 4])),
+			'',
+			$data . 'SECRETS!',
+		);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(['items of unknown purpose'], array_keys($bmff->getUnreadData()));
+		try {
+			$bmff->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			self::fail('an item of two extents was emptied');
+		} catch (TIOException $e) {
+			self::assertSame('The abcd item cannot be emptied in place: it has no single extent whose length is stated.', $e->getMessage());
+		}
+		self::assertSame($bytes, $bmff->toBinary());
+	}
+
+	public function testNoMoreSecondCopiesAreReadThanAScrubCleans(): void
+	{
+		// Each copy a scrub reads is read whole and cleaned by category.  A file of
+		// thousands of them is not read that many times: the ones past the ceiling are
+		// unread carriers, reported as that and removed whole when that is asked.
+		$bmff = new class () extends TBMFF {
+			public const MaxFurtherCopies = 2;
+		};
+		$heif = $bmff::fromString(ContainerFixtures::heif());
+		for ($i = 1; $i <= 5; $i++) {
+			$heif->addItem(TBMFFItem::ExifType, pack('N', 0) . $this->exif("SECRET-artist$i")->toBinary());
+		}
+		$bytes = $heif->toBinary();
+		$file = $bmff::fromString($bytes);
+		self::assertStringStartsWith('2 items, ', $file->getUnreadData()['metadata items not read']);
+		// The block that is read and the two copies that are lose the name, and the two that are not keep it.
+		self::assertSame(3, $file->clearPrivateData(TPrivacyCategory::Author));
+		$out = $file->toBinary();
+		self::assertSame(2, preg_match_all('/SECRET-artist\d/', $out));
+		$file = $bmff::fromString($bytes);
+		$file->clearPrivateData();
+		self::assertStringNotContainsString('SECRET-artist', $file->toBinary());
+		self::assertSame([], $bmff::fromString($file->toBinary())->getUnreadData());
+
+		// The packets QuickTime keeps in atoms count toward the same ceiling.
+		$packet = (new TXMP())->toPacketText();
+		$movie = $bmff::fromString($this->movieWithUserData(str_repeat($this->box('XMP_', $packet), 4)));
+		self::assertStringStartsWith('2 boxes, ', $movie->getUnreadData()['movie metadata not read']);
+	}
+
+	public function testEachKeyedMetadataBoxKeepsItsLengthSoTheMovieIsLaidOutOnce(): void
+	{
+		// A track may hold keyed metadata of its own, and a movie any number of tracks.
+		// Laid out again for each of them, a scrub cost the square of their number.
+		$handler = $this->box('hdlr', str_repeat("\0", 8) . 'mdta' . str_repeat("\0", 13));
+		$keyed = fn (int $n): string => $this->box('meta', $handler
+			. $this->box('keys', pack('NN', 0, 2) . $this->box('mdta', 'com.apple.quicktime.location.ISO6709') . $this->box('mdta', 'com.apple.quicktime.live-photo.auto'))
+			. $this->box('ilst', $this->box(pack('N', 1), $this->box('data', pack('NN', 1, 0) . "+48.1+009.5/SECRET$n")) . $this->box(pack('N', 2), $this->box('data', pack('NN', 1, 0) . 'kept'))));
+		$tracks = '';
+		for ($i = 0; $i < 40; $i++) {
+			$tracks .= $this->box('trak', $this->box('tkhd', str_repeat("\0", 84)) . $keyed($i));
+		}
+		$media = str_repeat("\x11", 32);
+		$bytes = $this->ftyp('qt  ', 'qt  ') . $this->box('moov', $this->box('mvhd', str_repeat("\0", 100)) . $tracks) . $this->box('mdat', $media);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(40, $bmff->clearPrivateData(TPrivacyCategory::Location));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame(strpos($bytes, $media), strpos($out, $media), 'the media is where the tables say it is');
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame(40, substr_count($out, 'com.apple.quicktime.live-photo.auto'));
+		self::assertSame(0, substr_count($out, 'location.ISO6709'));
+		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData());
+
+		// A key whose metadata has no list of values, and a value whose number names no key.
+		$bare = $this->ftyp('qt  ', 'qt  ') . $this->box('moov', $this->box('mvhd', str_repeat("\0", 100))
+			. $this->box('meta', $handler . $this->box('keys', pack('NN', 0, 1) . $this->box('mdta', 'com.vendor.SECRET')))
+			. $this->box('trak', $this->box('tkhd', str_repeat("\0", 84)) . $this->box('meta', $handler . $this->box('keys', pack('NN', 0, 0))
+				. $this->box('ilst', $this->box(pack('N', 7), $this->box('data', pack('NN', 1, 0) . 'SECRET-dangling')))))) . $this->box('mdat', $media);
+		$bmff = TBMFF::fromString($bare);
+		self::assertStringStartsWith('2 keys, ', $bmff->getUnreadData()['keyed metadata of unknown purpose']);
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock), 'one kind of thing, however many of it');
+		self::assertSame(strlen($bare), strlen($bmff->toBinary()));
+		self::assertStringNotContainsString('SECRET', $bmff->toBinary());
+		self::assertSame([], TBMFF::fromString($bmff->toBinary())->getUnreadData());
+	}
+
+	public function testAnEditOfTheMovieBoxChangesTheLengthOfNothingElse(): void
+	{
+		// What a movie box gains or gives up is paid for where the media is not moved.
+		// An edit that changed a box outside it has no such account: it is refused, and undone.
+		$bytes = $this->movieWithUserData($this->atom("\xA9nam", 'a title'));
+		$bmff = new class () extends TBMFF {
+			public function editOutside(): void
+			{
+				$this->rewriteMovie(fn () => $this->getBox(self::MediaDataBox)?->setPayload('shorter'));
+			}
+		};
+		$file = $bmff::fromString($bytes);
+		try {
+			$file->editOutside();
+			self::fail('a box outside the movie box changed its length');
+		} catch (TIOException $e) {
+			self::assertSame('A box outside the movie box cannot change its length: everything after it would move.', $e->getMessage());
+		}
+		self::assertSame($bytes, $file->toBinary());
+	}
+
+	public function testItemsAreDescribedByEntriesOfEveryVersion(): void
+	{
+		// Versions 0 and 1 of an entry state no item type: an id, a name, a content type
+		// and a content encoding, which is how a file of that age describes its packet.
+		$packet = (new TXMP())->toPacketText();
+		$old = fn (string $encoding): string => $this->fullBox('infe', pack('nn', 2, 0) . "XMP\0" . TBMFFItem::XmpContentType . "\0" . $encoding, 1);
+		$build = fn (string $second): string => $this->still(
+			[$this->infe(1, 'hvc1', 'image'), $second, $this->fullBox('infe', pack('nn', 3, 0) . 'uri ' . "name\0" . "urn:example:SECRET\0", 2)],
+			fn (int $at): string => $this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 2) . $this->row(1, null, $at, [0, 13]) . $this->row(2, null, $at + 13, [0, strlen($packet)])),
+			'',
+			'picture bytes' . $packet,
+		);
+		$bmff = TBMFF::fromString($build($old("\0")));
+		$item = $bmff->getItemById(2);
+		self::assertSame(TBMFFItem::UntypedType, $item?->getType());
+		self::assertSame(TBMFFItem::XmpContentType, $item?->getContentType());
+		self::assertSame('', $item?->getContentEncoding());
+		self::assertTrue($item?->getIsXmp());
+		self::assertSame($packet, $bmff->getXmpText());
+		// A `uri ` item states the type of what it holds where a `mime` item states a content type.
+		self::assertSame('', $bmff->getItemById(3)?->getContentType());
+
+		// A packet that was compressed is not one this class reads: its bytes are no text.
+		$deflated = TBMFF::fromString($build($old("deflate\0")));
+		self::assertSame('deflate', $deflated->getItemById(2)?->getContentEncoding());
+		self::assertTrue($deflated->getItemById(2)?->getIsXmpTyped());
+		self::assertFalse($deflated->getItemById(2)?->getIsXmp());
+		self::assertNull($deflated->getXmpText());
+		self::assertSame(['items of unknown purpose'], array_keys($deflated->getUnreadData()));
+	}
+
+	public function testAnItemsLocationIsMovedInACopyOfTheTable(): void
+	{
+		$bmff = TBMFF::fromString($this->heif());
+		$iloc = (string) $bmff->getBox(TBMFF::MetaBox)?->getChild(TBMFF::ItemLocationBox)?->getPayload();
+		$item = $bmff->getItems()[0];
+		$at = (int) $item->getOffset();
+		$moved = $item->shift($iloc, 16);
+		self::assertSame(pack('N', $at), substr($iloc, 12, 4), 'the table that was given is as it was');
+		self::assertSame(pack('N', $at + 16), substr($moved, 12, 4));
+		self::assertSame(substr_replace($iloc, pack('N', $at + 16), 12, 4), $moved);
+		self::assertSame($at + 16, $item->getOffset());
+	}
+
+	public function testAnItemAReferenceMakesPartOfAPictureIsKeptUnlessItIsMetadata(): void
+	{
+		// An item of a type this class does not know is the picture's when a reference
+		// of the kind pictures are built from names it; an item of a metadata type is
+		// never made the picture's by one.
+		$parts = [1 => 'PICTURE-BYTES!', 2 => 'KEEP-auxiliary', 3 => 'SECRET-linkedmime', 4 => 'SECRET-stranger'];
+		$iloc = function (int $at) use ($parts): string {
+			$rows = [];
+			foreach ($parts as $id => $bytes) {
+				$rows[] = [$id, $at, 0, strlen($bytes)];
+				$at += strlen($bytes);
+			}
+			return $this->iloc($rows);
+		};
+		$bytes = $this->still(
+			[$this->infe(1, 'hvc1'), $this->infe(2, 'abcd'), $this->infe(3, TBMFFItem::MimeType, '', 'application/octet-stream'), $this->infe(4, 'efgh')],
+			$iloc,
+			$this->reference('auxl', 2, 1) . $this->reference('auxl', 3, 1),
+			implode('', $parts),
+		);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertStringStartsWith('2 items, ', $bmff->getUnreadData()['items of unknown purpose']);
+
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringContainsString('PICTURE-BYTES!', $out);
+		self::assertStringContainsString('KEEP-auxiliary', $out, 'the item a picture reference names is part of the picture');
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame([], TBMFF::fromString($out)->getUnreadData());
+	}
+
+	public function testBytesInABoxTooFewToBeABoxAreZeroedWhereTheyLie(): void
+	{
+		// Eight bytes or more that are no box become free space; fewer cannot, and are
+		// zeroed.  Either way the box that held them keeps its length.
+		$movie = $this->ftyp('isom') . $this->box('moov', $this->box('mvhd', str_repeat("\0", 100)) . 'SECRT') . $this->box('mdat', 'media');
+		$bmff = TBMFF::fromString($movie);
+		self::assertStringStartsWith('1 box, 5 bytes: ', $bmff->getUnreadData()['bytes in a box that are no box']);
+
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $bmff->toBinary();
+		self::assertSame(str_replace('SECRT', "\0\0\0\0\0", $movie), $out);
+		self::assertSame([], TBMFF::fromString($out)->getUnreadData());
+		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData());
+	}
+
+	public function testBytesAfterTheLastBoxOfAStillWithNoItemTableAreTrailingData(): void
+	{
+		// With no item location table nothing in a still addresses anything, so what
+		// follows the last box is nobody's.
+		$still = $this->ftyp() . $this->box('mdat', 'media');
+		$bmff = TBMFF::fromString($still . 'TAIL');
+		self::assertSame(4, $bmff->getTrailingLength());
+		self::assertSame('4 bytes that are no box', $bmff->getUnreadData(TPrivacyCategory::TrailingData)['data after the last box']);
+		self::assertTrue($bmff->removeTrailingData());
+		self::assertSame($still, $bmff->toBinary());
 	}
 }
 

@@ -242,7 +242,7 @@ class TRIFFListTest extends PHPUnit\Framework\TestCase
 		self::assertInstanceOf(TRIFFList::class, $lists[1]);           // INFO was read
 		self::assertSame("Writer\0", $lists[1]->getChunk('ISFT')?->getData());
 		self::assertNotInstanceOf(TRIFFList::class, $lists[2]);        // movi stayed opaque
-		self::assertTrue($lists[2]->getIsDeferred());
+		self::assertNotNull($lists[2]->getDeferredRange());
 
 		$target = TStream::fromString('');
 		$riff->streamTo($target);
@@ -256,8 +256,8 @@ class TRIFFListTest extends PHPUnit\Framework\TestCase
 		$riff = TRIFF::fromStreamLazy(TStream::fromString($bytes), [TRIFFChunkType::RiffList]);
 		$list = $riff->getChunk(TRIFFChunkType::RiffList);
 		self::assertNotInstanceOf(TRIFFList::class, $list);
-		self::assertTrue($list?->getIsDeferred());
-		self::assertFalse($riff->getChunk('idx1')?->getIsDeferred());
+		self::assertNotNull($list?->getDeferredRange());
+		self::assertNull($riff->getChunk('idx1')?->getDeferredRange());
 	}
 
 	public function testLazyParseLeavesAShortListOpaque(): void
@@ -266,5 +266,18 @@ class TRIFFListTest extends PHPUnit\Framework\TestCase
 		$riff = TRIFF::fromStreamLazy(TStream::fromString($bytes), []);
 		self::assertNotInstanceOf(TRIFFList::class, $riff->getChunk(TRIFFChunkType::RiffList));
 		self::assertSame('ok', $riff->getChunk('data')?->getData());
+	}
+
+	public function testTheBytesAListEndsWithCanBeReadAndSet(): void
+	{
+		$inner = 'INFO' . 'INAM' . pack('V', 4) . 'name' . "\x01\x02\x03";
+		$bytes = 'RIFF' . pack('V', 4 + 8 + strlen($inner) + 1) . 'WAVE' . 'LIST' . pack('V', strlen($inner)) . $inner . "\0";
+		$riff = TRIFF::fromString($bytes);
+		$list = $riff->getList('INFO');
+		self::assertSame("\x01\x02\x03", $list->getRemainder());
+		$list->setRemainder("\0\0\0");
+		self::assertSame("\0\0\0", $list->getRemainder());
+		self::assertSame(strlen($bytes), strlen($riff->toBinary()));
+		self::assertStringNotContainsString("\x01\x02\x03", $riff->toBinary());
 	}
 }

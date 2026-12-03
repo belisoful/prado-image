@@ -2,10 +2,10 @@
 
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\BMFF\TBMFFBox;
+use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TXMP;
-use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TJXL;
 use Prado\IO\Image\TPNG;
@@ -596,7 +596,7 @@ class TJXLTest extends PHPUnit\Framework\TestCase
 			$this->compressed(TJXL::XmlBox, $credited('SECRET-xmp')),
 			$this->box(TJXL::BrotliBox, TJXL::XmlBox . bin2hex('not a packet') . ';'),
 			$this->compressed('vndr', 'a vendor box'),
-			$this->compressed('free', 'padding'),
+			$this->compressed('free', str_repeat("\0", 7)),
 		);
 		$jxl = TJXLWithStandInBrotli::fromString($bytes);
 		self::assertSame(['metadata boxes not read', 'boxes of unknown purpose'], array_keys($jxl->getUnreadData()));
@@ -701,6 +701,170 @@ class TJXLTest extends PHPUnit\Framework\TestCase
 		self::assertSame(strlen($bytes), $written);
 		fclose($target);
 	}
+
+	//
+	// ─── What a scrub sorts, and what a file can put in its way ──────────────
+	//
+
+	public function testTheBoxesAreJudgedOnceHoweverManyThereAre(): void
+	{
+		// Which compressed boxes open is found for all of them together.  Found again for
+		// each box that was asked about, a file of ten thousand twelve-byte boxes was gone
+		// through ten thousand times by the reading of its Exif block alone.
+		$bytes = $this->container(...array_fill(0, 400, $this->box(TJXL::BrotliBox, TJXL::ExifBox)));
+		$jxl = TJXLCountingJudgements::fromString($bytes);
+		TJXLCountingJudgements::$judgements = 0;
+		self::assertNull($jxl->getEXIF());
+		self::assertNull($jxl->getXmpText());
+		self::assertSame('400 boxes, 1600 bytes: ' . TJXL::BrotliNotAStream, $jxl->getUnreadData()['compressed boxes not opened']);
+		self::assertSame(1, $jxl->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertLessThan(40, TJXLCountingJudgements::$judgements, 'no call asks once for each box');
+		self::assertSame($this->container(), $jxl->toBinary());
+
+		// A codestream split into as many parts is read by their index, each looked up and not searched for.
+		$parts = [];
+		for ($i = 0; $i < 400; $i++) {
+			$parts[] = $this->partial($i, $i === 0 ? $this->realCodestream() : 'x', $i === 399);
+		}
+		$split = TJXL::fromString($this->prologue() . implode('', $parts));
+		self::assertSame($this->realCodestream() . str_repeat('x', 399), $split->getCodestream());
+		self::assertSame([], $split->getUnreadData());
+	}
+
+	public function testNoMoreSecondCopiesAreReadThanAScrubCleans(): void
+	{
+		// Each copy a scrub reads is opened and cleaned by category.  Past the ceiling a
+		// copy is an unread carrier: counted where it lies, with no row made for it, and
+		// removed whole when that is asked.
+		$exif = fn (string $artist): string => $this->box(TJXL::ExifBox, pack('N', 0) . $this->exif($artist)->toBinary());
+		$bytes = $this->container($exif('SECRET-1'), $exif('SECRET-2'), $exif('SECRET-3'), $exif('SECRET-4'), $exif('SECRET-5'));
+		$jxl = TJXLOfTwoCopies::fromString($bytes);
+		self::assertStringStartsWith('2 boxes, ', $jxl->getUnreadData()['metadata boxes not read']);
+		// The block that is read and the two copies that are: three names.  Writing the
+		// block leaves the file with that one box of its kind.
+		self::assertSame(3, $jxl->clearPrivateData(TPrivacyCategory::Author));
+		self::assertStringNotContainsString('SECRET', $jxl->toBinary());
+		$jxl = TJXLOfTwoCopies::fromString($bytes);
+		self::assertSame(1, $jxl->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame(3, preg_match_all('/SECRET-\d/', $jxl->toBinary()), 'the two that no scrub reads are gone, and nothing else');
+		$jxl->clearPrivateData();
+		self::assertStringNotContainsString('SECRET', $jxl->toBinary());
+		self::assertSame([], TJXLOfTwoCopies::fromString($jxl->toBinary())->getUnreadData());
+	}
+
+	public function testABoxIsHeldToTheFormTheFormatGivesIt(): void
+	{
+		// A box of a known type is not thereby a box the format has there: a second level
+		// or file-type box, a level that is not its one byte, a codestream box beside the
+		// one the picture is read from, an index of frames nothing can check, and a
+		// compressed box that claims to be one the format never compresses.
+		$bytes = $this->prologue()
+			. $this->box(TJXL::LevelBox, "\x0A")
+			. $this->box(TJXL::LevelBox, 'SECRET-level2')
+			. $this->box(TJXL::FileTypeBox, 'SECRET-ftyp2')
+			. $this->box(TJXL::FrameIndexBox, 'SECRET-index')
+			. $this->compressed(TJXL::LevelBox, 'SECRET-brob-level')
+			. $this->compressed(TJXL::CodestreamBox, 'SECRET-brob-codestream')
+			. $this->compressed('free', 'SECRET-brob-free')
+			. $this->box(TJXL::CodestreamBox, $this->realCodestream())
+			. $this->partial(0, 'SECRET-part', true);
+		$jxl = TJXLWithStandInBrotli::fromString($bytes);
+		$report = $jxl->getUnreadData();
+		self::assertSame(['boxes of unknown purpose', 'padding that holds data'], array_keys($report));
+		self::assertStringStartsWith('6 boxes, ', $report['boxes of unknown purpose']);
+		self::assertStringStartsWith('1 box, ', $report['padding that holds data']);
+		self::assertSame($this->realCodestream(), $jxl->getCodestream(), 'the whole codestream box is the picture, and the part beside it is not');
+		self::assertSame(2, $jxl->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame($this->prologue() . $this->box(TJXL::LevelBox, "\x0A") . $this->box(TJXL::CodestreamBox, $this->realCodestream()), $jxl->toBinary());
+
+		// A level box of the wrong length is no level, even the first.
+		$odd = TJXL::fromString($this->container($this->box(TJXL::LevelBox, 'SECRET')));
+		self::assertStringStartsWith('1 box, 6 bytes: ', $odd->getUnreadData()['boxes of unknown purpose']);
+	}
+
+	public function testAnExifBoxThatDoesNotReadIsAnUnreadCarrier(): void
+	{
+		// The box opens with the offset of its block.  A block written with none, or bytes
+		// that are no block, read as no Exif -- and were kept by a scrub of everything,
+		// with every name in them.
+		foreach (['a block with no offset before it' => $this->exif('SECRET-artist')->toBinary(), 'no block at all' => pack('N', 0) . 'SECRET-notablock'] as $what => $payload) {
+			$jxl = TJXL::fromString($bytes = $this->container($this->box(TJXL::ExifBox, $payload)));
+			self::assertNull($jxl->getEXIF(), $what);
+			self::assertSame(['metadata boxes not read'], array_keys($jxl->getUnreadData()), $what);
+			self::assertSame(0, $jxl->clearPrivateData(TPrivacyCategory::Author), $what);
+			self::assertSame($bytes, $jxl->toBinary(), $what);
+			self::assertSame(1, $jxl->clearPrivateData(), $what);
+			self::assertSame($this->container(), $jxl->toBinary(), $what);
+		}
+	}
+
+	public function testBytesBeforeTheExifBlockAreZeroedWhereTheyLie(): void
+	{
+		// The offset may be any number, and nothing defines what lies between it and the block.
+		$block = $this->exif('A. Photographer')->toBinary();
+		$bytes = $this->container($this->box(TJXL::ExifBox, pack('N', 13) . 'SECRET-prefix' . $block));
+		$jxl = TJXL::fromString($bytes);
+		self::assertSame('A. Photographer', $jxl->getEXIF()?->getValueByName('Artist'));
+		self::assertSame(['bytes before the Exif block' => '1 run, 13 bytes: what the Exif box holds between its offset and the block'], $jxl->getUnreadData());
+		self::assertSame(0, $jxl->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($bytes, $jxl->toBinary());
+		self::assertSame(1, $jxl->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame($this->container($this->box(TJXL::ExifBox, pack('N', 13) . str_repeat("\0", 13) . $block)), $jxl->toBinary());
+		self::assertSame('A. Photographer', $jxl->getEXIF()?->getValueByName('Artist'));
+		self::assertSame([], $jxl->getUnreadData());
+
+		// The signature of a JPEG segment, which some writers put there, says nothing.
+		$signed = TJXL::fromString($this->container($this->box(TJXL::ExifBox, pack('N', 6) . TEXIF::ExifSignature . $block)));
+		self::assertSame([], $signed->getUnreadData());
+		// In a compressed box they are found the same, and the box is written plain.
+		$packed = TJXLWithStandInBrotli::fromString($this->container($this->compressed(TJXL::ExifBox, pack('N', 13) . 'SECRET-prefix' . $block)));
+		self::assertSame(1, $packed->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame($this->container($this->box(TJXL::ExifBox, pack('N', 13) . str_repeat("\0", 13) . $block)), $packed->toBinary());
+	}
+
+	public function testBytesAfterTheLastBoxAreTrailingData(): void
+	{
+		$jxl = TJXL::fromString($this->container() . 'SECRET-appended');
+		self::assertSame(15, $jxl->getTrailingLength());
+		self::assertSame('SECRET-appended', $jxl->getTrailingData());
+		self::assertSame(['data after the last box' => '15 bytes that are no box'], $jxl->getUnreadData());
+		self::assertSame([], $jxl->getUnreadData(TPrivacyCategory::UnknownBlock | TPrivacyCategory::UnreadCarrier));
+		self::assertSame(0, $jxl->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame(1, $jxl->clearPrivateData(TPrivacyCategory::TrailingData));
+		self::assertSame($this->container(), $jxl->toBinary());
+		self::assertFalse($jxl->removeTrailingData());
+
+		// Zeros are nothing, and are kept.
+		$padded = TJXL::fromString($this->container() . "\0\0\0");
+		self::assertSame(0, $padded->getTrailingLength());
+		self::assertSame([], $padded->getUnreadData());
+		self::assertTrue(TJXL::fromString($this->container() . 'x')->removeTrailingData());
+	}
+
+	public function testACodestreamBoxCutShortIsStillThePicture(): void
+	{
+		// A download that was cut off: the codestream box states more than there is.  Left
+		// among the bytes that are no box, the picture was trailing data, and a scrub of
+		// everything removed it.
+		$bytes = $this->prologue() . pack('N', 4096) . TJXL::CodestreamBox . $this->realCodestream();
+		$jxl = TJXL::fromString($bytes);
+		self::assertSame([64, 48], [$jxl->getWidth(), $jxl->getHeight()]);
+		self::assertSame($this->realCodestream(), $jxl->getCodestream());
+		self::assertSame(0, $jxl->getTrailingLength());
+		self::assertSame([], $jxl->getUnreadData());
+		self::assertSame(0, $jxl->clearPrivateData());
+		self::assertSame($bytes, $jxl->toBinary());
+
+		// Metadata goes ahead of the codestream, so the box that is cut short stays last.
+		$jxl->setXMP($this->xmp());
+		$round = TJXL::fromString($jxl->toBinary());
+		self::assertSame($this->xmp()->toPacketText(), $round->getXmpText());
+		self::assertStringEndsWith(pack('N', 4096) . TJXL::CodestreamBox . $this->realCodestream(), $round->toBinary());
+		// Nothing can be put after it.
+		$this->expectException(TIOException::class);
+		$this->expectExceptionMessage('Nothing can be written after the jxlc box');
+		$jxl->setBoxes([...$jxl->getBoxes(), new TBMFFBox('free')]);
+	}
 }
 
 /** The beginning of a stream, as the stand-in for the brotli extension gives it. */
@@ -753,4 +917,22 @@ class TJXLWithoutBrotli extends TJXLWithStandInBrotli
 class TJXLWithRefusingBrotli extends TJXLWithStandInBrotli
 {
 	public const BrotliFunctions = ['jxl_stand_in_refuse', 'jxl_stand_in_add', 'jxl_stand_in_whole'];
+}
+
+/** The class, counting how often it finds which of its compressed boxes open. */
+class TJXLCountingJudgements extends TJXLWithStandInBrotli
+{
+	public static int $judgements = 0;
+
+	protected function judgeBoxes(): array
+	{
+		self::$judgements++;
+		return parent::judgeBoxes();
+	}
+}
+
+/** The class where a scrub reads two second copies of a carrier and no more. */
+class TJXLOfTwoCopies extends TJXL
+{
+	public const MaxFurtherCopies = 2;
 }

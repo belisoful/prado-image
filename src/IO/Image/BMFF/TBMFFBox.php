@@ -93,6 +93,13 @@ class TBMFFBox extends TComponent
 	private string $_fullBoxHeader = '';
 
 	/**
+	 * @var bool Whether the version and flags are written as they are held, which is how a
+	 *   box that was read is written; one built from nothing has them padded to the length
+	 *   its type needs.
+	 */
+	private bool $_keepsHeader = false;
+
+	/**
 	 * @var bool Whether this box holds its payload as bytes even though its type is a
 	 * container: what the walk does at {@see MaxDepth}, and what {@see setPayload()} means.
 	 */
@@ -103,6 +110,12 @@ class TBMFFBox extends TComponent
 
 	/** @var bool Whether the stored size was zero, meaning the box runs to the end of the data. */
 	private bool $_isSizeToEnd = false;
+
+	/**
+	 * @var ?int The whole length a box that is {@see getIsCutShort() cut short} states: more
+	 *   than the data held when it was read.  Null for a box that holds all it states.
+	 */
+	private ?int $_statedLength = null;
 
 	/**
 	 * Constructs a box.
@@ -136,6 +149,21 @@ class TBMFFBox extends TComponent
 	public static function fullBoxHeaderLength(string $type): int
 	{
 		return static::FullBoxContainers[$type] ?? 0;
+	}
+
+	/**
+	 * Returns how many bytes of version and flags precede the children of one container as
+	 * it lies in the data.  It is what its type says ({@see fullBoxHeaderLength()}) unless a
+	 * subclass knows of writers that leave them out, and can tell from the bytes.
+	 * @param string $type The four-character type.
+	 * @param string $bytes The data the box lies in.
+	 * @param int $at Where the payload of the box begins.
+	 * @param int $end Where the box ends.
+	 * @return int The prefix length.
+	 */
+	protected static function fullBoxHeaderLengthIn(string $type, string $bytes, int $at, int $end): int
+	{
+		return static::fullBoxHeaderLength($type);
 	}
 
 	/**
@@ -177,45 +205,121 @@ class TBMFFBox extends TComponent
 	protected static function parseRange(string $bytes, int $pos, int $end, int $depth, int &$count, int $total): array
 	{
 		$boxes = [];
+		foreach (static::scan($bytes, $pos, $end) as [$type, $at, $payloadAt, $next, $usesLargeSize, $isSizeToEnd]) {
+			TImageFile::assertPartCount(++$count, $total);
+			$box = new static($type);
+			$box->_usesLargeSize = $usesLargeSize;
+			$box->_isSizeToEnd = $isSizeToEnd;
+			$prefix = static::fullBoxHeaderLengthIn($type, $bytes, $payloadAt, $next);
+			if (static::isContainerType($type) && $depth < static::MaxDepth && $next - $payloadAt >= $prefix) {
+				$box->_fullBoxHeader = substr($bytes, $payloadAt, $prefix);
+				$box->_keepsHeader = true;
+				[$box->_children, $box->_remainder] = static::parseRange($bytes, $payloadAt + $prefix, $next, $depth + 1, $count, $total);
+			} else {
+				// A container stopped by the depth cap, and one too short to hold the version
+				// and flags its type opens with: neither can hold a box, and each is written
+				// back as the bytes it is.  Padded out to the four bytes it should have, a
+				// short one grew on every write and moved whatever followed it.
+				$box->_payload = substr($bytes, $payloadAt, $next - $payloadAt);
+				$box->_isOpaque = true;
+			}
+			$boxes[] = $box;
+			$pos = $next;
+		}
+		return [$boxes, substr($bytes, $pos, $end - $pos)];
+	}
+
+	/**
+	 * Steps over the box sequence held between two offsets of the data without making a box
+	 * of any of them: each whole box is described by where it lies.  The walk is the
+	 * grammar's own -- the 64-bit length, the length that runs to the end -- and stops at
+	 * the first length that does not fit, as {@see parseSequence()} does, so a table of
+	 * boxes can be read where it lies and at the cost of nothing but the step.
+	 * @param string $bytes The data holding the sequence.
+	 * @param int $pos The offset the sequence starts at.
+	 * @param ?int $end The offset the sequence ends before; null for the end of the data.
+	 * @return \Generator<int, array{0: string, 1: int, 2: int, 3: int, 4: bool, 5: bool}> For
+	 *   each box: its type, where it begins, where its payload begins, where it ends,
+	 *   whether its length is in the 64-bit form, and whether it runs to the end.
+	 */
+	public static function scan(string $bytes, int $pos = 0, ?int $end = null): \Generator
+	{
+		$end ??= strlen($bytes);
 		while ($pos + 8 <= $end) {
 			$boxLength = unpack('N', substr($bytes, $pos, 4))[1];
-			$type = substr($bytes, $pos + 4, 4);
 			$headerSize = 8;
-			$usesLargeSize = false;
 			$isSizeToEnd = false;
 			if ($boxLength === 1) {
 				if ($pos + 16 > $end) {
 					break;   // no room for the 64-bit length
 				}
-				$high = unpack('N', substr($bytes, $pos + 8, 4))[1];
-				$low = unpack('N', substr($bytes, $pos + 12, 4))[1];
-				$boxLength = ($high << 32) | $low;
+				$boxLength = unpack('J', substr($bytes, $pos + 8, 8))[1];
 				$headerSize = 16;
-				$usesLargeSize = true;
 			} elseif ($boxLength === 0) {
 				$boxLength = $end - $pos;   // to the end of the data
 				$isSizeToEnd = true;
 			}
-			if ($boxLength < $headerSize || $pos + $boxLength > $end) {
+			if ($boxLength < $headerSize || $boxLength > $end - $pos) {
 				break;
 			}
-			TImageFile::assertPartCount(++$count, $total);
-			$box = new static($type);
-			$box->_usesLargeSize = $usesLargeSize;
-			$box->_isSizeToEnd = $isSizeToEnd;
-			$payloadAt = $pos + $headerSize;
-			$prefix = static::fullBoxHeaderLength($type);
-			if (static::isContainerType($type) && $depth < static::MaxDepth) {
-				$box->_fullBoxHeader = substr($bytes, $payloadAt, min($prefix, $boxLength - $headerSize));
-				[$box->_children, $box->_remainder] = static::parseRange($bytes, min($payloadAt + $prefix, $pos + $boxLength), $pos + $boxLength, $depth + 1, $count, $total);
-			} else {
-				$box->_payload = substr($bytes, $payloadAt, $boxLength - $headerSize);
-				$box->_isOpaque = true;   // including a container stopped by the depth cap
-			}
-			$boxes[] = $box;
+			yield [substr($bytes, $pos + 4, 4), $pos, $pos + $headerSize, $pos + $boxLength, $headerSize === 16, $isSizeToEnd];
 			$pos += $boxLength;
 		}
-		return [$boxes, substr($bytes, $pos, $end - $pos)];
+	}
+
+	/**
+	 * Reads the box a byte string opens with when that box states more than the bytes
+	 * hold: the last box of a file that was cut off, an interrupted download.  The walk
+	 * leaves such a box in the remainder, since it is no whole box; a format that knows
+	 * what the box is -- a movie's media data, which its tables address -- reads it with
+	 * this, as the box it is with as much of its payload as there is.  It is written back
+	 * stating the length it stated, so a file that was only read is the bytes it was.
+	 * @param string $bytes The bytes, from where the box begins to the end of the data.
+	 * @return ?static The box, or null when the bytes do not open with the header of a box
+	 *   that states more than they hold.
+	 */
+	public static function parseCutShort(string $bytes): ?static
+	{
+		if (strlen($bytes) < 8) {
+			return null;
+		}
+		$stated = unpack('N', substr($bytes, 0, 4))[1];
+		$headerSize = 8;
+		if ($stated === 1 && strlen($bytes) >= 16) {
+			$stated = unpack('J', substr($bytes, 8, 8))[1];
+			$headerSize = 16;
+		}
+		if ($stated <= strlen($bytes)) {
+			return null;   // a length that fits, a length of none, or one that is no length
+		}
+		$box = new static(substr($bytes, 4, 4), substr($bytes, $headerSize));
+		$box->_isOpaque = true;
+		$box->_usesLargeSize = $headerSize === 16;
+		$box->_statedLength = $stated;
+		return $box;
+	}
+
+	/**
+	 * Makes a run of boxes one that can be written: a box written with a zero size runs to
+	 * the end of the data, so only the last of a run may be, and any other takes every box
+	 * after it for its own payload when the file is next read.  Each box but the last is
+	 * made to state its length, which changes four bytes of its header and moves nothing.
+	 * A box that is {@see getIsCutShort() cut short} cannot be given a length it does not
+	 * have, so nothing can follow one.
+	 * @param array<int, TBMFFBox> $boxes The boxes, in the order they are written.
+	 * @throws TIOException When a box follows one that is cut short.
+	 * @return array<int, TBMFFBox> The same boxes, keyed from zero.
+	 */
+	public static function boundSequence(array $boxes): array
+	{
+		$boxes = array_values($boxes);
+		for ($i = count($boxes) - 2; $i >= 0; $i--) {
+			if ($boxes[$i]->_statedLength !== null) {
+				throw new TIOException('bmff_box_cut_short', $boxes[$i]->_type);
+			}
+			$boxes[$i]->_isSizeToEnd = false;
+		}
+		return $boxes;
 	}
 
 	/**
@@ -307,6 +411,9 @@ class TBMFFBox extends TComponent
 	 */
 	public function setPayload(string $value): void
 	{
+		if (strlen($value) !== strlen($this->_payload)) {
+			$this->_statedLength = null;   // a box given other bytes states what it now holds
+		}
 		$this->_payload = $value;
 		$this->_isOpaque = true;   // these bytes are the payload, whatever the type means
 	}
@@ -321,23 +428,27 @@ class TBMFFBox extends TComponent
 	}
 
 	/**
-	 * Sets the child boxes of a container.
+	 * Sets the child boxes of a container.  Only the last of them may run to the end of the
+	 * data ({@see boundSequence()}).
 	 * @param array<int, TBMFFBox> $value The children.
+	 * @throws TIOException When a child follows one that is cut short.
 	 */
 	public function setChildren(array $value): void
 	{
-		$this->_children = array_values($value);
+		$this->_children = static::boundSequence($value);
 		$this->_isOpaque = false;
+		$this->_statedLength = null;
 	}
 
 	/**
-	 * Appends a child box.
+	 * Appends a child box.  A child that ran to the end of the data before it is made to
+	 * state its length, since it no longer does.
 	 * @param TBMFFBox $box The child.
+	 * @throws TIOException When the last child is cut short.
 	 */
 	public function addChild(TBMFFBox $box): void
 	{
-		$this->_children[] = $box;
-		$this->_isOpaque = false;
+		$this->setChildren([...$this->_children, $box]);
 	}
 
 	/**
@@ -358,7 +469,8 @@ class TBMFFBox extends TComponent
 	/**
 	 * Returns a FullBox container's version and flags as stored.  A box built rather than
 	 * parsed has none until it is composed, which pads them to the length its type needs.
-	 * @return string The version and flags, empty for a container that is not a FullBox.
+	 * @return string The version and flags, empty for a container that is not a FullBox, or
+	 *   that was read from a file whose writer left them out.
 	 */
 	public function getFullBoxHeader(): string
 	{
@@ -382,6 +494,15 @@ class TBMFFBox extends TComponent
 	public function getRemainder(): string
 	{
 		return $this->_remainder;
+	}
+
+	/**
+	 * Sets a container's trailing bytes that are no whole box.
+	 * @param string $value The remainder; empty for a container that ends with its last box.
+	 */
+	public function setRemainder(string $value): void
+	{
+		$this->_remainder = $value;
 	}
 
 	/**
@@ -421,6 +542,17 @@ class TBMFFBox extends TComponent
 	public function setIsSizeToEnd(bool $value): void
 	{
 		$this->_isSizeToEnd = $value;
+	}
+
+	/**
+	 * Indicates whether the box states more than it holds: the last box of data that was
+	 * cut off ({@see parseCutShort()}).  It is written back stating that same length for as
+	 * long as its payload keeps the length it has.
+	 * @return bool Whether the box is cut short.
+	 */
+	public function getIsCutShort(): bool
+	{
+		return $this->_statedLength !== null;
 	}
 
 	/**
@@ -465,10 +597,10 @@ class TBMFFBox extends TComponent
 	{
 		$parts = [$this->_payload];
 		if ($this->getIsContainer()) {
-			// A FullBox container always writes its version and flags, even one built from
-			// nothing: without them a re-read takes the first four bytes of the first child
-			// for the header and loses a box.
-			$parts = [str_pad($this->_fullBoxHeader, static::fullBoxHeaderLength($this->_type), "\0")];
+			// A FullBox container built from nothing always writes its version and flags:
+			// without them a re-read takes the first four bytes of the first child for the
+			// header and loses a box.  One that was read writes what it was read with.
+			$parts = [$this->_keepsHeader ? $this->_fullBoxHeader : str_pad($this->_fullBoxHeader, static::fullBoxHeaderLength($this->_type), "\0")];
 			foreach ($this->_children as $child) {
 				array_push($parts, ...$child->toParts());
 			}
@@ -480,9 +612,10 @@ class TBMFFBox extends TComponent
 		}
 		$length = 8 + $payload;
 		if ($this->_usesLargeSize || $length > 0xFFFFFFFF) {
-			$length = 16 + $payload;
+			$length = $this->_statedLength ?? 16 + $payload;
 			return [pack('N', 1) . $this->_type . pack('NN', $length >> 32, $length & 0xFFFFFFFF), ...$parts];
 		}
+		$length = $this->_statedLength ?? $length;
 		return [pack('N', $length) . $this->_type, ...$parts];
 	}
 }

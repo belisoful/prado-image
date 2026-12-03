@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TIOException;
 use Prado\IO\Image\BMFF\TBMFFBox;
 
 /**
@@ -230,5 +231,92 @@ class TBMFFBoxTest extends PHPUnit\Framework\TestCase
 		self::assertInstanceOf(TBMFFBox::class, $box);
 		self::assertSame('JXL ', $box->getPayload());
 		fclose($stream);
+	}
+
+	public function testABoxCutShortIsReadAsTheBoxItIs(): void
+	{
+		// The last box of a file that was cut off states more than there is of it.  The
+		// walk leaves it among the bytes that are no box; a format that knows what it is
+		// reads it as that box, with as much of its payload as there is.
+		$bytes = pack('N', 4096) . 'mdat' . 'what there is';
+		[$boxes, $remainder] = TBMFFBox::parseSequence($bytes);
+		self::assertSame([], $boxes);
+		self::assertSame($bytes, $remainder);
+
+		$box = TBMFFBox::parseCutShort($bytes);
+		self::assertSame('mdat', $box?->getType());
+		self::assertSame('what there is', $box?->getPayload());
+		self::assertTrue($box?->getIsCutShort());
+		self::assertFalse($box?->getIsContainer());
+		self::assertSame($bytes, $box?->toBinary(), 'it is written stating the length it stated');
+
+		// The 64-bit form of the length is read the same way.
+		$large = pack('N', 1) . 'mdat' . pack('J', 1 << 33) . 'what there is';
+		$box = TBMFFBox::parseCutShort($large);
+		self::assertTrue($box?->getUsesLargeSize());
+		self::assertSame('what there is', $box?->getPayload());
+		self::assertSame($large, $box?->toBinary());
+
+		// Not the header of a box, a box that is whole, a length of none and one that is no length.
+		self::assertNull(TBMFFBox::parseCutShort('mdat'));
+		self::assertNull(TBMFFBox::parseCutShort($this->box('mdat', 'whole')));
+		self::assertNull(TBMFFBox::parseCutShort(pack('N', 0) . 'mdat' . 'to the end'));
+		self::assertNull(TBMFFBox::parseCutShort(pack('N', 1) . 'mdat' . 'short'));
+		self::assertFalse(TBMFFBox::parseBoxes($this->box('mdat', 'whole'))[0]->getIsCutShort());
+	}
+
+	public function testOnlyTheLastBoxOfARunMayRunToTheEnd(): void
+	{
+		// A box written with a zero size takes everything after it for its payload when
+		// the data is next read: each box but the last is made to state its length.
+		$open = TBMFFBox::parseBoxes(pack('N', 0) . 'mdat' . 'payload')[0];
+		$last = new TBMFFBox('free', 'x');
+		$last->setIsSizeToEnd(true);
+		$run = TBMFFBox::boundSequence([7 => $open, 9 => $last]);
+		self::assertSame([0, 1], array_keys($run));
+		self::assertFalse($open->getIsSizeToEnd());
+		self::assertTrue($last->getIsSizeToEnd());
+		self::assertSame($this->box('mdat', 'payload') . pack('N', 0) . 'freex', $run[0]->toBinary() . $run[1]->toBinary());
+
+		// A box that is cut short cannot be given a length it does not have.
+		$cut = TBMFFBox::parseCutShort(pack('N', 4096) . 'mdat' . 'what there is');
+		self::assertSame([$open, $cut], TBMFFBox::boundSequence([$open, $cut]));
+		$this->expectException(TIOException::class);
+		$this->expectExceptionMessage('Nothing can be written after the mdat box: it is cut short, and states a length that takes in whatever follows it.');
+		TBMFFBox::boundSequence([$cut, $open]);
+	}
+
+	public function testAContainerTooShortForItsVersionAndFlagsIsKeptAsItsBytes(): void
+	{
+		// Padded out to the four bytes it should open with, such a box grew on every
+		// write, and whatever followed it in the file moved.
+		$bytes = $this->box('moov', $this->box('meta', "\x01\x02") . $this->box('trak'));
+		$moov = TestContainerBox::parseBoxes($bytes)[0];
+		$meta = $moov->getChild('meta');
+		self::assertFalse($meta?->getIsContainer());
+		self::assertSame("\x01\x02", $meta?->getPayload());
+		self::assertSame($bytes, $moov->toBinary());
+	}
+
+	public function testBoxesAreSteppedOverWhereTheyLie(): void
+	{
+		// A table of boxes is read in place, at the cost of the step and of no box.
+		$bytes = 'head' . $this->box('one ', 'a') . $this->largeBox('two ', 'bb') . pack('N', 0) . 'thre' . 'ccc';
+		$steps = iterator_to_array(TBMFFBox::scan($bytes, 4), false);
+		self::assertSame([
+			['one ', 4, 12, 13, false, false],
+			['two ', 13, 29, 31, true, false],
+			['thre', 31, 39, 42, false, true],
+		], $steps);
+		// It stops where the walk that makes boxes does: at a length that does not fit.
+		self::assertSame([['one ', 4, 12, 13, false, false]], iterator_to_array(TBMFFBox::scan($bytes, 4, 30), false));
+		self::assertSame([], iterator_to_array(TBMFFBox::scan(pack('N', 4) . 'tiny'), false));
+		self::assertSame([], iterator_to_array(TBMFFBox::scan(pack('N', 1) . 'big ' . 'short'), false));
+
+		// A container's trailing bytes can be set as they can be read.
+		$moov = TestContainerBox::parseBoxes($this->box('moov', $this->box('trak') . 'tail'))[0];
+		self::assertSame('tail', $moov->getRemainder());
+		$moov->setRemainder('');
+		self::assertSame($this->box('moov', $this->box('trak')), $moov->toBinary());
 	}
 }

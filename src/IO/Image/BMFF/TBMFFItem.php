@@ -42,6 +42,15 @@ class TBMFFItem extends TComponent
 	/** The item type of a MIME-typed item, whose content type says what it holds. */
 	public const MimeType = 'mime';
 
+	/**
+	 * The item type of an item whose entry states none: an entry of version 0 or 1, which
+	 * describes its item by a content type alone.
+	 */
+	public const UntypedType = '';
+
+	/** The item type of an item typed by a URI. */
+	public const UriType = 'uri ';
+
 	/** The content type a `mime` item carrying an XMP packet declares. */
 	public const XmpContentType = 'application/rdf+xml';
 
@@ -69,6 +78,9 @@ class TBMFFItem extends TComponent
 
 	/** @var string The declared content type of a `mime` item. */
 	private string $_contentType = '';
+
+	/** @var string The declared content encoding of a `mime` item: how its bytes are compressed. */
+	private string $_contentEncoding = '';
 
 	/** @var int How the extent offset is to be read; see {@see FileConstruction}. */
 	private int $_constructionMethod = self::FileConstruction;
@@ -174,12 +186,44 @@ class TBMFFItem extends TComponent
 	}
 
 	/**
-	 * Indicates whether this is the XMP item: a `mime` item declaring the RDF/XML content type.
-	 * @return bool Whether the item carries XMP.
+	 * Returns the content encoding a `mime` item declares: empty for bytes that are stored
+	 * as they are, else the name of what they were compressed with (`deflate`).
+	 * @return string The content encoding, empty for an item that declares none.
+	 */
+	public function getContentEncoding(): string
+	{
+		return $this->_contentEncoding;
+	}
+
+	/**
+	 * Sets the declared content encoding of a `mime` item.
+	 * @param string $value The content encoding.
+	 */
+	public function setContentEncoding(string $value): void
+	{
+		$this->_contentEncoding = $value;
+	}
+
+	/**
+	 * Indicates whether the item declares the RDF/XML content type, which is how an XMP
+	 * packet is told from any other MIME payload: a `mime` item, or one whose entry is of
+	 * the older versions that state a content type and no item type.
+	 * @return bool Whether the item is typed as an XMP packet, encoded or not.
+	 */
+	public function getIsXmpTyped(): bool
+	{
+		return in_array($this->_type, [self::MimeType, self::UntypedType], true) && $this->_contentType === self::XmpContentType;
+	}
+
+	/**
+	 * Indicates whether this is the XMP item: one {@see getIsXmpTyped() typed as a packet}
+	 * whose bytes are stored as they are.  A packet that declares a content encoding is
+	 * compressed, and is not read.
+	 * @return bool Whether the item carries XMP that can be read.
 	 */
 	public function getIsXmp(): bool
 	{
-		return $this->_type === self::MimeType && $this->_contentType === self::XmpContentType;
+		return $this->getIsXmpTyped() && $this->_contentEncoding === '';
 	}
 
 	/**
@@ -301,6 +345,16 @@ class TBMFFItem extends TComponent
 	}
 
 	/**
+	 * Indicates whether the item can be emptied by writing its length as none: it must
+	 * have one extent, wherever that lies, and a field that states its length.
+	 * @return bool Whether the item can be emptied in place.
+	 */
+	public function getCanEmpty(): bool
+	{
+		return $this->_isSingleExtent && $this->_lengthWidth > 0;
+	}
+
+	/**
 	 * Indicates whether an offset and a length still fit the fields `iloc` stored them in.
 	 * Rewriting must not widen a field, because that would resize `iloc` and move the file.
 	 * @param int $offset The new extent offset.
@@ -379,14 +433,29 @@ class TBMFFItem extends TComponent
 	 */
 	public function shift(string $iloc, int $delta): string
 	{
+		$this->shiftInto($iloc, $delta);
+		return $iloc;
+	}
+
+	/**
+	 * Does what {@see shift()} does to a payload that is the caller's own, changing its
+	 * bytes where they lie: many items are then moved at the cost of their own fields,
+	 * where a copy of the table for each costs the square of their number.
+	 * @param string &$iloc The `iloc` payload, patched in place.
+	 * @param int $delta The number of bytes the data moves by.
+	 */
+	public function shiftInto(string &$iloc, int $delta): void
+	{
 		[$current, $width] = $this->addressField();
 		$position = $this->_baseWidth > 0 ? $this->_baseField : $this->_offsetField;
-		$iloc = substr_replace($iloc, $this->packField($current + $delta, $width), $position, $width);
+		$packed = $this->packField($current + $delta, $width);
+		for ($i = 0; $i < $width; $i++) {
+			$iloc[$position + $i] = $packed[$i];
+		}
 		if ($this->_baseWidth > 0) {
 			$this->_baseOffset += $delta;
 		}
 		$this->_offset += $delta;
-		return $iloc;
 	}
 
 	/**

@@ -288,7 +288,7 @@ class TRIFFVariantsTest extends PHPUnit\Framework\TestCase
 			$riff = TRIFF::fromStreamLazy(TStream::fromString($bytes), ['data']);
 
 			self::assertSame($signature, $riff->getSignature());
-			self::assertTrue($riff->getChunk('data')?->getIsDeferred());
+			self::assertNotNull($riff->getChunk('data')?->getDeferredRange());
 			$target = TStream::fromString('');
 			$riff->streamTo($target);
 			$target->seek(0);
@@ -314,5 +314,118 @@ class TRIFFVariantsTest extends PHPUnit\Framework\TestCase
 		$out = $target->getContents();
 		self::assertSame(TRIFFChunkType::Size64Sentinel, (int) unpack('V', substr($out, 4, 4))[1]);
 		self::assertSame($data, TRIFF::fromString($out)->getChunk('data')?->getData());
+	}
+
+	//
+	// ─── Written as it was read ──────────────────────────────────────────────
+	//
+
+	/** Writes a container through the lazy reader. */
+	private function streamed(string $bytes, array $defer = ['data']): string
+	{
+		$riff = TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), $defer);
+		$out = TestIOHelper::dataResource('');
+		$riff->streamTo($out);
+		rewind($out);
+		return (string) stream_get_contents($out);
+	}
+
+	public function testALastChunkWithNoPadByteIsWrittenWithoutOne(): void
+	{
+		// Some writers end a file on an odd chunk and no byte to pad it.
+		$body = 'WAVE' . $this->chunk('fmt ', str_repeat("\x01", 16)) . 'data' . pack('V', 5) . 'ABCDE';
+		$bytes = 'RIFF' . pack('V', strlen($body)) . $body;
+		self::assertSame($bytes, TRIFF::fromString($bytes)->toBinary());
+		self::assertSame($bytes, $this->streamed($bytes));
+		self::assertSame($bytes, $this->streamed($bytes, []));
+
+		// It is padded again once it is no longer the last, or the list is set anew.
+		$riff = TRIFF::fromString($bytes);
+		$riff->addChunk(new TImageChunk('note', 2, 0, 'hi'));
+		self::assertStringEndsWith("ABCDE\0note" . pack('V', 2) . 'hi', $riff->toBinary());
+
+		// The same inside a list, at any depth.
+		$inner = 'INFO' . $this->chunk('INAM', 'even') . 'IART' . pack('V', 3) . 'odd';
+		$listed = 'RIFF' . pack('V', 4 + 8 + strlen($inner) + 1) . 'WAVE' . 'LIST' . pack('V', strlen($inner)) . $inner . "\0";
+		$riff = TRIFF::fromString($listed);
+		self::assertCount(2, $riff->getList('INFO')->getChunks());
+		self::assertSame($listed, $riff->toBinary());
+		$riff->getList('INFO')->addChunk(new TImageChunk('ICMT', 2, 0, 'hi'));
+		self::assertStringContainsString("odd\0ICMT", $riff->toBinary());
+		$riff = TRIFF::fromString($listed);
+		$riff->getList('INFO')->getChunks();
+		$riff->getList('INFO')->setData('INFO' . 'IART' . pack('V', 3) . 'new');
+		$riff->getList('INFO')->getChunks();
+		self::assertSame($riff->toBinary(), TRIFF::fromString($riff->toBinary())->toBinary());
+
+		// A file with no chunk at all has no last chunk.
+		self::assertNull(TRIFF::findUnpadded([], 12));
+	}
+
+	public function testASixtyFourBitFileThatStatesItsSizesItselfIsWrittenSo(): void
+	{
+		// A file under four gigabytes may be written with a size table and real sizes
+		// in the headers as well: it is written back that way, eagerly and lazily.
+		$chunks = $this->chunk('fmt ', str_repeat("\x01", 16)) . $this->chunk('JUNK', str_repeat("\0", 20)) . $this->chunk('JUNK', str_repeat("\0", 20)) . $this->chunk('data', str_repeat("\x80", 100));
+		$size = 4 + 8 + 28 + strlen($chunks);
+		$bytes = TRIFFChunkType::Rf64 . pack('V', $size) . 'WAVE' . $this->chunk(TRIFFChunkType::DataSize64, pack('PPPV', $size, 100, 100, 0)) . $chunks;
+		self::assertSame($bytes, TRIFF::fromString($bytes)->toBinary());
+		self::assertSame($bytes, $this->streamed($bytes));
+
+		// A table entry speaks for the chunk that was read through it; a second chunk of
+		// that id states its own size, as it did.
+		$rest = $this->chunk('fmt ', str_repeat("\x01", 16)) . 'axml' . pack('V', TRIFFChunkType::Size64Sentinel) . str_repeat('A', 40) . $this->chunk('axml', str_repeat('B', 20))
+			. 'data' . pack('V', TRIFFChunkType::Size64Sentinel) . str_repeat("\x80", 100);
+		$ds64 = $this->chunk(TRIFFChunkType::DataSize64, pack('PPPV', 4 + 8 + 40 + strlen($rest), 100, 100, 1) . 'axml' . pack('P', 40));
+		$bytes = TRIFFChunkType::Rf64 . pack('V', TRIFFChunkType::Size64Sentinel) . 'WAVE' . $ds64 . $rest;
+		self::assertSame($bytes, TRIFF::fromString($bytes)->toBinary());
+		self::assertSame($bytes, $this->streamed($bytes));
+
+		// Two chunks of one id read through the one entry are of one length, and stay so
+		// written; when one of them is changed, it states its own size.
+		$twice = $this->chunk('fmt ', str_repeat("\x01", 16)) . str_repeat('axml' . pack('V', TRIFFChunkType::Size64Sentinel) . str_repeat('A', 40), 2) . $this->chunk('data', str_repeat("\x80", 100));
+		$ds64 = $this->chunk(TRIFFChunkType::DataSize64, pack('PPPV', 4 + 8 + 40 + strlen($twice), 100, 100, 1) . 'axml' . pack('P', 40));
+		$bytes = TRIFFChunkType::Rf64 . pack('V', TRIFFChunkType::Size64Sentinel) . 'WAVE' . $ds64 . $twice;
+		$riff = TRIFF::fromString($bytes);
+		self::assertSame($bytes, $riff->toBinary());
+		$riff->getChunks()[3]->setData('changed!');
+		$round = TRIFF::fromString($riff->toBinary());
+		self::assertSame([40, 8], [strlen($round->getChunks()[2]->getData()), strlen($round->getChunks()[3]->getData())]);
+		self::assertSame($riff->toBinary(), $round->toBinary());
+	}
+
+	public function testWhatALazyReadLeftInItsSourceIsCounted(): void
+	{
+		$bytes = $this->container(TRIFFChunkType::Riff, 'AVI ', $this->chunk('fmt ', 'abcd'), $this->chunk('data', str_repeat('x', 50)))
+			. $this->container(TRIFFChunkType::Riff, 'AVIX', $this->chunk('data', str_repeat('y', 20)))
+			. 'trailing';
+		self::assertSame(0, TRIFF::fromString($bytes)->getDeferredSize());
+		$lazy = TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), ['data']);
+		self::assertSame(50 + (12 + 8 + 20) + 8, $lazy->getDeferredSize());
+		self::assertSame(40, $lazy->getSegmentsLength());
+		self::assertSame($bytes, $lazy->toBinary());
+
+		// The chunks that follow the container are handed over as they are held, and taken back.
+		$segments = $lazy->getSegments();
+		self::assertNotSame('', $segments);
+		$lazy->setSegments(str_repeat('z', 40));
+		self::assertSame(str_repeat('z', 40), $lazy->getSegments());
+		self::assertStringContainsString(str_repeat('z', 40) . 'trailing', $lazy->toBinary());
+	}
+
+	public function testADeferredChunkIsReadWholeOnlyWhereAFileOfItsLengthWouldBe(): void
+	{
+		$bytes = $this->container(TRIFFChunkType::Riff, 'WAVE', $this->chunk('data', str_repeat('x', 5000)));
+		$lazy = TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), ['data']);
+		self::assertSame(str_repeat('x', 5000), $lazy->getChunk('data')->getData());
+		\Prado\IO\Image\TImageFile::setMaxFileSize(1024);
+		try {
+			$lazy->getChunk('data')->getData();
+			self::fail('a chunk longer than may be read whole was read');
+		} catch (\Prado\Exceptions\TIOException $e) {
+			self::assertStringContainsString('may be read whole', $e->getMessage());
+		} finally {
+			\Prado\IO\Image\TImageFile::setMaxFileSize(null);
+		}
 	}
 }
