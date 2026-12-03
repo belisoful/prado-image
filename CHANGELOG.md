@@ -52,9 +52,14 @@ so.
 - **A part ceiling**: `TImageFile::getMaxParts()`, `setMaxParts()`, `assertPartCount()` and
   `allowsPartCount()`. Every parser counts the parts it makes a record of — JPEG segments, PNG
   and RIFF chunks, ISO BMFF boxes at every depth, GIF blocks and data sub-blocks, TIFF directory
-  entries — and a file may hold as many as the memory budget allows (65,536 with no memory
-  limit) plus one more for every 256 bytes of its length, so a large file of ordinary parts is
-  never refused for being large. A container over the
+  entries — and a file may hold as many as the memory budget pays for beside the bytes it is
+  held in: 2,048 bytes of the budget for a part and four for a byte, out of the one budget
+  (`getPartAllowance()`), so a file cannot be as long as a file may be and made of as many
+  parts as one may have. A GIF's data sub-blocks count sixteen to a part, and a TIFF's entries
+  and unpacked values are counted together. A lazy reader pays for what it holds and not for
+  the picture it leaves in its source. With no memory limit, or under a ceiling given to
+  `setMaxParts()`, the count is 65,536 or that ceiling, plus one more for every 256 bytes of
+  the length, so a large file of ordinary parts is not refused for being large. A container over the
   ceiling throws `TIOException`; metadata over it (Photoshop resources, IPTC
   datasets) reads as absent. The count is per file: nested boxes pass it down, and a
   `TRIFFList` shares its container's (`sharePartCount()`).
@@ -214,6 +219,89 @@ so.
   not read as a record set is told apart from none, reported, and left where it is.
 - **`TJPEG::MaxIccSegments`** and **`TPhotoshopResource::MaxNameLength`**, the two limits of 255 the formats
   state in one byte.
+- **Blocks a TIFF cannot place**: `TTIFFDocument::getUnplacedBlocks()` lists the strip and tile
+  offsets fields that have no byte counts to pair with, or a different number of them, and
+  `removeUnplacedBlocks()` removes them; see Changed for what a write does while one remains.
+  `getComposedLength()` gives the length of a write without composing it, and
+  `getDeferredLength()` what a lazy read left in its source.
+- **A lazily opened file says what it left in its source**, and `toBinary()` refuses to hold
+  more of it than a file read whole may be: `TIOException`, where `streamTo()` and `save()` copy
+  the picture data through. A lazily opened JPEG, PNG, GIF frame and TIFF strip give their
+  picture (`getImage()`) where it may be read whole and throw past that; before, a lazily opened
+  JPEG answered false and a GIF frame decoded as empty.
+- **Trailing data on HEIF, AVIF, MP4, QuickTime and JPEG XL**: `TBMFF` and `TJXL` have
+  `getTrailingData()`, `getTrailingLength()` and `removeTrailingData()` for the bytes after the
+  last box that are no box, reported as `data after the last box` under `TrailingData`. A still
+  that stores an item there keeps it. `TJPEG::getTrailingLength()` tells the length without
+  reading what a lazy read left in its source.
+- **A box that was cut short is read as the box it is**: `TBMFFBox::parseCutShort()` and
+  `getIsCutShort()`, for the last media data box of a movie whose download stopped and the
+  codestream box of a JPEG XL file; `TBMFFBox::boundSequence()` makes every box of a run but the
+  last state its length, and `TBMFFBox::scan()` steps over boxes where they lie without making
+  one of any. `TBMFFItem::getContentEncoding()`, `setContentEncoding()` and `getIsXmpTyped()`.
+- **A GIF is written as it was read in four more respects**: a graphic control extension keeps
+  its place ahead of whatever stood between it and its image, and the form it was read in
+  (`TGIFFrame::getGraphicControlSubBlocks()`, `getGraphicControlAnchor()`,
+  `getDescriptorSpare()`); one that no image follows is kept; a file read without its trailer is
+  written without one (`TGIF::getHasTrailer()`, `setHasTrailer()`); and an LZW minimum code size
+  of 1, which files in use state, is read and kept (`TGIFLZWCompressor::MinReadCodeSize`).
+  `TGIFLZWCompressor::measure()` finds where the image data of a frame ends,
+  `TGIFFrame::getDataExcess()` and `trimData()` report and cut what follows, and
+  `TGIFExtension::chainEnd()`, `canBeRaw()` and `truncateSubBlocks()` are the sub-block walk the
+  readers share.
+- **`TPNG::getHasSeparateDefaultImage()`**: whether an animation keeps a default image apart
+  from its frames. The chunk types `oFFs`, `pCAL`, `sCAL`, `sTER` and `CgBI` are known
+  (`TPNGChunkType::Offset`, `PixelCalibration`, `PhysicalScale`, `Stereo`, `AppleOptimized`),
+  and `TPNG::MaxMeasuredImageData` is how much picture the image data is inflated to, discarding
+  it, to find where it ends.
+- **`TImageGraphics::getEncodedSize()`**, and `getEncodedSize()` on `IImageGraphicsLibrary`: the
+  width and height a picture states, as the library that would decode it reads them. GD sizes
+  WBMP and GD2 from the header it reads itself; ImageMagick pings, and answers the widest frame
+  and the heights of all frames together.
+- **More of a file is reported by `getUnreadData()`**, and removed by the scrub that names its
+  flag. Under `UnknownBlock`:
+  - in a JPEG, `bytes between the segments`, `bytes past the end of a segment`,
+    `tables the picture does not use`, `segments out of place`,
+    `segments under a reserved marker`, `bytes after the end of the ICC profile`, and
+    `Multi-Picture index: fields of no known purpose` and
+    `Multi-Picture index: bytes no field owns`;
+  - in a PNG, `text chunks of unknown purpose`, `chunks a file holds one of`,
+    `animation chunks no frame reaches`, `chunks not in the form of their type`,
+    `bytes a chunk has no place for` and `image data after the end of the picture`;
+  - in a GIF, `application extensions of unknown purpose`,
+    `graphic control extensions with no image`,
+    `graphic control extensions longer than the format defines`, `bytes after the image data`,
+    `bytes after an application identity`, `loop extensions holding more than the loop` and
+    `bytes after the color profile`;
+  - in a HEIF or a movie, `item properties of unknown purpose`,
+    `item entries that hold more than they describe`, `bytes before the Exif block` and
+    `bytes in a box that are no box`; in a JPEG XL file a box that is not in the form the format
+    gives it;
+  - in the carriers, `properties holding more than they are defined to` (XMP),
+    `bytes no resource owns` and `resources holding more than they are defined to` (Photoshop),
+    `bytes outside the datasets read` (IPTC), and the fields of an Exif directory there is no
+    table for.
+
+  Under `UnreadCarrier`: `picture information`, `JUMBF segments not read`,
+  `ICC segments not read`, `XMP segments not read` and `Multi-Picture index segments not read`
+  in a JPEG; `ICC profile not read` in a PNG; `boxes after the first of their kind` in a HEIF or
+  a movie; `carrier fields not read` in an Exif block and
+  `fields of other pages past those read` in a TIFF. A PNG whose image data cannot be measured
+  to its end says so, as `image data not measured`, and keeps it.
+- **A GIF that ends without its trailer** is reported by `validate()` as `GIF trailer` and given
+  one by `conform()`.
+- **More ceilings**: `TICCProfile::UnpackedTripletSize`, `UnpackedNumberSize` and
+  `UnpackedRecordSize`, `TCCITTFaxCompressor::ChangeListBytesPerColumn`,
+  `TImageGraphicsImagick::BandValues`, `TBMFF::MaxAssociations` and `MaxAtomText`; see Security.
+- **`TJPEG::getWidth()` and `getHeight()`** read the number of lines from a DNL segment after
+  the first scan, where a frame header states none. `TJPEG::MultiPictureTags`,
+  `MpTypeLargeThumbnail` and the other Multi-Picture constants name what the index of such a
+  file is read by, and `XtBoxTypes` the JPEG XT boxes that are the picture's.
+- **`TPhotoshopIRB::getLooseLength()`**: how many bytes of a resource block no resource owns.
+  `TXMP::NS_XMLNS`.
+- **`TEXIF::countPageCarriers()` and `removePageCarriers()`**: the XMP, IPTC and Photoshop
+  fields of a TIFF's pages after the first, counted and removed by their place without a list of
+  them.
 
 ### Security
 
@@ -267,6 +355,50 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **A lazy read allocated whatever length a chunk stated** (php-image only): a PNG or WebP
   of a hundred bytes claiming a chunk of two gigabytes ended `fromStreamLazy()` in a fatal
   error. The reader takes a megabyte at a time and meets the end of the stream instead.
+- **A TIFF's directories were not counted, only their entries** (the unpacked numbers also in
+  v0.1.0, in a TIFF file), and numbers unpacked into arrays were allowed more for every 256
+  bytes of the file: a file of nothing but directories, or a few kilobytes of PNG whose Exif
+  chunk inflates to megabytes of numbers, passed the memory limit. Every directory is a part, a
+  pointer at one already read too, and unpacked values are held to the part ceiling with no
+  allowance for length.
+- **The tables of a HEIF were expanded uncounted**: the rows of `iloc`, the associations of
+  `ipma`, the references of `iref` and the keys of keyed metadata are a few bytes each in the
+  file and an array each when read. They are counted as parts, with the boxes and the items;
+  item entries are read where they lie and not made boxes of.
+- **A raster decoder sized buffers from samples a TIFF only stated**: 138 bytes that state two
+  thousand million samples a pixel ended the process before the sample ceiling was asked. The
+  ceilings are asked first, and the range of each sample and its planes are as many as the file
+  holds.
+- **A fax-coded row was decoded through lists of its changes that no ceiling counted** (also
+  in v0.1.0). Each column of a row counts as more pixels (`TTIFFRaster::assertFaxColumns()`),
+  and a raster over the ceiling throws `TIOException`.
+- **Records of an ICC `mluc` tag that name the same bytes were each decoded** (the `mluc`
+  records also in v0.1.0), and `XYZ` and `sf32` tags were unpacked whatever their length. The
+  records share one decoding, decodings that pass the length of the tag read as absent, and
+  each kind is unpacked within the part ceiling.
+- **A raster passed to and from ImageMagick as one list of numbers** (also in v0.1.0), at over
+  a hundred bytes a pixel. It passes in bands of 16,384 values.
+- **A picture PHP itself cannot size was handed to the graphics library whatever size it
+  stated**, and an animation was sized by its first frame. The library that is to decode the
+  picture states its size first, an animation counts every frame, and bytes the library cannot
+  size are not decoded.
+- **Reading and writing a JPEG held its carriers several times**: a file that was mostly a
+  Photoshop block took over eight times its length, and one of 15 MB ended a process under the
+  stock limit. The file is held once, a segment is a place in it, and a carrier that is as read
+  is written from there: about three times the length, measured.
+- **A lazy read of a JPEG counted neither its segments nor the bytes it held** (also in
+  v0.1.0), and a lazy read of a PNG read the image data to report on the metadata or to clean
+  it. Both count what they hold, and the image data stays in the source: a PNG of 130 MiB opens
+  at a peak of 2 MB.
+- **A scrub listed every second copy of a carrier with a copy of its bytes**, in every format: a
+  file of tens of thousands of copies was held once more for every listing. No more are listed
+  than are read (`TImageFile::MaxFurtherCopies`), their bytes read when they are asked for; the
+  rest are counted where they lie.
+- **An XMP packet was counted in the bytes it came in and parsed in the encoding it declared**
+  (also in v0.1.0), so the count was not of the text the parser read. The packet is rewritten
+  as UTF-8 first, and that text is what is counted and parsed.
+- **zlib inflated up to an eighth past the inflation ceiling before it refused.** A compressed
+  PNG chunk is inflated 2,048 bytes of stream at a time and given up when it passes the ceiling.
 
 #### A small file could hold the processor
 
@@ -286,11 +418,10 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **IPTC parsing was quadratic in a repeated dataset**: each keyword read filtered and copied
   every earlier one again, so 7 MB of JPEG `APP13` segments took twenty seconds to open and a
   60 KB PNG with one compressed chunk took minutes. They are gathered and added once.
-- **An XMP packet's tags and attributes were not counted.** Each becomes a node costing far
-  more than its bytes, and the XML parser's own lists are linear: a hundred thousand
+- **An XMP packet's tags and attributes were not counted** (also in v0.1.0). Each becomes a node
+  costing far more than its bytes, and the XML parser's own lists are linear: a hundred thousand
   attributes on one tag held it for half a minute. They are counted against the part ceiling,
-  and the attributes of one tag against `TXMP::MaxAttributes`, before the parser sees the
-  text.
+  and the attributes of one tag against `TXMP::MaxAttributes`, before the parser sees the text.
 - **Extended XMP was merged a property at a time**, each looked up again in a packet that grew
   as it went: the square of their number, on open. A description is now copied whole —
   128,000 properties in 0.15 seconds.
@@ -311,6 +442,15 @@ Passing the memory limit is a fatal error that no caller can catch.
   through every box for every item.
 - **The lazy GIF reader read nothing, for ever, on a file that ended inside a block**
   (prado-image only): 27 bytes held a request until it timed out.
+- **More small files took seconds to minutes** (the PNG re-encoded by `setImage()`, the XMP
+  packet and the GIF also in v0.1.0), each now linear in the file:
+  - a JPEG XL file of many boxes, whose compressed boxes were judged again for every box, and a
+    codestream in many parts, each compared with every other;
+  - a movie with many keys or user data atoms, laid out again for each one a scrub removed;
+  - a PNG whose compressed carrier was inflated again by every reader of it, sixty times for one
+    scrub, and one of many chunks re-encoded by `setImage()`;
+  - an XMP packet of many properties, each listed by a walk of the whole packet;
+  - a GIF of many frames, whose list of frames was made again for every question asked of it.
 
 #### A file could end in an error no caller expects, or a write in the wrong place
 
@@ -321,6 +461,57 @@ Passing the memory limit is a fatal error that no caller can catch.
   `TIOException`.
 - **A HEIF item stored in `idat` was written past the end of its box**, and one appended
   ahead of bytes that trail the file was not found again.
+- **A HEIF whose media data comes before its tables had the picture's location moved off its
+  bytes** by any edit that resized `meta`, such as setting an ICC profile, and the picture was
+  then read from the wrong bytes. Only items stored after `meta` are corrected. One stored
+  inside it or on both sides, or a table that does not say where every item lies, refuses the
+  edit with `TIOException`.
+- **A movie whose last media data box was cut short was edited as if nothing followed the movie
+  box**, and the samples its tables address moved. The box is read as the box it is, and a write
+  that would move it, or write after it, throws `TIOException`. So does one that would move
+  bytes after the last box that an offset may address.
+- **A container box shorter than its own version and flags grew on every write**, moving
+  whatever followed it. It is kept as its bytes.
+- **A box that ran to the end of the file swallowed a box appended after it**, so an XMP packet
+  that `setXmpText()` had accepted read back as none. It states its length once another follows.
+- **A 256th property association of a HEIF item and a QuickTime text atom over 65,535 bytes were
+  written with a count that wrapped.** Both throw, and a refused ICC write is undone whole.
+- **An `ipma` table cut short ended in an error from PHP, and a short `iloc` table in a warning
+  with the edit left half done.** What a table holds is read, the rest written back as it was,
+  and an edit that fails for any reason is undone.
+- **A GIF's XMP extension was taken to end at the next magic trailer anywhere in the file**
+  (the reading also in v0.1.0, not the scrub that removed the picture). A packet a writer had
+  framed in ordinary sub-blocks swallowed every frame up to the next packet written raw, and a
+  scrub of the packet that then did not parse removed the picture. An extension is raw only
+  where its own sub-block walk ends on a trailer, and a payload that walk would end inside is
+  written in sub-blocks.
+- **`TPNG::setApngFrames()` wrote over a default image an animation keeps apart from its
+  frames** (also in v0.1.0), leaving image data that no longer decoded under the new canvas.
+  That image and its canvas are kept, and frames that reach past it throw
+  `TInvalidDataValueException`.
+- **A streamed Multi-Picture JPEG kept the index it was read with** (also in v0.1.0), pointing
+  at where the further images had been, and `setImage()` dropped everything after the first
+  image. `streamTo()` writes what `toBinary()` does, and `setImage()` keeps what follows the
+  first image with the index true.
+- **A TIFF whose strip offsets could not be paired with byte counts was written without its
+  strips** (also in v0.1.0), the field left pointing at where they had been. See Changed.
+- **IPTC text was written as UTF-8 under a declaration of another character set** (the case of
+  text the declared set cannot hold also in v0.1.0). See Changed.
+- **A lazily opened TIFF could not be decoded** (also in v0.1.0): `getImage()` ended in a
+  `\TypeError`. A strip left in the source is read as it is decoded.
+- **A maker note with more fields than the part ceiling allows made reading it throw.** The note
+  reads as not decoded, with a warning.
+- **A picture of no width or height reached GD as a `\ValueError`** (the malformed GIF and
+  `isPhotoshop()` cases also in v0.1.0); `fromRgbPixels()`, `fromCmykPixels()` and `resampled()`
+  answer false. A malformed GIF raised an exception for a bad argument, where the documented one
+  for bad data is `TIOException`; a PNG scrub raised a deprecation on PHP 8.6, which an
+  application that turns warnings into exceptions saw as a failure; and
+  `TPhotoshop8BIM::isPhotoshop()` raised the framework's own `\RuntimeException` on a stream
+  that does not seek, where it now throws `TInvalidDataValueException`.
+- **The names XML keeps for itself were accepted as XMP prefixes and namespaces** (also in
+  v0.1.0), and the setter then failed with a `\DOMException`, the property it was replacing
+  already gone. `xml`, `xmlns` and their namespaces are refused with
+  `TInvalidDataValueException` before anything is changed.
 
 #### A scrub left data in the file, or reported what it had not done
 
@@ -389,6 +580,59 @@ Passing the memory limit is a fatal error that no caller can catch.
   inside an ICC profile and what an AVI stream holds for its codec; not reached, unnamed media
   data in a file that holds a movie, the pictures a derived thumbnail is made of, and the
   unowned bytes of a lazily opened TIFF.
+- **A scrub of one category left PNG text that the category names** (also in v0.1.0). Every
+  text chunk went with `Description` and with nothing else, so `Author`, `Timestamp`,
+  `Location`, `CameraModel` or `Software` alone left the chunks whose keywords say exactly
+  that. A text chunk goes with the category of its keyword as well, under the names the PNG
+  specification and the tools in use give them, and one under a keyword of no known purpose is
+  reported.
+- **A thumbnail scrub left the preview image of a Multi-Picture JPEG** (also in v0.1.0): a full
+  copy of the picture as it was before a crop. An image the index types a preview of the first
+  goes with `Thumbnail`, and the index is cleaned of its list of image identifiers under
+  `SerialNumber`.
+- **What was kept for the picture was kept whatever it held** (the XMP, Exif, JPEG, PNG and GIF
+  cases also in v0.1.0, and the kept Photoshop resource). A scrub of everything left, each now
+  reported and removed as an unknown block:
+  - XMP: everything in the Camera Raw namespace, and any text in a property kept for the
+    picture; wrapper instructions that are not the packet's own, and namespace declarations
+    nothing uses;
+  - Photoshop: a kept resource holding something else under its number, three resources whose
+    form is their writer's own (0x03FA, 0x03FD, 0x0413), and bytes between the resources of a
+    block;
+  - IPTC: a kept dataset holding what its number does not define, and bytes of a block outside
+    its datasets;
+  - Exif: the fields of a directory there is no table for, such as the ones behind Kodak's
+    pointers, and an XMP, IPTC or Photoshop field in a directory it is not read from;
+  - JPEG: bytes between segments, what a segment holds past its defined length, tables the
+    picture does not use, a second Multi-Picture index, a second picture-information segment,
+    extended XMP fragments the main packet does not name, APP11 segments that make no box, and
+    what follows the stated length of an ICC profile;
+  - PNG: a second or undecodable copy of a carrier where the first did not decode, what a
+    carrier's chunk holds beside its carrier, a color profile's text chunk that holds none,
+    chunks past the length of their type, one more of a chunk a file holds one of, unknown
+    critical chunks, and image data after the end of the compressed stream;
+  - GIF: an application extension that names no application, what follows an application's
+    identity, sub-blocks a loop extension does not define, bytes after a profile's stated
+    length, and image data after the end of a frame;
+  - HEIF, movies and JPEG XL: boxes of unknown type and filled free space at any depth, a second
+    box where the format has one, properties of unknown type, what an item entry holds past its
+    description, what an Exif item or box holds before its block, and what the item data box
+    holds that no item names.
+- **Emptying a HEIF item that was not read zeroed bytes the XMP item was stored in too**,
+  leaving a packet that no longer parsed and that nothing then cleaned. Only the bytes that are
+  the item's alone are zeroed.
+- **An IPTC scrub wrote a service identifier naming this library** (also in v0.1.0) into an
+  envelope that had none, and derived the envelope number from it; the next scrub replaced it
+  again, so a scrub was not idempotent. A scrub writes no dataset the set did not hold, and an
+  existing service identifier becomes `TIPTC::ScrubbedServiceIdentifier`.
+- **The lazy JPEG reader looked for a marker differently from the reader of a whole file**
+  (also in v0.1.0), and missed an Exif block the other found. One walk serves both.
+- **A copy of a carrier that a scrub left empty was written back empty**, where it read as a
+  carrier that does not parse and a second scrub removed it. It is removed with its chunk or
+  extension.
+- **What a scrub of everything still does not reach** is stated in the README, as before: bytes
+  inside the coded data of a JPEG scan, what lies inside a PNG's compressed image stream, and
+  the few places of an ISO BMFF file listed there.
 
 ### Fixed
 
@@ -616,6 +860,58 @@ Passing the memory limit is a fatal error that no caller can catch.
   Info expects text, an IPTC number of one byte, an empty path or one holding a NUL.
 - **A new HEIF item took the highest id and one more**, so a file whose only item had id 65535
   could be given none; it takes the lowest that is free.
+- **A JPEG was not written as it was read where it held what the reader skipped**: bytes between
+  two segments, markers that take no segment, a JFIF, JFXX or older IPTC segment that does not
+  parse, an extended XMP fragment the main packet does not name, and an APP11 segment that makes
+  no box were all dropped by a save that changed nothing. Each is kept where it stood. APP11
+  boxes are told apart by their type and instance together, a box with an eight-byte length
+  keeps it in every fragment, and the boxes of JPEG XT are the picture's and stay.
+- **`TJFIF::toBinary()` threw for a thumbnail the file had cut shorter than its dimensions**, so
+  such a file could not be saved. It is written as it was read.
+- **A compressed XMP packet in a PNG was written back plain**: a scrubbed file came out at 7.8
+  MB where it now comes out at 23 KB. A packet, and a copy of any carrier, is written in the
+  form it had.
+- **`TPNG::setEXIF()` left a second `eXIf` chunk**, a chunk that goes by the palette could be
+  placed ahead of it, and without zlib a record set that could not be written left the file half
+  changed. A refused write leaves the file as it was.
+- **`TEXIFTags::encodeCodedString()` wrote a comment short or empty** when the character code
+  named could not hold the text. See Changed.
+- **A lazy scan of a TIFF read a file differently from a whole read**: other warnings, a value
+  left out at 16 MiB whatever the file ceiling, and a thumbnail read whatever length the second
+  directory stated. It reads what a whole read reads; `TEXIF::scanFile()` of a directory throws
+  the exception for a file that cannot be read.
+- **`TEXIF::streamTo()` of a bare block with a thumbnail wrote other bytes than `toBinary()`.**
+- **`TICCProfile::toBinary()` placed tags by a digest of their content**, so two tags whose
+  digests collide shared one copy. Tags share a copy where their bytes are equal.
+- **The GIF LZW encoder wrote its end code one bit too narrow** when the last data code filled
+  the code width. `TGIF::setImage()` leaves no graphic control extension behind without an
+  image.
+- **`TBMFF::getItems()` took the last `infe` entry of an id for the item**, where readers take
+  the first, and read no entry of version 0 or 1. A `mime` item that states a content encoding
+  was read as XMP.
+- **`TJPEG::setImage()` left Adobe's segment over the new pixels.** That segment says how the
+  colors of the scan are stored; over a file it stated as RGB — as Adobe's software writes one,
+  with no JFIF segment — a new picture coded as YCbCr was shown in the wrong colors. It is
+  replaced with the frame and the scan it describes, and so are the layers JPEG XT adds to a
+  picture; a vendor's own APP14 segment stays.
+- **`TTIFF::setImage()` left the fields that said how the old raster was stored.** Over a tiled,
+  planar or floating-point picture, one of reversed fill order or one coded for fax, the new
+  strips were read as that form and decoded as another picture or as none, and the old tiles —
+  the picture that had been replaced — stayed in the file. `setImage()` now removes every such
+  field (`TTIFF::RasterFormTags`) and the data with it. The file's other pages and sub-images
+  are left as they were.
+- **`TTIFF::setEXIF()` removed fields the raster is read with: the options of a fax-coded
+  picture, the tables of a JPEG-compressed one, the inks of a CMYK one, and everything TIFF/EP
+  and DNG add for a raw one.** A two-dimensionally coded fax picture no longer decoded once its
+  metadata had been replaced. `TTIFF::ImageTags` now holds every field a scrub keeps as the
+  picture's, and a test holds the two lists together.
+- **`toStream()`, `toReservedSpaceStream()` and `toFreeSpaceStream()` failed with an error that
+  was not the library's where the temporary directory was full: past two megabytes the
+  framework's temporary stream is a file, and its write raised a notice that PRADO turns into
+  `TPhpErrorException`, or under another handler handed back a stream holding part of the
+  bytes.** The stream is now made by `TStreamIOTrait::streamOf()`, which holds it to every byte
+  and throws `TIOException` where it takes fewer. The fax codec's working streams are in memory,
+  where nothing takes part of them.
 
 ### Changed
 
@@ -700,6 +996,76 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **The suite runs without iconv and zlib.** A test of what one of them does is skipped where
   it is missing (`TestExtensions::requireIconv()`, `requireZlib()`), and one CI job runs the
   suite with their functions disabled.
+- **A TIFF file whose strips cannot be told apart is not written.** Offsets with no byte counts,
+  or a different number of them, name blocks whose ends nothing states: they are not held, and a
+  fresh layout would leave the field pointing at where they were. `toBinary()`, `save()`,
+  `streamTo()` and `getIsAsRead()` throw `TIOException` until
+  `getEXIF()->getTiff()->removeUnplacedBlocks()` is called or the field is given its blocks.
+  Such a file used to be written without its picture. In an Exif block the field is left out of
+  a fresh layout. A strip that runs past the end of the data is what the data holds of it, the
+  byte counts written being true.
+- **`TEXIFTags::encodeCodedString()` writes the text whole or throws**
+  `TInvalidDataValueException`: `TEXIFAudio::setUserComment()` no longer stores a comment
+  without the characters its character code cannot write.
+- **A TIFF may have more than 64 pages.** The chain of directories was cut at 64 and a rewrite
+  lost the rest; it is as long as the file makes it, each directory a part. A file of very many
+  small directories is therefore refused sooner, by the part ceiling.
+  `TTIFFDocument::scanStream()` takes `null` for no cap of the caller's on one value, where it
+  defaulted to 16 MiB.
+- **A HEIF of very many items, or of long tables, is refused sooner**: an item, its location
+  row, an association and a reference are each a part. `TImageFile::setMaxParts()` raises the
+  ceiling for a file that is known. A still whose `iloc` states no extent lengths can no longer
+  have `meta` resized.
+- **An XMP packet reads as absent** where it declares an encoding that is none of UTF-8, UTF-16,
+  UTF-32 and Latin-1, holds a second XML declaration, or holds a zero byte followed by anything
+  but padding. A packet in UTF-16 or UTF-32 is read as before.
+- **A scrub of everything keeps less.** `exif:SpectralSensitivity` and the Photoshop resources
+  0x03FA, 0x03FD and 0x0413 are no longer kept; a kept XMP property, Photoshop resource, IPTC
+  dataset, PNG chunk or JPEG segment is kept for what it is defined to hold; and the counts
+  `clearPrivateData()` returns are higher by what the entries under Security name.
+  `TXMP::PictureProperties` is keyed by namespace and `TPhotoshopIRB::KeptResources` by id with
+  the lengths each may have, for a subclass that names its own.
+- **IPTC text is written in the character set its block declares**, where it was written as
+  UTF-8 whatever was declared. Where that set cannot hold the text, or there is no iconv, the
+  whole set is written as UTF-8 and says so. A character set named to `TIPTC::toBinary()` that
+  cannot hold the text throws `TIOException`. A designation is written back as it was read.
+- **`TJFIF::getImage()` answers false for a thumbnail shorter than its dimensions**, and
+  `toBinary()` writes one as it was read where it threw.
+- **`TJPEG::getSegments()` lists one record for each segment of the file**, a carrier spread
+  over several included, and two kinds that are no segment: `fill`, the `FF` bytes before a
+  marker, and `gap`, the bytes between two segments that belong to neither.
+- **A lazy read of a file that ends inside a chunk or a segment reads what the file holds**, as
+  the reader of a whole file does, where `TPNG::fromStreamLazy()` and `TJPEG::fromStreamLazy()`
+  threw. The lazy and the whole readers of JPEG, PNG, GIF and TIFF read a file alike and refuse
+  one in the same words, but for a PNG's checksums, which a lazy read does not check, and a
+  GIF's data sub-blocks, which it steps over and does not count; a lazy JPEG read counts its
+  parts and what it holds, and can throw for them.
+- **GIF exceptions.** Rendering a frame with no pixel dimensions, or with no color table to
+  render against, and a graphics library that cannot build the image, throw `TIOException`,
+  where each threw `TInvalidDataValueException`; the message for no color table is
+  `gif_invalid`, and `gif_no_color_table` is gone. A file that holds no image, or states a code
+  size the format does not have, is refused on open; the message for an unexpected block marker
+  gives its offset; and a lazy read refuses a file cut short in the words of the whole reader.
+  `TGIFFrame::setMinCodeSize()` accepts 1.
+- **`TImageGraphics::decode()` answers false for bytes the decoding library cannot state the
+  size of**, and with ImageMagick an animation counts every frame against
+  `getMaxDecodedPixels()`. `IImageGraphicsLibrary` has a new method, `getEncodedSize()`, which a
+  library of the caller's own must implement.
+- **`TICCProfile::setRenderingIntent()` and `setFlags()` keep the profile id**, which is no
+  digest of either field, and leave a profile that was only read the bytes it was read from with
+  that field changed. They used to clear the id and have the profile laid out afresh.
+- **`TPNG::setApngFrames()` keeps a default image that is not a frame**, and throws for frames
+  that reach past it. `TPNG::setXmpText()` writes the packet compressed where it was read from a
+  compressed chunk.
+- **`TBMFF::setBoxes()` and `TJXL::setBoxes()` throw** `TIOException` when a box follows one
+  that is cut short, and `TBMFF::setUserDataAtom()` throws `TInvalidDataValueException` for text
+  over 65,535 bytes.
+- **`TEXIF::getPageCarriers()` takes a limit and gives each field's bytes as a function**, where
+  it gave the bytes; the rows `findFurtherCopies()` returns may do the same.
+- **A file held in so many bytes that none of the memory budget is left for its parts says so**,
+  where the message named a ceiling of 0 parts.
+- **A GIF read without its trailer, with a code size of 1, or with a graphic control extension
+  out of the usual place is written as it was read**, where each was normalized by a save.
 
 ## [0.1.0] — 2026-09-04
 

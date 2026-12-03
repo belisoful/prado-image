@@ -331,9 +331,11 @@ tolerate a `free` box among the item properties before this was built on.
   This is the one place the never-move rule is relaxed, and only where relaxing it is provable:
   a profile of the same length is written in place, and any other change resizes `meta` and
   moves the media — allowed **only for a still**, where `iloc` is the whole set of absolute
-  references and every one is corrected. A file with a `moov`/`moof` is refused, because `stco`,
-  `saio` and the fragment offsets address the file too. Any refusal undoes the edit rather than
-  leaving a half-written file.
+  references: every item stored after `meta` is corrected, one stored ahead of it has not moved
+  and is left, and one stored inside it or on both sides, or a table that does not say where
+  everything lies, refuses the edit. A file with a `moov`/`moof` is refused, because `stco`,
+  `saio` and the fragment offsets address the file too. Any refusal, or an error of any kind,
+  undoes the edit rather than leaving a half-written file.
 
   Real-writer fact that a shrink exposed: the shift must be applied to whichever `iloc` field
   carries the address — the **base offset** when the table has one (libheif's layout), the extent
@@ -344,8 +346,8 @@ tolerate a `free` box among the item properties before this was built on.
 - ~~**Creating** an item.~~ **Done** (`TBMFF::addItem()`), and it needed no `stco`/`co64` fixup
   after all — that note predated `resizeMeta()`, which the ICC work built. Creating an item is
   the same operation: append the `infe` entry, the `iloc` extent and an `iref`/`cdsc` reference
-  saying the new item describes the picture, let `resizeMeta()` correct every item location for
-  the growth, then point the new item at bytes appended in a fresh `mdat`. Still-only, for the
+  saying the new item describes the picture, let `resizeMeta()` correct the location of every item
+  stored after `meta` for the growth, then point the new item at bytes appended in a fresh `mdat`. Still-only, for the
   same provable reason, and a refusal undoes.
 
   The `iref`/`cdsc` link is the part that is easy to leave out and fatal to omit: without it a

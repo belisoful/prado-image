@@ -69,8 +69,12 @@ keeps its ICC profile inside the codestream, so those setters throw too.
 - **XMP** — a DOM-backed model of the entire ISO 16684-1 grammar: arrays, nested structures,
   qualifiers and language alternatives. It knows the standard schemas, so writing `dc:title`
   gives you a language alternative and `dc:subject` a `Bag` without your having to say so.
-  Extended XMP in JPEG is split and rejoined transparently.
+  Extended XMP in JPEG is split and rejoined transparently. A packet in UTF-16 or UTF-32, or
+  declared Latin-1, is read; one in another declared encoding, or with a document type
+  declaration, reads as absent.
 - **IPTC (IIM 4.1)** — the full record set as a map, addressable by tag name or `record#dataset`.
+  Text is written in the character set the block declares, and as UTF-8 under the declaration
+  that says so where that set cannot hold it.
 - **Photoshop IRB** — every 8BIM resource, with typed decoders and the embedded IPTC bridge.
 - **ICC profiles** — not just swapped whole but genuinely edited: every header field, typed tag
   reads and writes, and the profile-id digest. `TICCTransform` converts pixels between
@@ -98,27 +102,37 @@ to at most `TPNG::getMaxInflatedSize()` (`setMaxInflatedSize()` moves it) and re
 past it. The pure-PHP raster decoders refuse a TIFF or GIF frame that declares more pixels than
 `TImageGraphics::getMaxPixels()` (`setMaxPixels()` moves it); reading and rewriting metadata never
 decodes the pixels, so that one does not apply there. And every parser counts the parts it
-makes a record of — segments, chunks, boxes, blocks, directory entries — against
-`TImageFile::getMaxParts()`, plus one more for every 256 bytes of the file, so a file of nothing
-but empty parts is refused while a large file of ordinary ones never is (`setMaxParts()` moves
-it). And a file longer than `TImageFile::getMaxFileSize()` is not read whole (`setMaxFileSize()`
+makes a record of — segments, chunks, boxes, blocks, directories and their entries, the items
+of a HEIF and the rows of its tables — against
+`TImageFile::getMaxParts()` (`setMaxParts()` moves it), so a file of nothing but empty parts is
+refused. The parts are paid for out of the same budget as the bytes the file is held in
+(`getPartAllowance()`): a file of ordinary parts gives up almost nothing for them, and one made
+as long as a file may be has no room left to be made of small parts as well. And a file longer than `TImageFile::getMaxFileSize()` is not read whole (`setMaxFileSize()`
 moves it): reading one and writing it back holds three to four times its length, so
 `fromFile()` and `fromStream()` stop a byte past the ceiling and throw, where the alternative
 is running out of memory, which no caller can catch. A longer file is opened with a lazy reader
 (`fromStreamLazy()`), which leaves the picture data where it is; what it reads whole beside
 that — a text chunk, an extension, a profile — counts against the same ceiling, so a file
-that is all one of those is refused as it would be read whole.
+that is all one of those is refused as it would be read whole. Such a file is written with
+`streamTo()` or `save()`, which copy the picture data through; `toBinary()` would hold it, and
+throws where it is longer than the ceiling, as `getImage()` does for a picture too long to
+read whole.
 
 The ceilings count what a file can multiply as well as what it states: a raster's samples
 and tiles, not only its pixels; the bytes a TIFF's fields and strips claim, since a thousand
 of them may name the same ones; and what a decoder may produce, which is what its strip or
-frame has room for and no more.
+frame has room for and no more. A picture handed to GD or ImageMagick is sized first, by PHP
+and then by the library that is to decode it (`TImageGraphics::getEncodedSize()`), against
+`TImageGraphics::getMaxDecodedPixels()`; bytes the library cannot state the size of are not
+decoded, and `TImageGraphics::decode()` answers false.
 
 All four are sized from one number, the memory budget, which unless one is set is half of
 what PHP's `memory_limit` leaves after the 8 MiB that PHP and the library's own classes stand
-in (`TImageFile::BudgetReserve`): under the stock 128M that is a file of 15 MiB, 30,720 parts,
-7.5 MiB inflated and about four million pixels (a 1920 by 2048 raster), and a larger limit
-allows more in proportion. A process with no memory limit has no budget: a file may then be any length, and
+in (`TImageFile::BudgetReserve`): under the stock 128M that is a file of 15 MiB or 30,720 parts
+— four bytes of the budget for a byte held and 2,048 for a part, so 7.5 MiB of file with
+15,360 parts — 7.5 MiB inflated and about four million pixels (a 1920 by 2048 raster), and a
+larger limit allows more in proportion. A file that opens, made of every part its length left
+room for, was measured at seven eighths of the budget or under, read, scrubbed and written back. A process with no memory limit has no budget: a file may then be any length, and
 the other ceilings are 65,536 parts, 16 MiB and 2^28 pixels. `TImageFile::setMemoryBudget()` takes
 a number of bytes, a size in PHP's own shorthand (`'256M'`, `'1G'`) or a share of the limit
 (`'25%'`); a ceiling moved by its own setter keeps that value whatever the budget, until the
@@ -140,7 +154,9 @@ $exif = TEXIF::fromStream(new TLimitStream($file, $len, $off));   // windowed pa
 
 Very large TIFFs get a lazy scan: `TEXIF::scanFile()` seeks through the header, IFD chains and
 thumbnail without ever reading the pixel data, so the metadata of a multi-gigabyte scan loads
-in kilobytes.
+in kilobytes. Of a file that could be read whole it reads what a whole read reads, warning for
+warning; of a longer one it leaves out, with a warning, a value that would pass the file
+ceiling, and it throws for a thumbnail longer than that ceiling.
 
 ```php
 $exif = TEXIF::scanFile('500MB-scan.tif');   // seeks; never loads the pixels
@@ -164,7 +180,8 @@ $exif->getThumbnail();
 Nothing fails as an undefined function when a suggested extension is missing. Without
 `ext-zlib` a compressed PNG chunk reads as absent and writing one throws; without `ext-iconv`
 text that needs converting is read unconverted (or empty, for UTF-16) and encoding a
-`UNICODE` or `JIS` comment throws. Without `ext-brotli` a compressed JPEG XL box reads as
+`UNICODE` or `JIS` comment throws. A comment the named character code cannot hold whole is
+refused (`TInvalidDataValueException`), never written short. Without `ext-brotli` a compressed JPEG XL box reads as
 absent, `getHasBrotliCarrier()` says it is there, and a scrub reports it as an unread carrier,
 with the reason, and removes it whole when asked.
 
@@ -208,7 +225,7 @@ ignores them in a dependency:
 | Class | Role |
 |---|---|
 | `TImageFile` | The abstract reader base: `fromString()`/`fromStream()`/`fromFile()` factories, `getWidth()`/`getHeight()`/`getFormat()`, IPTC and ICC profile accessors, and `toBinary()`/`toStream()`/`save()` composition |
-| `TJPEG` | The JFIF/EXIF JPEG reader/writer: keeps every segment in order, parses JFIF/JFXX, Photoshop IPTC, and the ICC profile into editable objects, preserves the scan verbatim on metadata edits and swaps it on `setImage()`; protected hooks let a subclass ingest additional markers (e.g. APP1 EXIF/XMP) |
+| `TJPEG` | The JFIF/EXIF JPEG reader/writer: keeps every segment in order, parses JFIF/JFXX, Photoshop IPTC, and the ICC profile into editable objects, preserves the scan verbatim on metadata edits and swaps it on `setImage()`, keeping what follows the first image and its Multi-Picture index true; protected hooks let a subclass ingest additional markers (e.g. APP1 EXIF/XMP) |
 | `TPNG` | The PNG chunk reader/writer: `IHDR` dimensions, order-maintaining chunk mutators, read-write `iCCP` ICC / `eXIf` EXIF / `iTXt` XMP / 8BIM IRB (and its IPTC), raster `getImage()`/`setImage()`, and animated PNG (`getApngFrames()`/`setApngFrames()`/`fromApngImages()`) |
 | `TAPNGFrame` | One authored APNG frame: geometry (size, canvas offset), delay, disposal and blend operations, and the frame image data |
 | `TWebP` | The WebP reader/writer: a RIFF container with dimensions from `VP8`/`VP8L`/`VP8X`, read-write `ICCP`/`EXIF`/`XMP ` chunks with their `VP8X` flags, and raster `getImage()`/`setImage()` |
@@ -220,12 +237,12 @@ ignores them in a dependency:
 | `TJXL` / `TJXLSizeHeader` | The JPEG XL metadata reader/writer: `Exif`, `xml ` (XMP) and `jumb` boxes, the codestream assembled from `jxlc` or the `jxlp` parts, a bare codestream promoted to a container on the first write, and the pixel dimensions decoded from the codestream's bit-packed `SizeHeader` |
 | `TGIF` | The GIF87a/GIF89a reader/writer: logical screen descriptor, global color table, the ordered frame and extension stream, loop count, comments, read-write XMP (`XMP DataXMP`) and ICC (`ICCRGBG1012`), raster `getImage()`/`setImage()`, and byte-faithful composition |
 | `TGIFFrame` | One authored GIF frame: sub-rectangle, interlace, local color table, LZW pixel indexes, and the graphic control fields (delay, disposal, user input, transparency) |
-| `TGIFExtension` | One GIF extension block, with its sub-block framing and application identity preserved verbatim, and the raw-payload mode (magic trailer) the XMP packet needs |
+| `TGIFExtension` | One GIF extension block, with its sub-block framing and application identity preserved verbatim, and the raw-payload mode (magic trailer) the XMP packet needs, used only where a reader's walk of the sub-blocks ends on that trailer |
 | `TImageChunk` | One chunk of a chunked container (PNG or RIFF): type, size, offset, data |
 | `TPhotoshop8BIM` | The Photoshop `8BIM` image-resource codec wrapping IPTC in a JPEG APP13 segment: `iptcDecode()`/`iptcEncode()` |
 | `TIPTC` | The IPTC IIM 4.1 record set as a `TMap`: array access by tag name or `record#dataset` id, per-dataset validation and coercion, `parse()`/`toBinary()`, the `hasIPTC()`/`hasEXIF()`/`hasXMP()`/`hasICCProfile()` common-metadata accessors (with get/set), and GD conversion of the 1-bit `RasterizedCaption` dataset |
 | `TIPTCTags` / `TIPTCRecords` | The IIM dataset identifiers (Envelope, Application, NewsPhoto, object-data records) and record-number enumerations |
-| `TJFIF` | The JPEG APP0 JFIF data: version, pixel density and units, and an optional RGB thumbnail (≤ 255x255) |
+| `TJFIF` | The JPEG APP0 JFIF data: version, pixel density and units, and an optional RGB thumbnail (≤ 255x255); one a file cut shorter than its dimensions is written back as read and decodes as none |
 | `TJFXX` | The JPEG APP0 JFXX thumbnail extension: JPEG, palette, or RGB encodings, with GD/Imagick conversion both ways |
 | `TJFIFFormat` | The JFIF/JFXX embedding-mode enumeration (including the pick-the-most-compact `JFXXEfficiency`) |
 | `TTIFF` | The TIFF image file, read-write: dimensions, full EXIF metadata, IPTC, ICC profile, XMP (tag 700) and the Photoshop IRB, lossless metadata rewriting, raster decode/encode (`getImage()`/`setImage()`/`fromImage()`) across none/LZW/PackBits/CCITT compressions, and the private-space stream views (`getReservedSpaces()`/`toReservedSpaceStream()`/`toFreeSpaceStream()`) |
@@ -249,7 +266,7 @@ ignores them in a dependency:
 | `TImageGraphics` | The graphics-library seam: routes RGB24 and CMYK export/import, decode, JPEG/PNG/WebP encode, ICC profile read/attach/transform, resample, black-and-white reduction, and palette quantization to the backend of the image's own library (or of the requested mode), with a settable default, a `supports()` capability query, `getCapableLibrary()`, and the pixel ceiling the raster decoders honour (`getMaxPixels()`/`setMaxPixels()`) |
 | `TICCProfile` | The editable ICC profile: every header field readable and writable, the profile-id digest, the tag table with typed reads and writes (text/`mluc` localized text, `XYZ `, `curv`/`para` curves, `sf32` arrays, colorant matrix, tone curves), tag removal and aliasing, and offset-recomputing composition |
 | `TICCTransform` | The pure-PHP color transform between two matrix/TRC profiles, giving GD a color-managed conversion it has no API for |
-| `IImageGraphicsLibrary` | The contract one graphics library implements: the raster operations, `encode()` (JPEG/PNG/WebP), the ICC profile pair, and `supports()` for the capability differences between backends |
+| `IImageGraphicsLibrary` | The contract one graphics library implements: the raster operations, `getEncodedSize()` (the size a picture states, asked before it is decoded), `encode()` (JPEG/PNG/WebP), the ICC profile pair, and `supports()` for the capability differences between backends |
 | `TImageGraphicsGD` / `TImageGraphicsImagick` | The GD and ImageMagick implementations, each operating only on its own image type |
 | `TImageGraphicsMode` | The graphics-library enumeration (`GD`, `Imagick`) |
 | `TLZWCompressor` / `TGIFLZWCompressor` | TIFF-flavor and GIF-flavor LZW codecs, implementing the framework's `Prado\IO\Compression\ICompressor` |
@@ -383,6 +400,21 @@ $tiff->save('scan.tif');                     // then these are the bytes that we
 A file with any change in it is written as always, and so is one opened with
 `fromStreamLazy()`, whose bytes are not held.
 
+One TIFF file is read and not written: a file whose strip or tile offsets have no byte counts,
+or a different number of them. Nothing says where one block ends, so the blocks are not held,
+and a fresh layout would leave the field pointing at where they used to be. `toBinary()`,
+`save()` and `getIsAsRead()` throw `TIOException` until the caller has decided:
+
+```php
+$document = $tiff->getEXIF()->getTiff();
+$document->getUnplacedBlocks();              // [[directory, tag id, what is wrong with it], …]
+$document->removeUnplacedBlocks();           // write the file without those blocks
+```
+
+In an Exif block inside another format such a field is left out of a fresh layout, and a block
+that was only read is still written as it was read. A strip or tile that runs past the end of
+the file is what the file holds of it, with a warning.
+
 ### Privacy: clearing identifying information
 
 A photo leaving a user's control carries where, when, by whom, and with what it was
@@ -418,14 +450,19 @@ city/state/country), `Author` (artist, copyright, credit, contact, `xmpRights`, 
 `CameraModel`, `SerialNumber` (body/lens serials, XMP document/instance ids, IPTC job and
 document ids), `Timestamp`, `Software`, `MakerNote` (a proprietary blob that routinely
 embeds serials and owner names), `Thumbnail` (a copy of the image that survives cropping
-— a classic redaction leak: IFD1, XMP thumbnails, IRB and IPTC previews, JFIF/JFXX), and
+— a classic redaction leak: IFD1, XMP thumbnails, IRB and IPTC previews, JFIF/JFXX, an image a
+Multi-Picture index calls a preview of the first), and
 `Interoperability`, and `ContentCredentials` (a C2PA manifest: the JUMBF boxes of a JPEG or a
 JPEG XL file, the `jumb` and `c2pa` items of a HEIF); `Identity` and `Provenance` are presets,
 and `All` is `-1`. The return
-value is the number of items removed, and a second call removes nothing. IIM makes the
-IPTC envelope's date and number mandatory, so the scrub replaces an existing envelope
-date with a fixed synthetic sentinel (`TIPTC::ScrubbedDate`) and re-derives the number
-from it, instead of letting the next write stamp today's date back in.
+value is the number of items removed, and a second call removes nothing. A PNG text chunk
+goes with `Description`, and with the category its keyword names as well (an author, a time,
+a camera, a place, the software); a PNG's `tIME` chunk goes with `Timestamp`. IIM makes the
+IPTC envelope's sender, date and number mandatory, so the scrub replaces an existing envelope
+date and service identifier with fixed synthetic sentinels (`TIPTC::ScrubbedDate`,
+`TIPTC::ScrubbedServiceIdentifier`) and re-derives an existing number from what the envelope
+then holds, instead of letting the next write stamp today's date back in. It writes no
+dataset the set did not hold.
 
 Everything the library reads is one of three things to a scrub. It describes the picture, and
 is kept: an exposure time, a color space, an orientation. It is removed by its category,
@@ -436,6 +473,14 @@ So `clearPrivateData()` with no argument leaves nothing in the file the library 
 account for; name the categories to keep what it does not know. The one thing left by
 design is the text inside an ICC profile, which software tells profiles apart by.
 
+What is kept is held to its definition. A field kept because it describes the picture is kept
+for what it is defined to hold: text where an Exif field takes one of a few numbers, an XMP
+property holding more than its definition has a place for, a Photoshop resource of a length
+or form its number does not have, a PNG chunk longer than its type, a JPEG segment longer
+than its definition or a table the picture does not use, image data after the end of a GIF
+frame or a PNG's compressed stream — each is reported as an unknown block, and a scrub of
+everything cuts it back to what the picture uses.
+
 #### What a scrub cannot read
 
 A category names a kind of fact, and is removed from everything the library reads. Some of
@@ -445,7 +490,7 @@ call leaves nothing in the file unexamined but what [the end of this section](#w
 
 | Flag | What it is | For example |
 |---|---|---|
-| `TrailingData` | What follows the end of the picture, where a decoder of it does not look | A motion photo's video, the images of a Multi-Picture JPEG whose index does not account for them, the bytes after a PNG's last chunk or a RIFF file's stated size, anything appended |
+| `TrailingData` | What follows the end of the picture, where a decoder of it does not look | A motion photo's video, the images of a Multi-Picture JPEG whose index does not account for them, the bytes after a PNG's last chunk, a RIFF file's stated size or the last box of a HEIF, a movie or a JPEG XL file, anything appended |
 | `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, a Brotli-compressed JPEG XL box where `ext-brotli` is not loaded, a movie's metadata in a form that is not Apple's keyed list |
 | `UnknownBlock` | A block whose purpose it does not know | A vendor's application segment, a private PNG chunk, an IPTC dataset with no definition |
 
@@ -480,8 +525,10 @@ Two things are left by decision, and a scrub of everything does not take them:
 
 - **The text inside an ICC profile** — its description and copyright — which software tells
   profiles apart by.
-- **What an AVI stream holds for its codec** (a `strd` chunk). Nothing here reads it and some
-  codecs cannot play the stream without it, so a scrubbed movie keeps it.
+- **What an AVI stream holds for its codec**: a `strd` chunk, and whatever its format chunk
+  (`strf`) holds after the format's own header, which is the codec's to define. Nothing here
+  reads either and some codecs cannot play the stream without them, so a scrubbed movie
+  keeps both. Of the `strd` chunk a caller has the say:
   `TAVI::getStreamDataLength()` says how much a file holds, and
   `TAVI::setRemoveStreamData(true)` has a scrub report it and remove it as an unknown block.
   Stream data that begins as a camera's does (Fujifilm's, Casio's, Samsung's) is not the
@@ -497,7 +544,17 @@ What a scrub does not reach, and `getUnreadData()` does not report:
   from others. The thumbnail item itself goes, with its entry, its location, its references
   and its properties' associations, and with what refers to it alone;
 - bytes no field owns in a TIFF that was **opened lazily**, which is not held to be looked
-  through. They are not written either: such a file is always laid out afresh.
+  through. They are not written either: such a file is always laid out afresh;
+- bytes inside the **coded data of a JPEG scan**, before its end-of-image marker: telling them
+  from the picture means decoding it, which nothing here does;
+- what lies inside a PNG's **compressed image stream**, which is not decoded either. Image data
+  that cannot be measured to its end — a stream with no end, or more than a gibibyte of
+  picture — is the one case that is reported, as `image data not measured`, and kept;
+- in a HEIF or a movie, the contents of the scheme information and grouping boxes (`schi`,
+  `grpl`), what follows the last entry of a reference box or of a list of keys, and the version
+  and flag bytes of a `meta` box; in a JPEG XL file, the compatible brands of its `ftyp` box.
+  An item property of no known type that an item marks essential is kept, since a reader
+  cannot show that item without it.
 
 Bytes of a TIFF file or an Exif block that no directory, value, strip or tile accounts for —
 what a vendor's private pointer leads to, or what an editor left when it removed a field by
@@ -573,10 +630,13 @@ $exif->getReservedSpaces();                  // [[offset, length], …] within t
 $stream = $exif->toReservedSpaceStream(TReservedSpaceMode::Skip);
 $stream->seek(0);
 $stream->write($patch);                      // the maker notes come out byte-identical
+$edited = (string) $stream->getStream();     // the whole block, maker notes included
 
 // Or see only the editable bytes as one contiguous stream — the maker notes are absent.
 $free = $exif->toFreeSpaceStream();
 ```
+
+The framework's decorator protects the reserved ranges from a read as from a write, so the stream itself never reads the block back whole: in `Clip` its contents stop before the first maker note, in `Fail` reading them throws, and in `Skip` they are the block without the note. `(string) $stream`, or a copy of the stream to a file, is therefore not the edited block — `$stream->getStream()`, the stream underneath, is. Both streams are over a copy of the composed bytes: nothing written through them reaches the `TEXIF` or `TTIFF` object, and a write past the end lengthens the copy.
 
 Only a **parsed** maker note has an on-disk offset to pin, so a freshly built one reserves nothing. `TTIFF` offers the same three methods for a TIFF file.
 
@@ -785,7 +845,7 @@ $data  = $lzw->decompress($bytes, 8);
 $packed = (new TPackBitsCompressor())->compress($scanline);
 ```
 
-The `TLZWFilter`, `TPackBitsFilter`, and `THorizontalPredictorFilter` classes are the streaming counterparts, attachable to any framework stream as `TStreamCodecFilter`s.
+The `TLZWFilter`, `TPackBitsFilter`, and `THorizontalPredictorFilter` classes are the streaming counterparts, attachable to any framework stream as `TStreamCodecFilter`s. The two that decompress take a `maxLength` parameter when they are attached — `['maxLength' => $bytes]` — which is the most they decode: a kilobyte of LZW can stand for megabytes, and a caller that reads a stream to its end has no other limit to set. A filter given parameters it cannot use throws `TInvalidDataValueException` when it is attached (a predictor with a geometry that is no geometry, `TIOException`) rather than leaving PHP to warn.
 
 ### AVI: tags, XMP, and the recording date
 

@@ -5,7 +5,10 @@ byte-faithfully, but no decoded semantics) · ❌ not implemented.
 
 An important global property: the container engine **preserves everything on rewrite** — unknown
 tags, every IFD, and all strip/tile data are relocated intact — so even ❌ raster forms survive
-metadata editing losslessly. "Raster" below means `TTIFF::getImage()`/`setImage()`; the read side
+metadata editing losslessly. Two cases are stated rather than silent: a strip or tile that
+runs past the data is what the data holds of it, and offsets that cannot be paired with byte
+counts name blocks nothing can tell apart, so the write is refused until the caller removes
+them (`TTIFFDocument::getUnplacedBlocks()`, `removeUnplacedBlocks()`). "Raster" below means `TTIFF::getImage()`/`setImage()`; the read side
 is `Prado\IO\Image\TIFF\TTIFFRaster`, which normalizes any supported form to 8-bit RGB.
 
 ## Part 1 — Baseline TIFF
