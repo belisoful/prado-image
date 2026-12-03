@@ -23,7 +23,10 @@
  * not exact counts, and a total cap keeps that tolerance from hiding real drift.  A file
  * that comes in under its maximum is reported, not failed.
  *
- * Usage: php tests/test_tools/branch-gate.php <coverage.php>
+ * Usage: php tests/test_tools/branch-gate.php <coverage.php | directory of reports>...
+ *
+ * Given the directory `branch-run.php` leaves its reports in, or several reports, it adds
+ * them together: a branch is taken when any of them took it.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @link https://github.com/pradosoft/prado
@@ -50,44 +53,57 @@ const MAX_UNTAKEN = 24;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
-$path = $argv[1] ?? 'build/logs/coverage.php';
-if (!is_file($path)) {
-	fwrite(STDERR, "branch gate: no coverage report at {$path}\n");
-	exit(2);
+$paths = array_slice($argv, 1) ?: ['build/logs/coverage.php'];
+$reports = [];
+foreach ($paths as $path) {
+	// A directory is the reports of a run made in parts (branch-run.php), added together.
+	$found = is_dir($path) ? (glob(rtrim($path, '/') . '/*.php') ?: []) : (is_file($path) ? [$path] : []);
+	if ($found === []) {
+		fwrite(STDERR, "branch gate: no coverage report at {$path}\n");
+		exit(2);
+	}
+	$reports = array_merge($reports, $found);
 }
 
-$coverage = include $path;
 $root = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR;
 $total = 0;
-$closures = 0;
+$closures = [];
 $untaken = [];
+$branches = [];
 
-foreach ($coverage->getData()->functionCoverage() as $file => $functions) {
-	$relative = str_replace($root, '', $file);
-	// One branch can have two records.  Xdebug files a method called through a first-class
-	// callable (`$this->method(...)`) under its bare name, beside the record its direct
-	// calls have under the name of the class, and each holds only the calls made that
-	// way.  A branch is taken when any record of it is.
-	//
-	// And many closures can have one record.  Xdebug names a closure with its file and
-	// lines in braces, php-code-coverage strips a name's trailing braces (for the note
-	// Xdebug adds to a trait's method), and every closure of a file in a namespace is left
-	// under the name of the namespace alone, each test's last one over the others.  What
-	// that record holds is no one closure's branches, so it is not counted either way:
-	// the body of a closure is measured by the line gate.
-	$branches = [];
-	foreach ($functions as $name => $function) {
-		if (str_ends_with((string) $name, '\\')) {
-			$closures++;
-			continue;
-		}
-		$method = preg_replace('/^.*(?:->|::)/', '', (string) $name);
-		foreach (($function['branches'] ?? []) as $id => $branch) {
-			$key = $method . ' ' . $id . ' ' . $branch['line_start'] . ' ' . $branch['op_start'];
-			$branches[$key] = [max($branches[$key][0] ?? 0, (int) $branch['hit']), (int) $branch['line_start']];
+foreach ($reports as $path) {
+	$coverage = include $path;
+	// A report of branch-run.php is the branches alone; phpunit's own holds them in its object.
+	foreach ((is_array($coverage) ? $coverage['functions'] : $coverage->getData()->functionCoverage()) as $file => $functions) {
+		$relative = str_replace($root, '', $file);
+		// One branch can have two records.  Xdebug files a method called through a first-class
+		// callable (`$this->method(...)`) under its bare name, beside the record its direct
+		// calls have under the name of the class, and each holds only the calls made that
+		// way.  A branch is taken when any record of it is, in any report.
+		//
+		// And many closures can have one record.  Xdebug names a closure with its file and
+		// lines in braces, php-code-coverage strips a name's trailing braces (for the note
+		// Xdebug adds to a trait's method), and every closure of a file in a namespace is left
+		// under the name of the namespace alone, each test's last one over the others.  What
+		// that record holds is no one closure's branches, so it is not counted either way:
+		// the body of a closure is measured by the line gate.
+		foreach ($functions as $name => $function) {
+			if (str_ends_with((string) $name, '\\')) {
+				$closures[$relative] = true;
+				continue;
+			}
+			$method = preg_replace('/^.*(?:->|::)/', '', (string) $name);
+			foreach (($function['branches'] ?? []) as $id => $branch) {
+				$key = $method . ' ' . $id . ' ' . $branch['line_start'] . ' ' . $branch['op_start'];
+				$branches[$relative][$key] = [max($branches[$relative][$key][0] ?? 0, (int) $branch['hit']), (int) $branch['line_start']];
+			}
 		}
 	}
-	foreach ($branches as [$hit, $line]) {
+	unset($coverage);
+}
+$closures = count($closures);
+foreach ($branches as $relative => $records) {
+	foreach ($records as [$hit, $line]) {
 		$total++;
 		if ($hit === 0) {
 			$untaken[$relative][] = $line;

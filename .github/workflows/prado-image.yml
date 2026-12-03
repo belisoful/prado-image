@@ -57,23 +57,19 @@ jobs:
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php-versions }}
+          # ctype, dom, intl and mbstring are loaded in every job because the test tools
+          # need them, so no job can show a call into one that the library does not check
+          # for: TExtensionUseTest reads the source for exactly that instead.
           extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'brotli, imagick, ' || '' }}intl, json, mbstring, pcre, spl
-          tools: php-cs-fixer:3, phpstan:2, cs2pr
+          # php-cs-fixer and PHPStan are the ones Composer installs, so the checks a push
+          # must pass are made by the tools a developer ran; cs2pr, which only relays
+          # their findings, is pinned to a release.
+          tools: cs2pr:1.8.7
           # Only the jobs that carry both graphics libraries measure coverage.
           coverage: ${{ matrix.imagick && 'pcov' || 'none' }}
 
       - name: Validate composer.json and composer.lock
         run: composer validate --strict
-
-      # php-cs-fixer refuses to run on a PHP newer than the last it names as supported,
-      # which is every new PHP for a while after its release, and the refusal reaches
-      # cs2pr as no report at all.  The option lets it run; it changes nothing on a
-      # version it supports.
-      - name: Validate code syntax using php-cs-fixer
-        run: php-cs-fixer fix -vvv --dry-run --using-cache=no --allow-unsupported-php-version=yes --format=checkstyle | cs2pr
-
-      - name: Validate test syntax using php-cs-fixer
-        run: php-cs-fixer fix tests -vvv --dry-run --using-cache=no --allow-unsupported-php-version=yes --format=checkstyle | cs2pr
 
       - name: Get composer cache directory
         id: composer-cache
@@ -89,8 +85,18 @@ jobs:
       - name: Install Composer dependencies
         run: composer install --no-progress --prefer-dist --optimize-autoloader
 
+      # php-cs-fixer refuses to run on a PHP newer than the last it names as supported,
+      # which is every new PHP for a while after its release, and the refusal reaches
+      # cs2pr as no report at all.  The option lets it run; it changes nothing on a
+      # version it supports.
+      - name: Validate code syntax using php-cs-fixer
+        run: vendor/bin/php-cs-fixer fix -vvv --dry-run --using-cache=no --allow-unsupported-php-version=yes --format=checkstyle | cs2pr
+
+      - name: Validate test syntax using php-cs-fixer
+        run: vendor/bin/php-cs-fixer fix tests -vvv --dry-run --using-cache=no --allow-unsupported-php-version=yes --format=checkstyle | cs2pr
+
       - name: Validate code using phpstan
-        run: phpstan analyse --error-format=checkstyle | cs2pr
+        run: vendor/bin/phpstan analyse --error-format=checkstyle | cs2pr
 
       # ExifTool reads the same specifications independently, so the conformance tests ask
       # it to validate what the library writes.  It is pinned to one release by its commit,
@@ -146,7 +152,7 @@ jobs:
     # this says the decision on it went both ways.
     name: Branch coverage (GD and ImageMagick)
     runs-on: ubuntu-latest
-    timeout-minutes: 180   # about an hour when it is well; a job that hangs is ended
+    timeout-minutes: 90    # some twenty minutes when it is well; a job that hangs is ended
 
     defaults:
       run:
@@ -175,10 +181,15 @@ jobs:
       - name: Install Composer dependencies
         run: composer install --no-progress --prefer-dist
 
+      # The suite is measured as many short processes, not as one.  Under Xdebug's path
+      # coverage the cost of a call grows with every call the process has already made,
+      # so one process running the whole suite is quadratic in the suite: it took an
+      # hour when the suite was two thirds of what it is, and then no longer finished
+      # inside this job's limit.  tests/test_tools/branch-run.php cuts the suite into
+      # parts of a dozen tests, each loading the sources in one order so that all name
+      # a branch alike, and the gate adds their reports together.
       - name: Measure branch coverage
-        env:
-          XDEBUG_MODE: coverage
-        run: php -d memory_limit=2G vendor/bin/phpunit --testsuite unit --path-coverage --coverage-php build/logs/coverage.php
+        run: php tests/test_tools/branch-run.php --jobs=4
 
       - name: Enforce branch coverage
-        run: php -d memory_limit=1G tests/test_tools/branch-gate.php build/logs/coverage.php
+        run: php -d memory_limit=1G tests/test_tools/branch-gate.php build/logs/branches
