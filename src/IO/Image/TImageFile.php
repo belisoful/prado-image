@@ -145,12 +145,17 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public const MaxCarrierDepth = 2;
 
-	/** @var int The bytes of file length that allow one part beyond the ceiling. */
+	/**
+	 * @var int The bytes of length that allow one part beyond a part ceiling that is not
+	 *   the {@see getMemoryBudget() memory budget}'s: one {@see setMaxParts() set} on its
+	 *   own, or the {@see DefaultMaxParts default} of a process with no memory limit.
+	 */
 	public const BytesPerExtraPart = 256;
 
 	/**
-	 * @var int The bytes of a {@see setMemoryBudget() memory budget} that allow one part.
-	 *   A part measures a few hundred bytes; the rest is room for the file itself.
+	 * @var int The bytes of a {@see setMemoryBudget() memory budget} that pay for one part.
+	 *   A part was measured at 150 to 760 bytes, read, scrubbed and written back, and
+	 *   a data sub-block of a GIF, which is counted as a sixteenth of one, at 30 to 90.
 	 */
 	public const BudgetBytesPerPart = 2048;
 
@@ -175,9 +180,15 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	public const BudgetBytesPerDecodedPixel = 4;
 
 	/**
-	 * @var int The bytes of a memory budget that allow one byte of a file read whole.
-	 *   Reading a file and writing it back was measured to peak at 3.0 to 3.2 times its
-	 *   length, and at 3.8 for a GIF of full sub-blocks.
+	 * @var int The bytes of a memory budget that pay for one byte of a file read whole.
+	 *   Reading a file, scrubbing it and writing it back was measured to peak at 3.1 to
+	 *   3.3 times its length, and at 3.7 for a GIF of full sub-blocks.  An edit of a
+	 *   carrier megabytes long costs more while the old and the new are both held:
+	 *   replacing a 6 MB color profile of a JPEG peaked at 4.6 times the file's length,
+	 *   and adding a resource to a 6 MB Photoshop block at 5.1, which the share of the
+	 *   memory limit that the budget leaves unspent is there for.  That is the file's
+	 *   bytes alone: its parts are paid for beside them, out of the same budget (see
+	 *   {@see getPartAllowance()}).
 	 */
 	public const BudgetBytesPerFileByte = 4;
 
@@ -230,17 +241,16 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	private ?string $_iccProfile = null;
 
 	/**
-	 * Returns the part ceiling: how many structural parts a file may hold whatever its
-	 * length.  A part is what a parser makes one record of: a JPEG segment, a PNG or RIFF
-	 * chunk, an ISO base media box, a GIF block or data sub-block, a TIFF directory entry,
-	 * a Photoshop resource, an IPTC dataset.
+	 * Returns the part ceiling: how many structural parts data may hold before its length
+	 * is counted.  A part is what a parser makes one record of: a JPEG segment, a PNG or
+	 * RIFF chunk, an ISO base media box, a GIF block or data sub-block, a TIFF directory
+	 * entry, a Photoshop resource, an IPTC dataset.
 	 * Each costs a few hundred bytes of memory however small it is on disk, so without a
 	 * ceiling a file made of nothing but empty parts costs twenty to a hundred times its
 	 * own size and exhausts the memory limit: a fatal error no caller can catch.
 	 *
-	 * A file is allowed this many parts plus one more for every {@see BytesPerExtraPart}
-	 * bytes of its length, so a large file of ordinary parts — a long animation, a PNG of
-	 * many `IDAT` chunks, a movie's media list — is never refused for being large.
+	 * How many parts data of a given length may hold is {@see getPartAllowance()}: under
+	 * the memory budget fewer than this, the bytes held being paid for first.
 	 * @return int The ceiling, in parts: the one {@see setMaxParts() set}, else the
 	 *   {@see getMemoryBudget() memory budget}'s, else {@see DefaultMaxParts}.
 	 */
@@ -327,7 +337,8 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * - the {@see getMaxFileSize() file ceiling} is one byte of a file read whole for every
 	 *   {@see BudgetBytesPerFileByte} bytes,
 	 * - the {@see getMaxParts() part ceiling} is one part for every
-	 *   {@see BudgetBytesPerPart} bytes,
+	 *   {@see BudgetBytesPerPart} bytes, of what the bytes held have left
+	 *   ({@see getPartAllowance()}),
 	 * - the {@see TPNG::getMaxInflatedSize() inflation ceiling} one byte for every
 	 *   {@see BudgetBytesPerInflatedByte}, and
 	 * - the {@see TImageGraphics::getMaxPixels() pixel ceiling} one pixel for every
@@ -344,9 +355,18 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 *
 	 * The ratios are measured peaks with room to spare, not a meter: the limit is
 	 * configuration and nothing watches memory while a file is read, so the same file opens
-	 * or is refused the same way whatever else the application holds.  Each ceiling is
-	 * sized as though it had the whole budget, which is why the budget is a share of the
-	 * limit and not all of it.
+	 * or is refused the same way whatever else the application holds.  The bytes
+	 * a file is held in and the parts it is made of are paid for out of the one budget
+	 * ({@see getPartAllowance()}), so a file cannot be as long as a file may be and made
+	 * of as many parts as one may have: read, scrubbed and written back, a file of each
+	 * format holding every part its length left room for was measured at seven eighths of
+	 * the budget or under, and one that filled its metadata blocks as well at just over
+	 * half.  A metadata block -- an Exif block, a Photoshop resource block, an IPTC record
+	 * set, an XMP packet -- is counted the same way against its own length as it is read,
+	 * and the inflation and pixel ceilings are each sized as though they had the whole
+	 * budget, what they bound being held one at a time.  That is why the budget is a
+	 * share of the limit and not all of it, the rest being the application's: one that
+	 * needs more of the limit for itself {@see setMemoryBudget() sets a smaller budget}.
 	 * @return ?int The budget in bytes, or null when there is none.
 	 */
 	public static function getMemoryBudget(): ?int
@@ -425,44 +445,99 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
-	 * Returns PHP's `memory_limit`, parsed once for each value the setting takes.
-	 * @return ?int The limit in bytes, or null when the process has none.
+	 * Returns PHP's `memory_limit`, parsed once for each value the setting takes, and by
+	 * PHP's own reading of it: a sign, hexadecimal, octal and binary numbers and a fraction
+	 * are all spellings PHP runs under, and a reading of its own that took any of them for
+	 * no limit left this library with no ceiling in a process that had one.
+	 * @return ?int The limit in bytes, or null when the process has none, which is `-1`
+	 *   and nothing else: a setting PHP makes nothing of is a limit of nothing, so that
+	 *   what is not understood refuses files instead of allowing every one.
 	 */
 	private static function memoryLimit(): ?int
 	{
 		$text = (string) ini_get('memory_limit');
 		if ($text !== self::$_limitText) {
 			self::$_limitText = $text;
-			self::$_limitBytes = self::parseSize($text);
+			// Silenced: what PHP reads with a second thought it reads with a warning.
+			$bytes = @ini_parse_quantity($text);
+			self::$_limitBytes = $bytes === -1 ? null : max(0, $bytes);
 		}
 		return self::$_limitBytes;
 	}
 
 	/**
-	 * Indicates whether a count of parts is within what the {@see getMaxParts() ceiling} and
-	 * a length allow.  The metadata parsers ask this rather than {@see assertPartCount()},
-	 * because metadata over the ceiling reads as absent instead of refusing the file.
-	 * @param int $count The parts counted so far.
-	 * @param int $bytes The length of the data they were counted in; zero when unknown.
-	 * @return bool Whether the count is allowed.
+	 * Returns how many parts data may hold that is held at a given length.
+	 *
+	 * Under the {@see getMemoryBudget() memory budget} the bytes and the parts are paid
+	 * for out of the one budget: {@see BudgetBytesPerFileByte} bytes of it for every byte
+	 * held and {@see BudgetBytesPerPart} for every part, so that what a file is allowed
+	 * to cost is the budget and not a multiple of it.  A file of ordinary parts gives up
+	 * almost nothing for them -- a hundred parts are the room of fifty kilobytes of
+	 * file -- while one as long as the {@see getMaxFileSize() file ceiling} has nothing
+	 * left to make small parts of.  A file ceiling {@see setMaxFileSize() set} on its own
+	 * takes the bytes out of that reckoning, the caller having answered for them.
+	 *
+	 * A part ceiling that is not the budget's -- one {@see setMaxParts() set} on its own,
+	 * or the {@see DefaultMaxParts default} of a process with no memory limit -- is what
+	 * the caller or nothing at all stands behind, and allows one part more for every
+	 * {@see BytesPerExtraPart} bytes of the length, so that a long file of ordinary parts
+	 * is not refused for being long.
+	 * @param int $bytes The bytes held that the parts are counted in: the length of a
+	 *   file or a block read whole, or what a lazy reader holds of one; zero when unknown.
+	 * @param ?int $length The length of the source, where a lazy reader holds less than
+	 *   all of it: what a ceiling that is not the budget's counts by.  Null for the bytes held.
+	 * @return int The parts allowed.
 	 */
-	public static function allowsPartCount(int $count, int $bytes = 0): bool
+	public static function getPartAllowance(int $bytes = 0, ?int $length = null): int
 	{
-		return $count <= self::getMaxParts() + intdiv($bytes, self::BytesPerExtraPart);
+		$budget = self::$_maxParts === null ? self::getMemoryBudget() : null;
+		if ($budget === null) {
+			return self::getMaxParts() + intdiv($length ?? $bytes, self::BytesPerExtraPart);
+		}
+		if (self::$_maxFileSize !== null) {
+			$bytes = 0;
+		}
+		// Compared by division, so that a length no budget could pay for cannot overflow.
+		$paid = intdiv($budget, self::BudgetBytesPerFileByte);
+		return $bytes >= $paid ? 0 : intdiv($budget - $bytes * self::BudgetBytesPerFileByte, self::BudgetBytesPerPart);
 	}
 
 	/**
-	 * Refuses a structure holding more parts than the {@see getMaxParts() ceiling} and its
-	 * length allow.  A parser calls this as it counts, before it records the part.
-	 * @param int $count The parts counted so far, this one included.
-	 * @param int $bytes The length of the data they were counted in; zero when unknown.
-	 * @throws TIOException When the structure is over the ceiling.
+	 * Indicates whether a count of parts is within the {@see getPartAllowance() allowance}
+	 * of data held at a length.  The metadata parsers ask this rather than
+	 * {@see assertPartCount()}, because metadata over the ceiling reads as absent instead
+	 * of refusing the file.
+	 * @param int $count The parts counted so far.
+	 * @param int $bytes The bytes held that they were counted in; zero when unknown.
+	 * @param ?int $length The length of the source of a lazy read; null for the bytes held.
+	 * @return bool Whether the count is allowed.
 	 */
-	public static function assertPartCount(int $count, int $bytes = 0): void
+	public static function allowsPartCount(int $count, int $bytes = 0, ?int $length = null): bool
 	{
-		if (!self::allowsPartCount($count, $bytes)) {
-			throw new TIOException('imagefile_too_many_parts', self::getMaxParts() + intdiv($bytes, self::BytesPerExtraPart));
+		return $count <= self::getPartAllowance($bytes, $length);
+	}
+
+	/**
+	 * Refuses a structure holding more parts than the {@see getPartAllowance() allowance}
+	 * of data held at its length.  A parser calls this as it counts, before it records
+	 * the part.
+	 * @param int $count The parts counted so far, this one included.
+	 * @param int $bytes The bytes held that they were counted in; zero when unknown.
+	 * @param ?int $length The length of the source of a lazy read; null for the bytes held.
+	 * @throws TIOException When the structure is over the allowance.
+	 */
+	public static function assertPartCount(int $count, int $bytes = 0, ?int $length = null): void
+	{
+		$allowed = self::getPartAllowance($bytes, $length);
+		if ($count <= $allowed) {
+			return;
 		}
+		// Where the bytes held have taken the whole of the budget, that is what to say: "more
+		// than the 0 parts" names a ceiling the caller has not met.
+		if ($allowed === 0 && self::getPartAllowance(0, $length) > 0) {
+			throw new TIOException('imagefile_no_room_for_parts', $bytes);
+		}
+		throw new TIOException('imagefile_too_many_parts', $allowed);
 	}
 
 	/**
@@ -521,7 +596,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	public static function fromStream(mixed $stream): self
 	{
 		return static::guardStream(static function () use ($stream): self {
-			if (is_resource($stream)) {
+			if (static::isStreamResource($stream)) {
 				$stream = TStream::fromResource($stream, false);
 			}
 			if ($stream instanceof StreamInterface && $stream->isSeekable()) {
@@ -636,11 +711,15 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * Returns the rebuilt image bytes, reflecting any metadata or structural edits.
+	 * @throws TIOException When the file was opened lazily and left more in its source
+	 *   than the {@see getMaxFileSize() file ceiling} lets be read whole, or what it left
+	 *   there can no longer be read from it: the source was closed, or ends before the
+	 *   file does.
 	 * @return string The composed image bytes.
 	 */
 	public function toBinary(): string
 	{
-		return $this->compose();
+		return $this->composeWhole();
 	}
 
 	/**
@@ -649,16 +728,48 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public function __toString(): string
 	{
+		return $this->composeWhole();
+	}
+
+	/**
+	 * Tells how many bytes of the file a lazy read left in its source.  Composing the file
+	 * reads them all, so they count against the {@see getMaxFileSize() file ceiling} then
+	 * as a file read whole does; a container with a lazy reader answers for its own.
+	 * @return int The bytes left in the source: none for a file that was read whole.
+	 */
+	protected function getDeferredSize(): int
+	{
+		return 0;
+	}
+
+	/**
+	 * Composes the file as one string, refusing first what a lazy read left in its source
+	 * when that is more than may be read whole: {@see streamTo()} and {@see save()} write
+	 * such a file without holding it, and nothing that returns a string can.
+	 * @throws TIOException When the file was opened lazily and what it left
+	 *   in its source is over the file ceiling.
+	 * @return string The composed image bytes.
+	 */
+	protected function composeWhole(): string
+	{
+		$deferred = $this->getDeferredSize();
+		$ceiling = self::getMaxFileSize();
+		if ($ceiling !== null && $deferred > $ceiling) {
+			throw new TIOException('imagefile_lazy_too_long', $deferred, $ceiling);
+		}
 		return $this->compose();
 	}
 
 	/**
 	 * Returns the rebuilt image as an in-memory stream.
+	 * @throws TIOException When the file was opened lazily and left more in its source
+	 *   than the {@see getMaxFileSize() file ceiling} lets be read whole, what it left
+	 *   there can no longer be read from it, or the stream does not take every byte.
 	 * @return StreamInterface The composed image as a stream.
 	 */
 	public function toStream(): StreamInterface
 	{
-		return TStream::fromString($this->compose());
+		return static::streamOf($this->composeWhole());
 	}
 
 	/**
@@ -668,7 +779,8 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * metadata edit; a fully loaded container writes the same bytes {@see toBinary()} would.
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
 	 * @throws TInvalidDataTypeException When the target is neither.
-	 * @throws TIOException When the target stops accepting bytes.
+	 * @throws TIOException When the target stops accepting bytes, or what a lazy read
+	 *   left in its source can no longer be read from it.
 	 * @return int The number of bytes written.
 	 */
 	abstract public function streamTo(mixed $target): int;
@@ -677,13 +789,21 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * Writes the rebuilt image to a file.  An existing file is replaced whole or left as
 	 * it was -- see {@see writeFile()} -- so saving over the file that was read cannot
 	 * leave half of one behind, and where it cannot be replaced that way the save throws
-	 * rather than write over it in place.
+	 * rather than write over it in place.  A file opened lazily is written as
+	 * {@see streamTo()} writes it, in bounded memory, and may be saved over the file it was
+	 * read from where the system lets an open file be replaced.
 	 * @param string $path The destination file path.
 	 * @throws TIOException When the file cannot be written or replaced.
 	 * @return int The number of bytes written.
 	 */
 	public function save(string $path): int
 	{
+		if ($this->getDeferredSize() > 0) {
+			// What a lazy read left in its source goes from there to the new file a piece
+			// at a time, and never through memory: composed whole, a file opened lazily
+			// because it is too long to hold was held all the same.
+			return $this->replaceFile($path, fn ($handle): int => $this->streamTo($handle));
+		}
 		return $this->writeFile($path, $this->compose());
 	}
 
@@ -971,6 +1091,11 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * is not its concern.  Bytes that cost something to get at -- a compressed chunk, an
 	 * item located in the file as it would be written -- are given as a function that
 	 * reads them, so that listing a thousand copies reads none.
+	 *
+	 * A container lists no more than {@see MaxFurtherCopies} of them, since that many are
+	 * read and a file can hold as many copies as it has parts: listed with their bytes, a
+	 * file of small chunks was held once more for every listing.  The ones it leaves out
+	 * are unread carriers like any other place {@see findReadCopies()} does not name.
 	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> For each, by
 	 *   its place in the container: `Exif`, `XMP`, `IPTC` or `Photoshop`, its bytes or a
 	 *   function that returns them, and a function that takes the bytes to put in their
@@ -1136,8 +1261,8 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * Reports where the file's metadata departs from the specifications, changing nothing:
-	 * what each carrier it holds reports ({@see \Prado\IO\Image\Meta\EXIF::validate()},
-	 * {@see \Prado\IO\Image\Meta\XMP::validate()}, {@see \Prado\IO\Image\Meta\IPTC::validate()}),
+	 * what each carrier it holds reports ({@see \Prado\IO\Image\Meta\TEXIF::validate()},
+	 * {@see \Prado\IO\Image\Meta\TXMP::validate()}, {@see \Prado\IO\Image\Meta\TIPTC::validate()}),
 	 * under the carrier's name, and what only its format can tell ({@see validateFormat()}).
 	 * @param int $types The {@see TConformanceCategory} flags to report. Default {@see TConformanceCategory::All}.
 	 * @return array<string, string> What is wrong, by carrier and field (`"EXIF IFD0:XResolution"`).

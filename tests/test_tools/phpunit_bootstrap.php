@@ -14,5 +14,8 @@ require_once(__DIR__ . '/TestGraphics.php');
 require_once(__DIR__ . '/TestExtensions.php');
 require_once(__DIR__ . '/PseudoRandomBytes.php');
 require_once(__DIR__ . '/TChunkedWriteStream.php');
+require_once(__DIR__ . '/TestIOHelper.php');
+require_once(__DIR__ . '/TestScriptedStream.php');
+require_once(__DIR__ . '/TestPsr7Stream.php');
 
 \Prado\Exceptions\TException::addMessageFile(__DIR__ . '/../../config/errorMessages.txt');

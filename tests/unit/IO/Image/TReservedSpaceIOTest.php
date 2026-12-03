@@ -91,6 +91,39 @@ class TReservedSpaceIOTest extends PHPUnit\Framework\TestCase
 		self::assertSame(self::MAKER, substr((string) $stream->getStream(), $offset, $length));
 	}
 
+	public function testTheStreamItselfNeverReadsTheBlockBackWhole()
+	{
+		// The framework keeps the reserved ranges from a read as from a write, so what the
+		// stream reads is not the block: the stream underneath is.
+		$exif = $this->exifWithMakerNote();
+		$bytes = $exif->toBinary();
+		[$offset, $length] = $exif->getReservedSpaces()[0];
+
+		$clip = $exif->toReservedSpaceStream();
+		$clip->seek(0);
+		self::assertSame(substr($bytes, 0, $offset), $clip->getContents(), 'Clip stops before the maker note');
+		self::assertSame($bytes, (string) $clip->getStream());
+
+		$skip = $exif->toReservedSpaceStream(TReservedSpaceMode::Skip);
+		$skip->seek(0);
+		self::assertSame(substr($bytes, 0, $offset) . substr($bytes, $offset + $length), $skip->getContents(), 'Skip leaves the maker note out');
+		self::assertSame($bytes, (string) $skip->getStream());
+
+		$fail = $exif->toReservedSpaceStream(TReservedSpaceMode::Fail);
+		$fail->seek(0);
+		try {
+			$fail->getContents();
+			self::fail('Fail read across the maker note');
+		} catch (TIOException $e) {
+			self::assertSame($bytes, (string) $fail->getStream());
+		}
+
+		// And the stream is over a copy: nothing written to it reaches the object.
+		$skip->seek(0);
+		$skip->write(str_repeat('X', 8));
+		self::assertSame($bytes, $exif->toBinary());
+	}
+
 	public function testFailModeThrowsOnAnOverlappingWrite()
 	{
 		$exif = $this->exifWithMakerNote();

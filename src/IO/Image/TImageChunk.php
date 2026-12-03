@@ -10,10 +10,8 @@
 
 namespace Prado\IO\Image;
 
-use Prado\IO\Stream\TLimitStream;
-use Prado\IO\Util\TStreamHelper;
+use Prado\Exceptions\TIOException;
 use Prado\TComponent;
-use Psr\Http\Message\StreamInterface;
 
 /**
  * TImageChunk class.
@@ -23,11 +21,12 @@ use Psr\Http\Message\StreamInterface;
  * the byte {@see getOffset() offset} of the payload within the file, and the payload
  * {@see getData() bytes}.
  *
- * A chunk read by a streaming (lazy) parse may keep its bytes as a deferred range into the
- * still-open source instead of loading them, so a large payload (a PNG `IDAT`) is copied
- * straight through with {@see copyDeferredTo()} rather than materialized; {@see getData()}
- * materializes the payload on demand through a {@see TLimitStream}, and {@see setData()}
- * loads it.
+ * A chunk read by a streaming (lazy) parse may hold its bytes as a {@see getDeferredRange()
+ * deferred range} into the still-open source instead of loading them, so a large payload
+ * (a PNG `IDAT`, the media of an AVI) is written from the source on {@see \Prado\IO\Image\TImageFile::streamTo()}
+ * rather than materialized, copied as it lies or read a piece at a time where the writer
+ * states a checksum of its own; {@see getData()} materializes it on demand for the
+ * whole-string path, and {@see setData()} loads it.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @phpstan-consistent-constructor
@@ -46,14 +45,8 @@ class TImageChunk extends TComponent
 	/** @var string The payload bytes (materialized; a deferred chunk fills this on demand). */
 	private string $_data;
 
-	/** @var ?StreamInterface The still-open source of a deferred chunk, or null when loaded. */
-	private ?StreamInterface $_source = null;
-
-	/** @var int The byte offset of the whole on-disk chunk within the source (deferred only). */
-	private int $_wholeOffset = 0;
-
-	/** @var int The length of the whole on-disk chunk (header + payload + any trailer). */
-	private int $_wholeLength = 0;
+	/** @var ?TSourceRange The deferred whole-chunk range (length + type + payload + CRC), or null when loaded. */
+	private ?TSourceRange $_range = null;
 
 	/**
 	 * @param string $type The four-character chunk type.
@@ -76,42 +69,25 @@ class TImageChunk extends TComponent
 	 * @param string $type The four-character chunk type.
 	 * @param int $size The payload size in bytes.
 	 * @param int $offset The byte offset of the payload within the source.
-	 * @param StreamInterface $source The still-open, seekable source.
-	 * @param int $wholeOffset The byte offset of the whole on-disk chunk within the source.
-	 * @param int $wholeLength The length of the whole on-disk chunk (header + payload + trailer).
+	 * @param TSourceRange $wholeChunk The whole on-disk chunk range (length + type + payload + CRC).
 	 * @return static The deferred chunk.
 	 */
-	public static function deferred(string $type, int $size, int $offset, StreamInterface $source, int $wholeOffset, int $wholeLength): self
+	public static function deferred(string $type, int $size, int $offset, TSourceRange $wholeChunk): static
 	{
 		$chunk = new static($type, $size, $offset, '');
-		$chunk->_source = $source;
-		$chunk->_wholeOffset = $wholeOffset;
-		$chunk->_wholeLength = $wholeLength;
+		$chunk->_range = $wholeChunk;
 		return $chunk;
 	}
 
 	/**
-	 * Indicates whether the chunk's payload is deferred to its source rather than loaded.
-	 * @return bool Whether the chunk is deferred.
+	 * Returns the deferred whole-chunk range, or null when the payload is loaded.  A
+	 * streaming writer writes this range from the source and never holds it whole; a loaded
+	 * chunk it rebuilds.
+	 * @return ?TSourceRange The deferred whole-chunk range.
 	 */
-	public function getIsDeferred(): bool
+	public function getDeferredRange(): ?TSourceRange
 	{
-		return $this->_source !== null;
-	}
-
-	/**
-	 * Copies the whole on-disk chunk (header + payload + trailer) straight from the source
-	 * to a target in bounded memory, for a streaming writer.
-	 * @param StreamInterface $target The stream to write to.
-	 * @throws \RuntimeException When the chunk is not deferred.
-	 * @return int The number of bytes copied.
-	 */
-	public function copyDeferredTo(StreamInterface $target): int
-	{
-		if ($this->_source === null) {
-			throw new \RuntimeException('The chunk is not deferred; its bytes are already loaded.');
-		}
-		return TStreamHelper::copyRange($this->_source, $this->_wholeOffset, $this->_wholeLength, $target);
+		return $this->_range;
 	}
 
 	/**
@@ -140,7 +116,7 @@ class TImageChunk extends TComponent
 	 */
 	public function getHeldSize(): int
 	{
-		return $this->getIsDeferred() ? $this->getSize() : strlen($this->getData());
+		return $this->getDeferredRange() !== null ? $this->getSize() : strlen($this->getData());
 	}
 
 	/**
@@ -153,14 +129,19 @@ class TImageChunk extends TComponent
 	}
 
 	/**
-	 * Returns the payload bytes, materializing a deferred chunk's payload from its source
-	 * through a {@see TLimitStream} window on demand.
+	 * Returns the payload bytes, materializing a deferred chunk from its source on demand.
+	 * A chunk is deferred because it may be longer than memory, so one left in its source
+	 * is read whole only where a file of that length would be
+	 * ({@see TImageFile::assertFileSize()}).
+	 * @throws TIOException When the chunk was left in its source and is longer than may be
+	 *   read whole, or its source ends before it does.
 	 * @return string The payload.
 	 */
 	public function getData(): string
 	{
-		if ($this->_source !== null) {
-			return (new TLimitStream($this->_source, $this->_size, $this->_offset))->getContents();
+		if ($this->_range !== null) {
+			TImageFile::assertFileSize($this->_size);
+			return $this->_range->slice(8, $this->_size)->read();   // past the 4-byte length + 4-byte type
 		}
 		return $this->_data;
 	}
@@ -174,6 +155,6 @@ class TImageChunk extends TComponent
 	{
 		$this->_data = $value;
 		$this->_size = strlen($value);
-		$this->_source = null;
+		$this->_range = null;
 	}
 }
