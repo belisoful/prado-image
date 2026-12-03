@@ -2,7 +2,6 @@
 
 use Prado\IO\Image\TAVI;
 use Prado\IO\Image\TBMFF;
-use Prado\Exceptions\TConfigurationException;
 use Prado\IO\Image\TJXL;
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TIOException;
@@ -331,19 +330,20 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testJpegSetImageKeepsUnmodelledSegments()
 	{
-		// An APP14 Adobe segment is preserved but not modelled; replacing the pixels must
-		// not drop it.
+		// An application segment this class does not model is preserved; replacing the
+		// pixels must not drop it.  (Adobe's own APP14 is the one that goes: it says how
+		// the colors of the old scan were stored.)
 		$jpeg = TJPEG::fromString($this->jpeg());
-		$adobe = "Adobe\x00d\x80\x00\x00\x00\x00\x00";
+		$vendor = "Vendor\x00d\x80\x00\x00\x00\x00\x00";
 		$segments = $jpeg->getSegments();
 		$reflection = new ReflectionMethod(TJPEG::class, 'addSegment');
-		$reflection->invoke($jpeg, 0xEE, 'raw', $adobe);
+		$reflection->invoke($jpeg, 0xEE, 'raw', $vendor);
 		self::assertCount(count($segments) + 1, $jpeg->getSegments());
 
 		$jpeg->setImage($jpeg->getImage(), 85);
 		$markers = array_column($jpeg->getSegments(), 'marker');
 		self::assertContains(0xEE, $markers);
-		self::assertSame($adobe, $jpeg->getSegments()[array_search(0xEE, $markers, true)]['payload']);
+		self::assertSame($vendor, $jpeg->getSegments()[array_search(0xEE, $markers, true)]['payload']);
 	}
 
 	public function testJpegFromImage()
@@ -759,7 +759,7 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 			try {
 				$write();
 				self::fail("write $i must be refused without ext-zlib");
-			} catch (TConfigurationException) {
+			} catch (TIOException) {
 			}
 		}
 		self::assertSame(bin2hex($bytes), bin2hex($bare->toBinary()));

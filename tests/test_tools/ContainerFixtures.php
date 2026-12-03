@@ -30,7 +30,12 @@ class ContainerFixtures
 		return self::box($type, chr($version) . "\x00\x00\x00" . $payload);
 	}
 
-	/** A minimal AVI: the header list, any extra chunks, the media list, then the index. */
+	/**
+	 * A minimal AVI: the header list, any extra chunks, the media list, then the index --
+	 * one entry naming the frame, at an offset measured from neither the media list nor
+	 * the file, so that nothing shows the media may be moved.
+	 * @param string[] $extra
+	 */
 	public static function avi(string ...$extra): string
 	{
 		$body = 'AVI '
@@ -40,7 +45,7 @@ class ContainerFixtures
 			))
 			. implode('', $extra)
 			. self::chunk('LIST', 'movi' . self::chunk('00dc', str_repeat("\x11", 64)))
-			. self::chunk('idx1', str_repeat("\x22", 16));
+			. self::chunk('idx1', '00dc' . str_repeat("\x22", 12));
 		return 'RIFF' . pack('V', strlen($body)) . $body;
 	}
 

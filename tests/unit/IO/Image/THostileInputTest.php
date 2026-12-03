@@ -689,14 +689,17 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 				. str_repeat(pack('V', $offset), $count) . str_repeat(pack('V', $length), $count)
 				. str_repeat("\0", 20000);
 
+			// Such a strip is no bytes at all, and the field is kept with what its strips
+			// do hold, so that a write states the lengths that are true of it.
 			$document = TTIFFDocument::fromString($tiff);
-			self::assertNull($document->getIfd(0)->getTag(273)->getExternalData(), $which);
+			self::assertSame(array_fill(0, $count, ''), $document->getIfd(0)->getTag(273)->getExternalData(), $which);
 			self::assertStringContainsString('runs past the data', implode("\n", $document->getWarnings()), $which);
 			self::assertLessThan(strlen($tiff), strlen($document->toBinary()), $which);
 
 			$lazy = TTIFFDocument::scanStream(TStream::fromString($tiff), null, 16777216, true);
-			self::assertNull($lazy->getIfd(0)->getTag(273)->getExternalData(), $which);
+			self::assertSame(array_fill(0, $count, ''), $lazy->getIfd(0)->getTag(273)->getExternalData(), $which);
 			self::assertStringContainsString('negative offset or byte count', implode("\n", $lazy->getWarnings()), $which);
+			self::assertSame($document->getWarnings(), $lazy->getWarnings(), $which);
 		}
 	}
 
@@ -864,22 +867,29 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame(str_repeat('t', 40), $exif->getThumbnail());
 	}
 
-	public function testALazyReadOfAChunkThatClaimsTwoGigabytesIsNotAllocated()
+	public function testALazyReadOfAPngChunkThatClaimsTwoGigabytesHoldsWhatTheFileDoes()
 	{
-		// The chunk is left where it is and only its place recorded: a length of two
-		// gigabytes in a file of a hundred bytes is a place past the end of it, which a
-		// stream of that length refuses, and nothing is allocated for either.
+		// Neither reader asks the file for the length the chunk states: each reads the
+		// forty bytes that are there, and the two say and write the same.
 		$png = "\x89PNG\r\n\x1A\n" . pack('N', 13) . 'IHDR' . pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0) . pack('N', 0)
 			. pack('N', 0x7FFFFFF0) . 'tEXt' . str_repeat('x', 40);
+		$lazy = TPNG::fromStreamLazy(TStream::fromString($png));
+		$eager = TPNG::fromString($png);
+		self::assertSame(str_repeat('x', 40), $lazy->getChunks()[1]->getData());
+		self::assertSame($eager->getUnreadData(), $lazy->getUnreadData());
+		self::assertSame($eager->toBinary(), $lazy->toBinary());
+	}
+
+	public function testALazyReadOfARiffChunkThatClaimsTwoGigabytesHoldsWhatTheFileDoes()
+	{
+		// Cut where the container ends, as the eager reader cuts it: nothing is counted,
+		// held or sought by the number the chunk states.
 		$webp = 'RIFF' . pack('V', 60) . 'WEBP' . 'EXIF' . pack('V', 0x7FFFFFF0) . str_repeat('x', 40);
-		foreach ([TPNG::class => $png, TWebP::class => $webp] as $class => $bytes) {
-			try {
-				$class::fromStreamLazy(TStream::fromString($bytes));
-				self::fail("$class read the chunk");
-			} catch (\RuntimeException | TIOException $e) {
-				self::assertNotSame('', $e->getMessage());
-			}
-		}
+		$lazy = TWebP::fromStreamLazy(TStream::fromString($webp));
+		$eager = TWebP::fromString($webp);
+		self::assertSame(str_repeat('x', 40), $lazy->getRIFF()->getChunk('EXIF')->getData());
+		self::assertSame($eager->getRIFF()->getChunk('EXIF')->getData(), $lazy->getRIFF()->getChunk('EXIF')->getData());
+		self::assertSame($eager->toBinary(), $lazy->toBinary());
 	}
 
 	// ---- nesting, searching and tables ------------------------------------------------
@@ -895,10 +905,11 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		$file = TBMFF::fromString($bytes);
 		self::assertSame($bytes, $file->toBinary());
 
-		// A FullBox too short for its own header holds no children, and is written with the header whole.
+		// A FullBox too short for its own header holds no children, and is written as the
+		// bytes it is: padded out to the header, it moved everything after it.
 		$ftyp = ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1');
 		$short = TBMFF::fromString($ftyp . ContainerFixtures::box('meta', "\0\0") . ContainerFixtures::box('free', 'x'));
-		self::assertSame($ftyp . ContainerFixtures::fullBox('meta', '') . ContainerFixtures::box('free', 'x'), $short->toBinary());
+		self::assertSame($ftyp . ContainerFixtures::box('meta', "\0\0") . ContainerFixtures::box('free', 'x'), $short->toBinary());
 
 		// A sixty-four-bit length and a box that runs to the end, nested, written back as found.
 		$large = pack('N', 1) . 'moov' . pack('NN', 0, 16 + 12) . ContainerFixtures::box('free', 'abcd');
@@ -908,6 +919,39 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame($large, $boxes[0]->toBinary());
 		[$boxes] = TBMFF::BoxClass::parseSequence($large . $toEnd);
 		self::assertSame($large . $toEnd, implode('', array_map(static fn (TBMFFBox $box): string => $box->toBinary(), $boxes)));
+	}
+
+	public function testTheRowsOfAStillsTablesAreCountedAsItsBoxesAre()
+	{
+		// A row of the item location table is ten bytes in the file and an array of
+		// numbers once read, and no box counts it: 600,000 of them in six megabytes took
+		// more memory than a process of 128 MiB has, which no caller can catch.  The same
+		// goes for the associations of items with properties, a byte each.
+		$box = [ContainerFixtures::class, 'box'];
+		$full = [ContainerFixtures::class, 'fullBox'];
+		$ftyp = $box('ftyp', 'heic' . pack('N', 0) . 'mif1heic');
+		$handler = $box('hdlr', str_repeat("\0", 8) . 'pict' . str_repeat("\0", 12));
+		$tables = [
+			'item locations' => $full('iloc', chr(0x44) . chr(0) . pack('N', 20000) . str_repeat(pack('NnnnNN', 7, 0, 0, 1, 0, 0), 20000), 2),
+			'property associations' => $box('iprp', $box('ipco') . $box('ipma', pack('NN', 0, 100) . str_repeat(pack('n', 7) . chr(255) . str_repeat("\x01", 255), 100))),
+		];
+		// Under a ceiling a small process has, so that the test costs what such a process could pay.
+		TImageFile::setMaxParts(4096);
+		foreach ($tables as $what => $table) {
+			$bytes = $ftyp . $full('meta', $handler . $table) . $box('mdat', 'picture bytes');
+			try {
+				TBMFF::fromString($bytes);
+				self::fail("$what: a table of more rows than the file may hold parts was read");
+			} catch (TIOException $e) {
+				self::assertStringContainsString('TImageFile::setMaxParts()', $e->getMessage(), $what);
+			}
+		}
+		// The entries that describe items make an item each and no box: under the ceiling
+		// both ways, a file of them is read at the cost of its items.
+		$entries = str_repeat($full('infe', pack('nn', 1, 0) . 'hvc1' . "\0", 2), 5000);
+		$file = TBMFF::fromString($ftyp . $full('meta', $handler . $full('iinf', pack('n', 0xFFFF) . $entries)) . $box('mdat', 'picture bytes'));
+		self::assertCount(1, $file->getItems(), 'an entry that repeats an id describes nothing');
+		self::assertSame([], $file->getBox(TBMFF::MetaBox)?->getChild(TBMFF::ItemInfoBox)?->getChildren());
 	}
 
 	public function testAPacketWithNoTrailerIsLookedForOnce()
@@ -1010,6 +1054,13 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $file->getUnreadData());
 		$file->clearPrivateData(TPrivacyCategory::Author);
 		self::assertSame(0, $creators(TPNG::fromString($file->toBinary())));
+
+		// A container is held to that number whatever it lists: a copy past it is not
+		// asked for its bytes.
+		$file = TListingGIF::fromString('GIF89a' . pack('vvCCC', 1, 1, 0, 0, 0) . ';');
+		$file->listed = TGIF::MaxFurtherCopies + 4;
+		self::assertSame(TGIF::MaxFurtherCopies, $file->countReadCopies());
+		self::assertSame(TGIF::MaxFurtherCopies, $file->asked);
 	}
 
 	public function testAPacketOfMoreMarkupThanIsReadIsNoPacket()
@@ -1320,6 +1371,34 @@ class TLivePNG extends TPNG
 class TPatientPNG extends TPNG
 {
 	public const MaxFurtherCopies = 32;
+}
+
+/** A GIF that lists as many copies of a packet as it is told to, however many are read. */
+class TListingGIF extends TGIF
+{
+	/** @var int The copies to list. */
+	public int $listed = 0;
+
+	/** @var int The copies whose bytes were asked for. */
+	public int $asked = 0;
+
+	public function countReadCopies(): int
+	{
+		return count($this->findReadCopies());
+	}
+
+	protected function findFurtherCopies(): array
+	{
+		$xmp = new TXMP();
+		$xmp->setProperty(TXMP::NS_TIFF, 'Orientation', '1');
+		$packet = $xmp->toPacketText();
+		$read = function () use ($packet): string {
+			$this->asked++;
+			return $packet;
+		};
+		return array_fill(0, $this->listed, ['XMP', $read, static function (?string $bytes): void {
+		}]);
+	}
 }
 
 /**
