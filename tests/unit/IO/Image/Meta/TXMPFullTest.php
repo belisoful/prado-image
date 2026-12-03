@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\Meta\TXMPSchemas;
 use Prado\IO\Image\TJPEG;
@@ -485,18 +486,31 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$private = [];
 		foreach (TOpenXMP::PrivacyProperties as $flag => $properties) {
 			foreach ($properties as [$namespace, $name]) {
-				self::assertArrayNotHasKey("$namespace $name", $private, 'a property is removed by one category');
+				// Asked of the key and not of the array: an assertion that is handed the
+				// whole list describes all of it each time, for each of several hundred names.
+				self::assertFalse(isset($private["$namespace $name"]), "$name is removed by one category");
 				$private["$namespace $name"] = $flag;
 				self::assertSame($flag, TOpenXMP::category($namespace, $name));
 			}
 		}
 		foreach (TOpenXMP::PictureProperties as $namespace => $names) {
-			foreach ($names === true ? ['AnyOfThem'] : $names as $name) {
-				self::assertArrayNotHasKey("$namespace $name", $private, 'and is not kept as well');
+			foreach ($names as $name) {
+				self::assertFalse(isset($private["$namespace $name"]), "$name is not kept as well");
 				self::assertSame(0, TOpenXMP::category($namespace, $name), $name);
 			}
 		}
-		self::assertSame(TPrivacyCategory::Description, TOpenXMP::category(TXMP::NS_CRS, 'RawFileName'), 'named in a namespace that is otherwise kept');
+		// No namespace is kept whole: a raw converter's names the camera, the lens and the
+		// writer's files beside its settings, and a name it does not define is unknown.
+		self::assertSame(TPrivacyCategory::Description, TOpenXMP::category(TXMP::NS_CRS, 'RawFileName'));
+		self::assertSame(TPrivacyCategory::CameraModel, TOpenXMP::category(TXMP::NS_CRS, 'LensProfileName'));
+		self::assertSame(TPrivacyCategory::CameraModel, TOpenXMP::category(TXMP::NS_CRS, 'CameraProfile'));
+		self::assertSame(TPrivacyCategory::SerialNumber, TOpenXMP::category(TXMP::NS_CRS, 'UUID'));
+		self::assertSame(TPrivacyCategory::Author, TOpenXMP::category(TXMP::NS_CRS, 'Copyright'));
+		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenXMP::category(TXMP::NS_CRS, 'AnyOfThem'));
+		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenXMP::category(TXMP::NS_GPANO, 'AnyOfThem'));
+		foreach (array_keys(TOpenXMP::PictureWords) as $key) {
+			self::assertSame(0, TOpenXMP::category(...explode(' ', $key, 2)), "$key takes words, and is kept");
+		}
 		self::assertSame(TPrivacyCategory::Location, TOpenXMP::category(TXMP::NS_EXIF, 'GPSSatellites'));
 		// When the position was fixed is a time as much as it is part of the position.
 		self::assertSame(TPrivacyCategory::Location | TPrivacyCategory::Timestamp, TOpenXMP::category(TXMP::NS_EXIF, 'GPSTimeStamp'));
@@ -532,9 +546,13 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 			. '</rdf:Description>'
 			. '<rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:City="the city again"/>'
 			. '</rdf:RDF></x:xmpmeta><!-- after --><?xpacket end="w"?>';
-		$unknown = 19;   // three about the wrapper, four in it, one on rdf:RDF and three in it, seven in the description and one in a property
+		$unknown = 20;   // three about the wrapper, four in it, one on rdf:RDF and three in it, eight in the description and one in a property
 		$xmp = TXMP::parse($text);
-		self::assertSame(['properties of unknown purpose' => "$unknown items: properties this library does not know, or markup that is no property"], $xmp->getUnreadData());
+		self::assertSame([
+			'properties of unknown purpose' => "$unknown items: properties this library does not know, or markup that is no property",
+			// exif:Flash, for the field of a vocabulary that is not its own.
+			'properties holding more than they are defined to' => '1 of the properties that describe the picture: text, fields or markup their definition has no place for',
+		], $xmp->getUnreadData());
 		self::assertSame([], $xmp->getUnreadData(TPrivacyCategory::UnreadCarrier));
 		$one = TXMP::blank();
 		$one->setProperty('http://vendor.example/ns/', 'Owner', 'an owner');
@@ -564,16 +582,16 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertStringNotContainsString('uuid:1234', $out);
 		self::assertStringContainsString('rdf:about=""', $out, 'the attribute stays, and names nothing');
 		[$count, $out] = $scrub(TPrivacyCategory::UnknownBlock);
-		self::assertSame($unknown, $count);
-		foreach (['before', 'stray', 'in the wrapper', 'u:other', 'in rdf', 'a typed node', 'an id', 'an owner', 'in the description', 'vendor inside', 'a serial', 'in a property', 'after'] as $gone) {
+		self::assertSame($unknown + 2, $count, 'and the property that held a field not its own, and the namespace nothing uses any more');
+		foreach (['before', 'stray', 'in the wrapper', 'u:other', 'in rdf', 'a typed node', 'an id', 'an owner', 'in the description', 'vendor inside', 'a serial', 'in a property', 'after', 'its own', 'vendor.example', 'xml:lang'] as $gone) {
 			self::assertStringNotContainsString($gone, $out, $gone);
 		}
-		self::assertStringContainsString('its own', $out, 'what a property that is kept holds is its own');
 		self::assertStringContainsString('a city', $out);
+		self::assertStringContainsString('exif:ExposureTime="1/60"', $out);
 
 		// Everything: what describes the picture is what is left, and a second scrub finds nothing.
 		$xmp = TXMP::parse($text);
-		self::assertSame($unknown + 5, $xmp->clearPrivateData());
+		self::assertSame($unknown + 2 + 5, $xmp->clearPrivateData());
 		$round = TXMP::parse($xmp->toPacketText());
 		self::assertSame('1/60', $round->getProperty(TXMP::NS_EXIF, 'ExposureTime'));
 		self::assertSame([], $round->getUnreadData());
@@ -923,6 +941,416 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['one', 'two'], $listed->getProperty(TXMP::NS_MM, 'DerivedFrom'));
 		self::assertSame('expected a structure', $listed->validate()['xmpMM:DerivedFrom']);
 	}
+
+	/** Encodes UTF-8 text as UTF-16 or UTF-32 with no extension: `n`/`v` for 16 bits, `N`/`V` for 32. */
+	private static function encodeUnits(string $text, string $format): string
+	{
+		$out = '';
+		foreach (preg_split('//u', $text, -1, PREG_SPLIT_NO_EMPTY) as $character) {
+			$bytes = array_values(unpack('C*', $character));
+			$code = match (count($bytes)) {
+				1 => $bytes[0],
+				2 => ($bytes[0] & 0x1F) << 6 | $bytes[1] & 0x3F,
+				3 => ($bytes[0] & 0x0F) << 12 | ($bytes[1] & 0x3F) << 6 | $bytes[2] & 0x3F,
+				default => ($bytes[0] & 0x07) << 18 | ($bytes[1] & 0x3F) << 12 | ($bytes[2] & 0x3F) << 6 | $bytes[3] & 0x3F,
+			};
+			if ($code > 0xFFFF && ($format === 'n' || $format === 'v')) {
+				$out .= pack($format . '2', 0xD800 + (($code - 0x10000) >> 10), 0xDC00 + (($code - 0x10000) & 0x3FF));
+			} else {
+				$out .= pack($format, $code);
+			}
+		}
+		return $out;
+	}
+
+	private static function packetHolding(string $properties, string $declarations = ''): string
+	{
+		return '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/"'
+			. ' xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"'
+			. ' xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"' . $declarations . '>' . $properties
+			. '</rdf:Description></rdf:RDF></x:xmpmeta>';
+	}
+
+	public function testAPacketIsCountedInTheEncodingTheParserReads()
+	{
+		// The markup of a packet is counted before the parser sees it, and counted as
+		// bytes.  Declared as UTF-7, a packet writes its `=` and `<` as other bytes: forty
+		// thousand attributes on one tag were counted as none, and the parser compared
+		// each with every other.  A packet is Unicode, and is given to the parser as UTF-8.
+		$attributes = '';
+		for ($i = 0; $i < 8; $i++) {
+			$attributes .= " exif:A$i=\"1\"";
+		}
+		$text = self::packetHolding('<exif:Flash' . $attributes . '/><dc:source>a b, ' . "\u{E9} \u{20AC} \u{1F600}" . '</dc:source>');
+		self::assertNotFalse(TXMP::parse($text));
+		self::assertFalse(TFewAttributesXMP::parse($text), 'eight attributes on one tag, where seven are read');
+		$seven = '<?xml version="1.0" encoding="UTF-7"?>' . str_replace(['=', '<'], ['+AD0-', '+ADw-'], $text);
+		self::assertFalse(TXMP::parse($seven), 'an encoding whose markup is other bytes is no packet');
+		self::assertFalse(TXMP::parse('<?xml version="1.0" encoding="IBM037"?>' . $text));
+		self::assertFalse(TXMP::parse('<?xml version="1.0" encoding="ISO-8859-2"?>' . $text));
+
+		// Latin-1 is the one encoding beside Unicode that is read: each byte is a
+		// character, so it is rewritten as UTF-8 and counted like the others.
+		$latin = self::packetHolding('<exif:Flash' . $attributes . '/><dc:source>caf' . "\xE9" . ' na' . "\xEF" . 've</dc:source>');
+		foreach (['ISO-8859-1', 'iso-8859-1', 'latin1', 'US-ASCII'] as $name) {
+			$xmp = TXMP::parse('<?xml version="1.0" encoding="' . $name . '"?>' . $latin);
+			self::assertNotFalse($xmp, $name);
+			self::assertSame('café naïve', $xmp->getProperty(TXMP::NS_DC, 'source'), $name);
+			self::assertStringContainsString('café naïve', $xmp->toPacketText(), 'and written as UTF-8');
+			self::assertFalse(TFewAttributesXMP::parse('<?xml version="1.0" encoding="' . $name . '"?>' . $latin), $name);
+		}
+		self::assertFalse(TXMP::parse($latin), 'undeclared, those bytes are not UTF-8');
+		self::assertFalse(TXMP::parse("\xFE\xFF" . self::encodeUnits('<?xml version="1.0" encoding="ISO-8859-1"?>' . $text, 'n')), 'UTF-16 is not Latin-1');
+
+		// UTF-16 and UTF-32, in either byte order, with a byte order mark or without one,
+		// are read as the same packet and counted as the same markup.
+		$marks = ['n' => "\xFE\xFF", 'v' => "\xFF\xFE", 'N' => "\x00\x00\xFE\xFF", 'V' => "\xFF\xFE\x00\x00"];
+		foreach ($marks as $format => $mark) {
+			foreach ([$mark, ''] as $prefix) {
+				$encoded = $prefix . self::encodeUnits($text, $format);
+				$xmp = TXMP::parse($encoded);
+				self::assertNotFalse($xmp, "$format " . bin2hex($prefix));
+				self::assertSame("a b, \u{E9} \u{20AC} \u{1F600}", $xmp->getProperty(TXMP::NS_DC, 'source'));
+				self::assertStringContainsString("\u{1F600}", $xmp->toPacketText(), 'and written as UTF-8');
+				self::assertFalse(TFewAttributesXMP::parse($encoded), 'the attributes are counted in the text the parser is given');
+			}
+			$bits = $format === 'n' || $format === 'v' ? 16 : 32;
+			$declared = $mark . self::encodeUnits("<?xml version='1.0' encoding='UTF-$bits' standalone='yes' ?>" . $text, $format);
+			self::assertNotFalse(TXMP::parse($declared), 'a declaration that names the encoding the text is in');
+			self::assertFalse(TXMP::parse($mark . self::encodeUnits('<?xml version="1.0" encoding="UTF-8"?>' . $text, $format)), 'and one that names another');
+		}
+		self::assertNotFalse(TXMP::parse("\xFE\xFF" . self::encodeUnits('<?xml version="1.0" encoding="utf-16BE"?>' . $text, 'n')));
+
+		// Text that is not whole characters of the encoding it opens as is no packet.
+		$sixteen = "\xFE\xFF" . self::encodeUnits($text, 'n');
+		self::assertFalse(TXMP::parse($sixteen . "\x00"), 'half a unit');
+		self::assertFalse(TXMP::parse($sixteen . "\xD8\x00"), 'a high surrogate with nothing after it');
+		self::assertFalse(TXMP::parse($sixteen . "\xD8\x00\x00\x20"), 'or with a character after it');
+		self::assertFalse(TXMP::parse($sixteen . "\xDC\x00"), 'a low surrogate alone');
+		$thirtyTwo = "\x00\x00\xFE\xFF" . self::encodeUnits($text, 'N');
+		self::assertFalse(TXMP::parse($thirtyTwo . "\x00\x11\x00\x00"), 'past the last character there is');
+		self::assertFalse(TXMP::parse($thirtyTwo . "\x00\x00\xD8\x00"), 'a surrogate is no character of UTF-32');
+		// More than one block of it is read, a pair that lies across two blocks included.
+		$long = self::packetHolding('<dc:source>' . str_repeat('ab', 2046) . 'a' . str_repeat("\u{1F600}", 3000) . '</dc:source>');
+		foreach (['n', 'v', 'N'] as $format) {
+			$xmp = TXMP::parse($marks[$format] . self::encodeUnits($long, $format));
+			self::assertSame(4093 + 12000, strlen($xmp->getProperty(TXMP::NS_DC, 'source')), $format);
+		}
+
+		// UTF-8: the byte order mark is stepped over, and the XML declaration is taken off
+		// once it has been held to saying nothing the parser would act on.
+		foreach (["\xEF\xBB\xBF", '<?xml version="1.0"?>', '<?xml version="1.0" encoding="UTF-8"?>', "\xEF\xBB\xBF<?xml version='1.1'\n encoding = 'utf8' standalone=\"no\"?>\n"] as $prefix) {
+			$xmp = TXMP::parse($prefix . $text);
+			self::assertNotFalse($xmp, $prefix);
+			self::assertSame("a b, \u{E9} \u{20AC} \u{1F600}", $xmp->getProperty(TXMP::NS_DC, 'source'));
+		}
+		foreach ([
+			'a declaration naming UTF-16 over UTF-8 text' => '<?xml version="1.0" encoding="UTF-16"?>' . $text,
+			'an encoding hidden behind another' => '<?xml version="1.0" standalone="encoding=\'UTF-8\'" encoding="UTF-7"?>' . $text,
+			'a declaration that does not end' => '<?xml version="1.0" ' . $text,
+			'a second declaration' => '<?xml version="1.0"?><?xml version="1.0" encoding="UTF-7"?>' . $text,
+			'a declaration and nothing else' => '<?xml version="1.0"?>',
+			'a byte order mark and nothing else' => "\xEF\xBB\xBF",
+			'nothing' => '',
+			'a zero byte' => str_replace('a b,', "a\0b,", $text),
+			'bytes that are not UTF-8' => str_replace('a b,', "a\xFFb,", $text),
+		] as $what => $refused) {
+			self::assertFalse(TXMP::parse($refused), $what);
+		}
+
+		// A document type gives attributes defaults, which the parser adds to every tag
+		// they name without the text holding a `=` for any of them: refused before the
+		// parse, where it was refused only after.
+		$defaults = '';
+		for ($i = 0; $i < 40; $i++) {
+			$defaults .= "<!ATTLIST e a$i CDATA 'v'>";
+		}
+		self::assertFalse(TXMP::parse("<!DOCTYPE x [$defaults]>" . str_replace('<exif:Flash', '<e/><exif:Flash', $text)));
+	}
+
+	public function testZeroBytesThatEndAPacketArePaddingAndNoOthersAre()
+	{
+		// A writer of fixed-length fields pads a packet with zero bytes, megabytes of
+		// them in a profile ImageMagick wrote.  Refused for holding a zero byte at all,
+		// such a packet read as absent and its file as holding an unread carrier.
+		$text = '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>' . self::packetHolding('<dc:source>kept</dc:source>')
+			. "\n   \n<?xpacket end=\"w\"?>";
+		foreach ([
+			'one zero byte' => "\0",
+			'megabytes of them' => str_repeat("\0", 4 << 20),
+			'zero bytes among white space' => " \n\0\0\t \0\r\n",
+		] as $what => $padding) {
+			$xmp = TXMP::parse($text . $padding);
+			self::assertNotFalse($xmp, $what);
+			self::assertSame('kept', $xmp->getProperty(TXMP::NS_DC, 'source'), $what);
+			self::assertSame(4, $xmp->getPacketPadding(), 'the padding of the packet is what lies before its trailer');
+			self::assertStringNotContainsString("\0", $xmp->toPacketText(), 'and none of it is written');
+		}
+		$sixteen = TXMP::parse("\xFF\xFE" . self::encodeUnits($text, 'v') . str_repeat("\0", 64));
+		self::assertNotFalse($sixteen, 'zero units after a packet of sixteen-bit units');
+		self::assertSame('kept', $sixteen->getProperty(TXMP::NS_DC, 'source'));
+
+		// The parser reads no further than the first zero byte, so one with anything
+		// behind it but padding makes the text no packet: what followed was neither read
+		// nor counted, and was written back wherever the packet was not changed.
+		foreach ([
+			'text after the zero bytes' => $text . "\0\0SECRET",
+			'markup after them' => $text . "\0" . str_repeat('<a b="c"/>', 8),
+			'a zero byte inside the packet' => str_replace('kept', "ke\0pt", $text),
+			'zero bytes and nothing else' => "\0\0\0\0\0",
+		] as $what => $refused) {
+			self::assertFalse(TXMP::parse($refused), $what);
+		}
+	}
+
+	public function testEveryPropertyIsListedInOneWalkOfThePacket()
+	{
+		// Asked of the packet one at a time, each property was searched for from the top
+		// and its prefix looked up in every description's declarations: four thousand
+		// descriptions took most of a minute.
+		$descriptions = '';
+		for ($i = 0; $i < 1500; $i++) {
+			$descriptions .= "<rdf:Description rdf:about=\"\" xmlns:v$i=\"urn:vendor:$i\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\""
+				. ($i % 2 === 0 ? " v$i:p=\"$i\"><dc:source>$i</dc:source>" : "><v$i:p>$i</v$i:p>") . '</rdf:Description>';
+		}
+		$xmp = TXMP::parse('<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' . $descriptions . '</rdf:RDF>');
+		$properties = $xmp->getProperties();
+		self::assertCount(1501, $properties);
+		self::assertSame('0', $properties['dc:source'], 'the first of a property stated many times is the one that is read');
+		self::assertSame('0', $properties['v0:p']);
+		self::assertSame('1499', $properties['v1499:p']);
+		self::assertCount(1501, $xmp->getPropertyNames());
+		self::assertSame([], $xmp->validate());
+
+		// A property stated in every description is removed in one pass over them.
+		self::assertTrue($xmp->removeProperty(TXMP::NS_DC, 'source'));
+		self::assertFalse($xmp->removeProperty(TXMP::NS_DC, 'source'));
+		self::assertNull($xmp->getProperty(TXMP::NS_DC, 'source'));
+		self::assertTrue($xmp->removeProperty('urn:vendor:0', 'p'), 'in the attribute form');
+		self::assertTrue($xmp->removeProperty('urn:vendor:1', 'p'));
+		self::assertCount(1498, $xmp->getProperties());
+
+		// The form of a property is judged from the node it is read from, whichever form it has.
+		$forms = TXMP::parse(self::packetHolding('<dc:subject><rdf:Seq><rdf:li>a</rdf:li></rdf:Seq></dc:subject><dc:rights><rdf:Alt/></dc:rights>', ' dc:title="a title" dc:format="image/jpeg"'));
+		self::assertSame([
+			'dc:title' => 'expected an rdf:Alt array',
+			'dc:subject' => 'expected an rdf:Bag array, found rdf:Seq',
+			'dc:rights' => 'expected language alternatives',
+		], $forms->validate());
+	}
+
+	public function testTheNamespacesAndNamesXmlKeepsForItselfAreRefusedBeforeAnythingIsChanged()
+	{
+		// The asserts let through what the XML library then refused, with an exception of
+		// its own and after the old value had been removed.
+		$xmp = TXMP::blank();
+		$xmp->setProperty(TXMP::NS_DC, 'source', 'the value that was there');
+		$xmp->setTitle('a title');
+		$before = $xmp->toXml();
+		$refused = static function (callable $edit) use ($xmp, $before): void {
+			try {
+				$edit();
+				self::fail('nothing was refused');
+			} catch (TInvalidDataValueException $e) {
+				self::assertSame($before, $xmp->toXml(), $e->getMessage());
+			}
+		};
+		foreach ([TXMP::NS_XML, TXMP::NS_XMLNS] as $reserved) {
+			$refused(fn () => $xmp->setProperty($reserved, 'source', 'a new value'));
+			$refused(fn () => $xmp->setLangAlt($reserved, 'title', ['x-default' => 'a new title']));
+			$refused(fn () => $xmp->registerNamespace($reserved, 'mine'));
+		}
+		$refused(fn () => $xmp->registerNamespace(TXMP::NS_RDF, 'r'));
+		$refused(fn () => $xmp->registerNamespace(TXMP::NS_X, 'meta'));
+		foreach (['xmlns', 'xml', 'XMLthing', 'rdf', 'x', 'exif'] as $prefix) {
+			$refused(fn () => $xmp->registerNamespace('urn:mine', $prefix));
+		}
+		$refused(fn () => $xmp->registerNamespace(TXMP::NS_DC, 'exif'));
+		// A letter to the pattern, and no letter of a name to the XML library.
+		foreach (["\u{AA}", "a\u{B2}", "\u{1F1}"] as $name) {
+			$refused(fn () => $xmp->setProperty(TXMP::NS_DC, $name, 'a new value'));
+			$refused(fn () => $xmp->setProperty(TXMP::NS_DC, 'source', [$name => 'a field']));
+			$refused(fn () => $xmp->setLangAlt(TXMP::NS_DC, $name, ['x-default' => 'a new title']));
+			$refused(fn () => $xmp->registerNamespace('urn:mine', $name));
+		}
+
+		// What is not reserved is taken as before: a prefix of the caller's, the same one
+		// again, another for a namespace this class knows, a name in another script.
+		$xmp->registerNamespace('urn:mine', 'mine');
+		$xmp->registerNamespace('urn:mine', 'mine');
+		$xmp->registerNamespace(TXMP::NS_DC, 'dublin');
+		$xmp->setProperty('urn:mine', "\u{4E2D}\u{6587}", 'a value');
+		$xmp->setProperty(TXMP::NS_DC, 'source', 'a new value');
+		$round = TXMP::parse($xmp->toPacketText());
+		self::assertSame('a value', $round->getProperty('urn:mine', "\u{4E2D}\u{6587}"));
+		self::assertSame('a new value', $round->getProperty(TXMP::NS_DC, 'source'));
+		self::assertStringContainsString('<dublin:source ', $xmp->toXml());
+	}
+
+	public function testAPropertyThatIsKeptIsHeldToWhatItIsDefinedToHold()
+	{
+		// Kept by its name alone, a property that describes the picture was a place for
+		// any text to outlast a scrub of everything.
+		$sound = '<tiff:Orientation>1</tiff:Orientation><exif:FNumber>28/10</exif:FNumber><exif:ExposureBiasValue> -1/3 </exif:ExposureBiasValue>'
+			. '<exif:ISOSpeedRatings><rdf:Seq><rdf:li>100</rdf:li></rdf:Seq></exif:ISOSpeedRatings>'
+			. '<exif:Flash rdf:parseType="Resource"><exif:Fired>False</exif:Fired><exif:Mode>2</exif:Mode></exif:Flash>'
+			. '<exif:OECF><rdf:Description exif:Columns="2" exif:Rows="1"><exif:Values><rdf:Seq><rdf:li>1/2</rdf:li><rdf:li>.5</rdf:li></rdf:Seq></exif:Values></rdf:Description></exif:OECF>'
+			. '<exif:NativeDigest>256,257,258;0123456789ABCDEF0123456789abcdef</exif:NativeDigest>'
+			. '<photoshop:LegacyIPTCDigest>0123456789ABCDEF0123456789ABCDEF</photoshop:LegacyIPTCDigest>'
+			. '<photoshop:ICCProfile>sRGB IEC61966-2.1</photoshop:ICCProfile><dc:format>image/jpeg</dc:format>'
+			. '<crs:WhiteBalance>As Shot</crs:WhiteBalance><crs:Exposure2012>+0.35</crs:Exposure2012><crs:HasSettings>True</crs:HasSettings>'
+			. '<crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>'
+			. '<crs:PaintBasedCorrections><rdf:Seq><rdf:li rdf:parseType="Resource"><crs:What>Correction</crs:What><crs:CorrectionAmount>1.0</crs:CorrectionAmount>'
+			. '<crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Paint" crs:MaskValue="1"><crs:Dabs><rdf:Seq><rdf:li>d 0.5 0.25</rdf:li><rdf:li>1e-3 2.5E+2</rdf:li></rdf:Seq></crs:Dabs></rdf:li></rdf:Seq></crs:CorrectionMasks>'
+			. '</rdf:li></rdf:Seq></crs:PaintBasedCorrections><crs:Version></crs:Version>';
+		$xmp = TXMP::parse(self::packetHolding($sound, ' tiff:ImageWidth="640" crs:ToneCurveName2012="Linear"'));
+		self::assertSame([], $xmp->getUnreadData());
+		self::assertSame(0, $xmp->clearPrivateData());
+		self::assertCount(18, $xmp->getProperties());
+
+		// One at a time: each is the only thing wrong with its packet.
+		$overfull = [
+			'free text where a number belongs' => '<tiff:Orientation>SECRET</tiff:Orientation>',
+			'a word of another property' => '<tiff:Orientation>As Shot</tiff:Orientation>',
+			'a word no definition lists' => '<crs:WhiteBalance>SECRET</crs:WhiteBalance>',
+			'a format that is no format this library knows' => '<dc:format>SECRET/secret</dc:format>',
+			'more numbers than any setting has' => '<crs:ToneCurvePV2012>' . str_repeat('1 ', 600) . '</crs:ToneCurvePV2012>',
+			'a field of another vocabulary' => '<exif:Flash rdf:parseType="Resource"><q:note xmlns:q="urn:q">SECRET</q:note></exif:Flash>',
+			'a field its own vocabulary does not define' => '<exif:Flash rdf:parseType="Resource"><exif:Names>SECRET</exif:Names></exif:Flash>',
+			'an attribute of another vocabulary' => '<exif:Flash q:note="SECRET" xmlns:q="urn:q"/>',
+			'an attribute in no vocabulary' => '<exif:Flash note="SECRET"/>',
+			'text in a field given as an attribute' => '<exif:Flash exif:Fired="SECRET"/>',
+			'a resource named in place of a value' => '<exif:FNumber rdf:resource="urn:SECRET"/>',
+			'a node given a name' => '<exif:Flash rdf:parseType="Resource" rdf:nodeID="SECRET"><exif:Fired>True</exif:Fired></exif:Flash>',
+			'a parse type that is not a structure' => '<exif:FNumber rdf:parseType="Literal">1</exif:FNumber>',
+			'a language' => '<photoshop:ColorMode xml:lang="x-SECRET">3</photoshop:ColorMode>',
+			'text beside the fields of a structure' => '<exif:Flash rdf:parseType="Resource">SECRET<exif:Fired>True</exif:Fired></exif:Flash>',
+			'text in an item of a list' => '<exif:ISOSpeedRatings><rdf:Seq><rdf:li>SECRET</rdf:li></rdf:Seq></exif:ISOSpeedRatings>',
+			'an element RDF does not build values of' => '<exif:ISOSpeedRatings><rdf:SECRET><rdf:li>100</rdf:li></rdf:SECRET></exif:ISOSpeedRatings>',
+			'text in a section the parser does not read as markup' => '<exif:FNumber><![CDATA[SECRET]]></exif:FNumber>',
+		];
+		foreach ($overfull as $what => $property) {
+			$xmp = TXMP::parse(self::packetHolding($property . '<exif:ExposureTime>1/60</exif:ExposureTime><photoshop:City>a city</photoshop:City>'));
+			self::assertSame(
+				['properties holding more than they are defined to' => '1 of the properties that describe the picture: text, fields or markup their definition has no place for'],
+				$xmp->getUnreadData(),
+				$what
+			);
+			self::assertSame(1, $xmp->clearPrivateData(TPrivacyCategory::Location), $what);
+			self::assertCount(1, $xmp->getUnreadData(), "$what: another category leaves it");
+			self::assertSame(1, $xmp->clearPrivateData(TPrivacyCategory::UnknownBlock), $what);
+			self::assertStringNotContainsString('SECRET', $xmp->toXml(), $what);
+			self::assertStringNotContainsString('As Shot', $xmp->toXml(), $what);
+			self::assertSame('1/60', $xmp->getProperty(TXMP::NS_EXIF, 'ExposureTime'));
+			self::assertSame([], $xmp->getUnreadData());
+			self::assertSame(0, $xmp->clearPrivateData(), $what);
+		}
+
+		// In the attribute form, and stated in two descriptions of which one is sound.
+		$xmp = TXMP::parse('<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:tiff="http://ns.adobe.com/tiff/1.0/">'
+			. '<rdf:Description rdf:about="" tiff:Orientation="SECRET" tiff:ImageWidth="640"/><rdf:Description rdf:about="" tiff:Orientation="1"/></rdf:RDF>');
+		self::assertCount(1, $xmp->getUnreadData());
+		self::assertSame(1, $xmp->clearPrivateData());
+		self::assertSame(['tiff:ImageWidth' => '640', 'tiff:Orientation' => '1'], $xmp->getProperties());
+
+		// What a category removes is still found inside one, and removed by that category
+		// whether the property around it is sound or not.
+		foreach (['', '<exif:Names>SECRET</exif:Names>'] as $unsound) {
+			$xmp = TXMP::parse(self::packetHolding('<crs:Look rdf:parseType="Resource"><crs:Name>a look</crs:Name><crs:UUID>0123</crs:UUID><crs:Amount>1.0</crs:Amount>'
+				. '<crs:Parameters crs:CameraProfile="a camera"><rdf:Description><crs:LensProfileName>a lens</crs:LensProfileName><crs:Exposure2012>+0.35</crs:Exposure2012></rdf:Description></crs:Parameters>'
+				. $unsound . '</crs:Look>'));
+			self::assertSame($unsound === '' ? [] : ['properties holding more than they are defined to'], array_keys($xmp->getUnreadData()));
+			self::assertSame(2, $xmp->clearPrivateData(TPrivacyCategory::CameraModel));
+			self::assertStringNotContainsString('a camera', $xmp->toXml());
+			self::assertStringNotContainsString('a lens', $xmp->toXml());
+			self::assertStringContainsString('a look', $xmp->toXml());
+			self::assertSame(1, $xmp->clearPrivateData(TPrivacyCategory::Description));
+			self::assertSame(1, $xmp->clearPrivateData(TPrivacyCategory::SerialNumber));
+			self::assertSame($unsound === '' ? 0 : 1, $xmp->clearPrivateData());
+			self::assertSame($unsound === '' ? '+0.35' : null, $xmp->getProperty(TXMP::NS_CRS, 'Look')['Parameters']['Exposure2012'] ?? null);
+		}
+	}
+
+	public function testAScrubLeavesNoMarkupThatSaysNothingOfThePicture()
+	{
+		// Text of the writer's choosing in places no property accounts for: the two
+		// instructions that wrap the packet, an instruction named like them inside it, a
+		// namespace declared and used by nothing, a prefix, an element around rdf:RDF, the
+		// language and the base of a description.
+		$text = "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\" owner=\"SECRET-begin\"?>\n"
+			. '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="A toolkit 1.0"><?xpacket SECRET-in-meta?><SECRET-wrapper><x:other><x:xmpmeta>'
+			. '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><?xpacket SECRET-in-rdf?>'
+			. '<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:hid="urn:SECRET-declared"'
+			. ' xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#" xml:lang="x-SECRET-lang" xml:base="urn:SECRET-base">'
+			. '<?xpacket SECRET-in-description?><exif:ExposureTime>1/60</exif:ExposureTime>'
+			. '<SECRET-prefix:Orientation xmlns:SECRET-prefix="http://ns.adobe.com/tiff/1.0/">1</SECRET-prefix:Orientation>'
+			. '<dc:creator><rdf:Seq><rdf:li xmlns:SECRET-deep="urn:deep" xml:lang="en">a creator<!-- kept with it --><bare plain="yes" v:of="theirs" xmlns:v="urn:vendor">text</bare><w:also xmlns:w="urn:other"/></rdf:li></rdf:Seq></dc:creator>'
+			. '</rdf:Description></rdf:RDF></x:xmpmeta></x:other></SECRET-wrapper></x:xmpmeta>' . str_repeat(' ', 300) . '<?xpacket end="w" SECRET-end?>';
+		$xmp = TXMP::parse($text);
+		// Two wrapping instructions, three inside, the language and the base; three
+		// elements around rdf:RDF, the namespace nothing uses, the one under a prefix that
+		// is not its own and the one declared for nothing where the creator is.
+		self::assertSame(['properties of unknown purpose' => '13 items: properties this library does not know, or markup that is no property'], $xmp->getUnreadData());
+		self::assertSame(299, $xmp->getPacketPadding(), 'one of the three hundred being the end of the line');
+
+		// Another category leaves all of it, and says so.
+		self::assertSame(0, $xmp->clearPrivateData(TPrivacyCategory::Location));
+		self::assertStringContainsString('SECRET-wrapper', $xmp->toXml());
+
+		// Asked for, it goes, and the packet is written afresh around what it holds.
+		$xmp->registerNamespace('urn:registered', 'ns1');
+		$before = strlen($xmp->toXml());
+		self::assertSame(13, $xmp->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $xmp->toPacketText();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringStartsWith("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"A toolkit 1.0\"><rdf:RDF ", $out);
+		self::assertStringEndsWith('<?xpacket end="w"?>', $out);
+		self::assertStringContainsString('<tiff:Orientation>1</tiff:Orientation>', $out, 'under the prefix that is its own');
+		// What another category removes is written as it was, a namespace this class does
+		// not know under a numbered prefix that is no one else's.
+		self::assertStringContainsString('<rdf:li xml:lang="en">a creator<!-- kept with it --><bare plain="yes" ns2:of="theirs">text</bare><ns3:also/></rdf:li>', $out);
+		self::assertSame(1, substr_count($out, 'xmlns:exif='), 'each namespace declared once');
+		self::assertSame(0, substr_count($out, 'stEvt'), 'and only those in use');
+		self::assertSame(299 - max(0, strlen($xmp->toXml()) - $before), $xmp->getPacketPadding(), 'the padding gives up what the packet grew by');
+		$round = TXMP::parse($out);
+		self::assertSame(['exif:ExposureTime' => '1/60', 'tiff:Orientation' => '1', 'dc:creator' => ['a creator']], array_map(fn ($value) => is_array($value) ? ['a creator'] : $value, $round->getProperties()));
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame($out, $round->toPacketText(), 'a second scrub changes nothing');
+		self::assertSame(4, $round->clearPrivateData(), 'the creator, the toolkit, and the two namespaces only the creator used');
+		self::assertSame(0, $round->clearPrivateData());
+
+		// Everything at once: what was declared where the creator was goes with it.
+		$xmp = TXMP::parse($text);
+		self::assertSame(12 + 2, $xmp->clearPrivateData());
+		self::assertSame('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/">'
+			. '<rdf:Description rdf:about=""><exif:ExposureTime>1/60</exif:ExposureTime><tiff:Orientation>1</tiff:Orientation></rdf:Description></rdf:RDF></x:xmpmeta>', $xmp->toXml());
+		self::assertSame(0, TXMP::parse($xmp->toPacketText())->clearPrivateData());
+
+		// A packet with no wrapper element is as sound as one with it, and a packet that
+		// needs nothing is not written afresh: it keeps the padding and the layout it had.
+		$bare = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" rdf:about="" exif:FNumber="28/10"/></rdf:RDF>';
+		$xmp = TXMP::parse($bare);
+		self::assertSame([], $xmp->getUnreadData());
+		self::assertSame(0, $xmp->clearPrivateData());
+		self::assertSame($bare, $xmp->toXml());
+		// The wrapping instructions with the quotes of another writer, and a read-only end.
+		$xmp = TXMP::parse("<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d' ?>" . $bare . "<?xpacket end='r'?>");
+		self::assertSame([], $xmp->getUnreadData());
+		self::assertFalse($xmp->getIsWritable());
+		// A packet longer for being written afresh, with no padding to give up.
+		$xmp = TXMP::parse(str_replace(['xmlns:exif', 'exif:FNumber'], ['xmlns:e', 'e:FNumber'], $bare));
+		self::assertSame(1, $xmp->clearPrivateData());
+		self::assertSame(0, $xmp->getPacketPadding());
+		self::assertSame('28/10', $xmp->getProperty(TXMP::NS_EXIF, 'FNumber'));
+	}
+}
+
+/** A packet that reads no tag with more than seven attributes. */
+class TFewAttributesXMP extends TXMP
+{
+	public const MaxAttributes = 7;
 }
 
 /** A packet that shows what it takes each property for. */
@@ -931,6 +1359,8 @@ class TOpenXMP extends TXMP
 	public const PrivacyProperties = parent::PrivacyProperties;
 
 	public const PictureProperties = parent::PictureProperties;
+
+	public const PictureWords = parent::PictureWords;
 
 	public static function category(?string $namespace, string $name): int
 	{

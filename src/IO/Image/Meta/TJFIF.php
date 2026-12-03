@@ -117,7 +117,7 @@ class TJFIF extends TComponent
 		if (is_string($data)) {
 			return $data;
 		}
-		if (is_resource($data)) {
+		if (is_resource($data) && get_resource_type($data) === 'stream') {
 			$data = TStream::fromResource($data, false);
 		}
 		if ($data instanceof StreamInterface) {
@@ -278,7 +278,9 @@ class TJFIF extends TComponent
 	}
 
 	/**
-	 * Indicates whether the JFIF carries a thumbnail image.
+	 * Indicates whether the JFIF carries a thumbnail image: any of its pixels at all.  A
+	 * thumbnail the file cut short is still a copy of part of the picture, and is one for
+	 * a scrub to remove.
 	 * @return bool Whether a thumbnail is present.
 	 */
 	public function hasImage(): bool
@@ -299,11 +301,12 @@ class TJFIF extends TComponent
 	/**
 	 * Builds an image from the thumbnail, in the requested graphics library.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to build in; null for the default.
-	 * @return false|\GdImage|\Imagick The thumbnail image, or false when there is none.
+	 * @return false|\GdImage|\Imagick The thumbnail image, or false when there is none or
+	 *   the file holds fewer of its pixels than it states.
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
-		if (!$this->hasImage()) {
+		if (!$this->hasImage() || strlen($this->getThumbnail()) !== 3 * $this->getXThumbnail() * $this->getYThumbnail()) {
 			return false;
 		}
 		return static::GraphicsClass::fromRgbPixels($this->getThumbnail(), $this->getXThumbnail(), $this->getYThumbnail(), $mode);
@@ -330,8 +333,11 @@ class TJFIF extends TComponent
 	}
 
 	/**
-	 * Writes the JFIF as a binary APP0 payload.
-	 * @throws TInvalidDataValueException When the thumbnail is oversized or malformed.
+	 * Writes the JFIF as a binary APP0 payload.  The thumbnail is written as it is held:
+	 * one a file states and does not hold in full is what {@see parse()} read, and a
+	 * refusal to write it made every write of that file fail, the scrub that would have
+	 * removed it included.
+	 * @throws TInvalidDataValueException When the thumbnail is oversized.
 	 * @return string The JFIF binary data.
 	 */
 	public function toBinary(): string
@@ -341,9 +347,6 @@ class TJFIF extends TComponent
 		$thumbnail = $this->getThumbnail();
 		if ($width > 255 || $height > 255) {
 			throw new TInvalidDataValueException('jfif_thumbnail_over_max', $width, $height);
-		}
-		if (strlen($thumbnail) !== 3 * $width * $height) {
-			throw new TInvalidDataValueException('jfif_thumbnail_invalid_data');
 		}
 		return pack(
 			'a5CCCnnCC',

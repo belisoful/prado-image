@@ -18,12 +18,13 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		// say nothing of, reported and removed when that is asked for.
 		$private = array_merge(...array_values(TOpenIRB::PrivacyResources));
 		self::assertSame($private, array_values(array_unique($private)));
-		self::assertSame(TOpenIRB::KeptResources, array_values(array_unique(TOpenIRB::KeptResources)));
-		self::assertSame([], array_intersect($private, TOpenIRB::KeptResources));
+		$kept = array_keys(TOpenIRB::KeptResources);
+		self::assertSame([], array_intersect($private, $kept));
+		self::assertSame([], array_diff(array_keys(TOpenIRB::KeptFields), $kept), 'only a kept resource has fields it is held to');
 		$carriers = [TPhotoshopResource::IptcNaa, ...TPhotoshopIRB::CarrierCopyResources];
 		foreach ((new \ReflectionClass(TPhotoshopResource::class))->getConstants() as $name => $id) {
 			if (is_int($id) && $id >= 0x03E8) {
-				$lists = (int) in_array($id, $private, true) + (int) in_array($id, TOpenIRB::KeptResources, true) + (int) in_array($id, $carriers, true);
+				$lists = (int) in_array($id, $private, true) + (int) in_array($id, $kept, true) + (int) in_array($id, $carriers, true);
 				self::assertSame(1, $lists, "$name is in one list");
 				self::assertTrue(TOpenIRB::known($id), $name);
 			}
@@ -40,7 +41,7 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 			$irb->setResource(new TPhotoshopResource(TPhotoshopResource::DocumentIds, pack('N', 77)));
 			$irb->setResource(new TPhotoshopResource(0x03E9, 'a print record'));
 			$irb->setResource(new TPhotoshopResource(0x0FA0, 'a plug-in resource'));
-			$irb->setResource(new TPhotoshopResource(2000, 'a path', 'the name of the path'));
+			$irb->setResource(new TPhotoshopResource(2000, pack('n', 6) . str_repeat("\0", 24), 'the name of the path'));
 			return TPhotoshopIRB::parse($irb->toBinary());
 		};
 		$ids = static fn (TPhotoshopIRB $irb): array => array_map(static fn (TPhotoshopResource $r): int => $r->getId(), $irb->getResources());
@@ -63,6 +64,173 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		self::assertSame(6, $irb->clearPrivateData());
 		self::assertSame([TPhotoshopResource::ResolutionInfo, 2000], $ids($irb));
 		self::assertSame(0, TPhotoshopIRB::parse($irb->toBinary())->clearPrivateData());
+	}
+
+	public function testAKeptResourceIsHeldToTheFormItIsKeptFor()
+	{
+		// Kept by its number alone, a resource held whatever was put under it: the
+		// resolution, the guides, the profile, a path and the print flags of a block all
+		// came through a scrub of everything as text.  Each is kept for a form, and one
+		// that is not of that form is something else under its number.
+		$curve = pack('n*', 0, ...array_fill(0, 11, 0xFFFF), ...[1000, 0]);
+		$screen = pack('NnNn', 53 << 16, 1, 45 << 16, 1) . "\0\0\0\0\0\1";
+		$profile = pack('N', 132) . str_repeat("\0", 32) . 'acsp' . str_repeat("\0", 92);
+		$sound = [
+			[TPhotoshopResource::ResolutionInfo, pack('NnnNnn', 72 << 16, 1, 2, 72 << 16, 1, 2)],
+			[0x03F3, str_repeat("\0\1", 4)],
+			[0x03F3, str_repeat("\0\1", 4) . "\0"],
+			[TPhotoshopResource::GrayscaleHalftone, $screen],
+			[TPhotoshopResource::ColorHalftone, str_repeat($screen, 4)],
+			[0x03F6, str_repeat($screen, 2)],
+			[TPhotoshopResource::GrayscaleTransferFunction, $curve],
+			[TPhotoshopResource::ColorTransferFunction, str_repeat($curve, 4)],
+			[0x03F9, str_repeat($curve, 3)],
+			[0x03FB, "\0\1"],
+			[0x03FE, "\0\1\1"],
+			[0x0400, "\0\0"],
+			[0x0402, pack('n*', 0, 1, 1, 8000)],
+			[TPhotoshopResource::JpegQuality, pack('nnn', 0xFFFC, 0x0101, 3)],
+			[TPhotoshopResource::JpegQuality, pack('nnn', 8, 0, 1) . "\1"],
+			[TPhotoshopResource::GridAndGuides, pack('NNNN', 1, 576, 576, 2) . pack('NC', 100, 0) . pack('NC', 200, 1)],
+			[TPhotoshopResource::GlobalAngle, pack('N', 30)],
+			[TPhotoshopResource::ICCProfile, $profile],
+			[TPhotoshopResource::ICCUntagged, "\1"],
+			[0x0412, "\1"],
+			[0x0416, "\0\1"],
+			[0x0417, "\xFF\xFF"],
+			[TPhotoshopResource::GlobalAltitude, pack('N', 30)],
+			[0x041D, pack('N*', 1, 2)],
+			[0x0426, pack('n', 1) . str_repeat("\0", 12)],
+			[0x0428, pack('N', 1) . pack('E', 1.0)],
+			[0x2710, pack('n', 1) . str_repeat("\0", 8)],
+			[2000, pack('n', 6) . str_repeat("\0", 24) . pack('n', 8) . str_repeat("\0", 24)],
+			[2997, ''],
+		];
+		foreach ($sound as [$id, $data]) {
+			$irb = TPhotoshopIRB::parse((new TOpenIRB())->with($id, $data)->toBinary());
+			self::assertSame([], $irb->getUnreadData(), sprintf('0x%04X of %d bytes', $id, strlen($data)));
+			self::assertSame(0, $irb->clearPrivateData(), sprintf('0x%04X', $id));
+			self::assertSame($data, $irb->getResource($id)->getData());
+		}
+
+		$unsound = [
+			'text the length of a resolution' => [TPhotoshopResource::ResolutionInfo, 'SECRET-16-bytes!'],
+			'a resolution too long' => [TPhotoshopResource::ResolutionInfo, str_repeat("\0", 17)],
+			'a resolution too short' => [TPhotoshopResource::ResolutionInfo, str_repeat("\0", 15)],
+			'a print flag that is no flag' => [0x03F3, "\0\0\0\0\0\0\0\2"],
+			'a screen and a byte' => [0x03F6, $screen . "\0"],
+			'a screen in no unit' => [TPhotoshopResource::GrayscaleHalftone, substr_replace($screen, pack('n', 3), 4, 2)],
+			'the second screen ending in no flag' => [0x03F6, $screen . substr($screen, 0, 17) . "\7"],
+			'a curve past its top' => [TPhotoshopResource::GrayscaleTransferFunction, substr_replace($curve, pack('n', 1001), 4, 2)],
+			'a curve under its bottom' => [TPhotoshopResource::GrayscaleTransferFunction, substr_replace($curve, pack('n', 0xFFFE), 4, 2)],
+			'the third curve of text' => [TPhotoshopResource::ColorTransferFunction, str_repeat($curve, 2) . str_pad('SECRET', 28, '.') . $curve],
+			'a layer in a group no document has' => [0x0402, pack('n*', 0, 8001)],
+			'more layers than a document has' => [0x0402, str_repeat("\0", 16002)],
+			'a quality that is none' => [TPhotoshopResource::JpegQuality, pack('nnn', 17, 0, 1)],
+			'guides that are not the number stated' => [TPhotoshopResource::GridAndGuides, pack('NNNN', 1, 576, 576, 3) . str_repeat("\0", 10)],
+			'guides of no version' => [TPhotoshopResource::GridAndGuides, pack('NNNN', 2, 576, 576, 0)],
+			'text under the guides' => [TPhotoshopResource::GridAndGuides, str_pad('SECRET', 21, '.')],
+			'a profile with no signature' => [TPhotoshopResource::ICCProfile, pack('N', 132) . str_repeat("\0", 128)],
+			'a profile of another length' => [TPhotoshopResource::ICCProfile, $profile . 'SECRET'],
+			'a flag that is none' => [TPhotoshopResource::ICCUntagged, 'S'],
+			'more channels than a document has' => [0x041D, str_repeat("\0", 228)],
+			'a print scale of no style' => [0x0426, pack('n', 3) . str_repeat("\0", 12)],
+			'an aspect ratio of no version' => [0x0428, 'SECRET-12byt'],
+			'print flags of no version' => [0x2710, 'SECRET-10.'],
+			'a path cut short' => [2000, pack('n', 6) . str_repeat("\0", 25)],
+			'a path record of no kind' => [2000, pack('n', 9) . str_repeat("\0", 24)],
+			'text under a path' => [2001, str_pad('SECRET', 26, '.')],
+		];
+		foreach ($unsound as $what => [$id, $data]) {
+			$irb = TPhotoshopIRB::parse((new TOpenIRB())->with(TPhotoshopResource::GlobalAngle, pack('N', 30))->with($id, $data)->toBinary());
+			$unread = $irb->getUnreadData();
+			self::assertSame(['resources holding more than they are defined to'], array_keys($unread), $what);
+			self::assertStringStartsWith('1 of them, ' . strlen($data) . ' bytes', current($unread), $what);
+			self::assertSame([], $irb->getUnreadData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock), $what);
+			self::assertSame(0, $irb->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock), $what);
+			self::assertNotNull($irb->getResource($id), $what);
+			self::assertSame(1, $irb->clearPrivateData(TPrivacyCategory::UnknownBlock), $what);
+			self::assertNull($irb->getResource($id), $what);
+			self::assertCount(1, $irb, $what);
+			self::assertSame(0, TPhotoshopIRB::parse($irb->toBinary())->clearPrivateData(), $what);
+		}
+
+		// The three whose form is their writer's own are not kept, there being nothing
+		// to hold them to.
+		foreach ([0x03FA, 0x03FD, 0x0413] as $id) {
+			self::assertFalse(TOpenIRB::known($id));
+		}
+	}
+
+	public function testBytesNoResourceOwnsAreWrittenBackUntilAScrubDropsThem()
+	{
+		// The reader finds each resource by its signature and steps over what lies
+		// between.  Those bytes were written back by a file that was only read, the block
+		// being kept as read, and no scrub could see them.
+		$resource = static fn (int $id, string $data): string => '8BIM' . pack('n', $id) . "\0\0" . pack('N', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+		$angle = $resource(TPhotoshopResource::GlobalAngle, pack('N', 30));
+		$flag = $resource(TPhotoshopResource::CopyrightFlag, "\1");   // an odd length, and its pad byte
+		$url = $resource(TPhotoshopResource::Url, 'https://example.org/');
+		$block = 'BEFORE' . $angle . "\0\0" . $flag . 'BETWEEN' . $url . 'AFTER' . $resource(TPhotoshopResource::GlobalAltitude, pack('N', 30)) . "\0\0\0";
+
+		$irb = TPhotoshopIRB::parse($block);
+		self::assertCount(4, $irb);
+		self::assertSame(18, $irb->getLooseLength());
+		// Written with them where they lay; zeros between resources are padding and are
+		// not carried.
+		$written = 'BEFORE' . $angle . $flag . 'BETWEEN' . $url . 'AFTER' . $resource(TPhotoshopResource::GlobalAltitude, pack('N', 30));
+		self::assertSame($written, $irb->toBinary());
+		self::assertSame($written, TPhotoshopIRB::parse($written)->toBinary(), 'the same block read again');
+		self::assertSame(['bytes no resource owns' => '18 bytes: before the first resource, between two, or after the last'], $irb->getUnreadData());
+		self::assertSame([], $irb->getUnreadData(TPrivacyCategory::Location));
+
+		// A scrub of one category leaves them, and they stay where they lay whatever
+		// becomes of the resources beside them.
+		self::assertSame(0, $irb->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($written, $irb->toBinary());
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::CopyrightFlag, "\0"));
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::GlobalAngle, pack('N', 45)));
+		self::assertSame(18, $irb->getLooseLength());
+		self::assertStringContainsString("\0\0\0\1\0\0BETWEEN8BIM", $irb->toBinary());
+		self::assertTrue($irb->removeResource(TPhotoshopResource::Url));
+		self::assertStringContainsString("\0\0\0\1\0\0BETWEENAFTER8BIM", $irb->toBinary());
+		self::assertTrue($irb->removeResource(TPhotoshopResource::GlobalAngle));
+		self::assertTrue($irb->removeResource(TPhotoshopResource::CopyrightFlag));
+		self::assertStringStartsWith('BEFOREBETWEENAFTER8BIM', $irb->toBinary());
+		self::assertFalse($irb->removeResource(TPhotoshopResource::CopyrightFlag));
+		self::assertSame(18, $irb->getLooseLength());
+
+		// Asked for what it does not know, a scrub drops them: once, and for good.
+		self::assertSame(1, $irb->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(0, $irb->getLooseLength());
+		self::assertSame($resource(TPhotoshopResource::GlobalAltitude, pack('N', 30)), $irb->toBinary());
+		self::assertSame([], $irb->getUnreadData());
+		self::assertSame(0, $irb->clearPrivateData());
+
+		// A pad byte is the one byte after an odd length; what follows it, and the start of
+		// a resource the block ends inside, are nobody's.
+		$irb = TPhotoshopIRB::parse($flag . "\0X" . $angle . 'cut8BIM' . "\4");
+		self::assertSame(10, $irb->getLooseLength());
+		self::assertSame($flag . "\0X" . $angle . 'cut8BIM' . "\4", $irb->toBinary());
+		// What stands where the pad byte should be is not one.
+		$unpadded = TPhotoshopIRB::parse(substr($flag, 0, -1) . 'X' . $angle);
+		self::assertSame(1, $unpadded->getLooseLength());
+		self::assertSame($flag . 'X' . $angle, $unpadded->toBinary());
+		self::assertSame(2, TPhotoshopIRB::parse(substr($flag, 0, -1) . $angle)->count(), 'a block with no pad byte');
+		self::assertSame(0, TPhotoshopIRB::parse(substr($flag, 0, -1) . $angle)->getLooseLength());
+
+		// In a JPEG the block is the file's until something is removed from it.
+		$jpeg = "\xFF\xD8" . "\xFF\xED" . pack('n', 2 + 14 + strlen($block)) . "Photoshop 3.0\0" . $block . "\xFF\xD9";
+		$file = Prado\IO\Image\TJPEG::fromString($jpeg);
+		self::assertSame($jpeg, $file->toBinary());
+		self::assertSame(['PhotoshopIRB bytes no resource owns'], array_keys($file->getUnreadData()));
+		self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($jpeg, $file->toBinary());
+		self::assertGreaterThan(0, $file->clearPrivateData());
+		foreach (['BEFORE', 'BETWEEN', 'AFTER'] as $bytes) {
+			self::assertStringNotContainsString($bytes, $file->toBinary());
+		}
+		self::assertSame([], $file->getUnreadData());
 	}
 
 	private function jpegBytes(int $w = 24, int $h = 16): string
@@ -349,8 +517,16 @@ class TOpenIRB extends TPhotoshopIRB
 
 	public const KeptResources = parent::KeptResources;
 
+	public const KeptFields = parent::KeptFields;
+
 	public static function known(int $id): bool
 	{
 		return static::isKnownResource($id);
+	}
+
+	public function with(int $id, string $data): static
+	{
+		$this->setResource(new TPhotoshopResource($id, $data));
+		return $this;
 	}
 }

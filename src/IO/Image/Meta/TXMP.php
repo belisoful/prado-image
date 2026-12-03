@@ -10,7 +10,7 @@
 
 namespace Prado\IO\Image\Meta;
 
-use Prado\Exceptions\TConfigurationException;
+use Prado\Exceptions\TIOException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\IConformable;
 use Prado\IO\Image\TConformanceCategory;
@@ -211,6 +211,43 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 
 	public const TextPattern = '/^[\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]*$/Du';
 
+	/**
+	 * @var array<string, array{0: int, 1: string, 2: int}> How a packet that is not UTF-8
+	 *   begins: for each opening, the bytes of a code unit, the {@see unpack()} code of one
+	 *   and the length of the byte order mark to step over.  The four-byte openings come
+	 *   first, since UTF-32 in the low-byte-first order begins as UTF-16 does.
+	 */
+	protected const UnicodeSignatures = [
+		"\x00\x00\xFE\xFF" => [4, 'N', 4],
+		"\xFF\xFE\x00\x00" => [4, 'V', 4],
+		"\x00\x00\x00<" => [4, 'N', 0],
+		"<\x00\x00\x00" => [4, 'V', 0],
+		"\xFE\xFF" => [2, 'n', 2],
+		"\xFF\xFE" => [2, 'v', 2],
+		"\x00<" => [2, 'n', 0],
+		"<\x00" => [2, 'v', 0],
+	];
+
+	/**
+	 * @var string The XML declaration a packet may begin with, and nothing looser: the
+	 *   version, then the encoding, whose name is the first group, then whether the
+	 *   document stands alone.
+	 */
+	protected const DeclarationPattern = '/^<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*["\']1\.[0-9]+["\']'
+		. '(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*["\']([A-Za-z][A-Za-z0-9._\-]*)["\'])?'
+		. '(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*["\'](?:yes|no)["\'])?[ \t\r\n]*\?>/';
+
+	/**
+	 * @var string[] The names, in capitals, under which a packet may declare itself
+	 *   Latin-1, or the ASCII that is its lower half.  Every other encoding that is not
+	 *   Unicode is refused: read by the parser, its markup is not the bytes that were
+	 *   counted.
+	 */
+	protected const LatinEncodings = ['ISO-8859-1', 'ISO_8859-1', 'ISO-LATIN-1', 'LATIN1', 'L1', 'US-ASCII', 'ASCII'];
+
+	/** The namespace of namespace declarations themselves, which no property can be in. */
+	public const NS_XMLNS = 'http://www.w3.org/2000/xmlns/';
+
 	/** @var string What a property name, a field name or a prefix may be: an XML name with no colon. */
 	public const NamePattern = '/^[\pL_][\pL\pN_.\-]*$/Du';
 
@@ -237,13 +274,13 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 
 	/**
 	 * Builds the minimal x:xmpmeta / rdf:RDF skeleton.
-	 * @throws TConfigurationException When ext-dom is not loaded.
+	 * @throws TIOException When ext-dom is not loaded.
 	 * @return \DOMDocument The blank packet DOM.
 	 */
 	protected static function blankDom(): \DOMDocument
 	{
 		if (!static::hasDom()) {
-			throw new TConfigurationException('xmp_dom_required');
+			throw new TIOException('xmp_dom_required');
 		}
 		$dom = new \DOMDocument('1.0', 'UTF-8');
 		$meta = $dom->createElementNS(self::NS_X, 'x:xmpmeta');
@@ -268,26 +305,34 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * document type is where entities are declared: the parser keeps a reference to one as
 	 * a node, so its own guard against expansion never sees it, and reading a property's
 	 * text then expands every reference, in memory the limit does not count until the text
-	 * comes back: a packet of a few kilobytes read as hundreds of megabytes.
+	 * comes back: a packet of a few kilobytes read as hundreds of megabytes.  It is also
+	 * where attributes are given defaults, which the parser adds to every tag they name
+	 * without the text holding a `=` for any of them.
 	 *
 	 * Nor is one with more markup than {@see allowsMarkup()} takes: it reads as absent,
 	 * as metadata over a ceiling does, and its container reports it as a carrier that
-	 * was not read.
-	 * @return false|static The parsed XMP, or false when the text is empty, the XML does
-	 *   not parse, it declares a document type, it holds more markup than is read, or it
-	 *   carries no rdf:RDF element.
+	 * was not read.  The markup is counted in the text {@see normalizeText()} answers,
+	 * which is the text the parser is then given: UTF-8, with no XML declaration to say
+	 * it is anything else.
+	 * @return false|static The parsed XMP, or false when the text is empty, is in no
+	 *   encoding a packet has, the XML does not parse, it declares a document type, it
+	 *   holds more markup than is read, or it carries no rdf:RDF element.
 	 */
 	public static function parse(string $xml): false|static
 	{
-		if ($xml === '' || !static::hasDom() || !static::allowsMarkup($xml)) {
-			return false;   // DOMDocument::loadXML() throws a \ValueError on an empty source
+		if (!static::hasDom()) {
+			return false;
+		}
+		$xml = static::normalizeText($xml);
+		if ($xml === null || !static::allowsMarkup($xml)) {
+			return false;
 		}
 		$dom = new \DOMDocument('1.0', 'UTF-8');
 		$useErrors = libxml_use_internal_errors(true);
 		$loaded = $dom->loadXML($xml);
 		libxml_clear_errors();
 		libxml_use_internal_errors($useErrors);
-		if (!$loaded || $dom->doctype !== null || $dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
+		if (!$loaded || $dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
 			return false;
 		}
 		$xmp = new static($dom);
@@ -298,6 +343,124 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$xmp->_packetPadding = $end === false ? 0 : max(0, $end - strlen(rtrim(substr($xml, 0, $end), " \t\r\n")) - 1);
 		$xmp->_writable = $end === false || substr($xml, $end + 15, 1) !== 'r';
 		return $xmp;
+	}
+
+	/**
+	 * Answers the text of a packet as the UTF-8 the parser is given, or null for text that
+	 * is no packet.  A packet is Unicode: UTF-8, or UTF-16 or UTF-32 in either byte order,
+	 * told by its byte order mark or by the zero bytes beside its first `<`, and those two
+	 * are rewritten as UTF-8 here.  The XML declaration is taken off, having been held to
+	 * naming that same encoding, and a second one is refused.  One encoding that is not
+	 * Unicode is read as well, because writers use it and a byte of it is a character
+	 * whatever the byte: Latin-1 ({@see LatinEncodings}), rewritten as UTF-8 like the others.
+	 *
+	 * This is what makes {@see allowsMarkup()} a count of what the parser will see.  The
+	 * parser otherwise decides the encoding for itself, from the first four bytes and from
+	 * the declaration: a packet declared as UTF-7 writes its `<` and `=` as other bytes, so
+	 * that forty thousand attributes on one tag were counted as none; so does one in a
+	 * 16-bit encoding or in EBCDIC.  With no declaration, no byte order mark and no zero
+	 * byte the parser reads UTF-8 and nothing else.  A document type is refused here
+	 * rather than after the parse, for the defaults it gives attributes.
+	 *
+	 * Zero bytes that end the text, with or without white space among them, are the
+	 * padding a writer of fixed-length fields leaves and are taken off; a zero byte with
+	 * anything else after it makes the text no packet, since the parser reads no further
+	 * than the first and what followed would be neither read nor counted.
+	 * @param string $xml The packet text as it was stored.
+	 * @return ?string The text as UTF-8 without its XML declaration, or null.
+	 */
+	protected static function normalizeText(string $xml): ?string
+	{
+		$bits = 8;
+		foreach (self::UnicodeSignatures as $signature => [$width, $format, $skip]) {
+			if (str_starts_with($xml, (string) $signature)) {
+				$xml = static::decodeUnits(substr($xml, $skip), $width, $format);
+				$bits = $width * 8;
+				break;
+			}
+		}
+		if ($xml === null) {
+			return null;
+		}
+		if (str_starts_with($xml, "\xEF\xBB\xBF")) {
+			$xml = substr($xml, 3);
+		}
+		$zero = strpos($xml, "\0");
+		if ($zero !== false) {
+			// Zero bytes after a packet are padding, and the parser has always stopped at
+			// the first.  With anything else behind it, a zero byte hides that from the
+			// parser and from the count alike.
+			if (strspn($xml, "\0 \t\r\n", $zero) !== strlen($xml) - $zero) {
+				return null;
+			}
+			$xml = substr($xml, 0, $zero);
+		}
+		if (str_contains($xml, '<!DOCTYPE')) {
+			return null;
+		}
+		if (preg_match('/^<\?xml[ \t\r\n]/', $xml) === 1) {
+			if (preg_match(self::DeclarationPattern, $xml, $match) !== 1) {
+				return null;
+			}
+			$encoding = $match[1] ?? '';
+			$xml = substr($xml, strlen($match[0]));
+			if ($bits === 8 && in_array(strtoupper($encoding), self::LatinEncodings, true)) {
+				$xml = (string) preg_replace_callback(
+					'/[\x80-\xFF]/',
+					static fn (array $byte): string => chr(0xC0 | (ord($byte[0]) >> 6)) . chr(0x80 | (ord($byte[0]) & 0x3F)),
+					$xml,
+				);
+			} elseif (preg_match($bits === 8 ? '/^(?:UTF-?8)?$/Di' : '/^(?:UTF-?' . $bits . '(?:[BL]E)?)?$/Di', $encoding) !== 1) {
+				return null;
+			}
+			if (preg_match('/^<\?xml[ \t\r\n]/', $xml) === 1) {
+				return null;   // the parser would take this one for the declaration
+			}
+		}
+		return $xml === '' ? null : $xml;   // DOMDocument::loadXML() throws a \ValueError on an empty source
+	}
+
+	/**
+	 * Rewrites UTF-16 or UTF-32 text as UTF-8, a block at a time and without an extension.
+	 * @param string $text The text, after any byte order mark.
+	 * @param int $width The bytes of one code unit: 2 or 4.
+	 * @param string $format The {@see unpack()} code of one unit in the text's byte order.
+	 * @return ?string The text as UTF-8, or null when it is not whole units, a surrogate
+	 *   stands without its pair, or a unit is no character.
+	 */
+	protected static function decodeUnits(string $text, int $width, string $format): ?string
+	{
+		$length = strlen($text);
+		if ($length % $width !== 0) {
+			return null;
+		}
+		$decoded = [];
+		$high = null;
+		for ($offset = 0; $offset < $length; $offset += 8192) {
+			$block = '';
+			foreach (unpack($format . '*', substr($text, $offset, 8192)) as $unit) {
+				if ($high !== null) {
+					if ($unit < 0xDC00 || $unit > 0xDFFF) {
+						return null;
+					}
+					$unit = 0x10000 + (($high - 0xD800) << 10) + ($unit - 0xDC00);
+					$high = null;
+				} elseif ($width === 2 && $unit >= 0xD800 && $unit <= 0xDBFF) {
+					$high = $unit;
+					continue;
+				} elseif ($unit > 0x10FFFF || ($unit >= 0xD800 && $unit <= 0xDFFF)) {
+					return null;
+				}
+				$block .= match (true) {
+					$unit < 0x80 => chr($unit),
+					$unit < 0x800 => chr(0xC0 | $unit >> 6) . chr(0x80 | $unit & 0x3F),
+					$unit < 0x10000 => chr(0xE0 | $unit >> 12) . chr(0x80 | $unit >> 6 & 0x3F) . chr(0x80 | $unit & 0x3F),
+					default => chr(0xF0 | $unit >> 18) . chr(0x80 | $unit >> 12 & 0x3F) . chr(0x80 | $unit >> 6 & 0x3F) . chr(0x80 | $unit & 0x3F),
+				};
+			}
+			$decoded[] = $block;
+		}
+		return $high === null ? implode('', $decoded) : null;
 	}
 
 	/**
@@ -391,11 +554,24 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * {@see Prefixes}.
 	 * @param string $namespace The namespace URI.
 	 * @param string $prefix The prefix.
+	 * @throws TInvalidDataValueException When the namespace or the prefix is one no schema
+	 *   can have: among them the namespaces of RDF and of the packet's wrapper, the
+	 *   prefixes XML keeps for itself, which begin `xml`, and a prefix that already names
+	 *   another namespace.
 	 */
 	public function registerNamespace(string $namespace, string $prefix): void
 	{
 		self::assertNamespace($namespace);
 		self::assertName($prefix);
+		if ($namespace === self::NS_RDF || $namespace === self::NS_X) {
+			throw new TInvalidDataValueException('xmp_namespace_invalid', $namespace);
+		}
+		// One prefix names one namespace: a packet written with two under the same one
+		// would say of each property that it is in the other.
+		$taken = array_search($prefix, $this->_prefixes + self::Prefixes, true);
+		if (stripos($prefix, 'xml') === 0 || $prefix === 'rdf' || $prefix === 'x' || ($taken !== false && $taken !== $namespace)) {
+			throw new TInvalidDataValueException('xmp_name_invalid', $prefix);
+		}
 		$this->_prefixes[$namespace] = $prefix;
 	}
 
@@ -427,25 +603,39 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * Refuses a name no XML element, attribute or prefix can have.
+	 * Refuses a name no XML element, attribute or prefix can have.  The pattern says what
+	 * a name is made of; which letters and digits those are is the XML library's to say,
+	 * and it is asked, since a name it refuses when the property is made is refused after
+	 * the old value has gone.
 	 * @param string $name The property name, field name or prefix.
 	 * @throws TInvalidDataValueException When it is not a name.
 	 */
 	protected static function assertName(string $name): void
 	{
-		if (preg_match(self::NamePattern, $name) !== 1) {
+		$named = preg_match(self::NamePattern, $name) === 1;
+		if ($named) {
+			try {
+				(new \DOMDocument())->createElementNS('urn:x', 'x:' . $name);
+			} catch (\DOMException) {
+				$named = false;
+			}
+		}
+		if (!$named) {
 			throw new TInvalidDataValueException('xmp_name_invalid', $name);
 		}
 	}
 
 	/**
-	 * Refuses a namespace that is empty or is not text a packet can hold.
+	 * Refuses a namespace that is empty, is not text a packet can hold, or is one of the
+	 * two XML keeps for itself: nothing but `xml:lang` and its like is in the first, and
+	 * nothing but a namespace declaration in the second.
 	 * @param string $namespace The namespace URI.
 	 * @throws TInvalidDataValueException When it cannot name a schema.
 	 */
 	protected static function assertNamespace(string $namespace): void
 	{
-		if (preg_match(self::TextPattern, $namespace) !== 1 || preg_match('/^\S+$/u', $namespace) !== 1) {
+		if (preg_match(self::TextPattern, $namespace) !== 1 || preg_match('/^\S+$/u', $namespace) !== 1
+			|| $namespace === self::NS_XML || $namespace === self::NS_XMLNS) {
 			throw new TInvalidDataValueException('xmp_namespace_invalid', $namespace);
 		}
 	}
@@ -982,10 +1172,32 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	public function getProperties(): array
 	{
 		$properties = [];
-		foreach ($this->getPropertyNames() as [$namespace, $name]) {
-			$properties[$this->prefixFor($namespace) . ':' . $name] = $this->getProperty($namespace, $name);
+		foreach ($this->getLabelledNodes() as $label => $node) {
+			$properties[$label] = $node instanceof \DOMAttr ? $node->value : $this->readNode($node);
 		}
 		return $properties;
+	}
+
+	/**
+	 * Lists the node each top-level property is read from, under the name it is shown by.
+	 * The packet is walked once and its namespace declarations are read once, and only
+	 * when a property is in a namespace that is neither registered nor canonical: asked
+	 * of {@see prefixFor()} and {@see getProperty()} for each property in turn, both went
+	 * through every description again, so that four thousand descriptions took a minute.
+	 * @return array<string, \DOMAttr|\DOMElement> The first node of each property by its
+	 *   `prefix:name`, in document order; where two namespaces are shown under one prefix,
+	 *   the later property of a name.
+	 */
+	protected function getLabelledNodes(): array
+	{
+		$labelled = [];
+		$declared = null;
+		foreach ($this->getPropertyNodes() as [$node]) {
+			$namespace = $node->namespaceURI;
+			$prefix = $this->_prefixes[$namespace] ?? self::Prefixes[$namespace] ?? $this->declaredPrefix($namespace, $declared ??= $this->getDeclaredPrefixes());
+			$labelled[$prefix . ':' . $node->localName] = $node;
+		}
+		return $labelled;
 	}
 
 	/**
@@ -1013,7 +1225,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$nodes = [];
 		foreach ($this->getDescriptions() as $description) {
 			foreach (self::propertyNodesOf($description) as $key => $found) {
-				$nodes[$key] = array_merge($nodes[$key] ?? [], $found);
+				foreach ($found as $node) {
+					$nodes[$key][] = $node;   // one at a time: merged, the list was copied for every description
+				}
 			}
 		}
 		return $nodes;
@@ -1053,14 +1267,21 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function removeProperty(string $namespace, string $name): bool
 	{
+		// One pass over the descriptions: found again from the top after each removal, a
+		// property stated in every description cost the square of their number.
 		$removed = false;
-		while (($existing = $this->findProperty($namespace, $name)) !== null) {
-			if ($existing instanceof \DOMAttr) {
-				$existing->ownerElement->removeAttributeNode($existing);
-			} else {
-				$existing->parentNode->removeChild($existing);
+		foreach ($this->getDescriptions() as $description) {
+			$attribute = $description->getAttributeNodeNS($namespace, $name);
+			if ($attribute instanceof \DOMAttr) {
+				$description->removeAttributeNode($attribute);
+				$removed = true;
 			}
-			$removed = true;
+			foreach (iterator_to_array($description->childNodes) as $node) {
+				if ($node instanceof \DOMElement && $node->namespaceURI === $namespace && $node->localName === $name) {
+					$description->removeChild($node);
+					$removed = true;
+				}
+			}
 		}
 		return $removed;
 	}
@@ -1102,6 +1323,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			// and Microsoft's People Tagging (MPRI:PersonDisplayName) beneath MP:RegionInfo.
 			[self::NS_MWG_RS, 'Regions'], [self::NS_MP, 'RegionInfo'],
 			[self::NS_TIFF, 'Artist'], [self::NS_TIFF, 'Copyright'],
+			[self::NS_CRS, 'Copyright'], [self::NS_CRS, 'ContactInfo'],   // of a preset or a look
 			[self::NS_EXIF, 'CameraOwnerName'], [self::NS_EXIFEX, 'CameraOwnerName'],
 			[self::NS_EXIFEX, 'Photographer'], [self::NS_EXIFEX, 'ImageEditor'],
 			[self::NS_EXIF_AUX, 'OwnerName'], [self::NS_XMP, 'Author'], [self::NS_PDF, 'Author'],
@@ -1115,6 +1337,11 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_XMP, 'Label'], [self::NS_XMP, 'Rating'], [self::NS_XMP, 'Nickname'],
 			[self::NS_EXIF, 'UserComment'], [self::NS_TIFF, 'ImageDescription'],
 			[self::NS_EXIF, 'RelatedSoundFile'], [self::NS_EXIFEX, 'Title'], [self::NS_CRS, 'RawFileName'],
+			// What a raw converter's presets, looks, local corrections and masks are called,
+			// and where on the writer's disk the converter kept its cache.
+			[self::NS_CRS, 'Cluster'], [self::NS_CRS, 'LookName'], [self::NS_CRS, 'Description'], [self::NS_CRS, 'Group'],
+			[self::NS_CRS, 'Name'], [self::NS_CRS, 'ShortName'], [self::NS_CRS, 'SortName'], [self::NS_CRS, 'CorrectionName'],
+			[self::NS_CRS, 'MaskName'], [self::NS_CRS, 'NegativeCachePath'],
 			[self::NS_DC, 'relation'], [self::NS_DC, 'source'], [self::NS_XMP, 'BaseURL'],
 			[self::NS_PDF, 'Keywords'], [self::NS_PDF, 'Title'], [self::NS_PDF, 'Subject'],
 		],
@@ -1123,6 +1350,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_EXIF, 'LensMake'], [self::NS_EXIF, 'LensModel'], [self::NS_EXIF, 'LensSpecification'],
 			[self::NS_EXIFEX, 'LensMake'], [self::NS_EXIFEX, 'LensModel'], [self::NS_EXIFEX, 'LensSpecification'],
 			[self::NS_EXIF_AUX, 'Lens'], [self::NS_EXIF_AUX, 'LensInfo'], [self::NS_EXIF_AUX, 'LensID'],
+			// The camera and the lens again, as the profiles a raw converter chose for them.
+			[self::NS_CRS, 'CameraProfile'], [self::NS_CRS, 'CameraProfileDigest'], [self::NS_CRS, 'CameraModelRestriction'],
+			[self::NS_CRS, 'LensProfileName'], [self::NS_CRS, 'LensProfileFilename'], [self::NS_CRS, 'LensProfileDigest'],
+			[self::NS_CRS, 'LensProfileMatchKeyCameraModelName'], [self::NS_CRS, 'LensProfileMatchKeyExifMake'],
+			[self::NS_CRS, 'LensProfileMatchKeyExifModel'], [self::NS_CRS, 'LensProfileMatchKeyLensID'],
+			[self::NS_CRS, 'LensProfileMatchKeyLensInfo'], [self::NS_CRS, 'LensProfileMatchKeyLensName'],
 		],
 		TPrivacyCategory::SerialNumber => [
 			[self::NS_EXIF, 'BodySerialNumber'], [self::NS_EXIF, 'LensSerialNumber'], [self::NS_EXIF, 'ImageUniqueID'],
@@ -1134,6 +1367,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_MM, 'ManagedFrom'], [self::NS_MM, 'RenditionOf'], [self::NS_MM, 'VersionID'], [self::NS_MM, 'Versions'],
 			[self::NS_IPTC_EXT, 'DigitalImageGUID'], [self::NS_IPTC_EXT, 'RegistryId'],
 			[self::NS_DC, 'identifier'], [self::NS_XMP, 'Identifier'],
+			[self::NS_CRS, 'UUID'], [self::NS_CRS, 'CorrectionSyncID'], [self::NS_CRS, 'MaskSyncID'],
 		],
 		TPrivacyCategory::Timestamp => [
 			[self::NS_XMP, 'CreateDate'], [self::NS_XMP, 'ModifyDate'], [self::NS_XMP, 'MetadataDate'],
@@ -1162,12 +1396,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	];
 
 	/**
-	 * @var array<string, string[]|true> The properties that describe the picture and stay
-	 *   through a scrub, by namespace: the ones named, or every one of a namespace that
-	 *   holds nothing else -- but for those {@see PrivacyProperties} names, which a
-	 *   category removes all the same.  With the properties of that list they are every
+	 * @var array<string, string[]> The properties that describe the picture and stay
+	 *   through a scrub, by namespace, with the fields their structures are made of.  No
+	 *   namespace is kept whole: a raw converter's holds the names of the camera, the lens
+	 *   and the writer's files beside its settings, and those are in
+	 *   {@see PrivacyProperties}.  With the properties of that list these are every
 	 *   property this class knows: any other is of unknown purpose, reported as such and
-	 *   removed when that is asked for.
+	 *   removed when that is asked for.  And each is kept only for holding what a setting
+	 *   or a measurement is ({@see isSettingText()}); the properties whose definition is
+	 *   text of the writer's choosing are not here.
 	 */
 	protected const PictureProperties = [
 		self::NS_TIFF => [
@@ -1178,7 +1415,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		],
 		self::NS_EXIF => [
 			'ExifVersion', 'FlashpixVersion', 'ColorSpace', 'ComponentsConfiguration', 'CompressedBitsPerPixel',
-			'PixelXDimension', 'PixelYDimension', 'ExposureTime', 'FNumber', 'ExposureProgram', 'SpectralSensitivity',
+			'PixelXDimension', 'PixelYDimension', 'ExposureTime', 'FNumber', 'ExposureProgram',
 			'ISOSpeedRatings', 'OECF', 'ShutterSpeedValue', 'ApertureValue', 'BrightnessValue', 'ExposureBiasValue',
 			'MaxApertureValue', 'SubjectDistance', 'MeteringMode', 'LightSource', 'Flash', 'FocalLength', 'SubjectArea',
 			'FlashEnergy', 'SpatialFrequencyResponse', 'FocalPlaneXResolution', 'FocalPlaneYResolution',
@@ -1186,6 +1423,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			'CFAPattern', 'CustomRendered', 'ExposureMode', 'WhiteBalance', 'DigitalZoomRatio', 'FocalLengthIn35mmFilm',
 			'SceneCaptureType', 'GainControl', 'Contrast', 'Saturation', 'Sharpness', 'DeviceSettingDescription',
 			'SubjectDistanceRange', 'NativeDigest',
+			// The fields of exif:Flash, and of the tables: the numbers of each, not the
+			// names a table gives its columns or the settings a device describes in words.
+			'Fired', 'Return', 'Mode', 'Function', 'RedEyeMode', 'Columns', 'Rows', 'Values',
 		],
 		self::NS_EXIFEX => [
 			'PhotographicSensitivity', 'SensitivityType', 'StandardOutputSensitivity', 'RecommendedExposureIndex',
@@ -1197,30 +1437,179 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			'LateralChromaticAberrationCorrectionAlreadyApplied', 'VignetteCorrectionAlreadyApplied',
 			'IsMergedHDR', 'IsMergedPanorama',
 		],
-		self::NS_CRS => true,     // how a raw converter renders the picture
-		self::NS_GPANO => true,   // how a panorama is projected
+		// How a raw converter renders the picture: its settings, and the fields of its
+		// local corrections, masks and looks.
+		self::NS_CRS => [
+			'Active', 'Alpha', 'AlreadyApplied', 'Amount', 'Angle', 'AreaComponents', 'AreaModels', 'AutoBrightness',
+			'AutoContrast', 'AutoExposure', 'AutoLateralCA', 'AutoShadows', 'AutoTone', 'AutoToneDigest',
+			'AutoToneDigestNoSat', 'AutoWhiteVersion', 'BaseHighlightGuideInputDigest', 'BaseHighlightGuideTable',
+			'BaseHighlightGuideVersion', 'BaseLayeredDepthInputDigest', 'BaseLayeredDepthTable', 'BaseLayeredDepthVersion',
+			'BaseRawDepthInputDigest', 'BaseRawDepthTable', 'BaseRawDepthVersion', 'Blacks2012', 'BlueHue', 'BlueSaturation',
+			'BlurAmount', 'BokehAspect', 'BokehRotation', 'BokehShape', 'BokehShapeDetail', 'Bottom', 'Brightness',
+			'CatEyeAmount', 'CatEyeScale', 'CenterValue', 'CenterWeight', 'ChromaticAberrationB', 'ChromaticAberrationR',
+			'CircularGradientBasedCorrections', 'Clarity', 'Clarity2012', 'ClipboardAspectRatio', 'ClipboardOrientation',
+			'ColorAmount', 'ColorGradeBlending', 'ColorGradeGlobalHue', 'ColorGradeGlobalLum', 'ColorGradeGlobalSat',
+			'ColorGradeHighlightLum', 'ColorGradeMidtoneHue', 'ColorGradeMidtoneLum', 'ColorGradeMidtoneSat',
+			'ColorGradeShadowLum', 'ColorNoiseReduction', 'ColorNoiseReductionDetail', 'ColorNoiseReductionSmoothness',
+			'ColorRangeMaskAreaSampleInfo', 'ColorVariance', 'CompatibleVersion', 'Contrast', 'Contrast2012',
+			'ConvertToGrayscale', 'Converter', 'CorrectionActive', 'CorrectionAmount', 'CorrectionMasks',
+			'CorrectionRangeMask', 'CropAngle', 'CropBottom', 'CropConstrainToUnitSquare', 'CropConstrainToWarp',
+			'CropHeight', 'CropLeft', 'CropRight', 'CropTop', 'CropUnit', 'CropUnits', 'CropWidth', 'DNGIgnoreSidecars',
+			'Dabs', 'DefaultAutoGray', 'DefaultAutoTone', 'DefaultsSpecificToISO', 'DefaultsSpecificToSerial', 'Defringe',
+			'DefringeGreenAmount', 'DefringeGreenHueHi', 'DefringeGreenHueLo', 'DefringePurpleAmount', 'DefringePurpleHueHi',
+			'DefringePurpleHueLo', 'Dehaze', 'DepthBasedCorrections', 'DepthFeather', 'DepthMapInfo', 'DepthMax', 'DepthMin',
+			'DepthSource', 'Exposure', 'Exposure2012', 'Feather', 'FillLight', 'Flipped', 'Flow', 'FocalRange',
+			'FocalRangeSource', 'FullX', 'FullY', 'GradientBasedCorrections', 'GrainAmount', 'GrainFrequency', 'GrainSeed',
+			'GrainSize', 'GrayMixerAqua', 'GrayMixerBlue', 'GrayMixerGreen', 'GrayMixerMagenta', 'GrayMixerOrange',
+			'GrayMixerPurple', 'GrayMixerRed', 'GrayMixerYellow', 'GreenHue', 'GreenSaturation', 'HDREditMode', 'HDRMaxValue',
+			'HasCrop', 'HasSettings', 'Highlight2012', 'HighlightRecovery', 'Highlights2012', 'HighlightsBoost',
+			'HighlightsThreshold', 'HueAdjustmentAqua', 'HueAdjustmentBlue', 'HueAdjustmentGreen', 'HueAdjustmentMagenta',
+			'HueAdjustmentOrange', 'HueAdjustmentPurple', 'HueAdjustmentRed', 'HueAdjustmentYellow', 'IncrementalTemperature',
+			'IncrementalTint', 'InputDigest', 'Invert', 'JPEGHandling', 'LabMax', 'LabMin', 'Left', 'LensBlur',
+			'LensManualDistortionAmount', 'LensProfileChromaticAberrationScale', 'LensProfileDistortionScale',
+			'LensProfileEnable', 'LensProfileIsEmbedded', 'LensProfileMatchKeyIsRaw', 'LensProfileMatchKeySensorFormatFactor',
+			'LensProfileSetup', 'LensProfileVignettingScale', 'LocalBlacks2012', 'LocalBrightness', 'LocalClarity',
+			'LocalClarity2012', 'LocalContrast', 'LocalContrast2012', 'LocalCorrectedDepth', 'LocalCurveRefineSaturation',
+			'LocalDefringe', 'LocalDehaze', 'LocalExposure', 'LocalExposure2012', 'LocalHighlights2012', 'LocalHue',
+			'LocalLuminanceNoise', 'LocalMoire', 'LocalSaturation', 'LocalShadows2012', 'LocalSharpness', 'LocalTemperature',
+			'LocalTexture', 'LocalTint', 'LocalToningHue', 'LocalToningSaturation', 'LocalWhites2012', 'Look', 'LookTable',
+			'LumEq', 'LumFeather', 'LumMax', 'LumMin', 'LumRange', 'LuminanceAdjustmentAqua', 'LuminanceAdjustmentBlue',
+			'LuminanceAdjustmentGreen', 'LuminanceAdjustmentMagenta', 'LuminanceAdjustmentOrange',
+			'LuminanceAdjustmentPurple', 'LuminanceAdjustmentRed', 'LuminanceAdjustmentYellow', 'LuminanceDepthSampleInfo',
+			'LuminanceNoiseReductionContrast', 'LuminanceNoiseReductionDetail', 'LuminanceSmoothing', 'MaskActive',
+			'MaskBlendMode', 'MaskDigest', 'MaskGroupBasedCorrections', 'MaskInverted', 'MaskSubType', 'MaskValue',
+			'MaskVersion', 'Masks', 'Method', 'Midpoint', 'MoireFilter', 'NegativeCacheLargePreviewSize',
+			'NegativeCacheMaximumSize', 'OffsetY', 'Opacity', 'Origin', 'OverrideLookVignette', 'PaintBasedCorrections',
+			'Parameters', 'ParametricDarks', 'ParametricHighlightSplit', 'ParametricHighlights', 'ParametricLights',
+			'ParametricMidtoneSplit', 'ParametricShadowSplit', 'ParametricShadows', 'PerimeterValue', 'PerspectiveAspect',
+			'PerspectiveHorizontal', 'PerspectiveRotate', 'PerspectiveScale', 'PerspectiveUpright', 'PerspectiveVertical',
+			'PerspectiveX', 'PerspectiveY', 'PointColors', 'PostCropVignetteAmount', 'PostCropVignetteFeather',
+			'PostCropVignetteHighlightContrast', 'PostCropVignetteMidpoint', 'PostCropVignetteRoundness',
+			'PostCropVignetteStyle', 'PresetType', 'ProcessVersion', 'RGBMax', 'RGBMin', 'Radius', 'RangeMaskMapInfo',
+			'RedEyeInfo', 'RedHue', 'RedSaturation', 'ReferencePoint', 'RetouchAreas', 'RetouchInfo', 'Right', 'Roundness',
+			'SDRBlend', 'SDRBrightness', 'SDRContrast', 'SDRHighlights', 'SDRShadows', 'SDRWhites', 'SampleType',
+			'SampledArea', 'SampledRange', 'Saturation', 'SaturationAdjustmentAqua', 'SaturationAdjustmentBlue',
+			'SaturationAdjustmentGreen', 'SaturationAdjustmentMagenta', 'SaturationAdjustmentOrange',
+			'SaturationAdjustmentPurple', 'SaturationAdjustmentRed', 'SaturationAdjustmentYellow', 'Seed', 'ShadowTint',
+			'Shadows', 'Shadows2012', 'SharpenDetail', 'SharpenEdgeMasking', 'SharpenRadius', 'Sharpness', 'SizeX', 'SizeY',
+			'Smoothness', 'SourceState', 'SourceX', 'SphericalAberration', 'SplitToningBalance', 'SplitToningHighlightHue',
+			'SplitToningHighlightSaturation', 'SplitToningShadowHue', 'SplitToningShadowSaturation', 'SpotType',
+			'SubjectRange', 'SupportsAmount', 'SupportsColor', 'SupportsHighDynamicRange', 'SupportsMonochrome',
+			'SupportsNormalDynamicRange', 'SupportsOutputReferred', 'SupportsSceneReferred', 'TIFFHandling', 'Temperature',
+			'Texture', 'Tint', 'ToggleStyleAmount', 'ToggleStyleDigest', 'ToneCurve', 'ToneCurveBlue', 'ToneCurveGreen',
+			'ToneCurveName', 'ToneCurveName2012', 'ToneCurvePV2012', 'ToneCurvePV2012Blue', 'ToneCurvePV2012Green',
+			'ToneCurvePV2012Red', 'ToneCurveRed', 'ToneMapStrength', 'Top', 'Type', 'UprightCenterMode', 'UprightCenterNormX',
+			'UprightCenterNormY', 'UprightDependentDigest', 'UprightFocalLength35mm', 'UprightFocalMode',
+			'UprightFourSegmentsCount', 'UprightFourSegments_0', 'UprightFourSegments_1', 'UprightFourSegments_2',
+			'UprightFourSegments_3', 'UprightGuidedDependentDigest', 'UprightPreview', 'UprightTransformCount',
+			'UprightTransform_0', 'UprightTransform_1', 'UprightTransform_2', 'UprightTransform_3', 'UprightTransform_4',
+			'UprightTransform_5', 'UprightVersion', 'Version', 'Vibrance', 'VignetteAmount', 'VignetteMidpoint', 'What',
+			'WhiteBalance', 'Whites2012', 'WholeImageArea', 'X', 'Y', 'ZeroX', 'ZeroY',
+		],
+		// How a panorama is projected.
+		self::NS_GPANO => [
+			'CroppedAreaImageHeightPixels', 'CroppedAreaImageWidthPixels', 'CroppedAreaLeftPixels', 'CroppedAreaTopPixels',
+			'ExposureLockUsed', 'FullPanoHeightPixels', 'FullPanoWidthPixels', 'InitialCameraDolly',
+			'InitialHorizontalFOVDegrees', 'InitialVerticalFOVDegrees', 'InitialViewHeadingDegrees',
+			'InitialViewPitchDegrees', 'InitialViewRollDegrees', 'LargestValidInteriorRectHeight',
+			'LargestValidInteriorRectLeft', 'LargestValidInteriorRectTop', 'LargestValidInteriorRectWidth',
+			'PoseHeadingDegrees', 'PosePitchDegrees', 'PoseRollDegrees', 'ProjectionType', 'SourcePhotosCount',
+			'UsePanoramaViewer',
+		],
 		self::NS_PHOTOSHOP => ['ColorMode', 'ICCProfile', 'LegacyIPTCDigest', 'Urgency'],
 		self::NS_DC => ['format'],
 		self::NS_NOTE => ['HasExtendedXMP'],
 	];
 
+	/**
+	 * @var string What a property that is kept may hold whatever it is: nothing, a
+	 *   boolean, a digest of thirty-two hexadecimal digits with or without the list of
+	 *   tags it was taken over, or numbers -- whole, decimal or rational, one or a list,
+	 *   after the one letter a brush stroke begins with.
+	 */
+	protected const SettingPattern = '/^(?:|[Tt]rue|[Ff]alse|(?:[0-9]+(?:,[0-9]+)*;)?[0-9A-Fa-f]{32}'
+		. '|(?:[A-Za-z] )?[+\-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+\-]?[0-9]+)?(?:[ ,;\/]+[+\-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+\-]?[0-9]+)?)*)$/D';
+
+	/** @var int The longest text of numbers a kept property may hold. */
+	protected const MaxSettingLength = 1024;
+
+	/**
+	 * @var array<string, string[]> The words a kept property may hold in place of a
+	 *   number, by its namespace, a space and its name: the few each definition lists.
+	 *   A word that is not listed here is text of the writer's choosing as far as this
+	 *   class can tell, and the property holding it is of unknown purpose.
+	 */
+	protected const PictureWords = [
+		self::NS_DC . ' format' => [
+			'image/jpeg', 'image/tiff', 'image/png', 'image/apng', 'image/webp', 'image/gif', 'image/heic', 'image/heif',
+			'image/avif', 'image/jxl', 'image/dng', 'image/x-adobe-dng', 'image/vnd.adobe.photoshop',
+			'application/vnd.adobe.photoshop', 'video/mp4', 'video/quicktime', 'video/x-msvideo', 'video/avi',
+		],
+		self::NS_PHOTOSHOP . ' ICCProfile' => [
+			'sRGB IEC61966-2.1', 'Adobe RGB (1998)', 'Display P3', 'ProPhoto RGB', 'Dot Gain 20%', 'Gray Gamma 2.2',
+			'U.S. Web Coated (SWOP) v2',
+		],
+		self::NS_EXIFEX . ' InteroperabilityIndex' => ['R98', 'R03', 'THM'],
+		self::NS_GPANO . ' ProjectionType' => ['equirectangular', 'cylindrical'],
+		self::NS_CRS . ' WhiteBalance' => ['As Shot', 'Auto', 'Daylight', 'Cloudy', 'Shade', 'Tungsten', 'Fluorescent', 'Flash', 'Custom'],
+		self::NS_CRS . ' ToneCurveName' => ['Linear', 'Medium Contrast', 'Strong Contrast', 'Custom'],
+		self::NS_CRS . ' ToneCurveName2012' => ['Linear', 'Medium Contrast', 'Strong Contrast', 'Custom'],
+		self::NS_CRS . ' LensProfileSetup' => ['LensDefaults', 'Auto', 'Custom'],
+		self::NS_CRS . ' PresetType' => ['Normal', 'Look'],
+		self::NS_CRS . ' What' => ['Correction', 'Mask/Gradient', 'Mask/CircularGradient', 'Mask/Paint', 'Mask/Image', 'Mask/Range'],
+		self::NS_CRS . ' SpotType' => ['clone', 'heal'],
+		self::NS_CRS . ' SourceState' => ['sourceInvalid', 'sourceSetExplicitly', 'sourceAutoComputed'],
+		self::NS_CRS . ' Method' => ['gaussian', 'poisson'],
+		self::NS_CRS . ' MoireFilter' => ['Off', 'On'],
+	];
+
+	/**
+	 * @var string The data of the two processing instructions a packet is wrapped in: the
+	 *   one that begins it, with or without the byte order mark, and the one that ends it.
+	 *   Any other processing instruction, and either of these holding more, is markup of
+	 *   no known purpose.
+	 */
+	protected const WrapperPattern = '/^(?:begin=(["\'])(?:\xEF\xBB\xBF)?\1[ \t\r\n]+id=(["\'])' . self::XPACKET_ID . '\2|end=(["\'])[wr]\3)[ \t\r\n]*$/D';
+
 	/** @var ?array<string, int> The category that removes each property of {@see PrivacyProperties}, by namespace, a space and name; built when first asked. */
 	private static ?array $_propertyCategories = null;
 
+	/** @var ?array<string, true> The properties of {@see PictureProperties}, by namespace, a space and name; built with the categories. */
+	private static ?array $_pictureProperties = null;
+
 	/**
 	 * Reports what the packet holds that is of no purpose this class knows: properties
-	 * in no list of it, and markup that is no property at all ({@see classifyNodes()}).
+	 * in no list of it and markup that is no property at all ({@see classifyNodes()},
+	 * {@see findLooseMarkup()}), and properties that describe the picture holding what
+	 * their definition does not.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report.
 	 * @return array<string, string> What is unread, by name.
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
-		$unknown = array_filter($this->classifyNodes(), static fn (array $found): bool => $found[1] === TPrivacyCategory::UnknownBlock);
-		if ($unknown === [] || ($types & TPrivacyCategory::UnknownBlock) === 0) {
+		if (($types & TPrivacyCategory::UnknownBlock) === 0) {
 			return [];
 		}
-		$count = count($unknown);
-		return ['properties of unknown purpose' => sprintf('%d item%s: properties this library does not know, or markup that is no property', $count, $count === 1 ? '' : 's')];
+		$count = $this->findLooseMarkup();
+		$overfull = [];
+		foreach ($this->classifyNodes() as $found) {
+			if ($found[1] !== TPrivacyCategory::UnknownBlock) {
+				continue;
+			}
+			if (isset($found[3])) {
+				$overfull[$found[2]] = true;
+			} else {
+				$count++;
+			}
+		}
+		$report = [];
+		if ($count > 0) {
+			$report['properties of unknown purpose'] = sprintf('%d item%s: properties this library does not know, or markup that is no property', $count, $count === 1 ? '' : 's');
+		}
+		if ($overfull !== []) {
+			$report['properties holding more than they are defined to'] = sprintf('%d of the properties that describe the picture: text, fields or markup their definition has no place for', count($overfull));
+		}
+		return $report;
 	}
 
 	/**
@@ -1242,6 +1631,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 					self::$_propertyCategories["$uri $local"] = $flag;
 				}
 			}
+			self::$_pictureProperties = [];
+			foreach (self::PictureProperties as $uri => $names) {
+				foreach ($names as $local) {
+					self::$_pictureProperties["$uri $local"] = true;
+				}
+			}
 		}
 		if ($namespace === self::NS_EXIF && ($name === 'GPSTimeStamp' || $name === 'GPSDateStamp')) {
 			// When the position was fixed is a time as much as it is part of the position:
@@ -1258,8 +1653,210 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		if ($namespace === self::NS_MM) {
 			return TPrivacyCategory::SerialNumber;   // the identifiers and the history of a document
 		}
-		$kept = self::PictureProperties[(string) $namespace] ?? [];   // an attribute may be in no namespace
-		return $kept === true || in_array($name, $kept, true) ? 0 : TPrivacyCategory::UnknownBlock;
+		return isset(self::$_pictureProperties["$namespace $name"]) ? 0 : TPrivacyCategory::UnknownBlock;   // an attribute may be in no namespace
+	}
+
+	/**
+	 * Tells whether text is what a property that is kept may hold: a setting or a
+	 * measurement ({@see SettingPattern}), or one of the words its definition lists
+	 * ({@see PictureWords}).  A property is kept for describing the picture, and one that
+	 * holds a sentence instead describes something else: kept by its name alone, an
+	 * orientation or a format was a place for any text to outlast a scrub.
+	 * @param string $key The namespace of the property or field, a space and its name.
+	 * @param string $text Its text.
+	 * @return bool Whether the text is within the definition.
+	 */
+	protected static function isSettingText(string $key, string $text): bool
+	{
+		$text = trim($text, " \t\r\n");
+		return (strlen($text) <= self::MaxSettingLength && preg_match(self::SettingPattern, $text) === 1)
+			|| in_array($text, self::PictureWords[$key] ?? [], true);
+	}
+
+	/**
+	 * Goes through a property that is kept and tells whether it holds only what its
+	 * definition has a place for: the RDF elements a value is built of, fields that are
+	 * themselves kept, and text that {@see isSettingText() is a setting}.  A field that is
+	 * a property a category removes is noted for that category, and a comment or a
+	 * processing instruction as markup of no known purpose, as they always were.
+	 * Anything else -- a field of another vocabulary, an `rdf:resource` or an `xml:lang`,
+	 * text beside the fields of a structure -- is not this property's, and the property
+	 * is then no longer one this class knows.
+	 * @param \DOMElement $property The property element.
+	 * @param array<int, array{0: \DOMNode, 1: int, 2: ?string, 3?: true}> $found What
+	 *   {@see classifyNodes()} has found, to which the fields a category removes are added.
+	 * @return bool Whether the property holds to its definition.
+	 */
+	protected static function classifyHeld(\DOMElement $property, array &$found): bool
+	{
+		$sound = true;
+		$pending = [[$property, $property]];
+		while ($pending !== []) {
+			[$node, $field] = array_pop($pending);
+			foreach ($node->attributes as $attribute) {
+				if ($attribute->namespaceURI === self::NS_RDF) {
+					$sound = $sound && $attribute->localName === 'parseType' && $attribute->value === 'Resource';
+					continue;
+				}
+				$held = self::propertyCategory($attribute->namespaceURI, $attribute->localName);
+				if ($held === 0) {
+					$sound = $sound && self::isSettingText($attribute->namespaceURI . ' ' . $attribute->localName, $attribute->value);
+				} elseif ($held === TPrivacyCategory::UnknownBlock) {
+					$sound = false;
+				} else {
+					$found[] = [$attribute, $held, null];
+				}
+			}
+			$elements = 0;
+			$text = '';
+			foreach ($node->childNodes as $child) {
+				if ($child instanceof \DOMComment || $child instanceof \DOMProcessingInstruction) {
+					$found[] = [$child, TPrivacyCategory::UnknownBlock, null];
+				} elseif (!$child instanceof \DOMElement) {
+					$text .= $child->nodeValue;
+				} elseif ($child->namespaceURI === self::NS_RDF) {
+					$elements++;
+					$sound = $sound && in_array($child->localName, ['Alt', 'Bag', 'Seq', 'li', 'Description', 'value'], true);
+					$pending[] = [$child, $field];
+				} else {
+					$elements++;
+					$held = self::propertyCategory($child->namespaceURI, $child->localName);
+					if ($held === 0) {
+						$pending[] = [$child, $child];
+					} elseif ($held === TPrivacyCategory::UnknownBlock) {
+						$sound = false;
+					} else {
+						$found[] = [$child, $held, null];
+					}
+				}
+			}
+			$sound = $sound && ($elements > 0 ? trim($text) === '' : self::isSettingText($field->namespaceURI . ' ' . $field->localName, $text));
+		}
+		return $sound;
+	}
+
+	/**
+	 * Counts the markup that says nothing of the picture and is no node a scrub could
+	 * take out: an element wrapped around `rdf:RDF` other than the one `x:xmpmeta`, a
+	 * namespace declared and used by nothing, and a namespace this class knows under a
+	 * prefix other than its own.  Each is text of the writer's choosing -- the name of the
+	 * element, the address, the prefix -- in a place no property accounts for.  A
+	 * namespace this class does not know is the business of whatever uses it, and is
+	 * counted here only once nothing does.
+	 * @return int The number of such elements and declarations.
+	 */
+	protected function findLooseMarkup(): int
+	{
+		$loose = 0;
+		$wrappers = 0;
+		for ($outer = $this->getRdf()->parentNode; $outer instanceof \DOMElement; $outer = $outer->parentNode) {
+			if ($outer->namespaceURI !== self::NS_X || $outer->localName !== 'xmpmeta' || ++$wrappers > 1) {
+				$loose++;
+			}
+		}
+		$xpath = new \DOMXPath($this->_dom);
+		$declared = [];
+		$used = [];
+		foreach ($xpath->query('//*') as $element) {
+			foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
+				if ($node->namespaceURI !== null) {
+					$used[$node->prefix . ' ' . $node->namespaceURI] = true;
+				}
+			}
+			// What the element declares and what its own name and attributes use, read
+			// from a copy that stands alone, as readDeclarations() reads them.
+			foreach ($xpath->query('namespace::*', $element->cloneNode(false)) as $declaration) {
+				$declared[($declaration->localName === 'xmlns' ? '' : $declaration->localName) . ' ' . $declaration->nodeValue] = true;
+			}
+		}
+		$known = [self::NS_RDF => 'rdf', self::NS_X => 'x', self::NS_XML => 'xml'] + $this->_prefixes + self::Prefixes;
+		foreach (array_keys($declared) as $pair) {
+			[$prefix, $namespace] = explode(' ', $pair, 2);
+			$loose += (int) (isset($known[$namespace]) ? $known[$namespace] !== $prefix : !isset($used[$pair]));
+		}
+		return $loose;
+	}
+
+	/**
+	 * Writes the packet afresh from what it holds, leaving out the {@see findLooseMarkup()
+	 * markup that says nothing}: one `x:xmpmeta` around one `rdf:RDF`, each namespace in
+	 * use declared once on that, under its own prefix where this class knows it and a
+	 * numbered one that is no other namespace's where it does not, and every element, attribute and piece of text
+	 * under `rdf:RDF` made again in its place.  The toolkit named on the wrapper stays
+	 * where a scrub has left it.  Nothing a declaration can be removed with reaches one
+	 * that is merely unused, so the packet is made without it instead.
+	 */
+	protected function rebuild(): void
+	{
+		$rdf = $this->getRdf();
+		$toolkit = '';
+		for ($outer = $rdf->parentNode; $outer instanceof \DOMElement && $toolkit === ''; $outer = $outer->parentNode) {
+			$toolkit = $outer->getAttributeNS(self::NS_X, 'xmptk');
+		}
+		$prefixes = [self::NS_RDF => 'rdf', self::NS_X => 'x', self::NS_XML => 'xml'];
+		$unknown = [];
+		foreach ((new \DOMXPath($this->_dom))->query('.//*', $rdf) as $element) {
+			foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
+				$namespace = (string) $node->namespaceURI;
+				$prefix = $this->_prefixes[$namespace] ?? self::Prefixes[$namespace] ?? null;
+				if ($prefix !== null) {
+					$prefixes += [$namespace => $prefix];
+				} elseif ($namespace !== '') {
+					$unknown[$namespace] = true;
+				}
+			}
+		}
+		$number = 0;
+		foreach (array_keys(array_diff_key($unknown, $prefixes)) as $namespace) {
+			do {
+				$prefix = 'ns' . ++$number;
+			} while (in_array($prefix, $prefixes + $this->_prefixes, true));
+			$prefixes[$namespace] = $prefix;
+		}
+		$meta = $this->_dom->createElementNS(self::NS_X, 'x:xmpmeta');
+		$old = $this->_dom->documentElement;   // held until it has been read: let go, what it holds is freed
+		$this->_dom->replaceChild($meta, $old);
+		if ($toolkit !== '') {
+			$meta->setAttributeNS(self::NS_X, 'x:xmptk', $toolkit);
+		}
+		$fresh = $this->_dom->createElementNS(self::NS_RDF, 'rdf:RDF');
+		$meta->appendChild($fresh);
+		foreach (array_slice($prefixes, 3, null, true) as $namespace => $prefix) {
+			$fresh->setAttributeNS(self::NS_XMLNS, 'xmlns:' . $prefix, $namespace);
+		}
+		$this->copyChildren($rdf, $fresh, $prefixes);
+	}
+
+	/**
+	 * Makes the children of one element again under another, each element and attribute
+	 * under the prefix given for its namespace.  An element is added to the packet before
+	 * anything is put in it, which is what lets it use the declarations already there.
+	 * @param \DOMElement $from The element whose children are read.
+	 * @param \DOMElement $to The element they are made under.
+	 * @param array<string, string> $prefixes The prefix of each namespace in use.
+	 */
+	protected function copyChildren(\DOMElement $from, \DOMElement $to, array $prefixes): void
+	{
+		foreach ($from->childNodes as $child) {
+			if (!$child instanceof \DOMElement) {
+				$to->appendChild($child->cloneNode(true));
+				continue;
+			}
+			$namespace = $child->namespaceURI;
+			$copy = $namespace === null
+				? $this->_dom->createElement($child->localName)
+				: $this->_dom->createElementNS($namespace, $prefixes[$namespace] . ':' . $child->localName);
+			$to->appendChild($copy);
+			foreach ($child->attributes as $attribute) {
+				$namespace = $attribute->namespaceURI;
+				if ($namespace === null) {
+					$copy->setAttribute($attribute->localName, $attribute->value);
+				} else {
+					$copy->setAttributeNS($namespace, $prefixes[$namespace] . ':' . $attribute->localName, $attribute->value);
+				}
+			}
+			$this->copyChildren($child, $copy, $prefixes);
+		}
 	}
 
 	/**
@@ -1269,17 +1866,23 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * is markup of no known purpose -- a comment, a processing instruction, text between
 	 * the elements, an element or an attribute where none belongs -- and is found here
 	 * with the properties.  A property that is kept is gone through for properties that
-	 * are not, held in it as fields of a structure.
-	 * @return array<int, array{0: \DOMNode, 1: int, 2: ?string}> For each: the node; the
-	 *   {@see TPrivacyCategory} flag; and, for a property of an `rdf:Description`, its
-	 *   namespace, a space and its name, which one property stated twice shares.
+	 * are not, held in it as fields of a structure, and is itself of unknown purpose
+	 * when it holds what its definition has no place for ({@see classifyHeld()}).  The
+	 * two processing instructions that wrap a packet are its own, at the top of the
+	 * document and saying what {@see WrapperPattern} allows; one that says more, or
+	 * stands anywhere else, is not.
+	 * @return array<int, array{0: \DOMNode, 1: int, 2: ?string, 3?: true}> For each: the
+	 *   node; the {@see TPrivacyCategory} flag; for a property of an `rdf:Description`, its
+	 *   namespace, a space and its name, which one property stated twice shares; and
+	 *   true for a property that is known and holds more than it is defined to.
 	 */
 	protected function classifyNodes(): array
 	{
 		$found = [];
 		$unknown = TPrivacyCategory::UnknownBlock;
 		$stray = static fn (\DOMNode $node): bool => $node instanceof \DOMComment
-			|| ($node instanceof \DOMProcessingInstruction && $node->target !== 'xpacket')
+			|| ($node instanceof \DOMProcessingInstruction
+				&& !($node->parentNode instanceof \DOMDocument && $node->target === 'xpacket' && preg_match(self::WrapperPattern, $node->data) === 1))
 			|| ($node instanceof \DOMCharacterData && trim($node->data) !== '');
 		$rdf = $this->getRdf();
 		// Around rdf:RDF: the document itself, and each element that wraps it.
@@ -1304,9 +1907,6 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 				continue;
 			}
 			foreach ($description->attributes as $attribute) {
-				if ($attribute->namespaceURI === self::NS_XML) {
-					continue;
-				}
 				if ($attribute->namespaceURI === self::NS_RDF) {
 					if ($attribute->localName !== 'about') {
 						$found[] = [$attribute, $unknown, null];
@@ -1315,9 +1915,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 					}
 					continue;
 				}
+				$key = $attribute->namespaceURI . ' ' . $attribute->localName;
 				$category = self::propertyCategory($attribute->namespaceURI, $attribute->localName);
 				if ($category !== 0) {
-					$found[] = [$attribute, $category, $attribute->namespaceURI . ' ' . $attribute->localName];
+					$found[] = [$attribute, $category, $key];
+				} elseif (!self::isSettingText($key, $attribute->value)) {
+					$found[] = [$attribute, $unknown, $key, true];
 				}
 			}
 			foreach ($description->childNodes as $property) {
@@ -1333,28 +1936,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 					continue;
 				}
 				// Kept: what it holds is its own, but for a field that is a property a
-				// category removes, and a comment.
-				$pending = [$property];
-				while ($pending !== []) {
-					$node = array_pop($pending);
-					foreach ($node->attributes ?? [] as $attribute) {
-						$held = self::propertyCategory($attribute->namespaceURI, $attribute->localName);
-						if ($held !== 0 && $held !== $unknown) {
-							$found[] = [$attribute, $held, null];
-						}
-					}
-					foreach ($node->childNodes as $child) {
-						if ($child instanceof \DOMElement) {
-							$held = self::propertyCategory($child->namespaceURI, $child->localName);
-							if ($held !== 0 && $held !== $unknown) {
-								$found[] = [$child, $held, null];
-							} else {
-								$pending[] = $child;
-							}
-						} elseif ($child instanceof \DOMComment || $child instanceof \DOMProcessingInstruction) {
-							$found[] = [$child, $unknown, null];
-						}
-					}
+				// category removes, and a comment; and kept only while that is all it holds.
+				if (!self::classifyHeld($property, $found)) {
+					$found[] = [$property, $unknown, $property->namespaceURI . ' ' . $property->localName, true];
 				}
 			}
 		}
@@ -1370,7 +1954,11 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * Properties that describe the picture — exposure, colour, dimensions, rendering
 	 * settings — are left, so the packet remains a useful description of the image.
 	 * Whatever is neither ({@see propertyCategory()}), and markup that is no property at
-	 * all, goes under {@see TPrivacyCategory::UnknownBlock}, which the default includes.
+	 * all, goes under {@see TPrivacyCategory::UnknownBlock}, which the default includes; so
+	 * does a property that is kept by its name and holds what its definition has no place
+	 * for.  Under that flag the packet is also {@see rebuild() written afresh} where it has
+	 * {@see findLooseMarkup() markup that says nothing}, and its padding gives up what
+	 * that made it longer by, so that it still fits where it lay.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
 	 * @return int The number of properties and pieces of markup removed; a property
 	 *   stated in more than one `rdf:Description` is one.
@@ -1391,7 +1979,14 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 				$node->ownerElement->removeAttributeNode($node);
 			}
 		}
-		return count($removed);
+		// After the nodes have gone: a namespace is loose once nothing is left that uses it.
+		$loose = ($types & TPrivacyCategory::UnknownBlock) === 0 ? 0 : $this->findLooseMarkup();
+		if ($loose > 0) {
+			$length = strlen($this->toXml());
+			$this->rebuild();
+			$this->_packetPadding = max(0, $this->_packetPadding - max(0, strlen($this->toXml()) - $length));
+		}
+		return count($removed) + $loose;
 	}
 
 	/**
@@ -1707,14 +2302,14 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	private function formProblems(): array
 	{
 		$problems = [];
-		foreach ($this->getPropertyNames() as [$namespace, $name]) {
+		foreach ($this->getLabelledNodes() as $label => $node) {
+			[$namespace, $name] = [$node->namespaceURI, $node->localName];
 			$form = TXMPSchemas::formOf($namespace, $name);
 			if ($form === null) {
 				continue;
 			}
-			$label = $this->prefixFor($namespace) . ":$name";
-			$value = $this->getProperty($namespace, $name);
-			$actualArray = $this->getArrayType($namespace, $name);
+			$value = $node instanceof \DOMAttr ? $node->value : $this->readNode($node);
+			$actualArray = $node instanceof \DOMAttr ? null : $this->findCollection($node)?->localName;
 			$expectedArray = TXMPSchemas::arrayFormOf($namespace, $name);
 
 			if ($expectedArray !== null) {
@@ -1722,7 +2317,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 					$problems[$label] = [$namespace, $name, "expected an rdf:$expectedArray array"];
 				} elseif ($actualArray !== $expectedArray) {
 					$problems[$label] = [$namespace, $name, "expected an rdf:$expectedArray array, found rdf:$actualArray"];
-				} elseif ($form === TXMPSchemas::LangAlt && $this->getLangAlt($namespace, $name) === []) {
+				} elseif ($form === TXMPSchemas::LangAlt && $value === []) {
 					$problems[$label] = [$namespace, $name, 'expected language alternatives'];
 				}
 				continue;

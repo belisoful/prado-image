@@ -3,6 +3,7 @@
 use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\JUMBF\TJUMBFDescription;
 use Prado\IO\Image\TJPEG;
+use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\TStream;
 
 class TJUMBFTest extends PHPUnit\Framework\TestCase
@@ -247,7 +248,7 @@ class TJUMBFTest extends PHPUnit\Framework\TestCase
 				$segments++;
 			}
 		}
-		self::assertSame(1, $segments);   // one recorded 'jumbf' segment kind
+		self::assertSame(3, $segments);   // each recorded where it lay, as a 'jumbf' segment
 
 		$reparsed = TJPEG::fromString($bytes);
 		$boxes = $reparsed->getJumbfBoxes();
@@ -372,5 +373,102 @@ class TJUMBFTest extends PHPUnit\Framework\TestCase
 		self::assertNotFalse($parsed);
 		self::assertNull($parsed->getDescription());
 		self::assertSame('<a/>', $parsed->getContentData());
+	}
+
+	/** Builds a 24x16 JPEG from the format's definition, with segments after its SOI. */
+	private function minimalJpeg(string $segments = ''): string
+	{
+		return "\xFF\xD8" . $segments . "\xFF\xC0\x00\x0B\x08\x00\x10\x00\x18\x01\x01\x11\x00" . "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00" . 'scandata' . "\xFF\xD9";
+	}
+
+	/** Builds one APP11 segment in the framing JUMBF and JPEG XT share: the instance, the sequence number, the header of the box, and a part of what it holds. */
+	private function fragment(int $instance, int $sequence, string $header, string $data): string
+	{
+		$payload = 'JP' . pack('nN', $instance, $sequence) . $header . $data;
+		return "\xFF\xEB" . pack('n', strlen($payload) + 2) . $payload;
+	}
+
+	public function testApp11BoxesAreToldApartByTheirTypeAndInstanceTogether()
+	{
+		// The framing is JPEG XT's as well, where a box is its type and its instance
+		// number together.  Gathered by the number alone, the fragments of a residual
+		// layer and of a JUMBF box that shared one were joined into one box that was
+		// neither, and what did not read as a box was dropped by the next write.
+		$box = TJUMBFBox::xml('credentials', '<x>SECRET-record</x>')->toBinary();
+		$half = intdiv(strlen($box) - 8, 2);
+		$layer = $this->fragment(1, 1, pack('N', 20) . 'RESI', 'residualdata');
+		$file = $this->minimalJpeg(
+			$this->fragment(1, 1, substr($box, 0, 8), substr($box, 8, $half)) . $layer . $this->fragment(1, 2, substr($box, 0, 8), substr($box, 8 + $half)),
+		);
+		foreach (['read whole' => TJPEG::fromString($file), 'read lazily' => TJPEG::fromStreamLazy(TStream::fromString($file))] as $how => $jpeg) {
+			self::assertCount(1, $jpeg->getJumbfBoxes(), $how);
+			self::assertSame('<x>SECRET-record</x>', $jpeg->getJumbfBoxes()[0]->getContentData(), $how);
+			self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()), $how);
+
+			// The boxes are read, and no category reaches into them: a report names them,
+			// and they go with the record of the file's making and with nothing else.
+			self::assertSame(['JUMBF boxes'], array_keys($jpeg->getUnreadData()), $how);
+			self::assertSame([], $jpeg->getUnreadData(TPrivacyCategory::UnknownBlock | TPrivacyCategory::TrailingData), $how);
+			self::assertSame(0, $jpeg->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::ContentCredentials), $how);
+			self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()), $how);
+			self::assertSame(1, $jpeg->clearPrivateData(), $how);
+			self::assertSame(bin2hex($this->minimalJpeg($layer)), bin2hex($jpeg->toBinary()), $how . ': the layer of the picture stays');
+		}
+	}
+
+	public function testApp11SegmentsThatMakeNoBoxAreKeptAndReported()
+	{
+		$box = TJUMBFBox::json('label', '{"a":"SECRET-record"}')->toBinary();
+		$header = substr($box, 0, 8);
+		$half = intdiv(strlen($box) - 8, 2);
+		$files = [
+			'a sequence number given twice' => $this->fragment(1, 1, $header, substr($box, 8, $half)) . $this->fragment(1, 1, $header, substr($box, 8 + $half)),
+			'fragments that state different lengths' => $this->fragment(1, 1, $header, substr($box, 8, $half)) . $this->fragment(1, 2, pack('N', 9) . substr($header, 4), substr($box, 8 + $half)),
+			'a box that is not all there' => $this->fragment(1, 1, $header, substr($box, 8, $half)),
+			'more bytes than the box states' => $this->fragment(1, 1, $header, substr($box, 8) . 'SECRET-after'),
+		];
+		foreach ($files as $what => $segments) {
+			$file = $this->minimalJpeg($segments);
+			foreach (['read whole' => TJPEG::fromString($file), 'read lazily' => TJPEG::fromStreamLazy(TStream::fromString($file))] as $how => $jpeg) {
+				self::assertSame([], $jpeg->getJumbfBoxes(), "$what, $how");
+				self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()), "$what, $how");
+				self::assertSame(['JUMBF segments not read'], array_keys($jpeg->getUnreadData()), "$what, $how");
+				self::assertSame(0, $jpeg->clearPrivateData(TPrivacyCategory::Location), "$what, $how");
+				self::assertSame(1, $jpeg->clearPrivateData(TPrivacyCategory::UnreadCarrier), "$what, $how");
+				self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($jpeg->toBinary()), "$what, $how");
+			}
+		}
+
+		// A segment too short to hold the header of a box is no carrier this class knows:
+		// it was dropped by any write, and is kept until a scrub is asked for it.
+		$file = $this->minimalJpeg("\xFF\xEB" . pack('n', 2 + 12) . 'JP' . pack('nN', 1, 1) . 'SECR');
+		$jpeg = TJPEG::fromString($file);
+		self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()));
+		self::assertSame(['application segments of unknown purpose'], array_keys($jpeg->getUnreadData()));
+		self::assertSame(1, $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($jpeg->toBinary()));
+	}
+
+	public function testABoxWithAnEightByteLengthKeepsItInEveryFragment()
+	{
+		// Each fragment repeats the header of its box, and the header of a box that
+		// states its length in eight bytes is sixteen long.  Read as eight, the length
+		// was taken for the first bytes of what the box holds.
+		$plain = TJUMBFBox::xml('long', '<x>content of the box</x>')->toBinary();
+		$long = "\0\0\0\1" . substr($plain, 4, 4) . pack('J', strlen($plain) + 8) . substr($plain, 8);
+		$half = intdiv(strlen($long) - 16, 2);
+		$file = $this->minimalJpeg($this->fragment(1, 1, substr($long, 0, 16), substr($long, 16, $half)) . $this->fragment(1, 2, substr($long, 0, 16), substr($long, 16 + $half)));
+		$jpeg = TJPEG::fromString($file);
+		self::assertCount(1, $jpeg->getJumbfBoxes());
+		self::assertSame('<x>content of the box</x>', $jpeg->getJumbfBoxes()[0]->getContentData());
+		self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()));
+
+		// Written anew, the box is still stated the way it was.
+		$jpeg->setJumbfBoxes([...$jpeg->getJumbfBoxes(), TJUMBFBox::json('more', '{}')]);
+		$out = $jpeg->toBinary();
+		self::assertStringContainsString($this->fragment(1, 1, substr($long, 0, 16), substr($long, 16)), $out);
+		$round = TJPEG::fromString($out);
+		self::assertSame(['long', 'more'], array_map(static fn (TJUMBFBox $box): ?string => $box->getLabel(), $round->getJumbfBoxes()));
+		self::assertSame(bin2hex($long), bin2hex($round->getJumbfBoxes()[0]->toBinary()));
 	}
 }

@@ -80,7 +80,7 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		self::assertFalse(TJFIF::parse($binary)->hasImage());
 	}
 
-	public function testJfifRefusesToWriteAThumbnailShorterThanItsDimensions()
+	public function testJfifWritesAThumbnailTheFileCutShortAsItWasRead()
 	{
 		// A truncated APP0: 2x2 RGB pixels are declared but only two bytes follow.
 		$payload = pack('a5CCCnnCC', TJFIF::IDENTIFIER, 1, 1, TJFIF::UNITS_PPI, 72, 72, 2, 2) . "\xFF\x00";
@@ -88,9 +88,15 @@ class TJFIFJFXXTest extends PHPUnit\Framework\TestCase
 		self::assertInstanceOf(TJFIF::class, $jfif);
 		self::assertSame(2, strlen($jfif->getThumbnail()));
 
-		// Writing it back would produce a segment whose length lies about its pixels.
-		self::expectException(TInvalidDataValueException::class);
-		$jfif->toBinary();
+		// It is part of a thumbnail: a scrub has something to remove, and nothing draws it.
+		self::assertTrue($jfif->hasImage());
+		self::assertFalse($jfif->getImage());
+
+		// Written back, it is what was read.  A refusal here made every write of the file
+		// throw, with an exception no reader of a damaged file is told to expect.
+		self::assertSame(bin2hex($payload), bin2hex($jfif->toBinary()));
+		$jfif->setImage(null);
+		self::assertSame(bin2hex(substr($payload, 0, 12) . "\x00\x00"), bin2hex($jfif->toBinary()));
 	}
 
 	public function testJfifRefusesToWriteAThumbnailOverTheOneByteMaximum()

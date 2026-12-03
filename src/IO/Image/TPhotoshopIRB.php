@@ -92,6 +92,17 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	private int $_nestingDepth = 0;
 
 	/**
+	 * @var string The bytes a block that was read held before its first resource, where
+	 *   they are not zeros.  The reader finds each resource by its signature and steps
+	 *   over whatever lies between: those bytes are no resource's, and are held so that a
+	 *   block is written with what it was read with until a scrub is asked to drop them.
+	 */
+	private string $_lead = '';
+
+	/** @var ?\WeakMap<TPhotoshopResource, string> The like bytes that followed each resource, up to the next or to the end. */
+	private ?\WeakMap $_gaps = null;
+
+	/**
 	 * Indicates whether a payload is a Photoshop APP13 block or bare 8BIM data.
 	 * @param string $data The candidate payload.
 	 * @return bool Whether 8BIM resources can be parsed from it.
@@ -136,6 +147,8 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 		$irb = Prado::createComponent(static::class);
 		$len = strlen($data);
 		$pos = strpos($data, self::ResourceSignature);
+		$from = 0;
+		$previous = null;
 		while ($pos !== false && $pos + 10 <= $len) {
 			$id = unpack('n', substr($data, $pos + 4, 2))[1];
 			$nameLength = ord($data[$pos + 6]);
@@ -150,14 +163,58 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 			if (!TImageFile::allowsPartCount(count($irb->_resources) + 1, $len)) {
 				return false;   // a block of nothing but empty resources: absent, like any other that does not parse
 			}
-			$irb->_resources[] = new (static::ResourceClass)($id, $payload, $name);
-			$next = min($len, max($sizeAt + 4 + $size, $pos + 4));
+			$irb->noteLooseBytes($previous, substr($data, $from, $pos - $from));
+			$irb->_resources[] = $previous = new (static::ResourceClass)($id, $payload, $name);
+			$next = $from = min($len, max($sizeAt + 4 + $size, $pos + 4));
 			// Resynchronize: Photoshop sometimes mispads, so trust the next signature.  It is
 			// looked for from the end of the data and not past the pad byte an odd length
 			// should have, since a block written without one begins right there.
 			$pos = strpos($data, self::ResourceSignature, $next);
 		}
-		return $irb->_resources === [] ? false : $irb;
+		if ($previous === null) {
+			return false;
+		}
+		$irb->noteLooseBytes($previous, substr($data, $from));
+		return $irb;
+	}
+
+	/**
+	 * Holds the bytes the reader stepped over on its way to a resource, or after the
+	 * last, unless they are the pad byte of an odd length or zeros.
+	 * @param ?TPhotoshopResource $after The resource they followed, or null for those
+	 *   before the first.
+	 * @param string $bytes The bytes.
+	 */
+	private function noteLooseBytes(?TPhotoshopResource $after, string $bytes): void
+	{
+		if ($after !== null && (strlen($after->getData()) & 1) && ($bytes[0] ?? '') === "\0") {
+			$bytes = substr($bytes, 1);
+		}
+		if (trim($bytes, "\0") === '') {
+			return;
+		}
+		if ($after === null) {
+			$this->_lead = $bytes;
+			return;
+		}
+		$this->_gaps ??= new \WeakMap();
+		$this->_gaps[$after] = $bytes;
+	}
+
+	/**
+	 * Returns how many bytes the block holds that are no resource's: what lay before the
+	 * first resource of the block that was read, between two, or after the last.  They
+	 * are written back where they lay, whatever is done to the resources beside them,
+	 * until a scrub of {@see TPrivacyCategory::UnknownBlock} drops them.
+	 * @return int The number of bytes.
+	 */
+	public function getLooseLength(): int
+	{
+		$length = strlen($this->_lead);
+		foreach ($this->_resources as $resource) {
+			$length += strlen($this->_gaps[$resource] ?? '');
+		}
+		return $length;
 	}
 
 	/**
@@ -203,6 +260,9 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	{
 		foreach ($this->_resources as $i => $existing) {
 			if ($existing->getId() === $resource->getId()) {
+				if (isset($this->_gaps[$existing])) {
+					$this->_gaps[$resource] = $this->_gaps[$existing];
+				}
 				$this->_resources[$i] = $resource;
 				return;
 			}
@@ -218,8 +278,36 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	public function removeResource(int $id): bool
 	{
 		$before = count($this->_resources);
-		$this->_resources = array_values(array_filter($this->_resources, fn ($r) => $r->getId() !== $id));
+		$this->removeResourcesAt(array_filter($this->_resources, fn ($r) => $r->getId() === $id));
 		return count($this->_resources) !== $before;
+	}
+
+	/**
+	 * Removes resources by their place in the block.  The bytes that followed one and
+	 * were no resource's ({@see getLooseLength()}) stay where they lay: after the
+	 * resource now before them, or ahead of the first.
+	 * @param array<int, mixed> $indexes The places, as the keys of an array.
+	 */
+	private function removeResourcesAt(array $indexes): void
+	{
+		$kept = [];
+		foreach ($this->_resources as $index => $resource) {
+			if (!isset($indexes[$index])) {
+				$kept[] = $resource;
+				continue;
+			}
+			$gap = $this->_gaps[$resource] ?? '';
+			if ($gap === '') {
+				continue;
+			}
+			if ($kept === []) {
+				$this->_lead .= $gap;
+			} else {
+				$last = $kept[count($kept) - 1];
+				$this->_gaps[$last] = ($this->_gaps[$last] ?? '') . $gap;
+			}
+		}
+		$this->_resources = $kept;
 	}
 
 	/**
@@ -455,20 +543,81 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	];
 
 	/**
-	 * @var int[] The resources that stay through a scrub: how the picture is to be shown
+	 * @var array<int, array{0: int, 1: int, 2: int}> The resources that stay through a
+	 *   scrub, each with the length it is defined to have: the shortest, the longest and
+	 *   the step between the lengths there are.  They say how the picture is to be shown
 	 *   and printed, in numbers -- resolution, halftones and transfer functions, the
 	 *   quality it was compressed at, guides, the angle and altitude of its lighting, its
-	 *   color profile, and what its indexed colors and extra channels are.  The saved
-	 *   paths (2000 to 2997) are kept with them.  The carriers a block holds (0x0404,
+	 *   color profile, and what its indexed colors and extra channels are.  The guides
+	 *   and the profile state their own length and are held to that
+	 *   ({@see isHeldToDefinition()}), as the saved paths (2000 to 2997) kept with them
+	 *   are to their records.  A resource of a length it cannot have holds something
+	 *   else under its number.  The carriers a block holds (0x0404,
 	 *   {@see CarrierCopyResources}) are read and cleaned; a resource in none of these and
-	 *   not in {@see PrivacyResources} is of no purpose this class knows.
+	 *   not in {@see PrivacyResources} is of no purpose this class knows -- among them the
+	 *   three whose form is their writer's own (0x03FA, 0x03FD, 0x0413), which nothing
+	 *   could be held to.
 	 */
 	protected const KeptResources = [
-		TPhotoshopResource::ResolutionInfo, 0x03F3, TPhotoshopResource::GrayscaleHalftone, TPhotoshopResource::ColorHalftone,
-		0x03F6, TPhotoshopResource::GrayscaleTransferFunction, TPhotoshopResource::ColorTransferFunction, 0x03F9, 0x03FA,
-		0x03FB, 0x03FD, 0x03FE, 0x0400, 0x0402, TPhotoshopResource::JpegQuality, TPhotoshopResource::GridAndGuides,
-		TPhotoshopResource::GlobalAngle, TPhotoshopResource::ICCProfile, TPhotoshopResource::ICCUntagged, 0x0412, 0x0413,
-		0x0416, 0x0417, TPhotoshopResource::GlobalAltitude, 0x041D, 0x0426, 0x0428, 0x2710,
+		TPhotoshopResource::ResolutionInfo => [16, 16, 1],
+		0x03F3 => [8, 9, 1],   // the print flags: a byte each
+		TPhotoshopResource::GrayscaleHalftone => [18, 18, 18],
+		TPhotoshopResource::ColorHalftone => [72, 72, 18],
+		0x03F6 => [18, 72, 18],   // duotone halftones: eighteen bytes an ink
+		TPhotoshopResource::GrayscaleTransferFunction => [28, 28, 28],
+		TPhotoshopResource::ColorTransferFunction => [112, 112, 28],
+		0x03F9 => [28, 112, 28],   // duotone transfer functions
+		0x03FB => [2, 2, 1],
+		0x03FE => [3, 3, 1],
+		0x0400 => [2, 2, 1],
+		0x0402 => [2, 16000, 2],   // two bytes a layer, of the 8,000 a document can have
+		TPhotoshopResource::JpegQuality => [6, 7, 1],
+		TPhotoshopResource::GridAndGuides => [16, 0x7FFFFFFF, 5],   // sixteen bytes and five a guide
+		TPhotoshopResource::GlobalAngle => [4, 4, 1],
+		TPhotoshopResource::ICCProfile => [132, 0x7FFFFFFF, 1],
+		TPhotoshopResource::ICCUntagged => [1, 1, 1],
+		0x0412 => [1, 1, 1],
+		0x0416 => [2, 2, 1],
+		0x0417 => [2, 2, 1],
+		TPhotoshopResource::GlobalAltitude => [4, 4, 1],
+		0x041D => [4, 224, 4],   // four bytes a channel, of the 56 a document can have
+		0x0426 => [14, 14, 1],
+		0x0428 => [12, 12, 1],
+		0x2710 => [10, 10, 1],
+	];
+
+	/**
+	 * @var array<int, array<array{0: int, 1: int, 2: int, 3: int, 4: int}>> The fields of a
+	 *   kept resource that take one of a few numbers: where the field lies, how many
+	 *   bytes wide it is, the least and the greatest number it takes, and how many such
+	 *   fields follow one another.  Where a resource is made of records (the third number
+	 *   of its entry in {@see KeptResources} is their length) the place is within each.
+	 *   Two bytes are read as a signed number.  The ranges are no narrower than what
+	 *   writers are known to store, and narrow enough that no two bytes of text fit one:
+	 *   a unit, a flag or a version that reads as letters is not a unit, a flag or a
+	 *   version.
+	 */
+	protected const KeptFields = [
+		// The units the resolution is stated in, and those the size is shown in.
+		TPhotoshopResource::ResolutionInfo => [[4, 2, 0, 7, 2], [12, 2, 0, 7, 2]],
+		0x03F3 => [[0, 1, 0, 1, 8]],
+		// The unit of the screen frequency, and the two flags an ink's screen ends with.
+		TPhotoshopResource::GrayscaleHalftone => [[4, 2, 0, 2, 1], [16, 1, 0, 1, 2]],
+		TPhotoshopResource::ColorHalftone => [[4, 2, 0, 2, 1], [16, 1, 0, 1, 2]],
+		0x03F6 => [[4, 2, 0, 2, 1], [16, 1, 0, 1, 2]],
+		// Thirteen points of a curve, each a thousandth or -1 for none, and a flag.
+		TPhotoshopResource::GrayscaleTransferFunction => [[0, 2, -1, 1000, 13], [26, 2, 0, 1, 1]],
+		TPhotoshopResource::ColorTransferFunction => [[0, 2, -1, 1000, 13], [26, 2, 0, 1, 1]],
+		0x03F9 => [[0, 2, -1, 1000, 13], [26, 2, 0, 1, 1]],
+		0x03FE => [[2, 1, 0, 1, 1]],
+		0x0402 => [[0, 2, 0, 8000, 1]],
+		TPhotoshopResource::JpegQuality => [[0, 2, -8, 16, 1], [2, 2, 0, 0x0101, 1], [4, 2, 0, 8, 1]],
+		TPhotoshopResource::GridAndGuides => [[0, 4, 0, 1, 1]],
+		TPhotoshopResource::ICCUntagged => [[0, 1, 0, 1, 1]],
+		0x0412 => [[0, 1, 0, 1, 1]],
+		0x0426 => [[0, 2, 0, 2, 1]],
+		0x0428 => [[0, 4, 0, 2, 1]],
+		0x2710 => [[0, 2, 0, 1, 1]],
 	];
 
 	/**
@@ -482,8 +631,59 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 		return ($id >= 2000 && $id <= 2997)
 			|| $id === TPhotoshopResource::IptcNaa
 			|| in_array($id, self::CarrierCopyResources, true)
-			|| in_array($id, self::KeptResources, true)
+			|| isset(self::KeptResources[$id])
 			|| in_array($id, array_merge(...array_values(self::PrivacyResources)), true);
+	}
+
+	/**
+	 * Tells whether a resource that is kept is of the form it is kept for: the length its
+	 * definition gives it ({@see KeptResources}), each field that takes one of a few
+	 * numbers holding one of them ({@see KeptFields}), for the guides the number of them
+	 * the resource itself states, for a color profile the length and the signature a
+	 * profile has, and for a saved path whole records of twenty-six bytes, each of a kind
+	 * there is.  Kept by its number alone, a resource held whatever was put under it.
+	 * What a resolution, an angle or a point of a path says is a number whatever its
+	 * bytes are, and is not judged.
+	 * @param TPhotoshopResource $resource A resource {@see isKnownResource()} knows as
+	 *   kept or as a saved path.
+	 * @return bool Whether it holds what it is defined to.
+	 */
+	protected static function isHeldToDefinition(TPhotoshopResource $resource): bool
+	{
+		$id = $resource->getId();
+		$data = $resource->getData();
+		$length = strlen($data);
+		if (!isset(self::KeptResources[$id])) {
+			for ($offset = 0; $offset + 26 <= $length; $offset += 26) {
+				if (unpack('n', $data, $offset)[1] > 8) {
+					return false;
+				}
+			}
+			return $length % 26 === 0;
+		}
+		[$shortest, $longest, $step] = self::KeptResources[$id];
+		if ($length < $shortest || $length > $longest || ($length - $shortest) % $step !== 0) {
+			return false;
+		}
+		$record = $step > 1 && $id !== TPhotoshopResource::GridAndGuides ? $step : $length;
+		foreach (self::KeptFields[$id] ?? [] as [$at, $width, $least, $greatest, $times]) {
+			for ($offset = $at; $offset < $length; $offset += $record) {
+				for ($field = 0; $field < $times; $field++) {
+					$value = (int) hexdec(bin2hex(substr($data, $offset + $field * $width, $width)));
+					if ($width === 2 && $value > 0x7FFF) {
+						$value -= 0x10000;
+					}
+					if ($value < $least || $value > $greatest) {
+						return false;
+					}
+				}
+			}
+		}
+		return match ($id) {
+			TPhotoshopResource::GridAndGuides => $length === 16 + 5 * unpack('N', $data, 12)[1],
+			TPhotoshopResource::ICCProfile => substr($data, 36, 4) === 'acsp' && unpack('N', $data)[1] === $length,
+			default => true,
+		};
 	}
 
 	/**
@@ -501,6 +701,10 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 				$unread[$name] = $what;
 			}
 		}
+		$loose = $this->getLooseLength();
+		if (($types & TPrivacyCategory::UnknownBlock) && $loose > 0) {
+			$unread['bytes no resource owns'] = sprintf('%d bytes: before the first resource, between two, or after the last', $loose);
+		}
 		foreach ($this->findNestedCarriers() as $name => [$carrier]) {
 			foreach ($carrier?->getUnreadData($types) ?? [] as $inner => $what) {
 				$unread["$name: $inner"] = $what;
@@ -516,8 +720,9 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	 * Finds the resources this class does not read: a copy of the Exif block or the XMP
 	 * packet that does not read as one or lies too deep, and the second Exif resource,
 	 * which has no form to read; a resource that repeats the id of an earlier one, where
-	 * only the first is ever read; and a resource that is neither kept nor removed by a
-	 * category ({@see isKnownResource()}), whether or not this library has a name for it.
+	 * only the first is ever read; a resource that is neither kept nor removed by a
+	 * category ({@see isKnownResource()}), whether or not this library has a name for it;
+	 * and one that is kept and is not of the form it is kept for ({@see isHeldToDefinition()}).
 	 * @return array<string, array{0: int, 1: string, 2: int[]}> By name: the
 	 *   {@see TPrivacyCategory::Unread} flag, what it is and how much, and the places of
 	 *   the resources in the list.
@@ -529,6 +734,7 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 			'IPTC resource not read' => [TPrivacyCategory::UnreadCarrier, 'does not read as a record set', []],
 			'resources that repeat an id' => [TPrivacyCategory::UnreadCarrier, 'only the first of an id is read', []],
 			'resources with no known purpose' => [TPrivacyCategory::UnknownBlock, 'not a resource this library knows the purpose of', []],
+			'resources holding more than they are defined to' => [TPrivacyCategory::UnknownBlock, 'kept for the picture, and not of the length or the form the resource has', []],
 		];
 		$read = [];
 		foreach ($this->findNestedCarriers() as $name => [$carrier]) {
@@ -549,6 +755,8 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 				}
 			} elseif (!self::isKnownResource($id)) {
 				$kinds['resources with no known purpose'][2][] = $index;
+			} elseif ((isset(self::KeptResources[$id]) || ($id >= 2000 && $id <= 2997)) && !self::isHeldToDefinition($resource)) {
+				$kinds['resources holding more than they are defined to'][2][] = $index;
 			}
 			$seen[$id] = true;
 		}
@@ -567,7 +775,9 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	 * copyright and URL resources, the version info, and the embedded thumbnails — and
 	 * scrubs the embedded IPTC record set and the copies of the Exif block and the XMP
 	 * packet with the same flags, so each is redacted rather than dropped.  Layout,
-	 * resolution, guide, and colour resources are left.
+	 * resolution, guide, and colour resources are left.  Under
+	 * {@see TPrivacyCategory::UnknownBlock} the bytes that are no resource's are dropped
+	 * as well ({@see getLooseLength()}), counted as one.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
 	 * @return int The number of resources removed, with what was removed from the carriers they hold.
 	 */
@@ -581,7 +791,12 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 				$removed++;
 			}
 		}
-		$this->_resources = array_values(array_diff_key($this->_resources, $unread));
+		$this->removeResourcesAt($unread);
+		if (($types & TPrivacyCategory::UnknownBlock) && $this->getLooseLength() > 0) {
+			$this->_lead = '';
+			$this->_gaps = null;
+			$removed++;
+		}
 		foreach ($this->findNestedCarriers() as [$carrier, $set]) {
 			$count = $carrier === null ? 0 : $carrier->clearPrivateData($types);
 			if ($count > 0) {
@@ -641,12 +856,14 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	}
 
 	/**
-	 * Packs the resources back to 8BIM bytes (without the APP13 signature).
+	 * Packs the resources back to 8BIM bytes (without the APP13 signature), with the
+	 * {@see getLooseLength() bytes that are no resource's} where the block that was read
+	 * had them.
 	 * @return string The 8BIM resource bytes.
 	 */
 	public function toBinary(): string
 	{
-		$out = '';
+		$out = $this->_lead;
 		foreach ($this->_resources as $resource) {
 			$name = $resource->getName();
 			$pascal = chr(strlen($name)) . $name;
@@ -658,6 +875,7 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 			if (strlen($data) & 1) {
 				$out .= "\0";
 			}
+			$out .= $this->_gaps[$resource] ?? '';
 		}
 		return $out;
 	}

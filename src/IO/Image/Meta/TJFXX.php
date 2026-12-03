@@ -103,7 +103,7 @@ class TJFXX extends TComponent
 		if (is_string($data)) {
 			return $data;
 		}
-		if (is_resource($data)) {
+		if (is_resource($data) && get_resource_type($data) === 'stream') {
 			$data = TStream::fromResource($data, false);
 		}
 		if ($data instanceof StreamInterface) {
