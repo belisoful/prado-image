@@ -56,6 +56,16 @@ class TPNGChunkType extends TEnumerable
 	public const SuggestedPalette = 'sPLT';
 	public const ModificationTime = 'tIME';
 
+	// The registered extensions in wide use that describe the picture.
+	public const Offset = 'oFFs';
+	public const PixelCalibration = 'pCAL';
+	public const PhysicalScale = 'sCAL';
+	public const Stereo = 'sTER';
+
+	// The chunk Apple's tools put before the header of a picture they have optimized: its
+	// image data is in an order of its own, which a decoder is told by this chunk alone.
+	public const AppleOptimized = 'CgBI';
+
 	// Textual chunks.
 	public const Text = 'tEXt';
 	public const CompressedText = 'zTXt';

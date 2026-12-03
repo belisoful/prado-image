@@ -230,6 +230,61 @@ class TGIFExtension extends TComponent
 	}
 
 	/**
+	 * Walks a chain of data sub-blocks by their lengths alone, as a reader that knows
+	 * nothing of what they hold does, and tells where the chain ends.
+	 * @param string $bytes The bytes the chain lies in.
+	 * @param int $from The offset of the first length byte. Default 0.
+	 * @return ?int The offset just past the zero-length block that ends the chain, or null
+	 *   when the bytes end before the chain does.
+	 */
+	public static function chainEnd(string $bytes, int $from = 0): ?int
+	{
+		$length = strlen($bytes);
+		for ($i = $from; $i < $length; $i += 1 + $size) {
+			$size = ord($bytes[$i]);
+			if ($size === 0) {
+				return $i + 1;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Tells whether a payload written raw would be read back as it is.  A reader takes an
+	 * extension for a raw one when the walk of its sub-block lengths ends exactly where a
+	 * {@see MagicTrailer} does; the trailer is built so that the walk through any text
+	 * comes to that end, and a payload holding a zero byte where the walk lands ends it
+	 * early instead -- for every reader of the file.
+	 * @param string $data The payload.
+	 * @return bool Whether the walk through the payload comes to the trailer after it.
+	 */
+	public static function canBeRaw(string $data): bool
+	{
+		return self::chainEnd($data) === null;   // no end before the trailer, which then ends it
+	}
+
+	/**
+	 * Cuts a run of sub-blocks to a length of the data they hold together, keeping the
+	 * framing of what stays: the sub-blocks that lie before the cut whole, and the one the
+	 * cut falls in up to it.
+	 * @param array<int, string> $subBlocks The sub-blocks.
+	 * @param int $length The bytes of their data to keep.
+	 * @return array<int, string> The sub-blocks holding the first of the data and no more.
+	 */
+	public static function truncateSubBlocks(array $subBlocks, int $length): array
+	{
+		$kept = [];
+		foreach ($subBlocks as $block) {
+			if ($length <= 0) {
+				break;
+			}
+			$kept[] = strlen($block) > $length ? substr($block, 0, $length) : $block;
+			$length -= strlen($block);
+		}
+		return $kept;
+	}
+
+	/**
 	 * Returns the extension as the run of byte strings that, joined, are
 	 * {@see toBinary()}; an extension is small, so that is the one string.
 	 * @return string[] The parts, in order.
@@ -243,16 +298,17 @@ class TGIFExtension extends TComponent
 	 * Packs the extension: the introducer, the label, the sub-blocks, and the
 	 * zero-length terminator.  A {@see getIsRaw() raw} extension instead writes its
 	 * identity as one sub-block and then the payload verbatim, ended by the
-	 * {@see MagicTrailer} whose final zero is the terminator.
+	 * {@see MagicTrailer} whose final zero is the terminator -- unless the payload
+	 * {@see canBeRaw() would not be read back} that way, when it is written in sub-blocks
+	 * like any other, which hold every byte.
 	 * @return string The extension bytes.
 	 */
 	public function toBinary(): string
 	{
 		$out = chr(TGIFBlockType::ExtensionIntroducer) . chr($this->_label);
-		if ($this->_isRaw) {
+		if ($this->_isRaw && self::canBeRaw($data = implode('', array_slice($this->_subBlocks, 1)))) {
 			$identity = $this->_subBlocks[0] ?? '';
-			return $out . chr(strlen($identity)) . $identity
-				. implode('', array_slice($this->_subBlocks, 1)) . self::MagicTrailer;
+			return $out . chr(strlen($identity)) . $identity . $data . self::MagicTrailer;
 		}
 		foreach ($this->_subBlocks as $block) {
 			foreach (str_split($block, self::MaxSubBlock) as $piece) {

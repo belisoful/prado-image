@@ -171,6 +171,276 @@ class TGIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	//
+	// ─── A minimum code size of 1 ────────────────────────────────────────────
+	//
+
+	/**
+	 * Packs codes least-significant-bit first, each at the width given with it.
+	 * @param array<int, array{0: int, 1: int}> $codes Each code and its width in bits.
+	 */
+	private function pack(array $codes): string
+	{
+		$bits = 0;
+		$count = 0;
+		$out = '';
+		foreach ($codes as [$code, $width]) {
+			$bits |= $code << $count;
+			for ($count += $width; $count >= 8; $count -= 8) {
+				$out .= chr($bits & 0xFF);
+				$bits >>= 8;
+			}
+		}
+		return $count > 0 ? $out . chr($bits & 0xFF) : $out;
+	}
+
+	/**
+	 * Encodes two-color pixels at a minimum code size of 1 with no code but the pixels'
+	 * own, widening where a decoder of one of the two readings does.
+	 * @param string $pixels The pixel indexes, each 0 or 1.
+	 * @param bool $widensAtFirst Whether the width grows after the first code (giflib,
+	 *   ImageIO) or once the first entry is added (GD, ImageMagick).
+	 */
+	private function sizeOneData(string $pixels, bool $widensAtFirst): string
+	{
+		$codes = [[2, 2]];   // the clear code
+		$width = 2;
+		$next = 4;
+		foreach (str_split($pixels) as $count => $pixel) {
+			$codes[] = [ord($pixel), $width];
+			if ($count >= 1) {
+				$next++;
+			}
+			if (($count >= 1 || $widensAtFirst) && $next >= (1 << $width)) {
+				$width++;
+			}
+		}
+		$codes[] = [3, $width];   // the end code
+		return $this->pack($codes);
+	}
+
+	public function testAMinimumCodeSizeOfOneIsDecodedAsGdReadsIt()
+	{
+		// Clear (2), 0, 1, then 1, 0 and the end code a bit wider: the first free code is
+		// 4, which the two-bit width cannot hold, and GD reads wider once it is assigned.
+		$data = $this->pack([[2, 2], [0, 2], [1, 2], [1, 3], [0, 3], [3, 3]]);
+		self::assertSame("\x00\x01\x01\x00", TGIFLZWCompressor::decompress($data, 1));
+		self::assertSame($data, $this->sizeOneData("\x00\x01\x01\x00", false));
+
+		// Long enough for the width to grow again, and again.
+		$pixels = '';
+		for ($i = 0; $i < 300; $i++) {
+			$pixels .= chr((($i * 5) >> 1) & 1);
+		}
+		self::assertSame($pixels, TGIFLZWCompressor::decompress($this->sizeOneData($pixels, false), 1));
+
+		// It is read, and never written: the format has no code size under 2.
+		self::assertSame(1, TGIFLZWCompressor::MinReadCodeSize);
+		try {
+			TGIFLZWCompressor::decompress("\x00", 0);
+			self::fail('a minimum code size of 0 was read');
+		} catch (TIOException $e) {
+			self::assertSame("GIF LZW minimum code size '0' must be between 1 and 8.", $e->getMessage());
+		}
+		try {
+			TGIFLZWCompressor::compress('', 1);
+			self::fail('a minimum code size of 1 was written');
+		} catch (TIOException $e) {
+			self::assertSame("GIF LZW minimum code size '1' must be between 2 and 8.", $e->getMessage());
+		}
+	}
+
+	//
+	// ─── The end code is read at the width a decoder has by then ────────────
+	//
+
+	public function testTheEndCodeIsWrittenAtTheWidthADecoderReadsItAt()
+	{
+		// Three pixels at code size 2: clear, 0, 1, 2 fill the three-bit codes -- the
+		// decoder has gained entries 6 and 7 -- so the end code is read four bits wide.
+		// Written three bits wide, as it was, a decoder took the bit after it into the
+		// code, and what followed the data decided what it read.
+		$encoded = TGIFLZWCompressor::compress("\x00\x01\x02", 2);
+		self::assertSame($this->pack([[4, 3], [0, 3], [1, 3], [2, 3], [5, 4]]), $encoded);
+
+		// Whatever follows the data, it ends where its end code does.
+		foreach ([2, 3, 5, 8] as $size) {
+			for ($n = 1; $n <= 40; $n++) {
+				$pixels = '';
+				for ($i = 0; $i < $n; $i++) {
+					$pixels .= chr(($i * 3 + ($i >> 2)) % (1 << $size));
+				}
+				$encoded = TGIFLZWCompressor::compress($pixels, $size);
+				self::assertSame(
+					[strlen($encoded), '', strlen($encoded) + 1, $n],
+					TGIFLZWCompressor::measure($encoded . "\xFF", $size),
+					"size={$size} n={$n}"
+				);
+				self::assertSame($pixels, TGIFLZWCompressor::decompress($encoded . "\xFF", $size), "size={$size} n={$n}");
+			}
+		}
+	}
+
+	//
+	// ─── Where the picture ends in its data ──────────────────────────────────
+	//
+
+	public function testMeasureFindsTheEndCodeInDataHeldInPieces()
+	{
+		$pixels = '';
+		for ($i = 0; $i < 5000; $i++) {
+			$pixels .= chr(($i * 31 + ($i >> 3)) & 0xFF);
+		}
+		$encoded = TGIFLZWCompressor::compress($pixels, 8);
+		$length = strlen($encoded);
+
+		// Data that ends itself, and nothing after it.
+		self::assertSame([$length, '', $length, 5000], TGIFLZWCompressor::measure($encoded));
+		self::assertSame([$length, '', $length, 5000], TGIFLZWCompressor::measure($encoded, 8, 5000));
+
+		// The same with bytes after the end code, whole or in pieces of any length: the
+		// pieces after the end are counted and not read.
+		$tail = 'SECRET after the end code';
+		foreach ([1, 2, 7, 255] as $piece) {
+			self::assertSame(
+				[$length, '', $length + strlen($tail), 5000],
+				TGIFLZWCompressor::measure(str_split($encoded . $tail, $piece), 8, 5000),
+				"pieces of {$piece}"
+			);
+		}
+
+		// Data that runs out with no end code holds nothing after its picture.
+		$short = substr($encoded, 0, 100);
+		[$keep, $end, $total] = TGIFLZWCompressor::measure($short);
+		self::assertSame([100, '', 100], [$keep, $end, $total]);
+		self::assertSame([0, '', 0, 0], TGIFLZWCompressor::measure(''));
+		self::assertSame([0, '', 0, 0], TGIFLZWCompressor::measure([]));
+	}
+
+	public function testMeasureCutsDataThatGoesOnPastItsPixels()
+	{
+		$pixels = '';
+		for ($i = 0; $i < 3000; $i++) {
+			$pixels .= chr(($i * 7 + ($i >> 4)) & 0x0F);
+		}
+		$encoded = TGIFLZWCompressor::compress($pixels, 4);
+
+		// A frame of fewer pixels than the data decodes to: a decoder stops at its last
+		// pixel, and the data is cut at the code after it and given an end code there.
+		self::assertLessThan(strlen($encoded) - 100, TGIFLZWCompressor::measure($encoded, 4, 500)[0]);
+		foreach ([1, 2, 17, 500, 2999] as $limit) {
+			foreach ([1, 3, 4096] as $piece) {
+				[$keep, $end, $total, $decoded] = TGIFLZWCompressor::measure(str_split($encoded, $piece), 4, $limit);
+				$cut = substr($encoded, 0, $keep) . $end;
+				self::assertSame(strlen($encoded), $total);
+				self::assertGreaterThanOrEqual($limit, $decoded);
+				self::assertLessThanOrEqual(strlen($encoded), strlen($cut), "limit={$limit}");
+				self::assertSame(substr($pixels, 0, $limit), TGIFLZWCompressor::decompress($cut, 4, $limit), "limit={$limit}");
+				self::assertSame(substr($pixels, 0, $decoded), TGIFLZWCompressor::decompress($cut, 4), "limit={$limit}");
+				// Cut once, it ends itself: there is nothing to cut a second time.
+				self::assertSame([strlen($cut), '', strlen($cut), $decoded], TGIFLZWCompressor::measure($cut, 4, $limit));
+			}
+		}
+
+		// A frame of no pixels has no code of its own: the clear code and the end code
+		// are all that is its data's.
+		self::assertSame([1, '', 2, 0], TGIFLZWCompressor::measure("\x2C\xFF", 2, 0));   // clear, end
+		self::assertSame([0, "\x05", 2, 0], TGIFLZWCompressor::measure("\x04\xFF", 2, 0));   // pixel 0 at once
+	}
+
+	public function testMeasureKeepsClearCodesBeforeAnEndCodeAndCutsThemBeforeAnythingElse()
+	{
+		// Clear, pixel 0, clear, clear, end: an encoder may clear before it ends.
+		$data = $this->pack([[4, 3], [0, 3], [4, 3], [4, 3], [5, 3]]);
+		self::assertSame([2, '', 3, 1], TGIFLZWCompressor::measure($data . "\xAA", 2, 1));
+
+		// Clear, pixel 0, clear, clear, pixel 1: the picture ended before the first of the
+		// clear codes that follow its last pixel, whatever comes after them.
+		$data = $this->pack([[4, 3], [0, 3], [4, 3], [4, 3], [1, 3], [5, 3]]);
+		[$keep, $end, $total, $decoded] = TGIFLZWCompressor::measure($data, 2, 1);
+		self::assertSame([0, 3, 1], [$keep, $total, $decoded]);
+		self::assertSame($this->pack([[4, 3], [0, 3], [5, 3]]), substr($data, 0, $keep) . $end);
+	}
+
+	public function testMeasureCutsDataAtACodeNoDictionaryHolds()
+	{
+		// Clear (4) then 7: the dictionary extends to 5, and 6 would be the next entry.
+		self::assertSame([0, "\x2C", 2, 0], TGIFLZWCompressor::measure("\x3C\xAA", 2));
+		// Clear then 6: the entry an encoder has just added, when it has added none.
+		self::assertSame([0, "\x2C", 1, 0], TGIFLZWCompressor::measure("\x34", 2));
+
+		// Clear, 0, 0, then 6, the entry just added (two pixels), then 9, which is none:
+		// what comes before it is kept to the bit, and ended there.
+		$data = $this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [9, 4], [5, 4]]);
+		[$keep, $end, $total, $decoded] = TGIFLZWCompressor::measure($data, 2);
+		self::assertSame([strlen($data), 4], [$total, $decoded]);
+		$cut = substr($data, 0, $keep) . $end;
+		self::assertSame($this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [5, 4]]), $cut);
+		self::assertSame("\x00\x00\x00\x00", TGIFLZWCompressor::decompress($cut, 2));
+
+		// The cut may fall in a piece before the one the code was found in.
+		foreach ([1, 2] as $piece) {
+			self::assertSame([$keep, $end, $total, $decoded], TGIFLZWCompressor::measure(str_split($data, $piece), 2));
+		}
+
+		// A cut on a byte boundary takes nothing of the byte after it: two four-bit codes,
+		// clear (8) and pixel 0, then 15.
+		self::assertSame([1, "\x09", 2, 1], TGIFLZWCompressor::measure("\x08\x0F", 3));
+	}
+
+	public function testMeasureWalksAFullDictionaryAndEveryWidth()
+	{
+		// Noise fills the dictionary long before the encoder clears it, so the walk goes
+		// through every width, a full dictionary and the clear codes that empty it.
+		mt_srand(20261201);
+		$pixels = '';
+		for ($i = 0; $i < 40000; $i++) {
+			$pixels .= chr(mt_rand(0, 255));
+		}
+		$encoded = TGIFLZWCompressor::compress($pixels, 8);
+		self::assertSame([strlen($encoded), '', strlen($encoded) + 3, 40000], TGIFLZWCompressor::measure($encoded . 'end', 8, 40000));
+
+		// A decoder that meets no clear code goes on with the dictionary it has: codes of
+		// one pixel each, five thousand of them, fill it and are read to the last.
+		$codes = [[256, 9]];
+		$width = 9;
+		for ($i = 0; $i < 5000; $i++) {
+			$codes[] = [$i & 0xFF, $width];
+			if ($i >= 1 && 258 + $i === (1 << $width) && $width < 12) {
+				$width++;
+			}
+		}
+		$codes[] = [257, 12];
+		$data = $this->pack($codes);
+		self::assertSame([strlen($data), '', strlen($data) + 1, 5000], TGIFLZWCompressor::measure($data . '!', 8));
+		self::assertSame(5000, strlen(TGIFLZWCompressor::decompress($data, 8)));
+	}
+
+	public function testMeasureReadsAMinimumCodeSizeOfOneEitherWay()
+	{
+		$pixels = '';
+		for ($i = 0; $i < 200; $i++) {
+			$pixels .= chr((($i * 5) >> 1) & 1);
+		}
+		$gd = $this->sizeOneData($pixels, false);
+		$giflib = $this->sizeOneData($pixels, true);
+		self::assertNotSame($gd, $giflib);
+
+		// Each is read to its end code by the reading it was written for,
+		self::assertSame([strlen($gd), '', strlen($gd) + 4, 200], TGIFLZWCompressor::measure($gd . 'tail', 1, 200));
+		self::assertSame([strlen($giflib), '', strlen($giflib) + 4, 200], TGIFLZWCompressor::measure($giflib . 'tail', 1, 200, true));
+		// and by the other is another picture, which does not come to that end.
+		self::assertNotSame([strlen($giflib), ''], array_slice(TGIFLZWCompressor::measure($giflib . 'tail', 1, 200), 0, 2));
+		self::assertNotSame([strlen($gd), ''], array_slice(TGIFLZWCompressor::measure($gd . 'tail', 1, 200, true), 0, 2));
+
+		// At every other code size the two readings are one.
+		$encoded = TGIFLZWCompressor::compress($pixels, 2);
+		self::assertSame(TGIFLZWCompressor::measure($encoded, 2), TGIFLZWCompressor::measure($encoded, 2, null, true));
+
+		self::expectException(TIOException::class);
+		TGIFLZWCompressor::measure('', 9);
+	}
+
 	/**
 	 * Extracts the first image block from a GIF: width, height, LZW minimum code size, and
 	 * the de-blocked LZW bytes.

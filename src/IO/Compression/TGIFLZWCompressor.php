@@ -27,6 +27,17 @@ use Prado\Exceptions\TIOException;
  * fills it stops adding entries and keeps decoding until a clear code arrives.
  * {@see TLZWCompressor} is the most-significant-bit-first counterpart.
  *
+ * Data written with a minimum code size of 1 is read as well.  The format does not allow
+ * it and some encoders of two-color images wrote it all the same, and there decoders do
+ * not agree: the first free code already fills the two-bit width, and GD and ImageMagick
+ * read a code wider once the first entry is added (after the second code of the data),
+ * where giflib and Apple's ImageIO do after the first code (measured: the same data is
+ * two different pictures).  {@see decompress()} reads it as GD and ImageMagick do, being
+ * the graphics libraries this one works with; {@see measure()} can be asked for either.
+ *
+ * {@see measure()} finds where the picture's codes end without decoding a pixel, which
+ * is how a container tells what lies in a frame's data after its picture.
+ *
  * ```php
  * $lzw = TGIFLZWCompressor::compress($pixelIndexes, 8);
  * $pixels = TGIFLZWCompressor::decompress($lzw, 8);
@@ -39,6 +50,9 @@ class TGIFLZWCompressor implements ICompressor
 {
 	/** @var int The smallest GIF minimum code size; GIF uses 2 even for 1-bit images. */
 	public const MinMinCodeSize = 2;
+
+	/** @var int The smallest minimum code size that is decoded: files in use state 1, which the format does not allow. */
+	public const MinReadCodeSize = 1;
 
 	/** @var int The largest GIF minimum code size (8-bit palette indexes). */
 	public const MaxMinCodeSize = 8;
@@ -110,6 +124,11 @@ class TGIFLZWCompressor implements ICompressor
 			}
 		}
 		$emit(strlen($w) === 1 ? ord($w) : $dict[$w]);
+		if ($next === (1 << $width)) {
+			// A decoder gains an entry from the last code as from any other, and reads the
+			// end code a bit wider when that entry fills the width.
+			$width++;
+		}
 		$emit($eoi);
 		return $out . ($cnt > 0 ? chr($buf & 0xFF) : '');
 	}
@@ -119,7 +138,7 @@ class TGIFLZWCompressor implements ICompressor
 	 * The data ending without end-of-information decodes to the codes present, since some
 	 * encoders rely on the block framing alone.
 	 * @param string $data The LZW-encoded bytes.
-	 * @param int $minCodeSize The GIF minimum code size (2..8). Default 8.
+	 * @param int $minCodeSize The GIF minimum code size (2..8, and the 1 some files state). Default 8.
 	 * @param ?int $maxLength The most bytes to decode — a frame's width times its height —
 	 *   so data that would decode to more is cut off there instead of held.  Null for no
 	 *   limit. Default null.
@@ -130,7 +149,7 @@ class TGIFLZWCompressor implements ICompressor
 	public static function decompress(string $data, int $minCodeSize = self::MaxMinCodeSize, ?int $maxLength = null): string
 	{
 		$limit = $maxLength ?? PHP_INT_MAX;
-		self::assertMinCodeSize($minCodeSize);
+		self::assertMinCodeSize($minCodeSize, self::MinReadCodeSize);
 		$clear = 1 << $minCodeSize;
 		$eoi = $clear + 1;
 		$width = $minCodeSize + 1;
@@ -183,7 +202,8 @@ class TGIFLZWCompressor implements ICompressor
 					$dict[$next++] = $dict[$prev] . $entry[0];
 					// The decoder's dictionary lags the encoder's by one entry, so it widens one
 					// entry earlier than the encoder's own bump to read the next code correctly.
-					if ($next === (1 << $width) && $width < self::MaxCodeSize) {
+					// At a minimum code size of 1 the first entry is already past the width.
+					if ($next >= (1 << $width) && $width < self::MaxCodeSize) {
 						$width++;
 					}
 				}
@@ -194,14 +214,134 @@ class TGIFLZWCompressor implements ICompressor
 	}
 
 	/**
+	 * Finds where GIF LZW data stops being the picture's, without decoding a pixel: only
+	 * the length of each dictionary entry is kept, so the walk costs the data once and
+	 * holds four thousand numbers.  The picture's codes end with the end-of-information
+	 * code; at a code no dictionary holds, where every decoder stops; or once they have
+	 * decoded every pixel the frame has, after which a decoder reads no more.  What follows
+	 * in the data is read by none of them.
+	 *
+	 * Data that ends itself is cut after the byte its end-of-information code ends in.
+	 * Data that goes on past its pixels, or into a code that is none, has no such code
+	 * where the picture ends: it is cut at the bit the last code of the picture ends on,
+	 * and the bytes to put there -- the rest of that byte, and the end-of-information code
+	 * at the width a decoder is reading by then -- are given with the length.
+	 * @param iterable<string>|string $data The LZW-encoded bytes, whole or as the run of
+	 *   pieces they are held in (a frame's data sub-blocks), which are never joined.
+	 * @param int $minCodeSize The GIF minimum code size (2..8, and the 1 some files state). Default 8.
+	 * @param ?int $maxLength The bytes the data is to decode to -- a frame's width times
+	 *   its height -- or null where only the codes say. Default null.
+	 * @param bool $widensAtFirst Whether the codes are read as giflib and ImageIO read
+	 *   them: wider after the first code of the data where the first free code fills the
+	 *   width, which it only does at a minimum code size of 1.  Default false, the reading
+	 *   of GD, ImageMagick and {@see decompress()}.
+	 * @throws TIOException When the minimum code size is out of range.
+	 * @return array{0: int, 1: string, 2: int, 3: int} How many leading bytes of the data
+	 *   are the picture's, the bytes that end the data when written after them ('' where
+	 *   it ends itself there, or simply runs out), the length of all the data, and how
+	 *   many bytes the codes before that end decode to.
+	 */
+	public static function measure(iterable|string $data, int $minCodeSize = self::MaxMinCodeSize, ?int $maxLength = null, bool $widensAtFirst = false): array
+	{
+		self::assertMinCodeSize($minCodeSize, self::MinReadCodeSize);
+		$limit = $maxLength ?? PHP_INT_MAX;
+		$clear = 1 << $minCodeSize;
+		$eoi = $clear + 1;
+		$width = $minCodeSize + 1;
+		$next = $clear + 2;
+		$lengths = [];     // the length of each entry the dictionary has gained since the last clear
+		$prev = 0;         // the length of the entry decoded last; none since the last clear
+		$out = 0;          // the pixels decoded
+		$buf = 0;
+		$cnt = 0;
+		$base = 0;         // where the piece in hand begins in the data
+		$tail = '';        // the last bytes of the pieces before it
+		$cut = null;       // where the picture's codes ended with no end code, and what ends them
+		$keep = null;
+		$past = $limit <= 0;   // whether every pixel is decoded, and only an end code may follow
+
+		foreach (is_string($data) ? [$data] : $data as $piece) {
+			$n = strlen($piece);
+			for ($i = 0; $keep === null && $i < $n; $i++) {
+				$buf |= ord($piece[$i]) << $cnt;   // least-significant-bit first
+				$cnt += 8;
+				while ($cnt >= $width) {
+					$at = ($base + $i + 1) * 8 - $cnt;   // the bit this code begins on
+					$code = $buf & ((1 << $width) - 1);
+					$buf >>= $width;
+					$cnt -= $width;
+					if ($code === $eoi) {
+						$keep = [$base + $i + 1, ''];
+						break;
+					}
+					if ($code === $clear) {
+						if ($past) {
+							$cut ??= self::endAt($at, $width, $eoi, $piece, $base, $tail);
+						}
+						$next = $clear + 2;
+						$width = $minCodeSize + 1;
+						$prev = 0;
+						continue;
+					}
+					if ($past || $code > $next || ($code === $next && $prev === 0)) {
+						// More than the pixels, or no code at all: the picture ended before it.
+						$keep = $cut ?? self::endAt($at, $width, $eoi, $piece, $base, $tail);
+						break;
+					}
+					// The one code not yet defined is the encoder's just-added entry.
+					$length = $code < $clear ? 1 : ($code < $next ? $lengths[$code] : $prev + 1);
+					$out += $length;
+					if ($prev > 0 && $next < (1 << self::MaxCodeSize)) {   // a full dictionary defers to the next clear
+						$lengths[$next++] = $prev + 1;
+					}
+					if (($prev > 0 || $widensAtFirst) && $next >= (1 << $width) && $width < self::MaxCodeSize) {
+						$width++;
+					}
+					$prev = $length;
+					$past = $out >= $limit;
+				}
+			}
+			$base += $n;
+			$tail = substr($tail . $piece, -2);
+		}
+		return [...($keep ?? [$base, '']), $base, $out];
+	}
+
+	/**
+	 * Words the end of data that is cut where a code begins: the bits of that byte the
+	 * codes before it used, and the end-of-information code after them.
+	 * @param int $at The bit the cut is made on, counted from the start of the data.
+	 * @param int $width The width a decoder reads the next code at.
+	 * @param int $eoi The end-of-information code.
+	 * @param string $piece The piece of the data in hand.
+	 * @param int $base Where that piece begins in the data.
+	 * @param string $tail The last bytes of the pieces before it.
+	 * @return array{0: int, 1: string} The whole bytes before the cut, and the bytes that end the data after them.
+	 */
+	private static function endAt(int $at, int $width, int $eoi, string $piece, int $base, string $tail): array
+	{
+		$keep = $at >> 3;
+		$used = $at & 7;
+		$byte = $used === 0 ? 0 : ord($keep >= $base ? $piece[$keep - $base] : $tail[strlen($tail) - ($base - $keep)]);
+		$bits = ($byte & ((1 << $used) - 1)) | ($eoi << $used);
+		$end = '';
+		for ($left = $used + $width; $left > 0; $left -= 8) {
+			$end .= chr($bits & 0xFF);
+			$bits >>= 8;
+		}
+		return [$keep, $end];
+	}
+
+	/**
 	 * Validates a GIF minimum code size.
 	 * @param int $minCodeSize The minimum code size to check.
-	 * @throws TIOException When it is outside 2..8.
+	 * @param int $least The smallest allowed: 2 to write, and 1 to read.
+	 * @throws TIOException When it is outside that range.
 	 */
-	private static function assertMinCodeSize(int $minCodeSize): void
+	private static function assertMinCodeSize(int $minCodeSize, int $least = self::MinMinCodeSize): void
 	{
-		if ($minCodeSize < self::MinMinCodeSize || $minCodeSize > self::MaxMinCodeSize) {
-			throw new TIOException('giflzwcompressor_mincodesize_invalid', $minCodeSize);
+		if ($minCodeSize < $least || $minCodeSize > self::MaxMinCodeSize) {
+			throw new TIOException('giflzwcompressor_mincodesize_invalid', $minCodeSize, $least);
 		}
 	}
 

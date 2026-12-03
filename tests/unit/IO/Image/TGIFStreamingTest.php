@@ -1,9 +1,13 @@
 <?php
 
+use Prado\Exceptions\TIOException;
+use Prado\IO\Compression\TGIFLZWCompressor;
 use Prado\IO\Image\GIF\TGIFExtension;
 use Prado\IO\Image\GIF\TGIFFrame;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TGIF;
+use Prado\IO\Image\TImageFile;
+use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Stream\TNoSeekStream;
 use Prado\IO\TStream;
 
@@ -15,6 +19,24 @@ use Prado\IO\TStream;
  */
 class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 {
+	/** @var string The memory limit the suite was started with. */
+	private string $_memoryLimit = '';
+
+	protected function setUp(): void
+	{
+		// The file ceiling follows the memory limit, so each test starts from none.
+		$this->_memoryLimit = (string) ini_set('memory_limit', '-1');
+	}
+
+	protected function tearDown(): void
+	{
+		TImageFile::setMemoryBudget(null);
+		TImageFile::setMaxFileSize(null);
+		TImageFile::setMaxParts(null);
+		ini_set('memory_limit', $this->_memoryLimit);
+		TestIOHelper::removeTempFiles();
+	}
+
 	private function gifBytes(int $w = 24, int $h = 16): string
 	{
 		$gd = imagecreatetruecolor($w, $h);
@@ -135,7 +157,7 @@ class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 				self::fail($what . ' was read');
 			} catch (\Prado\Exceptions\TIOException $e) {
 				self::assertSame('gif_invalid', $e->getErrorCode(), $what);
-				self::assertStringContainsString('ends inside a block', $e->getMessage(), $what);
+				self::assertStringNotContainsString('marker', $e->getMessage(), $what);
 			}
 		}
 	}
@@ -217,10 +239,360 @@ class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 		$gif->streamTo('not a stream');
 	}
 
-	public function testCopyDeferredToRejectsALoadedFrame()
+	//
+	// ─── The two readers read one format ─────────────────────────────────────
+	//
+
+	/**
+	 * Returns an Image Descriptor and its data: a 4x4 image of two colors.
+	 * @param string $after Bytes in the image data after its end code.
+	 */
+	private function craftedImage(string $after = ''): string
 	{
+		$data = TGIFLZWCompressor::compress(str_repeat("\x00\x01", 8), 2) . $after;
+		$out = "\x2C" . pack('vvvv', 0, 0, 4, 4) . "\x00\x02";
+		foreach (str_split($data, 255) as $block) {
+			$out .= chr(strlen($block)) . $block;
+		}
+		return $out . "\x00";
+	}
+
+	/**
+	 * Returns an XMP extension as the format writes it.
+	 * @param string $packet The packet.
+	 */
+	private function rawPacket(string $packet): string
+	{
+		return "\x21\xFF\x0BXMP DataXMP" . $packet . TGIFExtension::MagicTrailer;
+	}
+
+	/**
+	 * Reads a file both ways and says what each made of it: the bytes it is written back
+	 * as, its frames and what is unread in it, or the refusal.
+	 * @param string $bytes The file.
+	 * @return array<string, array<int, mixed>> By reader.
+	 */
+	private function readBothWays(string $bytes): array
+	{
+		$say = static function (callable $read): array {
+			try {
+				[$gif, $out] = $read();
+				return [$out, $gif->getFrameCount(), $gif->getUnreadData(), $gif->getXmpText(), $gif->validate()];
+			} catch (\Throwable $e) {
+				return [get_class($e), $e->getMessage()];
+			}
+		};
+		$lazy = static function ($source): array {
+			$gif = TGIF::fromStreamLazy($source);
+			$target = TestIOHelper::memoryResource();
+			$gif->streamTo($target);
+			return [$gif, TestIOHelper::contents($target)];
+		};
+		return [
+			'whole' => $say(static function () use ($bytes): array {
+				$gif = TGIF::fromString($bytes);
+				return [$gif, $gif->toBinary()];
+			}),
+			'lazily, from memory' => $say(static function () use ($bytes, $lazy): array {
+				// A stream in memory refuses a seek past its end, where a file allows it.
+				$source = TestIOHelper::memoryResource();
+				fwrite($source, $bytes);
+				return $lazy($source);
+			}),
+			'lazily, from a file' => $say(static fn (): array => $lazy(TestIOHelper::fileResource(TestIOHelper::tempFile($bytes)))),
+		];
+	}
+
+	public function testEveryTruncationIsReadOrRefusedTheSameWayByBothReaders()
+	{
+		// One of everything the block walk knows: a loop count, a packet in sub-blocks and
+		// one written raw, a control block with a comment between it and its image, a
+		// local table, a control block no image follows, a plain text extension, an
+		// extension that names no application, bytes after the picture and after the trailer.
+		$bytes = $this->craftedHeader()
+			. "\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00\x00"
+			. "\x21\xFF\x0BXMP DataXMP\x05<a/>!\x00"
+			. "\x21\xF9\x04\x00\x0A\x00\x00\x00" . "\x21\xFE\x04note\x00" . $this->rawPacket('<b/>') . $this->craftedImage()
+			. "\x21\xF9\x06\x04\x14\x00\x07XY\x00"
+			. "\x2C" . pack('vvvv', 1, 1, 2, 2) . chr(0x80 | 0x18) . "\x00\x00\x00\xFF\xFF\xFF" . "\x02\x02\x44\x01\x00"
+			. "\x21\xF9\x04\x00\x1E\x00\x00\x00"
+			. "\x21\x01\x0C" . str_repeat("\x00", 12) . "\x02hi\x00"
+			. "\x21\xFF\x03abc\x00"
+			. $this->craftedImage('!!')
+			. "\x21\xF9\x04\x00\x28\x00\x00\x00"
+			. "\x3B" . '!!';
+
+		$whole = $this->readBothWays($bytes);
+		self::assertSame($bytes, $whole['whole'][0], 'the file is written as it was read');
+		self::assertSame(3, $whole['whole'][1]);
+		self::assertSame($whole['whole'], $whole['lazily, from memory']);
+		self::assertSame($whole['whole'], $whole['lazily, from a file']);
+
+		// The 258 bytes of the raw packet's trailer are one thing to a reader, but for where
+		// the walk through this packet lands in them: the file is cut after each of the
+		// first three, about that place, at every sixteenth and after each of the last
+		// three, and at every other byte it holds.
+		$trailer = strpos($bytes, TGIFExtension::MagicTrailer);
+		$lands = 1 + ord('<') - strlen('<b/>');
+		$refused = 0;
+		$cuts = 0;
+		for ($length = 0; $length < strlen($bytes); $length++) {
+			$into = $length - $trailer;
+			if ($into >= 3 && $into <= 254 && abs($into - $lands) > 1 && $into % 16 !== 0) {
+				continue;
+			}
+			$cuts++;
+			$read = $this->readBothWays(substr($bytes, 0, $length));
+			self::assertSame($read['whole'], $read['lazily, from memory'], "cut at {$length}");
+			self::assertSame($read['whole'], $read['lazily, from a file'], "cut at {$length}");
+			if (count($read['whole']) === 2) {
+				self::assertSame(TIOException::class, $read['whole'][0], "cut at {$length}");
+				$refused++;
+			} else {
+				self::assertSame(substr($bytes, 0, $length), $read['whole'][0], "cut at {$length}, the file is written as it was read");
+			}
+		}
+		self::assertGreaterThan($cuts / 2, $refused);
+		self::assertLessThan($cuts, $refused, 'a file that ends between two blocks lacks only its trailer');
+	}
+
+	public function testALazyReadCountsItsPartsAgainstTheWholeSourceAsTheWholeReadDoes()
+	{
+		// Twelve comments, the picture, and a long tail after the trailer.  The ceiling
+		// allows a part more for every 256 bytes of the data.  Counted against the bytes
+		// walked so far, the comments were over it lazily in a file that the reader of the
+		// whole accepts for its length.
+		TImageFile::setMaxParts(4);
+		$blocks = $this->craftedHeader() . str_repeat("\x21\xFE\x01c\x00", 12) . $this->craftedImage() . "\x3B";
+		$bytes = $blocks . str_repeat('t', 16384);
+		$read = $this->readBothWays($bytes);
+		self::assertSame($bytes, $read['whole'][0]);
+		self::assertSame(1, $read['whole'][1]);
+		self::assertSame($read['whole'], $read['lazily, from memory']);
+		self::assertSame($read['whole'], $read['lazily, from a file']);
+
+		// Without the tail the file is over the ceiling, and each says so in the same words.
+		$read = $this->readBothWays($blocks);
+		self::assertSame(TIOException::class, $read['whole'][0]);
+		self::assertStringStartsWith('The data holds more than the 4 parts', $read['whole'][1]);
+		self::assertSame($read['whole'], $read['lazily, from memory']);
+		self::assertSame($read['whole'], $read['lazily, from a file']);
+	}
+
+	public function testALazyReadBeginsWhereItsReaderIsGivenTheSource()
+	{
+		// The public reader rewinds its source; a subclass that hands the walk a source
+		// positioned at a GIF further in is read from there, and a marker that is none is
+		// named by its place in the GIF, as the reader of the whole names it.
+		$gif = $this->craftedHeader() . $this->craftedImage() . "\x3B";
+		$source = TStream::fromString('sixteen bytes...' . $gif);
+		$source->seek(16);
+		$read = new TGIF();
+		(fn () => $this->parseStream($source))->call($read);
+		self::assertSame(1, $read->getFrameCount());
+		self::assertSame(TGIF::fromString($gif)->getFrame(0)->getPixels(), $read->getFrame(0)->getPixels());
+		$target = TestIOHelper::memoryResource();
+		$read->streamTo($target);
+		self::assertSame($gif, TestIOHelper::contents($target));
+
+		$bad = $this->craftedHeader() . "\x99";
+		$source = TStream::fromString('sixteen bytes...' . $bad);
+		$source->seek(16);
+		try {
+			TGIF::fromString($bad);
+			self::fail('a marker the format has none of is refused');
+		} catch (TIOException $e) {
+			$words = $e->getMessage();
+		}
+		self::assertStringContainsString('0x99 at offset 19', $words);
+		self::expectException(TIOException::class);
+		self::expectExceptionMessage($words);
+		(fn () => $this->parseStream($source))->call(new TGIF());
+	}
+
+	public function testBothReadersRefuseAMalformedFileInTheSameWords()
+	{
+		$descriptor = "\x2C" . pack('vvvv', 0, 0, 4, 4);
+		$cut = [
+			'missing GIF87a or GIF89a signature' => 'GIF89a' . "\x04\x00",
+			'the global color table runs past the end of the data' => substr($this->craftedHeader(), 0, 16),
+			'an extension block is truncated' => $this->craftedHeader() . "\x21",
+			'a data sub-block chain is unterminated' => $this->craftedHeader() . "\x21\xFE\x02ab",
+			'a data sub-block runs past the end of the data' => $this->craftedHeader() . "\x21\xFE\x05ab",
+			'a graphic control extension is too short' => $this->craftedHeader() . "\x21\xF9\x02ab\x00",
+			'an image descriptor is truncated' => $this->craftedHeader() . "\x2C\x00\x00",
+			'a local color table runs past the end of the data' => $this->craftedHeader() . $descriptor . chr(0x80) . "\x00",
+			'the image data is missing its minimum code size' => $this->craftedHeader() . $descriptor . chr(0),
+			'an image states an LZW minimum code size of 12, and the format has none under 2 or over 8' => $this->craftedHeader() . $descriptor . chr(0) . "\x0C\x00\x3B",
+			'unexpected block marker 0x99 at offset 27' => $this->craftedHeader() . "\x21\xFE\x04note\x00" . "\x99",
+		];
+		foreach ($cut as $what => $bytes) {
+			foreach ($this->readBothWays($bytes) as $reader => $read) {
+				self::assertSame([TIOException::class, "GIF data is invalid: {$what}."], $read, "read {$reader}");
+			}
+		}
+		// Image data cut short is told apart as it is in an extension: no end, or a
+		// sub-block said to be longer than what is left -- which is never looked for by
+		// seeking there, since a stream in memory refuses that seek and a file allows it.
+		foreach (['a data sub-block chain is unterminated' => "\x02\x02XX", 'a data sub-block runs past the end of the data' => "\x02\xF0XX"] as $what => $data) {
+			foreach ($this->readBothWays($this->craftedHeader() . $descriptor . chr(0) . $data) as $reader => $read) {
+				self::assertSame([TIOException::class, "GIF data is invalid: {$what}."], $read, "read {$reader}");
+			}
+		}
+	}
+
+	public function testALazyReadTellsARawPacketFromOneInSubBlocksAsTheWholeReadDoes()
+	{
+		$long = '<x:long>' . str_repeat('l', 900) . '</x:long>';
+		$short = '<x:short/>';
+		$files = [
+			// Two raw packets, the longer first and the shorter first: where the first one's
+			// trailer lay was remembered and taken for the second's, which was cut by it.
+			'long, then short' => $this->rawPacket($long) . $this->rawPacket($short),
+			'short, then long' => $this->rawPacket($short) . $this->rawPacket($long),
+			// A packet in sub-blocks, with no trailer anywhere: refused, "the XMP packet
+			// has no trailer", by the lazy reader alone.
+			'in sub-blocks' => "\x21\xFF\x0BXMP DataXMP" . chr(strlen($short)) . $short . "\x00",
+			// In sub-blocks and then raw, with the picture between them.
+			'in sub-blocks, then raw' => "\x21\xFF\x0BXMP DataXMP" . chr(strlen($short)) . $short . "\x00" . $this->craftedImage() . $this->rawPacket($long),
+		];
+		foreach ($files as $what => $blocks) {
+			$bytes = $this->craftedHeader() . $blocks . $this->craftedImage() . "\x3B";
+			$read = $this->readBothWays($bytes);
+			self::assertSame($bytes, $read['whole'][0], $what);
+			self::assertSame($read['whole'], $read['lazily, from memory'], $what);
+			self::assertSame($read['whole'], $read['lazily, from a file'], $what);
+			self::assertSame($what === 'long, then short' ? $long : $short, $read['whole'][3], $what);
+		}
+		self::assertSame(2, $this->readBothWays($this->craftedHeader() . $files['in sub-blocks, then raw'] . $this->craftedImage() . "\x3B")['whole'][1]);
+	}
+
+	//
+	// ─── The picture of a file opened lazily ────────────────────────────────
+	//
+
+	public function testALazilyOpenedGifDecodesAsOneReadWholeDoes()
+	{
+		mt_srand(20261201);
+		$indexes = '';
+		for ($i = 0; $i < 48 * 48; $i++) {
+			$indexes .= chr(mt_rand(0, 1));
+		}
+		$data = TGIFLZWCompressor::compress($indexes, 2);
+		$frame = "\x2C" . pack('vvvv', 0, 0, 48, 48) . "\x00\x02";
+		foreach (str_split($data, 255) as $block) {
+			$frame .= chr(strlen($block)) . $block;
+		}
+		$bytes = "GIF89a" . pack('vv', 48, 48) . chr(0x80) . "\x00\x00" . "\x00\x00\x00\xFF\xFF\xFF" . $frame . "\x00\x3B";
+
+		$source = TestIOHelper::dataResource($bytes);
+		$lazy = TGIF::fromStreamLazy($source);
+		self::assertNotNull($lazy->getFrame(0)->getDeferredData());
+		// The data was left in the source, and is read from it for the picture: a frame
+		// of nothing but its first color is what decoding no data gave.
+		self::assertSame($indexes, $lazy->getFrame(0)->getPixels());
+		self::assertSame($bytes, $lazy->toBinary());
+
+		// Past the file ceiling the data is not read whole, and the refusal says so: the
+		// picture is not handed back as a blank one, nor as false.
+		TImageFile::setMaxFileSize(200);
+		try {
+			$lazy->getFrame(0)->getPixels();
+			self::fail('a frame longer than the file ceiling was decoded');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('was opened lazily and left ' . (strlen($frame) - 11 + 1) . ' bytes of image data in its source', $e->getMessage());
+		}
+		try {
+			$lazy->toBinary();
+			self::fail('a file longer than the file ceiling was composed whole');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('was opened lazily and left ' . (strlen($frame) - 11 + 1) . ' bytes in its source', $e->getMessage());
+		}
+		// It is still written, a piece at a time, and still read lazily where reading it
+		// whole is refused.
+		$target = TestIOHelper::memoryResource();
+		self::assertSame(strlen($bytes), $lazy->streamTo($target));
+		self::assertSame($bytes, TestIOHelper::contents($target));
+		try {
+			TGIF::fromString($bytes);
+			self::fail('a file longer than the file ceiling was read whole');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('ceiling', $e->getMessage());
+		}
+		self::assertSame(1, TGIF::fromStreamLazy($source)->getFrameCount());
+		TImageFile::setMaxFileSize(null);
+
+		// Rendered, it is the picture a whole read gives.
+		TestGraphics::requireLibrary();
+		$image = $lazy->getImage();
+		$whole = TGIF::fromString($bytes)->getImage();
+		self::assertSame(TImageGraphics::getSize($whole), TImageGraphics::getSize($image));
+		self::assertSame(TImageGraphics::rgbPixels($whole), TImageGraphics::rgbPixels($image));
+		fclose($source);
+	}
+
+	//
+	// ─── A scrub of a file opened lazily ─────────────────────────────────────
+	//
+
+	public function testALazyScrubRemovesWhatFollowsThePictureWithoutReadingItIn()
+	{
+		$bytes = $this->craftedHeader()
+			. "\x21\xFF\x16NETSCAPE2.0SECRET-name\x03\x01\x00\x00\x06SECRET\x00"
+			. "\x21\xFF\x03abc\x06SECRET\x00"
+			. "\x21\xF9\x06\x00\x0A\x00\x00XY\x00" . $this->craftedImage(str_repeat('SECRET', 100))
+			. $this->craftedImage()
+			. "\x21\xF9\x04\x00\x0A\x00\x00\x00"
+			. "\x3B" . 'SECRET after the trailer';
+
+		$whole = TGIF::fromString($bytes);
+		$source = TestIOHelper::dataResource($bytes);
+		$lazy = TGIF::fromStreamLazy($source);
+		self::assertSame($whole->getUnreadData(), $lazy->getUnreadData());
+		self::assertSame(
+			['data after the trailer', 'application extensions of unknown purpose', 'graphic control extensions with no image', 'bytes after an application identity', 'loop extensions holding more than the loop', 'graphic control extensions longer than the format defines', 'bytes after the image data'],
+			array_keys($lazy->getUnreadData())
+		);
+
+		self::assertSame($whole->clearPrivateData(), $lazy->clearPrivateData());
+		self::assertNotNull($lazy->getFrame(0)->getDeferredData(), 'the picture is still in its source');
+		$target = TestIOHelper::memoryResource();
+		$lazy->streamTo($target);
+		$out = TestIOHelper::contents($target);
+		self::assertSame($whole->toBinary(), $out);
+		self::assertSame(
+			$this->craftedHeader() . "\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00\x00" . "\x21\xF9\x04\x00\x0A\x00\x00\x00" . $this->craftedImage() . $this->craftedImage() . "\x3B",
+			$out
+		);
+		self::assertSame([], $lazy->getUnreadData());
+		self::assertSame(0, $lazy->clearPrivateData());
+		fclose($source);
+	}
+
+	public function testFramesHeldAndFramesLeftInTheSourceAreWrittenTogether()
+	{
+		$bytes = $this->craftedHeader() . "\x21\xF9\x04\x00\x0A\x00\x00\x00" . "\x21\xFE\x04note\x00" . $this->craftedImage() . "\x3B";
+		$source = TestIOHelper::dataResource($bytes);
+		$lazy = TGIF::fromStreamLazy($source);
+
+		// A frame the caller adds is held, beside the one that is not.
 		$frame = new TGIFFrame();
-		$this->expectException(\RuntimeException::class);
-		$frame->copyDeferredTo(TStream::fromMemory());
+		$frame->setWidth(2);
+		$frame->setHeight(1);
+		$frame->setDelayTime(20);
+		$frame->setPixels("\x00\x01");
+		$lazy->addFrame($frame);
+		$target = TestIOHelper::memoryResource();
+		$written = $lazy->streamTo($target);
+		$out = TestIOHelper::contents($target);
+		self::assertSame(strlen($out), $written);
+		self::assertSame(substr($bytes, 0, -1) . $frame->toBinary() . "\x3B", $out);
+		self::assertSame($out, $lazy->toBinary());
+
+		// A file read whole is streamed as it is composed.
+		$target = TestIOHelper::memoryResource();
+		TGIF::fromString($out)->streamTo($target);
+		self::assertSame($out, TestIOHelper::contents($target));
+		fclose($source);
 	}
 }

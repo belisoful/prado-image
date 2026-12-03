@@ -7,8 +7,11 @@ use Prado\IO\Image\GIF\TGIFBlockType;
 use Prado\IO\Image\GIF\TGIFExtension;
 use Prado\IO\Image\GIF\TGIFFrame;
 use Prado\IO\Image\TGIF;
+use Prado\IO\Image\TConformanceCategory;
+use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TImageGraphicsMode;
+use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TPrivacyCategory;
 
 class TGIFTest extends PHPUnit\Framework\TestCase
@@ -664,8 +667,11 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 			self::fail('an out-of-range transparent index was accepted');
 		} catch (TInvalidDataValueException $e) {
 		}
-		self::expectException(TInvalidDataValueException::class);
+		// A code size of 1 is what some files state, and is kept as read; none is under it.
 		$frame->setMinCodeSize(1);
+		self::assertSame(1, $frame->getMinCodeSize());
+		self::expectException(TInvalidDataValueException::class);
+		$frame->setMinCodeSize(0);
 	}
 
 	public function testInvalidVersionIsRejected()
@@ -837,15 +843,16 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		} catch (TInvalidDataValueException $e) {
 		}
 
+		// A frame with no color table is what the file lacks, not what the caller passed.
 		$gif->setGlobalColorTable(null);
-		self::expectException(TInvalidDataValueException::class);
+		self::expectException(TIOException::class);
 		$gif->getFrameImage(0);
 	}
 
 	public function testRenderingAnEmptyFrameIsRejected()
 	{
 		$frame = new TGIFFrame();
-		self::expectException(TInvalidDataValueException::class);
+		self::expectException(TIOException::class);
 		$frame->getImage(self::GlobalTable);
 	}
 
@@ -865,7 +872,7 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		$frame->setWidth(65535);
 		$frame->setHeight(65535);
 
-		self::expectException(TInvalidDataValueException::class);
+		self::expectException(TIOException::class);
 		// GD warns as it declines the allocation; the refusal is the exception, not the warning.
 		@$frame->getImage(self::GlobalTable, TImageGraphicsMode::GD);
 	}
@@ -1066,5 +1073,728 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		} catch (TIOException $e) {
 			self::assertSame('imagegraphics_raster_too_large', $e->getErrorCode());
 		}
+	}
+
+	//
+	// ─── A file built block by block ─────────────────────────────────────────
+	//
+
+	/**
+	 * Wraps blocks in a 2x2 GIF89a with the four-color global table.
+	 * @param string $blocks The block stream.
+	 * @param bool $trailer Whether the file ends with its trailer byte.
+	 */
+	private function file(string $blocks, bool $trailer = true): string
+	{
+		return TGIF::Signature89a . pack('vv', 2, 2) . chr(0x80 | 0x01) . "\x00\x00" . self::GlobalTable
+			. $blocks . ($trailer ? chr(TGIFBlockType::Trailer) : '');
+	}
+
+	/**
+	 * Returns an Image Descriptor and its data: a 2x2 image of the four colors.
+	 * @param int $packed The descriptor's packed field.
+	 * @param string $indexes The pixel indexes.
+	 */
+	private function image(int $packed = 0, string $indexes = "\x00\x01\x02\x03"): string
+	{
+		return "\x2c" . pack('vvvv', 0, 0, 2, 2) . chr($packed) . $this->lzwBlocks($indexes, 2);
+	}
+
+	/**
+	 * Returns a Graphic Control Extension.
+	 * @param int $delay The delay, in hundredths of a second.
+	 * @param string $more Bytes after the four the format defines.
+	 */
+	private function control(int $delay, string $more = ''): string
+	{
+		return "\x21\xf9" . chr(4 + strlen($more)) . "\x00" . pack('v', $delay) . "\x00" . $more . "\x00";
+	}
+
+	/**
+	 * Returns an application extension in ordinary data sub-blocks.
+	 * @param string $identity The first sub-block, which names the application.
+	 * @param string ...$subBlocks The sub-blocks after it.
+	 */
+	private function application(string $identity, string ...$subBlocks): string
+	{
+		$out = "\x21\xff";
+		foreach ([$identity, ...$subBlocks] as $block) {
+			$out .= chr(strlen($block)) . $block;
+		}
+		return $out . "\x00";
+	}
+
+	/**
+	 * Returns an XMP extension as the format writes it: the packet as it is, then the
+	 * magic trailer.
+	 * @param string $packet The packet.
+	 */
+	private function rawPacket(string $packet): string
+	{
+		return "\x21\xff\x0b" . TGIF::XmpIdentity . $packet . TGIFExtension::MagicTrailer;
+	}
+
+	/**
+	 * Returns an XMP packet.
+	 * @param array<int, array{0: string, 1: string, 2: string}> $properties Each namespace, name and value.
+	 */
+	private function packet(array $properties): string
+	{
+		$xmp = TXMP::blank();
+		foreach ($properties as [$namespace, $name, $value]) {
+			$xmp->setProperty($namespace, $name, $value);
+		}
+		return $xmp->toPacketText(false);
+	}
+
+	//
+	// ─── An XMP extension ends where a reader's walk ends it ─────────────────
+	//
+
+	public function testAPacketInSubBlocksDoesNotSwallowTheFramesBeforeALaterRawPacket()
+	{
+		// The first packet is in ordinary sub-blocks, as some writers frame it; the second,
+		// two frames on, is raw.  The first was taken to run to the first magic trailer
+		// anywhere in the file: both frames inside it, and a scrub of the "packet" that
+		// did not parse then removed the picture.
+		$first = $this->packet([[TXMP::NS_DC, 'source', 'SECRET-first'], [TXMP::NS_EXIF, 'GPSLatitude', '51,30.04N']]);
+		$second = $this->packet([[TXMP::NS_DC, 'source', 'SECRET-second'], [TXMP::NS_EXIF, 'GPSLongitude', '0,7.5W']]);
+		$bytes = $this->file(
+			$this->application(TGIF::NetscapeIdentity, "\x01\x00\x00")
+			. $this->application(TGIF::XmpIdentity, ...str_split($first, 255))
+			. $this->control(10) . $this->image()
+			. $this->control(20) . $this->image()
+			. $this->rawPacket($second)
+		);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame(2, $gif->getFrameCount());
+		self::assertSame($first, $gif->getXmpText());
+		self::assertFalse($gif->getApplicationExtension(TGIF::XmpIdentity)->getIsRaw());
+		self::assertSame([], $gif->getUnreadData());
+		self::assertSame($bytes, $gif->toBinary());
+
+		// A scrub of the location cleans both packets and keeps the animation.
+		self::assertSame(2, $gif->clearPrivateData(TPrivacyCategory::Location));
+		$out = TGIF::fromString($gif->toBinary());
+		self::assertSame(2, $out->getFrameCount());
+		self::assertSame([10, 20], [$out->getFrame(0)->getDelayTime(), $out->getFrame(1)->getDelayTime()]);
+		self::assertSame(0, $out->getLoopCount());
+		self::assertStringNotContainsString('GPSL', $out->toBinary());
+		self::assertStringContainsString('SECRET-first', $out->toBinary());
+		self::assertStringContainsString('SECRET-second', $out->toBinary());
+
+		// A scrub of everything leaves the picture and no word of either.
+		$gif = TGIF::fromString($bytes);
+		$gif->clearPrivateData();
+		$out = TGIF::fromString($gif->toBinary());
+		self::assertSame(2, $out->getFrameCount());
+		self::assertSame("\x00\x01\x02\x03", $out->getFrame(1)->getPixels());
+		self::assertStringNotContainsString('SECRET', $out->toBinary());
+		self::assertSame(0, $out->clearPrivateData());
+	}
+
+	public function testAnXmpExtensionIsRawOnlyWhereItsOwnWalkEndsOnTheTrailer()
+	{
+		$image = $this->image();
+
+		// A walk that ends before any trailer: sub-blocks, and what follows is the next block.
+		$gif = TGIF::fromString($this->file($this->application(TGIF::XmpIdentity, 'abc') . $image . $this->rawPacket('<x/>')));
+		self::assertSame('abc', $gif->getXmpText());
+		self::assertSame(1, $gif->getFrameCount());
+		self::assertCount(3, $gif->getBlocks());
+
+		// An extension of the identity alone, which is shorter than a trailer.
+		$gif = TGIF::fromString($this->file($this->application(TGIF::XmpIdentity) . $image));
+		self::assertNull($gif->getXmpText());
+		self::assertSame(1, $gif->getFrameCount());
+
+		// A chain as long as a trailer that is none.
+		$gif = TGIF::fromString($this->file($this->application(TGIF::XmpIdentity, str_repeat('p', 255), str_repeat('q', 40)) . $image));
+		self::assertSame(295, strlen($gif->getXmpText()));
+		self::assertFalse($gif->getApplicationExtension(TGIF::XmpIdentity)->getIsRaw());
+
+		// The raw form, with a packet of any length before the trailer and with none.
+		foreach (['', '<x/>', str_repeat('<long/>', 200)] as $packet) {
+			$bytes = $this->file($this->rawPacket($packet) . $image);
+			$gif = TGIF::fromString($bytes);
+			self::assertSame($packet === '' ? null : $packet, $gif->getXmpText());
+			self::assertTrue($gif->getBlocks()[0]->getIsRaw());
+			self::assertSame(1, $gif->getFrameCount());
+			self::assertSame($bytes, $gif->toBinary());
+		}
+
+		// Another application's extension is never raw, whatever it ends with.
+		$bytes = $this->file("\x21\xff\x0bICCRGBG1012<x/>" . TGIFExtension::MagicTrailer . $image);
+		$gif = TGIF::fromString($bytes);
+		self::assertFalse($gif->getBlocks()[0]->getIsRaw());
+		self::assertSame($bytes, $gif->toBinary());
+
+		// A packet that the file ends in is no extension at all.
+		foreach ([$this->file("\x21\xff\x0b" . TGIF::XmpIdentity . '<x/>', false), $this->file("\x21\xff", false)] as $cut) {
+			try {
+				TGIF::fromString($cut);
+				self::fail('an extension with no end was read');
+			} catch (TIOException $e) {
+				self::assertStringContainsString('sub-block', $e->getMessage());
+			}
+		}
+	}
+
+	//
+	// ─── A file that was only read is written as it was read ────────────────
+	//
+
+	public function testExtensionsBetweenAGraphicControlAndItsImageStayThere()
+	{
+		// The layout ExifTool leaves when it adds a comment and a packet to an animation:
+		// control block, comment, XMP, image.  The control was written back directly
+		// before its image, after the two.
+		$packet = $this->rawPacket($this->packet([[TXMP::NS_DC, 'title', 'a title']]));
+		$bytes = $this->file(
+			$this->application(TGIF::NetscapeIdentity, "\x01\x00\x00")
+			. $this->control(10) . "\x21\xfe\x04note\x00" . $packet . $this->image()
+			. $this->control(20) . $this->image()
+		);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertSame($gif->getBlocks()[1], $gif->getFrame(0)->getGraphicControlAnchor(), 'the comment stood behind the control');
+		self::assertNull($gif->getFrame(1)->getGraphicControlAnchor());
+		self::assertSame(10, $gif->getFrame(0)->getDelayTime());
+		// The control is the frame's, and no block of the stream.
+		self::assertCount(5, $gif->getBlocks());
+		self::assertSame([], $gif->getUnreadData());
+
+		// An extension added before the image stands behind the control with the others.
+		$gif->addComment('late');
+		$blocks = $gif->getBlocks();
+		array_splice($blocks, 3, 0, [array_pop($blocks)]);
+		$gif->setBlocks($blocks);
+		$out = $gif->toBinary();
+		self::assertStringContainsString($this->control(10) . "\x21\xfe\x04note\x00" . $packet . "\x21\xfe\x04late\x00" . $this->image() . $this->control(20), $out);
+		self::assertSame($out, TGIF::fromString($out)->toBinary());
+
+		// With the packet gone the control still stands ahead of the comment,
+		$gif = TGIF::fromString($bytes);
+		$gif->setXmpText(null);
+		self::assertStringContainsString($this->control(10) . "\x21\xfe\x04note\x00" . $this->image(), $gif->toBinary());
+		// and with the comment gone, the block it stood ahead of, it is written where the
+		// format has it: directly before its image, and ahead of no other block.
+		$gif = TGIF::fromString($bytes);
+		self::assertSame(2, $gif->clearPrivateData(TPrivacyCategory::Description), 'the comment, and the title in the packet');
+		self::assertStringContainsString("\x00" . $this->control(10) . $this->image() . $this->control(20) . $this->image(), $gif->toBinary());
+		$gif->setXmpText(null);
+		self::assertSame(
+			$this->file($this->application(TGIF::NetscapeIdentity, "\x01\x00\x00") . $this->control(10) . $this->image() . $this->control(20) . $this->image()),
+			$gif->toBinary()
+		);
+
+		// It is not written ahead of an image, a plain text extension or another control,
+		// each of which would make it something else's: a block that is no longer among
+		// the extensions before the image is no place for it.
+		$gif = TGIF::fromString($this->file("\x21\xfe\x01a\x00" . $this->image() . $this->control(10) . "\x21\xfe\x01b\x00" . $this->image()));
+		$gif->getFrame(1)->setGraphicControlAnchor($gif->getBlocks()[0]);
+		self::assertSame($this->file("\x21\xfe\x01a\x00" . $this->image() . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()), $gif->toBinary());
+		$plain = "\x21\x01\x0c" . str_repeat("\x00", 12) . "\x02hi\x00";
+		$gif = TGIF::fromString($this->file("\x21\xfe\x01a\x00" . $plain . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()));
+		$gif->getFrame(0)->setGraphicControlAnchor($gif->getBlocks()[0]);
+		self::assertSame($this->file("\x21\xfe\x01a\x00" . $plain . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()), $gif->toBinary());
+		$gif->getFrame(0)->setGraphicControlAnchor($gif->getBlocks()[2]);
+		self::assertSame($this->file("\x21\xfe\x01a\x00" . $plain . $this->control(10) . "\x21\xfe\x01b\x00" . $this->image()), $gif->toBinary());
+	}
+
+	public function testAGraphicControlThatNoImageFollowsStaysABlockOfItsOwn()
+	{
+		$plain = "\x21\x01\x0c" . str_repeat("\x00", 12) . "\x02hi\x00";
+		// One before a plain text extension, which it controls; two in a row, of which the
+		// second is the image's; and one at the end of the file.
+		$bytes = $this->file(
+			$this->control(1) . $plain
+			. $this->control(2) . "\x21\xfe\x01a\x00" . $this->control(3) . $this->image()
+			. $this->control(4)
+		);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertSame(1, $gif->getFrameCount());
+		self::assertSame(3, $gif->getFrame(0)->getDelayTime());
+		self::assertNull($gif->getFrame(0)->getGraphicControlAnchor());
+		$labels = array_map(static fn ($block) => $block instanceof TGIFFrame ? 'image' : $block->getLabel(), $gif->getBlocks());
+		self::assertSame([TGIFBlockType::GraphicControlLabel, TGIFBlockType::PlainTextLabel, TGIFBlockType::GraphicControlLabel, TGIFBlockType::CommentLabel, 'image', TGIFBlockType::GraphicControlLabel], $labels);
+
+		// A control with no image shows nothing, and a scrub of everything removes it
+		// with the text it stood before.
+		$unread = $gif->getUnreadData();
+		self::assertSame(['graphic control extensions with no image', 'plain text extensions'], array_keys($unread));
+		self::assertStringStartsWith('3 extensions, 12 bytes: ', $unread['graphic control extensions with no image']);
+		self::assertSame([], $gif->getUnreadData(TPrivacyCategory::UnreadCarrier));
+		$gif->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		self::assertSame($this->file("\x21\xfe\x01a\x00" . $this->control(3) . $this->image()), $gif->toBinary());
+		self::assertSame([], $gif->getUnreadData());
+
+		// A new picture replaces every frame, and takes no control that had none.
+		$gif = TGIF::fromString($bytes);
+		$frame = new TGIFFrame();
+		$frame->setWidth(1);
+		$frame->setHeight(1);
+		$frame->setPixels("\x00");
+		$gif->setBlocks([...array_filter($gif->getBlocks(), static fn ($block): bool => $block instanceof TGIFExtension), $frame]);
+		// Written before an image, the control that was the last block of the file is read as that image's.
+		$read = TGIF::fromString($gif->toBinary());
+		self::assertSame(4, $read->getFrame(0)->getDelayTime());
+		self::assertSame(['graphic control extensions with no image', 'plain text extensions'], array_keys($read->getUnreadData()));
+		self::assertStringStartsWith('2 extensions, ', $read->getUnreadData()['graphic control extensions with no image']);
+	}
+
+	public function testAGraphicControlInAFormOfItsWritersOwnIsWrittenBackInIt()
+	{
+		// Six bytes where the format has four, an index with no transparent color, and
+		// four bytes split over two sub-blocks.
+		$bytes = $this->file(
+			$this->control(10, 'XY') . $this->image()
+			. "\x21\xf9\x04\x00" . pack('v', 20) . "\x09\x00" . $this->image()
+			. "\x21\xf9\x02\x04\x1e\x02\x00\x00\x00" . $this->image()
+		);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertSame([10, 20, 30], array_map(static fn (TGIFFrame $frame): int => $frame->getDelayTime(), $gif->getFrames()));
+		self::assertNull($gif->getFrame(1)->getTransparentIndex());
+		self::assertSame(TGIFFrame::DisposalNone, $gif->getFrame(2)->getDisposalMethod());
+
+		// The two bytes no decoder reads are reported, and removed by a scrub of them.
+		$unread = $gif->getUnreadData();
+		self::assertSame(['graphic control extensions longer than the format defines'], array_keys($unread));
+		self::assertStringStartsWith('1 extension, 2 bytes: ', $unread['graphic control extensions longer than the format defines']);
+		self::assertSame(1, $gif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(str_replace('XY', '', str_replace("\x21\xf9\x06", "\x21\xf9\x04", $bytes)), $gif->toBinary());
+		self::assertSame([], $gif->getUnreadData());
+
+		// A control shorter than its four bytes is no control.
+		try {
+			TGIF::fromString($this->file("\x21\xf9\x02\x04\x1e\x00" . $this->image()));
+			self::fail('a graphic control of two bytes was read');
+		} catch (TIOException $e) {
+			self::assertSame('GIF data is invalid: a graphic control extension is too short.', $e->getMessage());
+		}
+	}
+
+	public function testTheBitsThatSayNothingAreWrittenAsRead()
+	{
+		// The descriptor's reserved bits and the size of a local table that is not there,
+		// and the size of a global table that is not there.
+		$bytes = TGIF::Signature89a . pack('vv', 2, 2) . chr(0x70 | 0x05) . "\x00\x00"
+			. $this->image(0x1b) . $this->image(0x40 | 0x07)
+			. "\x2c" . pack('vvvv', 0, 0, 2, 2) . chr(0x80 | 0x18 | 0x01) . self::LocalTable . $this->lzwBlocks("\x00\x01\x02\x03", 2)
+			. chr(TGIFBlockType::Trailer);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertNull($gif->getGlobalColorTable());
+		self::assertSame([0x1b, 0x07, 0x18], array_map(static fn (TGIFFrame $frame): int => $frame->getDescriptorSpare(), $gif->getFrames()));
+		self::assertTrue($gif->getFrame(1)->getInterlaced());
+
+		// Given a table, the bits are its size.
+		$gif->setGlobalColorTable(self::GlobalTable);
+		self::assertSame(chr(0x80 | 0x70 | 0x01), $gif->toBinary()[10]);
+	}
+
+	public function testAFileWithoutItsTrailerIsWrittenWithoutIt()
+	{
+		$bytes = $this->file($this->control(10) . $this->image(), false);
+		$gif = TGIF::fromString($bytes);
+		self::assertFalse($gif->getHasTrailer());
+		self::assertSame($bytes, $gif->toBinary());
+
+		// It is reported, and conform() gives the file the byte that closes it.
+		self::assertSame(['GIF trailer' => 'the file ends without the trailer byte that closes it'], $gif->validate());
+		self::assertSame([], $gif->validate(TConformanceCategory::Type | TConformanceCategory::Required));
+		self::assertSame(0, $gif->conform(TConformanceCategory::Type));
+		self::assertFalse($gif->getHasTrailer());
+		self::assertSame(1, $gif->conform());
+		self::assertTrue($gif->getHasTrailer());
+		self::assertSame($bytes . chr(TGIFBlockType::Trailer), $gif->toBinary());
+		self::assertSame([], $gif->validate());
+		self::assertSame(0, $gif->conform());
+
+		// The caller may say so as well, and bytes that follow where the trailer goes
+		// mean it is there.
+		$gif->setHasTrailer(false);
+		self::assertSame($bytes, $gif->toBinary());
+		$gif = TGIF::fromString($bytes . chr(TGIFBlockType::Trailer) . 'after');
+		$gif->setHasTrailer(false);
+		self::assertTrue($gif->getHasTrailer());
+		self::assertSame($bytes . chr(TGIFBlockType::Trailer) . 'after', $gif->toBinary());
+		$gif->removeTrailingData();
+		self::assertFalse($gif->getHasTrailer());
+		self::assertSame($bytes, $gif->toBinary());
+
+		// A file with its trailer says so, and one built from nothing has it.
+		self::assertTrue(TGIF::fromString($bytes . chr(TGIFBlockType::Trailer))->getHasTrailer());
+		self::assertTrue((new TGIF())->getHasTrailer());
+
+		// Both findings of a file are corrected together.
+		$old = TGIF::Signature87a . substr($bytes, 6);
+		$gif = TGIF::fromString($old);
+		self::assertSame(['GIF version', 'GIF trailer'], array_keys($gif->validate()));
+		self::assertSame(2, $gif->conform());
+		self::assertSame(TGIF::Signature89a . substr($bytes, 6) . chr(TGIFBlockType::Trailer), $gif->toBinary());
+	}
+
+	public function testAMinimumCodeSizeOfOneIsWrittenBackAsOne()
+	{
+		// Clear (2), 0, 1, then 1, 0 and the end code a bit wider: 2x2 pixels at a code
+		// size of 1, which was read and written back as 2 -- other codes altogether.
+		$data = "\x52\x30";
+		$bytes = $this->file("\x2c" . pack('vvvv', 0, 0, 2, 2) . "\x00\x01\x02" . $data . "\x00");
+		$gif = TGIF::fromString($bytes);
+		self::assertSame(1, $gif->getFrame(0)->getMinCodeSize());
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertSame("\x00\x01\x01\x00", $gif->getFrame(0)->getPixels());
+		self::assertSame([], $gif->getUnreadData());
+
+		// A size no decoder reads is no picture's, and the file is refused as data is.
+		foreach ([0, 9, 200] as $size) {
+			try {
+				TGIF::fromString($this->file("\x2c" . pack('vvvv', 0, 0, 2, 2) . "\x00" . chr($size) . "\x02" . $data . "\x00"));
+				self::fail("a minimum code size of {$size} was read");
+			} catch (TIOException $e) {
+				self::assertSame("GIF data is invalid: an image states an LZW minimum code size of {$size}, and the format has none under 2 or over 8.", $e->getMessage());
+			}
+		}
+	}
+
+	//
+	// ─── What is kept is held to its definition ─────────────────────────────
+	//
+
+	public function testAnApplicationExtensionThatNamesNoApplicationIsAnUnknownBlock()
+	{
+		// The first sub-block is shorter than the eleven bytes of a name, so the extension
+		// has no identity to be known by: it was neither kept for one nor reported.
+		$bytes = $this->file($this->application('SECRET-ab', 'SECRET-block2') . "\x21\xff\x00" . $this->image());
+		$gif = TGIF::fromString($bytes);
+		self::assertNull($gif->getBlocks()[0]->getApplicationIdentifier());
+		$unread = $gif->getUnreadData();
+		self::assertSame(['application extensions of unknown purpose'], array_keys($unread));
+		self::assertSame('2 extensions, 22 bytes: not an application this library knows', $unread['application extensions of unknown purpose']);
+		self::assertSame($unread, $gif->getUnreadData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(1, $gif->clearPrivateData());
+		self::assertSame($this->file($this->image()), $gif->toBinary());
+	}
+
+	public function testAnExtensionUnderALabelTheFormatDoesNotDefineIsAnUnknownBlock()
+	{
+		// The format defines four labels.  An extension under any other is kept through a
+		// rewrite, sub-block for sub-block, and is a block of unknown purpose to a scrub.
+		$bytes = $this->file("\x21\x99\x0bSECRET-what\x00" . $this->image());
+		$gif = TGIF::fromString($bytes);
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertSame(['extensions of unknown purpose' => '1 extension, 11 bytes: under a label the format does not define'], $gif->getUnreadData());
+		self::assertSame([], $gif->getUnreadData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame(0, $gif->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame(1, $gif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame($this->file($this->image()), $gif->toBinary());
+	}
+
+	public function testAnExtensionKeptForItsIdentityIsHeldToItsDefinition()
+	{
+		$profile = ICCProfileBuilder::sRgb();
+		$bytes = $this->file(
+			// The loop count, a second loop count, a block the application does not
+			// define, the buffer size and a block of its kind that is too long.
+			$this->application(TGIF::NetscapeIdentity . 'SECRET-identity', "\x01\x05\x00", "\x01\x09\x00", 'SECRET-block', "\x02\x00\x00\x01\x00", "\x02SECRET-buffer")
+			. $this->application('ANIMEXTS1.0', "\x01\x00\x00", 'SECRET-animexts')
+			// A profile, and bytes after the length it states.
+			. $this->application(TGIF::ICCIdentity . 'SECRET-icc-identity', ...str_split($profile . 'SECRET-after-the-profile', 255))
+			. $this->image()
+		);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame(5, $gif->getLoopCount());
+		self::assertSame($profile . 'SECRET-after-the-profile', $gif->getICCProfile());
+		self::assertSame($bytes, $gif->toBinary());
+
+		$unread = $gif->getUnreadData();
+		self::assertSame(['bytes after an application identity', 'loop extensions holding more than the loop', 'bytes after the color profile'], array_keys($unread));
+		self::assertSame('2 extensions, 34 bytes: in the sub-block that names the application, past the eleven bytes of its name', $unread['bytes after an application identity']);
+		self::assertSame('2 extensions, 44 bytes: sub-blocks the application does not define', $unread['loop extensions holding more than the loop']);
+		self::assertSame('1 extension, 24 bytes: past the length the profile states', $unread['bytes after the color profile']);
+		self::assertSame($unread, $gif->getUnreadData(TPrivacyCategory::UnknownBlock));
+
+		// A scrub of one category leaves all of it; a scrub of everything leaves the
+		// loop, the buffer size and the profile, and nothing else.
+		self::assertSame(0, $gif->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertSame(3, $gif->clearPrivateData());
+		self::assertSame(
+			$this->file(
+				$this->application(TGIF::NetscapeIdentity, "\x01\x05\x00", "\x02\x00\x00\x01\x00")
+				. $this->application('ANIMEXTS1.0', "\x01\x00\x00")
+				. $this->application(TGIF::ICCIdentity, ...str_split($profile, 255))
+				. $this->image()
+			),
+			$gif->toBinary()
+		);
+		self::assertSame([], $gif->getUnreadData());
+		self::assertSame(0, $gif->clearPrivateData());
+		self::assertSame($profile, $gif->getICCProfile());
+	}
+
+	public function testAProfileIsAsLongAsItsHeaderAndItsTagsSay()
+	{
+		$profile = ICCProfileBuilder::sRgb();
+		$read = static fn (string $data): TGIF => TGIF::fromString(
+			TGIF::Signature89a . pack('vv', 1, 1) . "\x00\x00\x00"
+			. "\x21\xff\x0b" . TGIF::ICCIdentity . implode('', array_map(static fn (string $block): string => chr(strlen($block)) . $block, str_split($data, 255))) . "\x00"
+			. "\x2c" . pack('vvvv', 0, 0, 1, 1) . "\x00\x02\x02\x44\x01\x00" . chr(TGIFBlockType::Trailer)
+		);
+
+		// A profile and no more: nothing is past it.
+		self::assertSame([], $read($profile)->getUnreadData());
+
+		// A header that states less than the tags reach: the tags are the profile's, and
+		// the two bytes that pad the last of them to a whole number of four are not.
+		$short = pack('N', 200) . substr($profile, 4);
+		self::assertStringStartsWith('1 extension, 2 bytes: ', $read($short)->getUnreadData()['bytes after the color profile']);
+		self::assertStringStartsWith('1 extension, 8 bytes: ', $read($short . 'SECRET')->getUnreadData()['bytes after the color profile']);
+		self::assertStringStartsWith('1 extension, 6 bytes: ', $read($profile . 'SECRET')->getUnreadData()['bytes after the color profile']);
+
+		// A header that states more than there is: all of it is the profile.
+		$long = pack('N', strlen($profile) + 6) . substr($profile, 4);
+		self::assertSame([], $read($long . 'SECRET')->getUnreadData());
+
+		// A tag said to lie past the end is none, and says nothing of the length: here
+		// the header states the table of tags alone, and the rest is past it.
+		$count = unpack('N', $profile, 128)[1];
+		$table = 132 + $count * 12;
+		$broken = pack('N', $table) . substr($profile, 4, 128) . str_repeat('desc' . pack('NN', 0x7FFFFFF0, 64), $count) . substr($profile, $table);
+		$gif = $read($broken);
+		self::assertStringStartsWith(sprintf('1 extension, %d bytes: ', strlen($profile) - $table), $gif->getUnreadData()['bytes after the color profile']);
+		$gif->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		self::assertSame(substr($broken, 0, $table), $gif->getICCProfile());
+
+		// Bytes that are no profile are not measured as one; they are an unread carrier.
+		self::assertSame(['ICC profile not read'], array_keys($read('SECRET that is no profile')->getUnreadData()));
+
+		// A second profile is an unread carrier whole, and is not looked into.
+		$gif = $read($profile);
+		$gif->addExtension(TGIFExtension::application(TGIF::ICCIdentity . 'SECRET', $profile . 'SECRET'));
+		self::assertSame(['metadata extensions not read'], array_keys($gif->getUnreadData()));
+	}
+
+	public function testALoopExtensionOfNoDefinedBlockKeepsNone()
+	{
+		// Built by a caller: a sub-block of no bytes, and one of a kind no application has.
+		$gif = TGIF::fromString($this->file($this->image()));
+		$gif->addExtension(new TGIFExtension(TGIFBlockType::ApplicationLabel, [TGIF::NetscapeIdentity, '', "\x03SECRET"]));
+		self::assertStringStartsWith('1 extension, 7 bytes: ', $gif->getUnreadData()['loop extensions holding more than the loop']);
+		$gif->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		self::assertSame([TGIF::NetscapeIdentity], $gif->getApplicationExtension(TGIF::NetscapeIdentity)->getSubBlocks());
+		self::assertSame([], $gif->getUnreadData());
+	}
+
+	public function testBytesAfterTheImageDataAreReportedAndRemoved()
+	{
+		// After the end code, in the picture's own sub-blocks: no decoder reads on.
+		$data = TGIFLZWCompressor::compress("\x00\x01\x02\x03", 2);
+		$tail = 'SECRET after the end code';
+		$frame = "\x2c" . pack('vvvv', 0, 0, 2, 2) . "\x00\x02";
+		$bytes = $this->file(
+			$frame . chr(strlen($data . $tail)) . $data . $tail . "\x00"
+			. $this->control(5) . $frame . chr(strlen($data)) . $data . chr(6) . 'SECRET' . "\x00"
+			. $this->image()
+		);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame($bytes, $gif->toBinary());
+		$unread = $gif->getUnreadData();
+		self::assertSame(['bytes after the image data'], array_keys($unread));
+		self::assertSame('2 frames, 31 bytes: in the sub-blocks of the picture, past where it ends', $unread['bytes after the image data']);
+		self::assertSame($unread, $gif->getUnreadData(TPrivacyCategory::UnknownBlock));
+		self::assertSame([], $gif->getUnreadData(TPrivacyCategory::TrailingData | TPrivacyCategory::UnreadCarrier));
+
+		// One category leaves them; unknown blocks, and everything, remove them and
+		// leave the three pictures as they were.
+		self::assertSame(0, $gif->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame($bytes, $gif->toBinary());
+		self::assertSame(1, $gif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame($this->file($this->image() . $this->control(5) . $this->image() . $this->image()), $gif->toBinary());
+		self::assertSame([], $gif->getUnreadData());
+		self::assertSame(0, $gif->clearPrivateData());
+	}
+
+	public function testEveryKindOfExcessIsRemovedByItsOwnName()
+	{
+		// Two kinds in one file: each is listed once, and removing one leaves the other
+		// until its own turn.
+		$data = TGIFLZWCompressor::compress("\x00\x01\x02\x03", 2);
+		$bytes = $this->file(
+			$this->application('VENDORAPP10', 'SECRET-vendor')
+			. $this->application(TGIF::XmpIdentity, '<a/>')
+			. $this->application(TGIF::XmpIdentity, 'SECRET that is no packet')
+			. $this->control(5, 'SECRET') . "\x2c" . pack('vvvv', 0, 0, 2, 2) . "\x00\x02" . chr(strlen($data) + 6) . $data . 'SECRET' . "\x00"
+		);
+		$gif = TGIF::fromString($bytes);
+		self::assertSame(
+			['XMP packet not read', 'application extensions of unknown purpose', 'metadata extensions not read', 'graphic control extensions longer than the format defines', 'bytes after the image data'],
+			array_keys($gif->getUnreadData())
+		);
+		$found = (fn () => $this->findUnreadData())->call($gif);
+		$found['bytes after the image data'][2]();
+		self::assertSame(
+			['XMP packet not read', 'application extensions of unknown purpose', 'metadata extensions not read', 'graphic control extensions longer than the format defines'],
+			array_keys($gif->getUnreadData())
+		);
+		$found['application extensions of unknown purpose'][2]();
+		self::assertSame(['XMP packet not read', 'metadata extensions not read', 'graphic control extensions longer than the format defines'], array_keys($gif->getUnreadData()));
+		$gif->clearPrivateData();
+		self::assertSame($this->file($this->control(5) . $this->image()), $gif->toBinary());
+	}
+
+	//
+	// ─── Further copies ──────────────────────────────────────────────────────
+	//
+
+	public function testNoMoreFurtherCopiesAreListedThanAreRead()
+	{
+		// Forty packets after the first.  Every one was listed with a copy of its bytes,
+		// for a scrub that reads sixteen.
+		$copies = '';
+		for ($i = 0; $i < 40; $i++) {
+			$copies .= $this->rawPacket($this->packet([[TXMP::NS_DC, 'source', "SECRET-copy{$i}"], [TXMP::NS_EXIF, 'GPSLatitude', '51,30.04N']]));
+		}
+		$bytes = $this->file($this->rawPacket($this->packet([[TXMP::NS_TIFF, 'Orientation', '6']])) . $copies . $this->image());
+		$gif = TGIF::fromString($bytes);
+
+		$listed = (fn () => $this->findFurtherCopies())->call($gif);
+		self::assertCount(TImageFile::MaxFurtherCopies, $listed);
+		self::assertSame(range(1, 16), array_keys($listed));
+		foreach ($listed as [$kind, $read, $write]) {
+			self::assertSame('XMP', $kind);
+			self::assertInstanceOf(\Closure::class, $read, 'the bytes are read when they are asked for');
+			self::assertInstanceOf(\Closure::class, $write);
+		}
+		self::assertStringContainsString('SECRET-copy0', $listed[1][1]());
+
+		// The ones past those are unread carriers: reported, and removed whole.
+		$unread = $gif->getUnreadData();
+		self::assertSame(['metadata extensions not read'], array_keys($unread));
+		self::assertStringStartsWith('24 extensions, ', $unread['metadata extensions not read']);
+
+		// A scrub of the location cleans the sixteen and leaves the rest as they are,
+		$each = substr_count($bytes, 'GPSLatitude') / 40;
+		self::assertSame(16, $gif->clearPrivateData(TPrivacyCategory::Location));
+		$out = $gif->toBinary();
+		self::assertSame(24 * $each, substr_count($out, 'GPSLatitude'));
+		self::assertSame(40, substr_count($out, 'SECRET-copy'));
+		// and a scrub of everything leaves the first packet alone.
+		$gif->clearPrivateData();
+		$out = TGIF::fromString($gif->toBinary());
+		self::assertStringNotContainsString('SECRET', $out->toBinary());
+		self::assertSame('6', $out->getXMP()->getProperty(TXMP::NS_TIFF, 'Orientation'));
+		self::assertSame(1, $out->getFrameCount());
+	}
+
+	public function testAFurtherCopyIsWrittenBackInTheFormItHad()
+	{
+		$bytes = $this->file(
+			$this->rawPacket('<first/>')
+			. $this->rawPacket('<second/>')
+			. $this->application('MGKIPTC0000', 'records')
+			. $this->image()
+		);
+		$gif = TGIF::fromString($bytes);
+		$listed = (fn () => $this->findFurtherCopies())->call($gif);
+		self::assertSame([1 => 'XMP', 2 => 'IPTC'], array_map(static fn (array $copy): string => $copy[0], $listed));
+		self::assertSame('<second/>', $listed[1][1]());
+		self::assertSame('records', $listed[2][1]());
+
+		// A packet goes back raw, a record set in sub-blocks, each where it stood.
+		$listed[1][2]('<changed/>');
+		$listed[2][2]('other');
+		self::assertSame(
+			$this->file($this->rawPacket('<first/>') . $this->rawPacket('<changed/>') . $this->application('MGKIPTC0000', 'other') . $this->image()),
+			$gif->toBinary()
+		);
+		// A copy cleaned of all it held is removed.
+		$listed[1][2]('');
+		self::assertSame($this->file($this->rawPacket('<first/>') . $this->application('MGKIPTC0000', 'other') . $this->image()), $gif->toBinary());
+		self::assertSame(1, $gif->getFrameCount());
+	}
+
+	//
+	// ─── The frames are listed once ──────────────────────────────────────────
+	//
+
+	public function testTheFrameListFollowsEveryChangeToTheBlocks()
+	{
+		$gif = TGIF::fromString($this->file($this->control(1) . $this->image() . $this->control(2) . $this->image()));
+		$frames = $gif->getFrames();
+		self::assertCount(2, $frames);
+		self::assertSame($frames[1], $gif->getFrame(1));
+		self::assertSame(2, $gif->getFrameCount());
+		self::assertSame(self::GlobalTable, $gif->getFramePalette(1));
+
+		$added = new TGIFFrame();
+		$added->setDelayTime(3);
+		$gif->addFrame($added);
+		self::assertSame(3, $gif->getFrameCount());
+		self::assertSame($added, $gif->getFrame(2));
+
+		self::assertTrue($gif->removeFrame(0));
+		self::assertSame([2, 3], array_map(static fn (TGIFFrame $frame): int => $frame->getDelayTime(), $gif->getFrames()));
+		self::assertFalse($gif->removeFrame(5));
+
+		// Extensions come and go around them: a comment, the loop count, a packet, a profile.
+		$gif->addComment('note');
+		$gif->setLoopCount(2);
+		$gif->setXmpText('<x/>');
+		$gif->setICCProfile('profile');
+		self::assertSame(2, $gif->getFrameCount());
+		$gif->setXmpText('<y/>');
+		$gif->setXmpText(null);
+		$gif->setLoopCount(null);
+		$gif->clearPrivateData(TPrivacyCategory::Description);
+		self::assertSame([2, 3], array_map(static fn (TGIFFrame $frame): int => $frame->getDelayTime(), $gif->getFrames()));
+		self::assertSame($added, $gif->getFrame(1));
+
+		$gif->setBlocks([$added]);
+		self::assertSame([$added], $gif->getFrames());
+		$gif->setBlocks([]);
+		self::assertSame(0, $gif->getFrameCount());
+		self::assertNull($gif->getFrame(0));
+	}
+
+	//
+	// ─── A file that cannot be rendered is refused as data is ───────────────
+	//
+
+	public function testAFileWithNoImageOrNoPixelsIsRefusedAsDataIs()
+	{
+		// No image at all.
+		$gif = TGIF::fromString($this->file("\x21\xfe\x04note\x00"));
+		try {
+			$gif->getImage();
+			self::fail('a file with no image was rendered');
+		} catch (TIOException $e) {
+			self::assertSame('GIF data is invalid: the file holds no image.', $e->getMessage());
+		}
+
+		// An image of no width: one catch of the exception a malformed file raises covers it.
+		$gif = TGIF::fromString($this->file("\x2c" . pack('vvvv', 0, 0, 0, 2) . "\x00" . $this->lzwBlocks('', 2)));
+		try {
+			$gif->getImage();
+			self::fail('an image of no width was rendered');
+		} catch (TIOException $e) {
+			self::assertSame('gif_frame_empty', $e->getErrorCode());
+		}
+
+		// No color table for the image to be shown in.
+		$gif = TGIF::fromString(TGIF::Signature89a . pack('vv', 2, 2) . "\x00\x00\x00" . $this->image() . chr(TGIFBlockType::Trailer));
+		try {
+			$gif->getImage();
+			self::fail('an image with no color table was rendered');
+		} catch (TIOException $e) {
+			self::assertSame('GIF data is invalid: frame 0 has neither a local color table nor a global one to render against.', $e->getMessage());
+		}
+
+		// A frame the caller asks for that the file does not have is the caller's mistake.
+		self::expectException(TInvalidDataValueException::class);
+		$gif->getFrameImage(3);
 	}
 }
