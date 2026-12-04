@@ -3,6 +3,10 @@
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\ICC\TICCTransform;
+use Prado\IO\Image\Meta\TEXIF;
+use Prado\IO\Image\TPrivacyCategory;
+use Prado\IO\Image\TIFF\TTIFFDataType;
+use Prado\IO\Image\TTIFF;
 
 class TICCProfileTest extends PHPUnit\Framework\TestCase
 {
@@ -1114,5 +1118,145 @@ class TICCProfileTest extends PHPUnit\Framework\TestCase
 		self::assertSame('1234', $again->getTag('eeee'));
 		self::assertSame(1, substr_count($written, $one), 'tags of equal content still share one copy');
 		self::assertSame(1, substr_count($written, '1234'));
+	}
+
+	public function testATagOfNoRegisteredPurposeOrFormIsOfUnknownPurpose()
+	{
+		// A tag under a signature its writer kept for itself held whatever was put there,
+		// and a profile is kept whole for the picture: so did a registered tag in another
+		// type, or one longer than its type makes it.
+		$curve = ICCProfileBuilder::curvGamma(2.2);
+		$tags = [
+			'desc' => ICCProfileBuilder::descTag('held to its definition'),
+			'wtpt' => ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249),
+			'rTRC' => $curve . "\0\0",                                        // padded to a whole word: the curve still
+			'gTRC' => ICCProfileBuilder::paraCurve(0, [2.2]),
+			'chad' => 'sf32' . "\0\0\0\0" . str_repeat(ICCProfileBuilder::s15(1.0), 9),
+			'tech' => 'sig ' . "\0\0\0\0" . 'CRT ',
+			'calt' => 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, 1, 0, 0, 0),
+			'1234' => $curve,                                                 // a signature of digits, and nobody's
+			'zzzz' => 'data' . "\0\0\0\0" . 'SECRET-private',                 // a writer's own
+			'cprt' => ICCProfileBuilder::xyzTag(0.1, 0.2, 0.3),              // text, stored as numbers
+			'rXYZ' => ICCProfileBuilder::xyzTag(0.4, 0.2, 0.0) . 'SECRET',    // three numbers, and more
+			'bXYZ' => 'XYZ ' . "\0\0\0\0" . 'SEC',                            // fewer than three
+			'bTRC' => $curve . 'SE',                                          // a curve of one value, and more
+			'kTRC' => ICCProfileBuilder::paraCurve(3, [2.4, 1.0, 0.0, 1.0, 0.04]) . 'SECRET',
+			'aarg' => 'para' . "\0\0\0\0" . pack('nn', 9, 0) . 'SECRET',      // a function there is none of
+			'arts' => 'sf32' . "\0\0\0\0",                                    // numbers, and none
+			'ciis' => 'sig ' . "\0\0\0\0" . 'scoeSECRET',
+			'meas' => 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, 1, 0, 0, 0),  // a type that is another tag's
+			'gamt' => 'mf',                                                   // too short to say what it is
+		];
+		$profile = TICCProfile::parse(ICCProfileBuilder::build($tags));
+		$unknown = ['1234', 'zzzz', 'cprt', 'rXYZ', 'bXYZ', 'bTRC', 'kTRC', 'aarg', 'arts', 'ciis', 'meas', 'gamt'];
+		self::assertSame($unknown, $profile->getUnknownTags());
+		self::assertSame(0, $profile->getLooseLength());
+
+		self::assertSame(12, $profile->removeUnknownData());
+		self::assertSame(['desc', 'wtpt', 'rTRC', 'gTRC', 'chad', 'tech', 'calt'], $profile->getTagSignatures());
+		$written = $profile->toBinary();
+		self::assertStringNotContainsString('SECRET', $written);
+		$again = TICCProfile::parse($written);
+		self::assertSame([], $again->getUnknownTags());
+		self::assertSame(0, $again->removeUnknownData(), 'and a second pass finds nothing');
+		self::assertSame($written, $again->toBinary(), 'nor does it change a byte');
+		self::assertSame([], TICCProfile::parse(ICCProfileBuilder::sRgb())->getUnknownTags());
+		self::assertSame([], TICCProfile::parse(ICCProfileBuilder::cmykLut())->getUnknownTags());
+	}
+
+	public function testBytesOfAProfileThatNoTagHoldsAreCountedAndNotWritten()
+	{
+		// Between the tag table and the tags, between two tags, after the last, and where
+		// a tag lay that the table names a second time: nothing reads them.
+		$tag = ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249);
+		$entry = static fn (string $signature, int $offset): string => $signature . pack('NN', $offset, 20);
+		$build = static function (string $table, string $body) use ($tag): string {
+			$bytes = ICCProfileBuilder::build(['wtpt' => $tag]);
+			return pack('N', 128 + strlen($table) + strlen($body)) . substr($bytes, 4, 124) . $table . $body;
+		};
+		// Two entries: the table is 28 bytes, and the tags begin at 156.
+		$plain = $build(pack('N', 2) . $entry('wtpt', 156) . $entry('rXYZ', 176), $tag . $tag);
+		self::assertSame(0, TICCProfile::parse($plain)->getLooseLength());
+		$padded = $build(pack('N', 2) . $entry('wtpt', 160) . $entry('rXYZ', 184), "\0\0\0\0" . $tag . "\0\0\0\0" . $tag . "\0\0");
+		self::assertSame(0, TICCProfile::parse($padded)->getLooseLength(), 'zeros are padding');
+		$loose = $build(pack('N', 2) . $entry('wtpt', 162) . $entry('rXYZ', 186), 'SECRET' . $tag . 'SECR' . $tag . 'SECRET-after');
+		$profile = TICCProfile::parse($loose);
+		self::assertSame(6 + 4 + 12, $profile->getLooseLength());
+		self::assertSame([], $profile->getUnknownTags());
+		// Named twice, a tag is the one its last entry names; the bytes of the first are nobody's.
+		$twice = $build(pack('N', 2) . $entry('wtpt', 156) . $entry('wtpt', 176), 'XYZ ' . "\0\0\0\0" . 'SECRET-first' . $tag);
+		self::assertSame(20, TICCProfile::parse($twice)->getLooseLength());
+
+		self::assertSame($loose, $profile->toBinary(), 'a profile only read is the bytes it was read from');
+		self::assertSame(1, $profile->removeUnknownData());
+		self::assertSame(0, $profile->getLooseLength());
+		self::assertStringNotContainsString('SECRET', $profile->toBinary());
+		self::assertSame(['wtpt', 'rXYZ'], TICCProfile::parse($profile->toBinary())->getTagSignatures());
+	}
+
+	public function testAProfileHeldByAFileIsHeldToItsDefinitionByAScrub()
+	{
+		// The profile of a file stayed whole through every scrub, a writer's own tag with it.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setTag('zzzz', 'data' . "\0\0\0\0" . 'SECRET-private');
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$exif->getIfd0()->setTagValues(256, TTIFFDataType::UShort, [1]);
+		$tiff = TTIFF::fromString($exif->toBinary());
+		$tiff->setICCProfile($profile->toBinary());
+		self::assertSame(
+			['ICC profile data of unknown purpose' => '1 tag of no registered purpose or form (zzzz) and 0 bytes no tag holds, 22 bytes in all'],
+			$tiff->getUnreadData(),
+		);
+		self::assertSame(0, $tiff->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier));
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$again = TTIFF::fromString($tiff->toBinary());
+		self::assertStringNotContainsString('SECRET', $again->getICCProfile());
+		self::assertSame(TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures(), TICCProfile::parse($again->getICCProfile())->getTagSignatures());
+		self::assertSame([], $again->getUnreadData());
+		self::assertSame(0, $again->clearPrivateData());
+
+		// Bytes no tag holds are reported with it, and a file with no profile reports none.
+		$bytes = ICCProfileBuilder::build(['wtpt' => ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249)]) . 'SECRET';
+		$tiff->setICCProfile(pack('N', strlen($bytes)) . substr($bytes, 4));
+		self::assertSame(
+			['ICC profile data of unknown purpose' => '0 tags of no registered purpose or form (none) and 6 bytes no tag holds, 6 bytes in all'],
+			$tiff->getUnreadData(),
+		);
+		$tiff->setICCProfile(null);
+		self::assertSame([], $tiff->getUnreadData());
+
+		// A profile that is left with no tag describes no color: it goes whole.
+		$tiff->setICCProfile(ICCProfileBuilder::build(['zzzz' => 'data' . "\0\0\0\0" . 'SECRET-private']));
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertNull($tiff->getICCProfile());
+		self::assertStringNotContainsString('SECRET', $tiff->toBinary());
+	}
+
+	public function testANumberThatIsNoNumberIsRefusedByEverySetterOfOne()
+	{
+		// Rounded to the whole number a profile stores, a value that is not a number was
+		// written as zero, and is a warning of PHP's own from PHP 8.5 on.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$before = $profile->toBinary();
+		$refused = 0;
+		$calls = [
+			static fn () => $profile->setTagCurve('rTRC', NAN),
+			static fn () => $profile->setTagCurve('rTRC', INF),
+			static fn () => $profile->setTagCurve('rTRC', [0.0, NAN, 1.0]),
+			static fn () => $profile->setTagXYZ('wtpt', [0.9642, -INF, 0.8249]),
+			static fn () => $profile->setTagParametricCurve('rTRC', 0, [1.0E+300]),
+		];
+		foreach ($calls as $call) {
+			try {
+				$call();
+			} catch (TInvalidDataValueException $e) {
+				$refused += str_starts_with($e->getMessage(), 'A number of an ICC profile must be finite; ') ? 1 : 0;
+			}
+		}
+		self::assertSame(5, $refused);
+		self::assertSame($before, $profile->toBinary(), 'and the profile is as it was');
+		$profile->setTagCurve('rTRC', 2.0);
+		self::assertSame('curv' . "\0\0\0\0" . pack('Nn', 1, 512), $profile->getTag('rTRC'));
 	}
 }

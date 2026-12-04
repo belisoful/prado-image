@@ -216,6 +216,44 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame($digest, $partial->getXMP()?->getProperty(TXMP::NS_NOTE, 'HasExtendedXMP'));
 	}
 
+	public function testAnExtendedPacketIsWrittenAsItWasReadWhileItIsTheTextThatWasRead()
+	{
+		$xmp = TXMP::blank();
+		$xmp->setProperty(TXMP::NS_DC, 'title', 'Extended Title');
+		$text = $xmp->toPacketText(false);
+		$digest = strtoupper(md5($text));
+		$main = $this->mainNaming($digest);
+		$extension = TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('N', strlen($text)) . pack('N', 0) . $text;
+		$bytes = $this->minimalJpeg($main . $this->segment(TJPEG::APP1, $extension));
+		foreach ($this->readers() as $name => $read) {
+			$jpeg = $read($bytes);
+			$merged = (string) $jpeg->getXmpText();
+			self::assertSame(bin2hex($bytes), bin2hex($this->written($jpeg)), $name);
+
+			// With no packet, or another, the segments the packet came in are not written.
+			$jpeg->setXmpText(null);
+			self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($this->written($jpeg)), $name);
+			$jpeg->setXmpText(str_replace('Extended Title', 'Another Title', $merged));
+			$other = $this->written($jpeg);
+			self::assertStringContainsString('Another Title', $other, $name);
+			self::assertStringNotContainsString(TJPEG::XMP_EXTENSION_IDENTIFIER, $other, $name);
+
+			// The text that was read, set again, is that packet again.  It is told by a
+			// fingerprint taken when the packet was first replaced: a copy of it kept for
+			// the comparison was the packet held a second time.
+			$jpeg->setXmpText($merged);
+			self::assertSame(bin2hex($bytes), bin2hex($this->written($jpeg)), $name);
+		}
+
+		// Segments handed over outside a parse hold their own bytes, and the extension is
+		// read from them as it is from the bytes of a file.  There being no file to write
+		// them from, the packet is written as it composes: short enough, in one segment.
+		$built = new TVendorJpeg();
+		$built->ingest([[TJPEG::APP1, substr($main, 4)], [TJPEG::APP1, $extension]]);
+		self::assertSame(['Extended Title'], $built->getXMP()?->getProperty(TXMP::NS_DC, 'title'));
+		self::assertSame(bin2hex("\xFF\xD8" . $this->segment(TJPEG::APP1, TJPEG::XMP_IDENTIFIER . $built->getXmpText())), bin2hex($built->toBinary()));
+	}
+
 	public function testExtendedXmpWithNoMainPacketToNameItIsNotRead()
 	{
 		$xmp = TXMP::blank();
@@ -1061,7 +1099,8 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 	{
 		// A segment under a marker of the picture was kept whole on the strength of the
 		// marker: text after the tables of a table segment, a table defined again before
-		// any scan or named by no component, bytes after a frame header or a restart
+		// any scan, named by no component or selected by no scan, the conditioning of a
+		// coder the picture is not coded with, bytes after a frame header or a restart
 		// interval -- and the same between the scans, with whatever lay there under a
 		// marker the standard reserves.
 		$table = static fn (int $name, string $fill): string => chr($name) . str_pad($fill, 64, "\x01");
@@ -1076,12 +1115,13 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			. $this->segment(TJPEG::DRI, "\x00\x04" . 'SECRET-dri-tail')
 			. $this->segment(TJPEG::DAC, "\x00\x00" . 'Z')
 			. $this->segment(TJPEG::DNL, "\x00\x07");
+		// The two tables the scans select stay.  The one no scan selects goes like the one
+		// defined again, and with them the conditioning of an arithmetic coder, which a
+		// picture coded with Huffman tables is not decoded with.
 		$clean = $this->segment(TJPEG::DQT, $table(0, ''))
-			. $this->segment(TJPEG::DHT, $codes(0x01, 'c'))   // the table no later segment defines again stays
 			. $this->segment(TJPEG::DHT, $codes(0x00, 'a') . $codes(0x10, 'b'))
 			. $this->segment(TJPEG::SOF0, $frame)
-			. $this->segment(TJPEG::DRI, "\x00\x04")
-			. $this->segment(TJPEG::DAC, "\x00\x00");
+			. $this->segment(TJPEG::DRI, "\x00\x04");
 		$between = $this->segment(TJPEG::DRI, "\x00\x04" . 'SECRET-dri-between')
 			. 'SECRET-gap-between'
 			. $this->segment(TJPEG::DNL, "\x00\x10" . 'SECRET-dnl-between')
@@ -1134,6 +1174,194 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			self::assertSame(0, $jpeg->getTrailingLength(), $how);
 			self::assertSame(1, $jpeg->clearPrivateData(), $how);
 			self::assertSame(bin2hex(substr($open, 0, -11)), bin2hex($this->written($jpeg)), $how);
+		}
+	}
+
+	/** Builds a Huffman table that is all there: the byte that names it, sixteen counts, the symbols. */
+	private static function codes(int $name, string $symbols): string
+	{
+		return chr($name) . chr(strlen($symbols)) . str_repeat("\0", 15) . $symbols;
+	}
+
+	/** Builds the header of a scan of the one component, which selects DC table 0 and AC table 0. */
+	private function scan(int $from = 0, int $to = 63, int $refined = 0, string $selected = "\x00"): string
+	{
+		return $this->segment(TJPEG::SOS, "\x01\x01" . $selected . chr($from) . chr($to) . chr($refined << 4));
+	}
+
+	/**
+	 * Asserts what a scrub owes the tables a picture is not decoded with, read whole and
+	 * read lazily: a scrub of another kind leaves them and the report names them, a scrub
+	 * of unknown blocks leaves the file without them, and nothing is left to find.
+	 * @param string $file The file.
+	 * @param string $clean What it is without them.
+	 * @param string $count How the report counts them.
+	 */
+	private function assertTablesAreRemoved(string $file, string $clean, string $count): void
+	{
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$report = $jpeg->getUnreadData();
+			self::assertSame(['tables the picture does not use'], array_keys($report), $how);
+			self::assertStringStartsWith($count, $report['tables the picture does not use'], $how);
+			self::assertSame(0, $jpeg->clearPrivateData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::Location), $how);
+			self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), $how);
+			self::assertSame(1, $jpeg->clearPrivateData(), $how);
+			$out = $this->written($jpeg);
+			self::assertSame(bin2hex($clean), bin2hex($out), $how);
+			self::assertSame([], TJPEG::fromString($out)->getUnreadData(), $how);
+			self::assertSame(0, TJPEG::fromString($out)->clearPrivateData(), $how);
+		}
+	}
+
+	public function testATableNoScanSelectsIsNotThePictures()
+	{
+		// A Huffman table was the picture's for being a Huffman table: one under a number no
+		// scan selects was kept by a scrub of everything, with whatever its symbols spelled,
+		// and so was the conditioning of an arithmetic coder in a picture coded without one.
+		$quantization = $this->segment(TJPEG::DQT, "\x00" . str_repeat("\x01", 64));
+		$file = "\xFF\xD8" . $quantization
+			. $this->segment(TJPEG::DHT, self::codes(0x00, 'a') . self::codes(0x03, 'SECRET-joined'))   // beside one that is used
+			. $this->segment(TJPEG::DHT, self::codes(0x13, 'SECRET-alone'))
+			. $this->segment(TJPEG::DHT, self::codes(0x10, 'b'))
+			. $this->segment(TJPEG::DAC, "\x00\x10" . 'SECRET-conditioning')
+			. self::SOF . $this->scan() . 'ab' . "\xFF\xD9";
+		$clean = "\xFF\xD8" . $quantization
+			. $this->segment(TJPEG::DHT, self::codes(0x00, 'a'))
+			. $this->segment(TJPEG::DHT, self::codes(0x10, 'b'))
+			. self::SOF . $this->scan() . 'ab' . "\xFF\xD9";
+		$this->assertTablesAreRemoved($file, $clean, '3 segments, ' . (30 + 29 + 21) . ' bytes');
+
+		// Each image of a Multi-Picture file is a picture with tables of its own, and the
+		// index leads to the second as surely once both are without theirs.
+		$unselected = $this->segment(TJPEG::DHT, self::codes(0x03, 'SECRET-table'));
+		$picture = self::SOF . self::SOS . 'scandata' . "\xFF\xD9";
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($this->multiPicture([["\xFF\xD8" . $unselected . $picture]], ['rest' => $unselected . $picture]));
+			self::assertSame(['tables the picture does not use', 'image 2: tables the picture does not use'], array_keys($jpeg->getUnreadData()), $how);
+			self::assertSame(2, $jpeg->clearPrivateData(), $how);
+			self::assertSame(bin2hex($this->multiPicture([["\xFF\xD8" . $picture]])), bin2hex($this->written($jpeg)), $how);
+		}
+	}
+
+	public function testEveryScanOfAProgressivePictureIsAskedWhichTablesItUses()
+	{
+		// A progressive picture defines the tables of each scan as it comes to it, and each
+		// scan is coded with one class of them or with none: the first pass over the DC
+		// coefficients with DC tables, the passes that refine them with none, a pass over AC
+		// coefficients with AC tables.  A table is the picture's where a scan after it uses
+		// it, and nobody's where it is defined again first or no scan ever does.
+		$head = "\xFF\xD8" . $this->segment(TJPEG::DQT, "\x00" . str_repeat("\x01", 64))
+			. $this->segment(TJPEG::SOF2, "\x08\x00\x10\x00\x18\x01\x01\x11\x00");
+		$file = $head
+			. $this->segment(TJPEG::DHT, self::codes(0x00, 'd') . self::codes(0x10, 'SECRET-early'))   // the AC table is defined again before a scan uses it
+			. $this->scan(0, 0) . 'ab'
+			. $this->segment(TJPEG::DHT, self::codes(0x10, 'e') . self::codes(0x00, 'SECRET-late'))   // no later scan is coded with a DC table
+			. $this->scan(1, 63) . 'cd'
+			. $this->segment(TJPEG::DHT, self::codes(0x11, 'SECRET-other'))
+			. $this->segment(TJPEG::DQT, "\x02" . str_pad('SECRET-quantization', 64, "\x01"))
+			. $this->segment(TJPEG::DAC, "\x00\x10")
+			. $this->scan(0, 0, 1) . 'ef'
+			. $this->segment(TJPEG::DHT, self::codes(0x10, 'SECRET-after'))
+			. "\xFF\xD9";
+		$clean = $head
+			. $this->segment(TJPEG::DHT, self::codes(0x00, 'd'))
+			. $this->scan(0, 0) . 'ab'
+			. $this->segment(TJPEG::DHT, self::codes(0x10, 'e'))
+			. $this->scan(1, 63) . 'cd'
+			. $this->scan(0, 0, 1) . 'ef'
+			. "\xFF\xD9";
+		$this->assertTablesAreRemoved($file, $clean, '6 segments, ');
+		self::assertSame([24, 16], [TJPEG::fromString($clean)->getWidth(), TJPEG::fromString($clean)->getHeight()]);
+	}
+
+	public function testAnArithmeticCodedPictureUsesItsConditioningAndNoHuffmanTable()
+	{
+		// In a picture coded with the arithmetic coder it is the Huffman tables that nothing
+		// reads, wherever they lie, and the conditioning that the scans select: one byte for
+		// each class and number, the picture's where a scan after it selects it.
+		$head = "\xFF\xD8" . $this->segment(TJPEG::DQT, "\x00" . str_repeat("\x01", 64))
+			. $this->segment(TJPEG::SOF9, "\x08\x00\x10\x00\x18\x01\x01\x11\x00");
+		$file = $head
+			. $this->segment(TJPEG::DHT, self::codes(0x00, 'SECRET-huffman'))
+			. $this->segment(TJPEG::DAC, "\x00S\x00\x10" . "\x13E" . "\x10\x05")   // DC 0 twice, an AC table no scan selects, AC 0
+			. $this->scan() . 'ab'
+			. $this->segment(TJPEG::DHT, self::codes(0x10, 'SECRET-between') . self::codes(0x00, 'SECRET-joined'))
+			. $this->scan() . 'cd'
+			. "\xFF\xD9";
+		$clean = $head
+			. $this->segment(TJPEG::DAC, "\x00\x10" . "\x10\x05")
+			. $this->scan() . 'ab'
+			. $this->scan() . 'cd'
+			. "\xFF\xD9";
+		$this->assertTablesAreRemoved($file, $clean, '3 segments, ');
+
+		// What a conditioning segment holds after the last of its tables is no table.
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($head . $this->segment(TJPEG::DAC, "\x00\x10" . 'SECRET-tail') . $this->scan() . 'ab' . $this->segment(TJPEG::DAC, "\x10\x05" . 'SECRET-between') . $this->scan() . 'cd' . "\xFF\xD9");
+			self::assertStringStartsWith('2 segments, 25 bytes', $jpeg->getUnreadData()['bytes past the end of a segment'], $how);
+			self::assertSame(1, $jpeg->clearPrivateData(), $how);
+			self::assertSame(bin2hex($head . $this->segment(TJPEG::DAC, "\x00\x10") . $this->scan() . 'ab' . $this->segment(TJPEG::DAC, "\x10\x05") . $this->scan() . 'cd' . "\xFF\xD9"), bin2hex($this->written($jpeg)), $how);
+		}
+	}
+
+	public function testATableIsOnlyCalledUnusedWhereTheFileSaysWhichAreUsed()
+	{
+		$quantization = $this->segment(TJPEG::DQT, "\x00" . str_repeat("\x01", 64));
+		$unselected = $this->segment(TJPEG::DHT, self::codes(0x03, 'KEEP-unselected'));
+		$between = $this->segment(TJPEG::DHT, self::codes(0x13, 'KEEP-between'));
+		$kept = [
+			// The tables that wait for a scan when the image breaks off are the ones the rest
+			// of it would have been decoded with.
+			'an image that does not end' => "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->scan() . 'ab' . $between,
+			// A scan header that does not read says nothing of which tables it leaves unused.
+			'a scan of no component' => "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->segment(TJPEG::SOS, "\x00") . 'ab' . $between . $this->segment(TJPEG::SOS, "\x05\x01\x00") . 'cd' . "\xFF\xD9",
+			// A second frame is a picture of its own, with scans of its own.
+			'two frames' => "\xFF\xD8" . $quantization . $unselected . self::SOF . self::SOF . $this->scan() . 'ab' . "\xFF\xD9",
+			'a frame after the first scan' => "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->scan() . 'ab' . self::SOF . $between . $this->scan() . 'cd' . "\xFF\xD9",
+			// Tables with no frame are tables for another file's picture.
+			'tables alone' => "\xFF\xD8" . $quantization . $unselected . "\xFF\xD9",
+		];
+		foreach ($kept as $what => $file) {
+			foreach ($this->readers() as $how => $read) {
+				$jpeg = $read($file);
+				self::assertSame([], $jpeg->getUnreadData(), "$what, $how");
+				self::assertSame(0, $jpeg->clearPrivateData(), "$what, $how");
+				self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), "$what, $how");
+			}
+		}
+
+		// The same tables in a whole picture of one frame, where every scan has been asked.
+		$whole = "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->scan() . 'ab' . $between . $this->scan() . 'cd' . "\xFF\xD9";
+		$this->assertTablesAreRemoved($whole, "\xFF\xD8" . $quantization . self::SOF . $this->scan() . 'ab' . $this->scan() . 'cd' . "\xFF\xD9", '2 segments, ');
+	}
+
+	public function testTheSegmentsBetweenTheScansAreCountedAsParts()
+	{
+		// Each segment and stray run between the scans is a record once it is asked for,
+		// and nothing counted them: two megabytes of four-byte segments after the first scan
+		// ran a report out of memory.  They count with the segments before the scan, and a
+		// file of more than its ceiling allows is refused by whatever asks.
+		$file = "\xFF\xD8" . self::SOF . self::SOS . 'ab' . str_repeat("\xFF\xDB\x00\x02", 40) . "\xFF\xD9" . 'trailing';
+		TJPEG::setMaxParts(20);
+		try {
+			foreach ($this->readers() as $how => $read) {
+				$jpeg = $read($file);
+				self::assertSame(24, $jpeg->getWidth(), $how);   // stated before the scan, and read without it
+				foreach (['getUnreadData', 'clearPrivateData', 'getTrailingLength', 'removeTrailingData'] as $method) {
+					try {
+						$jpeg->$method();
+						self::fail("$method() went through a scan of nothing but segments, $how");
+					} catch (\Prado\Exceptions\TIOException $e) {
+						self::assertStringContainsString('parts', $e->getMessage(), "$method, $how");
+					}
+				}
+				self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), "$how: the refusals changed nothing");
+			}
+			TJPEG::setMaxParts(60);
+			self::assertSame(8, TJPEG::fromString($file)->getTrailingLength());
+		} finally {
+			TJPEG::setMaxParts(null);
 		}
 	}
 
@@ -1370,6 +1598,48 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 				self::assertCount(40, $jpeg->getPhotoshopIRB()->getResources());
 				self::assertSame(1600000, strlen((string) $jpeg->getICCProfile()));
 				self::assertLessThan(4 * $length, $peak, sprintf('reading and writing %d bytes peaked at %d', $length, $peak));
+				unset($jpeg, $out);
+			}
+		} finally {
+			ini_set('memory_limit', $limit);
+			TestIOHelper::removeTempFiles();
+		}
+	}
+
+	public function testAPacketInExtensionSegmentsIsNotHeldAgainToBeReadOrToBeWritten()
+	{
+		// A packet too long for one segment is nearly the whole of its file.  Reading it
+		// held the file, the payloads of its segments gathered into a list, the packet
+		// joined from them and the packet merged: four times the file.  Changed and
+		// written, it was held a fifth time, as the text that was read, kept so as to tell
+		// whether the packet was still that one.
+		$limit = (string) ini_set('memory_limit', '-1');
+		try {
+			$xmp = TXMP::blank();
+			$xmp->setProperty(TXMP::NS_DC, 'source', str_repeat('s', 3000000));
+			$text = $xmp->toPacketText(false);
+			$digest = strtoupper(md5($text));
+			$segments = $this->mainNaming($digest);
+			foreach (str_split($text, 65000) as $number => $part) {
+				$segments .= $this->segment(TJPEG::APP1, TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('N', strlen($text)) . pack('N', 65000 * $number) . $part);
+			}
+			$file = $this->minimalJpeg($segments);
+			$length = strlen($file);
+			$path = TestIOHelper::tempFile($file);
+			unset($file, $segments, $text, $xmp, $part);
+			foreach ([false, true] as $changed) {
+				memory_reset_peak_usage();
+				$before = memory_get_usage();
+				$jpeg = TJPEG::fromFile($path);
+				$read = memory_get_peak_usage() - $before;
+				if ($changed) {
+					$jpeg->setXmpText(str_replace('<dc:source>s', '<dc:source>t', (string) $jpeg->getXmpText()));
+				}
+				$out = $jpeg->toBinary();
+				$peak = memory_get_peak_usage() - $before;
+				self::assertSame($changed ? 't' : 's', TJPEG::fromString($out)->getXMP()?->getProperty(TXMP::NS_DC, 'source')[0]);
+				self::assertLessThan(3.5 * $length, $read, sprintf('reading %d bytes peaked at %d', $length, $read));
+				self::assertLessThan(($changed ? 4.5 : 3.5) * $length, $peak, sprintf('reading and writing %d bytes peaked at %d', $length, $peak));
 				unset($jpeg, $out);
 			}
 		} finally {

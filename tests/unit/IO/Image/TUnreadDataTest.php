@@ -1047,7 +1047,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// Keyed metadata the way QuickTime writes it, with nothing before its handler.
 		$key = 'com.apple.quicktime.live-photo.auto';
 		$keyed = $box('meta', $handler('mdta', "SECRET-keyedhandler\0") . $full('keys', pack('N', 1) . pack('N', 8 + strlen($key)) . 'mdta' . $key)
-			. $box('ilst', $box(pack('N', 1), $data('KEEP-live'))));
+			. $box('ilst', $box(pack('N', 1), $data("\x01", 22))));   // a key that describes the video says a number of it
 		$movie = $box('ftyp', 'isom' . pack('N', 0) . 'isommp41')
 			. $box('mdat', str_repeat("\x11", 32))
 			. $box('PICT', 'SECRET-preview')
@@ -1059,7 +1059,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 			'user data of unknown purpose' => $unknown,
 			'boxes of unknown purpose' => $unknown,
 			'uuid boxes of unknown purpose' => $unknown,
-		], ['KEEP-live', 'KEEP-notaname']);
+		], ['KEEP-notaname']);
 		$report = TBMFF::fromString($movie)->getUnreadData();
 		self::assertStringStartsWith('2 atoms, ', $report['user data of unknown purpose']);
 		self::assertStringStartsWith('2 boxes, ', $report['uuid boxes of unknown purpose']);
@@ -1216,7 +1216,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// is one no accessor reaches, though other readers show it.
 		$frame = "\xFF\xC2\x00\x0B\x08\x00\x10\x00\x18\x01\x01\x11\x00";
 		$start = "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00";
-		$table = "\xFF\xC4\x00\x04\x00\x00";
+		$table = "\xFF\xC4\x00\x14\x10\x01" . str_repeat("\0", 16);   // the one table the second scan is decoded with
 		$between = $this->segment(0xFE, 'SECRET-midcomment') . $this->segment(0xE1, $this->creditedExif('SECRET-midartist', TEXIF::ExifSignature));
 		// A restart marker in the coded data and a fill byte before a marker are the
 		// picture's, and stay.  A restart marker between two segments is no part of either:
@@ -1495,6 +1495,9 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$bare = new TBareImage();
 		self::assertSame([], $bare->getUnreadData());
 		self::assertSame(0, $bare->clearPrivateData());
+		// Nor did it leave anything in a source: every container with a lazy reader
+		// answers for its own, and one with none is composed whole.
+		self::assertSame('', $bare->toBinary());
 	}
 
 	public function testBytesInAProfilesPlaceThatAreNoProfileAreReported()
@@ -1926,17 +1929,14 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$handler = $box('hdlr', str_repeat("\0", 8) . 'mdta' . str_repeat("\0", 13));
 		$keyed = $long('meta', $handler
 			. $box('keys', pack('NN', 0, 2) . $box('mdta', 'com.apple.quicktime.location.ISO6709') . $box('mdta', 'com.apple.quicktime.live-photo.auto'))
-			. $box('ilst', $box(pack('N', 1), $box('data', pack('NN', 1, 0) . 'SECRET-keyedloc')) . $box(pack('N', 2), $box('data', pack('NN', 1, 0) . 'KEEP-live'))));
+			. $box('ilst', $box(pack('N', 1), $box('data', pack('NN', 1, 0) . 'SECRET-keyedloc')) . $box(pack('N', 2), $box('data', pack('NN', 22, 0) . "\x01"))));
 		$atom = $long("\xA9xyz", pack('nn', 12, 0) . 'SECRET-track');
 		$movie = $box('ftyp', 'qt  ' . pack('N', 0) . 'qt  ')
 			. $box('moov', $box('mvhd', str_repeat("\0", 100)) . $keyed . $box('trak', $box('tkhd', str_repeat("\0", 84)) . $box('udta', $atom)))
 			. $box('mdat', str_repeat("\x11", 32));
 
 		$file = TBMFF::fromString($movie);
-		self::assertSame(
-			['com.apple.quicktime.location.ISO6709' => 'SECRET-keyedloc', 'com.apple.quicktime.live-photo.auto' => 'KEEP-live'],
-			$file->getKeyedMetadata(),
-		);
+		self::assertSame(['com.apple.quicktime.location.ISO6709' => 'SECRET-keyedloc'], $file->getKeyedMetadata(), 'the values that are text');
 		self::assertSame([], $file->getUnreadData());
 		self::assertSame(2, $file->clearPrivateData(TPrivacyCategory::Location));
 		$out = $file->toBinary();
@@ -1945,7 +1945,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// The atom is free space of the length it had, in the size form it had.
 		self::assertStringContainsString(pack('N', 1) . 'free' . pack('J', strlen($atom)) . str_repeat("\0", 16), $out);
 		$round = TBMFF::fromString($out);
-		self::assertSame(['com.apple.quicktime.live-photo.auto' => 'KEEP-live'], $round->getKeyedMetadata());
+		self::assertSame(1, substr_count($out, 'com.apple.quicktime.live-photo.auto'), 'the key that describes the video stays');
 		self::assertSame(0, $round->clearPrivateData());
 	}
 
@@ -1960,8 +1960,8 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$keyed = $box('meta', $handler('mdta')
 			. $box('keys', pack('NN', 0, 5) . $key('com.apple.quicktime.location.ISO6709') . $key('com.apple.quicktime.make')
 				. $key('com.apple.quicktime.live-photo.auto') . $key('com.vendor.custom') . pack('N', 4) . 'mdta')
-			. $box('ilst', $value(1, '+48.1+009.5/SECRET-keyedloc') . $value(2, 'SECRET-make') . $value(3, 'KEEP-live')
-				. $value(4, 'SECRET-vendorkey') . $value(9, 'a value with no key') . $box(pack('N', 3), $box('data', pack('NN', 13, 0) . "\xFF\xD8"))));
+			. $box('ilst', $value(1, '+48.1+009.5/SECRET-keyedloc') . $value(2, 'SECRET-make') . $box(pack('N', 3), $box('data', pack('NN', 22, 0) . "\x01"))
+				. $value(4, 'SECRET-vendorkey') . $value(9, 'a value with no key') . $box(pack('N', 3), $box('data', pack('NN', 23, 0) . pack('G', 0.5)))));
 		// A track's, as an ISO file writes it: four bytes before the children.
 		$trackKeyed = $box('meta', pack('N', 0) . $handler('mdta') . $box('keys', pack('NN', 0, 1) . $key('com.apple.quicktime.author'))
 			. $box('ilst', $value(1, 'SECRET-trackauthor')));
@@ -1978,7 +1978,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 
 		$file = TBMFF::fromString($movie);
 		self::assertSame(
-			['com.apple.quicktime.location.ISO6709' => '+48.1+009.5/SECRET-keyedloc', 'com.apple.quicktime.make' => 'SECRET-make', 'com.apple.quicktime.live-photo.auto' => 'KEEP-live', 'com.vendor.custom' => 'SECRET-vendorkey'],
+			['com.apple.quicktime.location.ISO6709' => '+48.1+009.5/SECRET-keyedloc', 'com.apple.quicktime.make' => 'SECRET-make', 'com.vendor.custom' => 'SECRET-vendorkey'],
 			$file->getKeyedMetadata(),
 		);
 		self::assertSame(['keyed metadata of unknown purpose', 'user data of unknown purpose'], array_keys($file->getUnreadData()));
@@ -1998,7 +1998,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		}
 		// The values that stay are numbered again to match the keys that stay.
 		self::assertSame(
-			['com.apple.quicktime.make' => 'SECRET-make', 'com.apple.quicktime.live-photo.auto' => 'KEEP-live', 'com.vendor.custom' => 'SECRET-vendorkey'],
+			['com.apple.quicktime.make' => 'SECRET-make', 'com.vendor.custom' => 'SECRET-vendorkey'],
 			TBMFF::fromString($out)->getKeyedMetadata(),
 		);
 
@@ -2016,9 +2016,10 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$round = $this->assertUnread($movie, [
 			'keyed metadata of unknown purpose' => TPrivacyCategory::UnknownBlock,
 			'user data of unknown purpose' => TPrivacyCategory::UnknownBlock,
-		], ['KEEP-live']);
+		]);
 		self::assertSame(strlen($movie), strlen($round->toBinary()));
-		self::assertSame(['com.apple.quicktime.live-photo.auto' => 'KEEP-live'], $round->getKeyedMetadata());
+		self::assertSame(1, substr_count($round->toBinary(), 'com.apple.quicktime.live-photo.auto'), 'the key that describes the video stays');
+		self::assertSame([], $round->getKeyedMetadata(), 'the key that stays says a number, and no text');
 		self::assertNull($round->getUserDataValue("\xA9nam"));
 		self::assertSame([], TBMFF::fromString(ContainerFixtures::movie())->getUnreadData());
 		self::assertSame([], TBMFF::fromString(ContainerFixtures::movie())->getKeyedMetadata());

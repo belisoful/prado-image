@@ -860,6 +860,96 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertFalse($ifd->hasTag(305));
 		self::assertNull($ifd->getTagValue(305));
 	}
+
+	/**
+	 * Builds a little-endian TIFF of one directory whose fields read their values from one
+	 * area, wherever in it each begins.
+	 * @param array<int, array{0: int, 1: int}> $fields By tag id: where in the area the
+	 *   bytes of the field begin, and how many they are.
+	 * @param string $area The area.
+	 * @param string $after What follows the area.
+	 */
+	private function sharingTiff(array $fields, string $area, string $after = ''): string
+	{
+		$base = 8 + 2 + 12 * count($fields) + 4;
+		$table = '';
+		foreach ($fields as $id => [$at, $length]) {
+			$table .= pack('vvVV', $id, TTIFFDataType::Undefined, $length, $base + $at);
+		}
+		return 'II' . pack('vV', 42, 8) . pack('v', count($fields)) . $table . pack('V', 0) . $area . $after;
+	}
+
+	public function testValuesThatWereReadFromTheSameBytesAreWrittenAsOneCopy()
+	{
+		// Fields may name the same bytes, or bytes that overlap.  Each written out, a block
+		// that was read came to more than the segment it has to fit in, and a file that
+		// could be read could not be written back after any change to it.
+		$area = str_repeat('0123456789', 5);
+		$bytes = $this->sharingTiff([0x9000 => [0, 40], 0x9001 => [0, 40], 0x9002 => [30, 20], 0x9003 => [10, 5]], $area);
+		$doc = TTIFFDocument::fromString($bytes);
+		$written = $doc->toBinary();
+		self::assertSame(strlen($bytes), strlen($written), 'no longer than it was read');
+		self::assertSame(1, substr_count($written, '0123456789012345678901234567890123456789'));
+		$again = TTIFFDocument::fromString($written);
+		$values = static fn (TTIFFDocument $read): array => array_map(static fn ($tag): string => $tag->getBytes(), $read->getIfd(0)->getTags());
+		self::assertSame($values($doc), $values($again));
+		self::assertSame(substr($area, 30, 20), $again->getIfd(0)->getTag(0x9002)->getBytes());
+		self::assertSame($written, $again->toBinary(), 'and the same again');
+
+		// A value that has been changed is no longer the bytes it shared, and has its own.
+		$doc->getIfd(0)->getTag(0x9001)->setValues(str_repeat('x', 40));
+		$again = TTIFFDocument::fromString($doc->toBinary());
+		self::assertSame(str_repeat('x', 40), $again->getIfd(0)->getTag(0x9001)->getBytes());
+		self::assertSame(substr($area, 0, 40), $again->getIfd(0)->getTag(0x9000)->getBytes());
+		self::assertSame(substr($area, 30, 20), $again->getIfd(0)->getTag(0x9002)->getBytes());
+
+		// Where the first of a run is the one that changed, the ones that overlapped it
+		// and each other are left with no run, and each is written for itself.
+		$doc = TTIFFDocument::fromString($this->sharingTiff([0x9000 => [0, 40], 0x9001 => [30, 20], 0x9002 => [45, 5]], $area));
+		$doc->getIfd(0)->getTag(0x9000)->setValues(str_repeat('y', 40));
+		$again = TTIFFDocument::fromString($doc->toBinary());
+		self::assertSame(
+			[0x9000 => str_repeat('y', 40), 0x9001 => substr($area, 30, 20), 0x9002 => substr($area, 45, 5)],
+			$values($again),
+		);
+	}
+
+	public function testAFieldThatGoesTakesItsBytesOutOfAnAreaItShared()
+	{
+		// What is written of a shared area is what the fields that stay hold of it, and no
+		// more: the bytes only a removed field read are not carried along with the others.
+		$area = 'AAAAAAAAAA' . 'gone-gone-gone-gone-' . 'BBBBBBBBBBCCCCCCCCCC';
+		$doc = TTIFFDocument::fromString($this->sharingTiff([0x9000 => [0, 50], 0x9001 => [0, 10], 0x9002 => [30, 20], 0x9003 => [35, 10]], $area));
+		$doc->getIfd(0)->removeTag(0x9000);
+		$written = $doc->toBinary();
+		self::assertStringNotContainsString('gone', $written);
+		self::assertSame(1, substr_count($written, 'BBBBBCCCCC'), 'the two that still overlap are one copy');
+		self::assertSame(
+			[0x9001 => 'AAAAAAAAAA', 0x9002 => 'BBBBBBBBBBCCCCCCCCCC', 0x9003 => 'BBBBBCCCCC'],
+			array_map(static fn ($tag): string => $tag->getBytes(), TTIFFDocument::fromString($written)->getIfd(0)->getTags()),
+		);
+	}
+
+	public function testADocumentThatSharesItsValuesIsWrittenNoShorterThanItsOwnReaderAllows()
+	{
+		// Each field that reads a value claims all of it, and a document may claim twice
+		// its length: one that came within that by what it held beside its values is
+		// written with zeros where that was, so that what is written can be read again.
+		$area = str_repeat('abcdefghij', 100);
+		$bytes = $this->sharingTiff([0x9000 => [0, 1000], 0x9001 => [0, 1000], 0x9002 => [0, 1000]], $area, str_repeat("\0", 500));
+		$doc = TTIFFDocument::fromString($bytes);
+		$written = $doc->toBinary();
+		self::assertSame(1500, strlen($written));
+		self::assertLessThanOrEqual(strlen($bytes), strlen($written));
+		self::assertSame(1, substr_count($written, $area));
+		self::assertSame($doc->getComposedLength(), strlen($written));
+		$again = TTIFFDocument::fromString($written);
+		self::assertSame($area, $again->getIfd(0)->getTag(0x9002)->getBytes());
+		$target = fopen('php://memory', 'w+b');
+		self::assertSame(1500, $again->streamTo($target));
+		rewind($target);
+		self::assertSame($written, stream_get_contents($target));
+	}
 }
 
 /**

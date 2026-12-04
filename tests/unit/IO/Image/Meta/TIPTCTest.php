@@ -1,6 +1,7 @@
 <?php
 
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Image\IImageGraphicsLibrary;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
@@ -1939,6 +1940,223 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 			restore_error_handler();
 		}
 	}
+
+	public function testTextReadWithNothingToConvertItByIsWrittenAsTheBytesItWasReadIn()
+	{
+		// Without ext-iconv a Latin-2 caption is held as what its bytes spell in another
+		// set.  The first edit of anything else wrote that misreading as UTF-8, under a
+		// declaration that says UTF-8: the caption was other characters for good.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$declared = $dataset(1, 90, "\x1B.B") . $dataset(2, 120, "\xA3\xF3d\xBC") . $dataset(2, 80, "\xA9koda") . $dataset(2, 80, 'plain');
+		$iptc = TUnconvertingIPTC::parse($declared);
+		self::assertSame("\u{A3}\u{F3}d\u{BC}", $iptc[TIPTCTags::CaptionAbstract], 'read as it can be: unconverted');
+		$iptc[TIPTCTags::Keywords] = ['kw'];
+		self::assertSame($declared . $dataset(2, 25, 'kw'), $iptc->toBinary(null, false));
+		// A scrub is an edit like any other.
+		$iptc->clearPrivateData(TPrivacyCategory::Author);
+		self::assertSame($dataset(1, 90, "\x1B.B") . $dataset(2, 120, "\xA3\xF3d\xBC") . $dataset(2, 25, 'kw'), $iptc->toBinary(null, false));
+
+		// A block that declares nothing is in whatever its writer used, and stays in it:
+		// declared UTF-8, its bytes were no longer the text they had been.
+		$undeclared = $dataset(2, 120, "\x93quoted\x94") . $dataset(2, 80, "O\x92Brien");
+		$iptc = TUnconvertingIPTC::parse($undeclared);
+		$iptc[TIPTCTags::Keywords] = ['kw'];
+		self::assertSame($undeclared . $dataset(2, 25, 'kw'), $iptc->toBinary(null, false));
+		self::assertSame($undeclared . $dataset(2, 25, 'kw'), $iptc->toBinary('ISO-8859-1', false), 'whatever the caller names for the rest');
+
+		// Bytes that happen to be UTF-8 under a declaration that says otherwise are not
+		// known to be: they are kept as they are too.
+		$either = $dataset(1, 90, "\x1B.B") . $dataset(2, 120, "caf\xC3\xA9");
+		$iptc = TUnconvertingIPTC::parse($either);
+		self::assertSame('café', $iptc[TIPTCTags::CaptionAbstract]);
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertSame($either . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
+
+		// Text that is what it says is no part of this: UTF-8 declared, and plain text.
+		$unicode = $dataset(1, 90, "\x1B%G") . $dataset(2, 120, "caf\xC3\xA9");
+		$iptc = TUnconvertingIPTC::parse($unicode);
+		$iptc[TIPTCTags::ByLine] = ['中村'];
+		self::assertSame($unicode . $dataset(2, 80, '中村'), $iptc->toBinary(null, false));
+
+		// Nor is Latin-1, which is read without the extension, each byte the character of
+		// its number; nor Windows-1252 but for the bytes the two differ in.  Declared,
+		// undeclared, or declared UTF-8 and not UTF-8, such text was converted after all.
+		$written = [];
+		foreach ([$dataset(1, 90, "\x1B-A"), '', $dataset(1, 90, "\x1B%G")] as $declaration) {
+			$block = $declaration . $dataset(2, 120, "caf\xE9");
+			$iptc = TUnconvertingIPTC::parse($block);
+			$iptc[TIPTCTags::ByLine] = ['中村'];
+			$written[] = $iptc->toBinary(null, false);
+		}
+		self::assertSame(array_fill(0, 3, $unicode . $dataset(2, 80, '中村')), $written);
+		// Text that declares nothing where the application says it is in another set is
+		// in that set, and not read by reading it as Latin-1.
+		$block = $dataset(2, 120, "caf\xE9");
+		$iptc = TUnconvertingLatin2IPTC::parse($block);
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertSame($block . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
+	}
+
+	public function testTextTheSetCannotBeShownToHoldIsRefusedBesideTextThatWasNotConverted()
+	{
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$declared = $dataset(1, 90, "\x1B.B") . $dataset(2, 120, "\xA3\xF3d\xBC");
+		$refusal = 'IPTC text that was read unconverted cannot be written beside text the character set \'%s\' is not shown to hold: encoding it requires the iconv extension.';
+
+		// A new value beyond ASCII would have to be converted to the set, or the whole set
+		// to UTF-8, and there is nothing to do either with.
+		$iptc = TUnconvertingIPTC::parse($declared);
+		$iptc[TIPTCTags::City] = 'Łódź';
+		try {
+			$iptc->toBinary(null, false);
+			self::fail('a misreading was written as the text');
+		} catch (TIOException $e) {
+			self::assertSame(sprintf($refusal, 'ISO-8859-2'), $e->getMessage());
+		}
+		// The refusal changed nothing: without the new value the set is written again.
+		unset($iptc[TIPTCTags::City]);
+		self::assertSame($declared, $iptc->toBinary(null, false));
+
+		// Declared to be in another set, the bytes are no longer what the set says.
+		$iptc[TIPTCTags::CodedCharacterSet] = 'ISO-8859-1';
+		try {
+			$iptc->toBinary(null, false);
+			self::fail('bytes read as Latin-2 were written as Latin-1');
+		} catch (TIOException $e) {
+			self::assertSame(sprintf($refusal, 'ISO-8859-1'), $e->getMessage());
+		}
+
+		// So with a set that declared nothing.
+		$undeclared = $dataset(2, 120, "\x93quoted\x94");
+		$iptc = TUnconvertingIPTC::parse($undeclared);
+		$iptc[TIPTCTags::City] = 'Łódź';
+		try {
+			$iptc->toBinary(null, false);
+			self::fail('a misreading was written as the text');
+		} catch (TIOException $e) {
+			self::assertSame(sprintf($refusal, 'UTF-8'), $e->getMessage());   // the character set of the application
+		}
+		// A value that is changed is a new one, and the old bytes are not it.
+		$iptc = TUnconvertingIPTC::parse($declared);
+		$iptc[TIPTCTags::CaptionAbstract] = 'plain';
+		self::assertSame($dataset(1, 90, "\x1B.B") . $dataset(2, 120, 'plain'), $iptc->toBinary(null, false));
+		// And a set that is emptied holds none of them.
+		$iptc = TUnconvertingIPTC::parse($declared);
+		$iptc->clear();
+		$iptc[TIPTCTags::CaptionAbstract] = "\u{A3}\u{F3}d\u{BC}";
+		self::assertStringContainsString("\xC2\xA3\xC3\xB3d\xC2\xBC", $iptc->toBinary(null, false), 'a caller\'s own text, in UTF-8');
+	}
+
+	public function testTextThatWasNotConvertedGoesWithItsBytesIntoAnotherSet()
+	{
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$declared = $dataset(1, 90, "\x1B.B") . $dataset(2, 120, "\xA3\xF3d\xBC") . $dataset(2, 80, "\xA9koda");
+		$source = TUnconvertingIPTC::parse($declared);
+		$copy = new TUnconvertingIPTC('');
+		self::assertTrue($copy->setIPTC($source));
+		$binary = $copy->toBinary(null, false);
+		self::assertStringContainsString($dataset(2, 120, "\xA3\xF3d\xBC"), $binary);
+		self::assertStringContainsString($dataset(2, 80, "\xA9koda"), $binary);
+		self::assertStringNotContainsString("\xC2\xA3", $binary);
+
+		// Read where there is something to convert with, text that does not convert has
+		// no better reading than the one of last resort, and follows the set into UTF-8.
+		TestExtensions::requireIconv();
+		$iptc = $this->parsed($dataset(2, 120, "caf\x81"));
+		$iptc[TIPTCTags::City] = 'Oslo';
+		self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 120, "caf\xC2\x81") . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
+	}
+
+	public function testAReferenceToAnObjectTypeIsANumberAColonAndTheNameOfThatNumber()
+	{
+		// Kept for the picture, the two references held whatever was put under their
+		// numbers: sixty-four characters of it each.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$iptc = $this->parsed(
+			$dataset(2, 3, '01:SECRET-objtype') . $dataset(2, 4, '001:Current') . $dataset(2, 4, '002:SECRET-attribute')
+			. $dataset(2, 4, 'SECRET-no-number') . $dataset(2, 120, 'caption'),
+		);
+		self::assertSame(
+			['datasets holding more than they are defined to' => '2 of them (2#003, 2#004): kept for the picture, and holding text past their length or their characters, or bytes that are not what the dataset is'],
+			$iptc->getUnreadData(),
+		);
+		self::assertSame(0, $iptc->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame(2, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame('01:', $iptc[TIPTCTags::ObjectTypeReference]);
+		self::assertSame(['001:Current', '002:'], $iptc[TIPTCTags::ObjectAttributeReference], 'the name IIM gives the number is the reference');
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertSame(0, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+
+		// The name is IIM's in any case, and a reference with no number is none.
+		$iptc = $this->parsed($dataset(2, 3, '02:data') . $dataset(2, 4, 'SECRET') . $dataset(2, 120, 'caption'));
+		self::assertSame(1, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame('02:data', $iptc[TIPTCTags::ObjectTypeReference]);
+		self::assertFalse(isset($iptc[TIPTCTags::ObjectAttributeReference]));
+		$iptc = $this->parsed($dataset(2, 3, 'SECRET-objtype') . $dataset(2, 120, 'caption'));
+		self::assertSame(1, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertFalse(isset($iptc[TIPTCTags::ObjectTypeReference]));
+	}
+
+	public function testAReplacementThatIsRefusedLeavesTheSetAsItWas()
+	{
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(2, 120, 'caption') . $dataset(2, 25, 'one');
+		$iptc = $this->parsed($block);
+
+		// A list whose last key is no dataset: the ones before it had been added, and the
+		// set that was there was gone.
+		try {
+			$iptc->setIPTC(['2#025' => 'added-before-the-bad-one', 'not-a-tag' => 'x']);
+			self::fail('a key that is no dataset was taken');
+		} catch (TInvalidDataValueException $e) {
+			self::assertSame('IPTC tag \'not-a-tag\' is not a valid record:dataset tag id.', $e->getMessage());
+		}
+		self::assertSame($block, $iptc->toBinary(null, false));
+		try {
+			$iptc->mergeWith(['2#090' => 'Oslo', 'not-a-tag' => 'x']);
+			self::fail('a key that is no dataset was taken');
+		} catch (TInvalidDataValueException $e) {
+			self::assertFalse(isset($iptc[TIPTCTags::City]));
+		}
+		// A block that does not parse is refused by the answer, and changes as little.
+		self::assertFalse($iptc->setIPTC('no record set'));
+		self::assertSame($block, $iptc->toBinary(null, false));
+
+		// What is not refused replaces the set as before.
+		self::assertTrue($iptc->setIPTC(['2#025' => 'two']));
+		self::assertSame('two', $iptc[TIPTCTags::Keywords]);
+		self::assertFalse(isset($iptc[TIPTCTags::CaptionAbstract]));
+		self::assertTrue($iptc->setIPTC($dataset(2, 120, 'again')));
+		self::assertSame('again', $iptc[TIPTCTags::CaptionAbstract]);
+		self::assertTrue($iptc->setIPTC(null));
+		self::assertCount(0, $iptc);
+	}
+
+	public function testAKeyThatIsNoNameAndNoWholeNumberNamesNoDataset()
+	{
+		// Handed on to be converted, a fraction was cut to a whole number, a list was a
+		// TypeError and, from PHP 8.5 on, a value that is no number a warning of PHP's own.
+		$iptc = new TIPTC('');
+		$iptc[TIPTCTags::Keywords] = ['one'];
+		$answers = [];
+		foreach ([2.5, 537.0, NAN, [2, 25], null, true, new \stdClass()] as $key) {
+			$answers[] = [$iptc->itemAt($key), $iptc->contains($key), $iptc->remove($key)];
+			try {
+				$iptc->add($key, 'x');
+				$answers[] = 'taken';
+			} catch (TInvalidDataValueException $e) {
+				$answers[] = $e->getMessage();
+			}
+		}
+		$refusal = static fn (string $type): string => "IPTC tag '$type' is not a valid record:dataset tag id.";
+		$none = [null, false, null];
+		self::assertSame([
+			$none, $refusal('float'), $none, $refusal('float'), $none, $refusal('float'), $none, $refusal('array'),
+			$none, $refusal('null'), $none, $refusal('bool'), $none, $refusal('stdClass'),
+		], $answers);
+		self::assertSame(['one'], $iptc[537], 'a whole number is still the record and the dataset in one');
+		self::assertSame(['2#025'], $iptc->getKeys());
+	}
 }
 
 /**
@@ -2060,12 +2278,26 @@ class TUnconvertingIPTC extends TIPTC
 	}
 }
 
+/** The same in an application whose character set is Latin-2. */
+class TUnconvertingLatin2IPTC extends TUnconvertingIPTC
+{
+	protected static function defaultCharset(): string
+	{
+		return 'ISO-8859-2';
+	}
+}
+
 /** A record set whose iconv writes a question mark for a character the set does not hold. */
 class TSubstitutingIPTC extends TIPTC
 {
 	protected static function convertText(string $text, string $charset, bool $toUtf8): string
 	{
-		return $toUtf8 ? $text : (string) preg_replace('/[^\x00-\x7F]/u', '?', $text);
+		return $toUtf8 ? parent::convertText($text, $charset, true) : (string) preg_replace('/[^\x00-\x7F]/u', '?', $text);
+	}
+
+	protected static function canConvert(): bool
+	{
+		return true;
 	}
 }
 

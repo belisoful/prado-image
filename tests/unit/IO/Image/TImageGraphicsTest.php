@@ -596,7 +596,9 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		// rather than handing back a broken image.
 		$huge = 200000000;
 		self::assertFalse(@TImageGraphics::getLibrary(TImageGraphicsMode::GD)->fromRgbPixels('', $huge, $huge));
-		self::assertFalse(@TImageGraphics::resampled($this->gdImage(4, 4), $huge, $huge));
+		self::assertFalse(@TImageGraphics::getLibrary(TImageGraphicsMode::GD)->resampled($this->gdImage(4, 4), $huge, $huge));
+		// The library is not asked at all for a size past the ceiling on what it is given.
+		self::assertFalse(TImageGraphics::resampled($this->gdImage(4, 4), $huge, $huge));
 	}
 
 	public function testUnavailableImagickReportsNoCapabilities()

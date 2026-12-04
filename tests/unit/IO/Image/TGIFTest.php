@@ -1555,9 +1555,10 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('1 extension, 8 bytes: ', $read($short . 'SECRET')->getUnreadData()['bytes after the color profile']);
 		self::assertStringStartsWith('1 extension, 6 bytes: ', $read($profile . 'SECRET')->getUnreadData()['bytes after the color profile']);
 
-		// A header that states more than there is: all of it is the profile.
+		// A header that states more than there is: all of it is the profile, and what a
+		// profile holds that none of its tags does is reported as the profile's.
 		$long = pack('N', strlen($profile) + 6) . substr($profile, 4);
-		self::assertSame([], $read($long . 'SECRET')->getUnreadData());
+		self::assertSame(['ICC profile data of unknown purpose'], array_keys($read($long . 'SECRET')->getUnreadData()));
 
 		// A tag said to lie past the end is none, and says nothing of the length: here
 		// the header states the table of tags alone, and the rest is past it.

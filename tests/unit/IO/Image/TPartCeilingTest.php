@@ -19,6 +19,7 @@ use Prado\IO\Image\TRIFFList;
 use Prado\IO\Image\TIFF\TTIFFDocument;
 use Prado\IO\Image\TTIFF;
 use Prado\IO\Image\TWebP;
+use Prado\IO\Stream\TLimitStream;
 use Prado\IO\TStream;
 
 /**
@@ -504,8 +505,8 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 			'GIF data sub-blocks' => [TGIF::class, $this->gif("\x21\xFE" . str_repeat("\x01x", 40 * TGIF::SubBlocksPerPart) . "\x00"), true],
 			'WebP chunks' => [TWebP::class, $this->riff('WEBP', str_repeat($this->chunk('JUNK'), 40)), true],
 			'AVI chunks' => [TAVI::class, $this->riff('AVI ', str_repeat($this->chunk('JUNK'), 40)), true],
-			'HEIF boxes' => [TBMFF::class, ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), 40), false],
-			'JPEG XL boxes' => [TJXL::class, ContainerFixtures::jxl(...array_fill(0, 40, ContainerFixtures::box('free'))), false],
+			'HEIF boxes' => [TBMFF::class, ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), 40), true],
+			'JPEG XL boxes' => [TJXL::class, ContainerFixtures::jxl(...array_fill(0, 40, ContainerFixtures::box('free'))), true],
 			'TIFF directory entries' => [TTIFF::class, "MM\x00\x2A\x00\x00\x00\x08" . pack('n', 40) . str_repeat(pack('nnNN', 0x0100, 4, 1, 1), 40) . pack('N', 0), true],
 		];
 	}
@@ -607,10 +608,84 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 			'GIF' => [TGIF::class, $this->gif($gif), $this->gif($gif . $frame), true],
 			'WebP' => [TWebP::class, $this->riff('WEBP', $junk), $this->riff('WEBP', $junk . $this->chunk('VP8 ', $fill)), true],
 			'AVI' => [TAVI::class, $this->riff('AVI ', $junk), $this->riff('AVI ', $junk . $this->chunk('LIST', 'movi' . $fill)), true],
-			'HEIF' => [TBMFF::class, $heif, $heif . ContainerFixtures::box('mdat', $fill), false],
-			'JPEG XL' => [TJXL::class, ContainerFixtures::jxl(...$boxes), ContainerFixtures::jxl(...$boxes, ...[ContainerFixtures::box('free', $fill)]), false],
+			'HEIF' => [TBMFF::class, $heif, $heif . ContainerFixtures::box('mdat', $fill), true],
+			'JPEG XL' => [TJXL::class, ContainerFixtures::jxl(...$boxes), ContainerFixtures::jxl(...$boxes, ...[ContainerFixtures::box('jxlp', $fill)]), true],
 			'TIFF' => [TTIFF::class, $tiff, $strip, true],
 		];
+	}
+
+	public function testAPartCeilingOfTheLargestIntegerIsNoCeiling(): void
+	{
+		// The largest integer is how a caller says "no ceiling".  The allowance for the
+		// length is added to it without overflow: the sum is no integer, and returned as
+		// one it was a TypeError from every reader of a file of 256 bytes or more.
+		TImageFile::setMaxParts(PHP_INT_MAX);
+		self::assertSame(PHP_INT_MAX, TImageFile::getPartAllowance());
+		self::assertSame(PHP_INT_MAX, TImageFile::getPartAllowance(1 << 20));
+		self::assertSame(PHP_INT_MAX, TImageFile::getPartAllowance(0, PHP_INT_MAX));
+		TImageFile::setMaxParts(PHP_INT_MAX - 2);
+		self::assertSame(PHP_INT_MAX - 1, TImageFile::getPartAllowance(TImageFile::BytesPerExtraPart), 'under the largest integer the sum is exact');
+		self::assertSame(PHP_INT_MAX, TImageFile::getPartAllowance(2 * TImageFile::BytesPerExtraPart), 'exactly the largest integer');
+		self::assertSame(PHP_INT_MAX, TImageFile::getPartAllowance(3 * TImageFile::BytesPerExtraPart), 'and no further');
+
+		TImageFile::setMaxParts(PHP_INT_MAX);
+		foreach ($this->filesOfPartsAndPicture() as $what => [$class, , $long, $hasLazy]) {
+			self::assertInstanceOf($class, $class::fromString($long), "$what: read whole");
+			if ($hasLazy) {
+				self::assertInstanceOf($class, $class::fromStreamLazy(TestIOHelper::dataResource($long)), "$what, read lazily");
+			}
+		}
+	}
+
+	public function testANumberNoCeilingCanBeReckonedFromIsTakenAsTheLeastThereIs(): void
+	{
+		// A length under zero is no length and a ratio under one no ratio.  Taken as they
+		// came, the first carried a sum past what an integer holds, a TypeError, and the
+		// second was a division by zero.
+		TImageFile::setMemoryBudget(1 << 20);
+		self::assertSame(TImageFile::getPartAllowance(), TImageFile::getPartAllowance(PHP_INT_MIN));
+		self::assertSame(TImageFile::getPartAllowance(), TImageFile::getPartAllowance(-1, PHP_INT_MIN));
+		self::assertTrue(TImageFile::allowsPartCount(1, PHP_INT_MIN, PHP_INT_MIN));
+		self::assertSame(1 << 20, TImageFile::getBudgetCeiling(0));
+		self::assertSame(1 << 20, TImageFile::getBudgetCeiling(PHP_INT_MIN));
+		self::assertSame(1 << 19, TImageFile::getBudgetCeiling(2));
+
+		TImageFile::setMemoryBudget(null);
+		TImageFile::setMaxParts(100);
+		self::assertSame(100, TImageFile::getPartAllowance(PHP_INT_MIN));
+		self::assertSame(100, TImageFile::getPartAllowance(0, PHP_INT_MIN));
+		self::assertSame(101, TImageFile::getPartAllowance(PHP_INT_MIN, TImageFile::BytesPerExtraPart), 'the length of the source is what counts');
+	}
+
+	public function testALazyReadMeasuresASourceThatDoesNotSeekFromItsEnd(): void
+	{
+		// A window over part of a longer stream seeks from its start and refuses a seek
+		// from its end; a lazy reader that measured its source by seeking there refused
+		// the stream outright, where the reader of a whole file read it.
+		foreach ($this->filesOfPartsAndPicture() as $what => [$class, , $long, $hasLazy]) {
+			if (!$hasLazy) {
+				continue;
+			}
+			$lazy = $class::fromStreamLazy(new TestWindowStream($long));
+			self::assertSame($class::fromString($long)->toBinary(), $lazy->toBinary(), "$what: written as the reader of the whole file writes it");
+
+			// One that states no size either cannot be measured, and says so itself.
+			try {
+				$class::fromStreamLazy(new TestWindowStream($long, false));
+				self::fail("$what: a source of unknown length was read by offsets");
+			} catch (TIOException $e) {
+				self::assertStringContainsString('does not seek from its end', $e->getMessage(), $what);
+			}
+		}
+
+		// The framework's own window is such a stream: one block of a longer stream.
+		$png = $this->filesOfPartsAndPicture()['PNG'][2];
+		$window = new TLimitStream(TStream::fromString('before' . $png . 'after'), strlen($png), 6);
+		self::assertSame(TPNG::fromString($png)->toBinary(), TPNG::fromStreamLazy($window)->toBinary());
+
+		// The scan of a TIFF's metadata measures its source the same way, for the thumbnail.
+		$tiff = $this->filesOfPartsAndPicture()['TIFF'][2];
+		self::assertSame(1, TEXIF::scanStream(new TestWindowStream($tiff))->getTiff()->getIfd(0)->getTagValue(0x0100));
 	}
 
 	public function testUnderABudgetALongFileHasFewerPartsThanAShortOne(): void

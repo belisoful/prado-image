@@ -305,6 +305,66 @@ class TCCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testEncodedRowsAreMeasuredToTheEndOfTheCodesThatEndThem()
+	{
+		// What the encoder writes is the rows and the codes that end them, and nothing
+		// more: it is measured whole, with or without anything after it, and data that
+		// does not hold the rows asked for is not measured at all.
+		$rows = $this->packBits($this->sampleRows(24, 5));
+		$expected = [];
+		$measured = [];
+		foreach ([TCCITTFaxCompressor::ModifiedHuffman, TCCITTFaxCompressor::Group3, TCCITTFaxCompressor::Group3TwoD, TCCITTFaxCompressor::Group4] as $mode) {
+			$coded = TCCITTFaxCompressor::compress($rows, 24, $mode);
+			$expected[$mode] = [strlen($coded), strlen($coded), strlen($coded), null];
+			$measured[$mode] = [
+				TCCITTFaxCompressor::measure($coded, 24, $mode, 5),
+				TCCITTFaxCompressor::measure($coded . "\0\0\0SECRET", 24, $mode, 5),
+				TCCITTFaxCompressor::measure($coded . "\xFF", 24, $mode, 5),
+				TCCITTFaxCompressor::measure($coded, 24, $mode, 6),
+			];
+		}
+		self::assertSame($expected, $measured);
+		self::assertNull(TCCITTFaxCompressor::measure("\0\0\0\0", 24, TCCITTFaxCompressor::Group4, 1), 'a code that is none');
+	}
+
+	public function testTheCodesThatEndFaxDataAreThePicturesAndWhatFollowsThemIsNot()
+	{
+		$asBits = static fn (string $data): string => implode('', array_map(static fn (string $byte): string => str_pad(decbin(ord($byte)), 8, '0', STR_PAD_LEFT), str_split($data)));
+		$whole = static fn (string $bits): int => intdiv(strlen($bits) + 7, 8);
+		$eol = '000000000001';
+		$rows = $this->packBits($this->sampleRows(24, 5));
+		// The rows of Group 3 data as the encoder writes them, without the code it ends them with.
+		$coded = $asBits(TCCITTFaxCompressor::compress($rows, 24, TCCITTFaxCompressor::Group3));
+		$coded = substr($coded, 0, strrpos($coded, '1') - 11);
+		$fill = str_repeat('0', (8 - (strlen($coded) + 12) % 8) % 8);
+		$oneD = [
+			'a return to control is six codes' => [$coded . str_repeat($eol, 6), $whole($coded . str_repeat($eol, 6))],
+			'and no more than six' => [$coded . str_repeat($eol, 7), $whole($coded . str_repeat($eol, 6))],
+			'fill bits end a code on a whole byte' => [$coded . $fill . $eol . '0000' . $eol . '11111111', $whole($coded . $fill . $eol) + 2],
+			'fill bits that end it anywhere else are none' => [$coded . $fill . $eol . '00000' . $eol, $whole($coded . $fill . $eol)],
+			'fewer zeros than a code has' => [$coded . '00011111', $whole($coded)],
+			'the data ends in its rows' => [$coded, $whole($coded)],
+		];
+		// The same in the two-dimensional coding, where a bit follows each code but the last.
+		$tagged = $asBits(TCCITTFaxCompressor::compress($rows, 24, TCCITTFaxCompressor::Group3TwoD));
+		$tagged = substr($tagged, 0, strrpos($tagged, '1') + 1);
+		$twoD = [
+			'each code of a return to control has its bit' => [$tagged . str_repeat('1' . $eol, 5) . '1', $whole($tagged . str_repeat('1' . $eol, 5) . '1')],
+			'the bit of the last is taken with it' => [$tagged . str_repeat('1' . $eol, 5) . '10000000', $whole($tagged . str_repeat('1' . $eol, 5) . '1')],
+			'and is not there to be taken' => [$tagged . str_repeat('1' . $eol, 5), $whole($tagged . str_repeat('1' . $eol, 5))],
+		];
+		$expected = [];
+		$measured = [];
+		foreach ([TCCITTFaxCompressor::Group3 => $oneD, TCCITTFaxCompressor::Group3TwoD => $twoD] as $mode => $cases) {
+			foreach ($cases as $name => [$bits, $bytes]) {
+				$expected[$name] = [$bytes, $bytes];
+				$data = $this->packBits([$bits]);
+				$measured[$name] = [TCCITTFaxCompressor::measure($data, 24, $mode, 5), TCCITTFaxCompressor::measure($data . "\0\0\0SECRET", 24, $mode, 5)];
+			}
+		}
+		self::assertSame($expected, $measured);
+	}
+
 	public function testARowIsPackedWhereverItsLastRunEnds()
 	{
 		// The last run of a row ends at the row edge, which no change in the list says:

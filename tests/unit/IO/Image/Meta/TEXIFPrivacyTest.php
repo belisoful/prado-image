@@ -18,9 +18,20 @@ class TOpenEXIF extends TEXIF
 
 	public const MainSpace = parent::MainSpace;
 
+	public const UnvouchedTags = parent::UnvouchedTags;
+
+	public const FieldForms = parent::FieldForms;
+
+	public const TypeForms = parent::TypeForms;
+
 	public static function category(string $space, int $id): int
 	{
 		return static::fieldCategory($space, $id);
+	}
+
+	public static function form(string $space, int $id): ?array
+	{
+		return static::fieldForm($space, $id);
 	}
 }
 
@@ -31,6 +42,9 @@ class TOpenEXIF extends TEXIF
  */
 class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 {
+	/** What the report says of a field kept by its number and not in the form of its definition. */
+	private const Misheld = 'kept for the picture by their number, and stored in a type, at a length or in a layout that number does not have';
+
 	/**
 	 * An EXIF carrying every identifying category plus a few non-identifying picture
 	 * fields, reparsed so it is a realistic on-disk block (pinned maker note, real IFDs).
@@ -310,14 +324,24 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame($private, array_values(array_unique($private)), 'a field is removed by one category');
 		self::assertSame(TOpenEXIF::PictureTags, array_values(array_unique(TOpenEXIF::PictureTags)));
 		self::assertSame([], array_values(array_intersect($private, TOpenEXIF::PictureTags)), 'and is not kept as well');
+		// A field with a name and nothing more to go by is in neither list: it is unknown.
+		$unvouched = TOpenEXIF::UnvouchedTags;
+		self::assertSame([], array_values(array_intersect($unvouched, [...$private, ...TOpenEXIF::PictureTags])));
 		$flags = array_keys(TOpenEXIF::PrivacyTags);
 		foreach ([TEXIFTags::TIFF, TEXIFTags::EXIF, TEXIFTags::Meta] as $group) {
 			foreach (array_keys(TEXIFTags::Definitions[$group]) as $id) {
 				$category = TOpenEXIF::category(TOpenEXIF::MainSpace, $id);
+				if (in_array($id, $unvouched, true)) {
+					self::assertSame(TPrivacyCategory::UnknownBlock, $category, "$group field $id is vouched for by nothing");
+					continue;
+				}
 				self::assertTrue($category === 0 || in_array($category, $flags, true), "$group field $id is kept or is private");
 				self::assertSame(in_array($id, $private, true), $category !== 0, "$group field $id");
 				self::assertNotContains($id, TOpenEXIF::PictureTags, "$group field $id is known already");
 			}
+		}
+		foreach ($unvouched as $id) {
+			self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category(TOpenEXIF::MainSpace, $id), "field $id");
 		}
 		// What stores the raster of a TIFF file is the picture, and each field kept as the
 		// picture's stays with it when the file's EXIF is replaced.
@@ -399,7 +423,10 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		$exif->getIfd0()->setTagValues(TTIFFDocument::GpsIfdTag, TTIFFDataType::ULong, [0])->setSubIfd($gps);
 		$gps->setTagValues(5, TTIFFDataType::Ascii, "text where one of two values belongs\0");   // GPSAltitudeRef
 
-		self::assertSame(['fields of unknown purpose' => '2 fields, 41 bytes: not a field this library knows'], $exif->getUnreadData());
+		self::assertSame([
+			'fields of unknown purpose' => '1 field, 4 bytes: not a field this library knows',
+			'fields holding other than they are defined to' => '1 field, 37 bytes: ' . self::Misheld,
+		], $exif->getUnreadData());
 		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::Author));
 		self::assertSame("an artist, by its id\0", $private->getTag(315)->getValues());
 		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::Location));
@@ -609,7 +636,10 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		$all = $held($build());
 
 		$report = $build()->getUnreadData();
-		self::assertSame(['fields of unknown purpose' => '3 fields, 59 bytes: not a field this library knows'], $report);
+		self::assertSame([
+			'fields of unknown purpose' => '2 fields, 20 bytes: not a field this library knows',
+			'fields holding other than they are defined to' => '1 field, 39 bytes: ' . self::Misheld,
+		], $report);
 		self::assertSame([], $build()->getUnreadData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::TrailingData));
 
 		foreach ([TPrivacyCategory::SerialNumber => [42033], TPrivacyCategory::MakerNote => [TEXIF::MakerNoteTag], TPrivacyCategory::Author => [315, 315],
@@ -731,6 +761,25 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertNull($round->getEXIF()?->getMakernoteData());
 		self::assertNotNull($round->getEXIF()?->getValueByName('FNumber'));
 		self::assertSame([4, 4], [$round->getWidth(), $round->getHeight()]);
+	}
+
+	public function testAPlaceStoredOverAFieldThatStaysLeavesNoneOfItsBytesBehind()
+	{
+		// A compact writer may store a short value as the start of a longer one.  Here the
+		// maker of the camera is the first eight bytes of the GPS processing method: the
+		// place goes, and what is written holds the maker's eight bytes and not the rest.
+		$area = "KEPTCAM\0" . 'SECRET-LOC_method-here';
+		$block = "Exif\0\0" . 'II' . pack('vV', 42, 8)
+			. pack('v', 2) . pack('vvVV', 271, TTIFFDataType::Ascii, 8, 56) . pack('vvVV', 34853, TTIFFDataType::ULong, 1, 38) . pack('V', 0)
+			. pack('v', 1) . pack('vvVV', 27, TTIFFDataType::Undefined, 30, 56) . pack('V', 0)
+			. $area;
+		$exif = TEXIF::fromSegment($block);
+		self::assertSame($area, $exif->getGpsIfd()->getTag(27)->getBytes());
+		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::Location));
+		$written = $exif->toBinary();
+		self::assertStringNotContainsString('SECRET', $written);
+		self::assertSame('KEPTCAM', TEXIF::fromSegment($written)->getValueByName('Make'));
+		self::assertSame([], $exif->getUnreadData(), 'and nothing of the place is left for the report to find');
 	}
 
 	public function testNewIdentifyingTagsAreInTheFactTable()

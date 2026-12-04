@@ -23,7 +23,7 @@ class TExtensionUseTest extends PHPUnit\Framework\TestCase
 	 */
 	private const Guarded = [
 		'iconv' => ['IO/Image/Meta/TEXIFTags.php', 'IO/Image/TPhotoshopResource.php'],
-		'zlib' => ['IO/Image/TPNG.php'],
+		'zlib' => ['IO/Image/TPNG.php', 'IO/Image/TIFF/TTIFFRaster.php'],
 		'libxml' => ['IO/Image/Meta/TXMP.php'],
 		'dom' => ['IO/Image/Meta/TXMP.php'],
 		'gd' => ['IO/Image/TImageGraphicsGD.php'],

@@ -824,6 +824,7 @@ class TAVITest extends PHPUnit\Framework\TestCase
 			TRIFFChunkType::HeaderList,
 			$this->chunk(TRIFFChunkType::AviHeader, $this->avih() . 'SECRET-avih.tail'),
 			$strl,
+			$this->riffList('strl', $this->chunk('strh', $this->strh()), $this->chunk('strf', $this->strf())),   // the sound, stream 01
 			$this->riffList('odml', $this->chunk('dmlh', pack('V', 2) . 'SECRET-dmlh.reserved')),
 			$this->chunk(TRIFFChunkType::DigitizationTime, "SECRET-hdrl.IDIT\0"),
 			$this->riffList(TRIFFChunkType::InfoList, $this->chunk('IART', "SECRET-hdrl.INFO\0")),
@@ -1086,6 +1087,152 @@ class TAVITest extends PHPUnit\Framework\TestCase
 		$lazy = TAVI::fromStreamLazy(TestIOHelper::dataResource($clean));
 		self::assertSame([], $lazy->getUnreadData());
 		self::assertSame($clean, $this->streamed($lazy));
+	}
+
+	public function testAChunkOfAStreamTheMovieDoesNotHaveIsNoMedia(): void
+	{
+		// What a chunk of a stream holds is the stream's and is never read, so a chunk was
+		// taken for one by the form of its id alone: named for the hundredth stream of a
+		// movie of one, it is played by nothing, and a scrub of everything kept it.
+		$hdrl = fn (int $streams): string => $this->riffList(
+			TRIFFChunkType::HeaderList,
+			$this->chunk(TRIFFChunkType::AviHeader, $this->avih()),
+			...array_fill(0, $streams, $this->riffList('strl', $this->chunk('strh', $this->strh()), $this->chunk('strf', $this->strf()))),
+		);
+		$movi = $this->riffList(
+			TRIFFChunkType::MovieList,
+			$this->chunk('00dc', 'FRAME0..'),
+			$this->chunk('99zz', 'SECRET-a'),
+			$this->chunk('01wb', 'SOUND-01'),
+			$this->chunk('0Adc', 'SECRET-b'),
+			$this->chunk('ix07', 'SECRET-c'),
+			$this->chunk('00dc', 'FRAME1..'),
+		);
+		$segment = $this->riff('AVIX', $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME2..'), $this->chunk('05dc', 'SECRET-d')));
+		$bytes = $this->riff(TAVI::FormType, $hdrl(2), $movi) . $segment;
+
+		$outputs = [];
+		foreach ([TAVI::fromString($bytes), TAVI::fromStreamLazy(TestIOHelper::dataResource($bytes))] as $avi) {
+			self::assertSame([TAVI::StrayMediaChunks => '4 chunks, 32 bytes: not a frame, an index or padding'], $avi->getUnreadData());
+			self::assertSame(1, $avi->clearPrivateData());
+			$outputs[] = $this->streamed($avi);
+		}
+		[$out, $lazy] = $outputs;
+		self::assertSame($out, $lazy, 'media left in its source is gone through the same way');
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame(
+			array_map(fn (string $media): int|false => strpos($bytes, $media), ['FRAME0..', 'SOUND-01', 'FRAME1..', 'FRAME2..']),
+			array_map(fn (string $media): int|false => strpos($out, $media), ['FRAME0..', 'SOUND-01', 'FRAME1..', 'FRAME2..']),
+			'the chunks of the streams the movie has are where they were',
+		);
+		self::assertSame([], TAVI::fromString($out)->getUnreadData());
+
+		// With one stream the sound is no stream's either; with ten, only the hundredth is not.
+		$count = fn (int $streams): string => TAVI::fromString($this->riff(TAVI::FormType, $hdrl($streams), $movi))->getUnreadData()[TAVI::StrayMediaChunks];
+		self::assertStringStartsWith('4 chunks, ', $count(1));
+		self::assertStringStartsWith('2 chunks, ', $count(10), 'digits that are a decimal number are read as one');
+		// A header that lists no stream says nothing about which chunks are one's.
+		self::assertSame([], TAVI::fromString($this->riff(TAVI::FormType, $hdrl(0), $movi))->getUnreadData());
+	}
+
+	public function testAMovieCutShortIsWrittenTheSameByBothReaders(): void
+	{
+		// A movie that was cut off inside its media is read by both readers with what there
+		// is of it, and its last chunk is written without the byte of padding the file did
+		// not have.  A scrub that put padding in the media made a new chunk of the list where
+		// it was left in its source, which was no longer the chunk read as the last: so the
+		// lazy reader wrote a file one byte longer than the reader of a whole file did.
+		$bytes = $this->riff(
+			TAVI::FormType,
+			$this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih())),
+			$this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'), $this->chunk('note', 'SECRET-stray'), $this->chunk('00dc', 'FRAME1.'), $this->chunk('00dc', 'FRAME2..')),
+		);
+		$cuts = [
+			strpos($bytes, 'FRAME0..') + 3,
+			strpos($bytes, 'SECRET-stray') + 5,
+			strpos($bytes, 'SECRET-stray') + 14,   // two bytes into the header of the next chunk
+			strpos($bytes, 'FRAME1.') + 4,
+			strpos($bytes, 'FRAME1.') + 7,          // a whole chunk of odd length, and no byte after it
+			strpos($bytes, 'FRAME2..') + 1,
+		];
+		$faults = [];
+		foreach ($cuts as $cut) {
+			$part = substr($bytes, 0, $cut);
+			$whole = TAVI::fromString($part);
+			$lazy = TAVI::fromStreamLazy(TestIOHelper::dataResource($part));
+			$removed = [$whole->clearPrivateData(), $lazy->clearPrivateData()];
+			$out = $whole->toBinary();
+			if ($this->streamed($lazy) !== $out || strlen($out) !== $cut || $removed[0] !== $removed[1] || str_contains($out, 'SECRET')) {
+				$faults[] = $cut;
+			}
+		}
+		self::assertSame([], $faults, 'the lengths at which the two readers disagree, or write a file of another length');
+	}
+
+	public function testEveryPairingOfPacketsThatReadAndPacketsThatDoNotIsScrubbedInOnePass(): void
+	{
+		// A removal names the chunks it removes.  One that looked again for chunks of its
+		// kind found, once the first packet had gone, that the second was no longer a
+		// second copy, and left it: of two packets that do not read, a scrub kept one.
+		$packet = function (bool $reads, int $n): string {
+			$xmp = new TXMP();
+			$xmp->setProperty(TXMP::NS_DC, 'creator', "SECRET-$n");
+			return $this->chunk(TRIFFChunkType::XmpRiff, $reads ? $xmp->toPacketText() : "SECRET-$n that is no packet");
+		};
+		$faults = [];
+		foreach (['gg', 'gb', 'bg', 'bb', 'bgb', 'bbb', 'gbg'] as $pairing) {
+			$chunks = [];
+			foreach (str_split($pairing) as $n => $form) {
+				$chunks[] = $packet($form === 'g', $n);
+			}
+			// Ahead of the media, where a chunk that goes leaves padding; and after it.
+			foreach (['ahead' => $this->avi(...$chunks), 'after' => $this->avi() . implode('', $chunks)] as $where => $bytes) {
+				$bytes = substr_replace($bytes, pack('V', strlen($bytes) - 8), 4, 4);
+				$avi = TAVI::fromString($bytes);
+				$avi->clearPrivateData();
+				$out = $avi->toBinary();
+				$again = TAVI::fromString($out);
+				if (str_contains($out, 'SECRET') || $again->getUnreadData() !== [] || $again->clearPrivateData() !== 0) {
+					$faults[] = "$pairing $where";
+				}
+			}
+		}
+		self::assertSame([], $faults);
+
+		// A packet that does not read is removed, and the one after it that does is kept.
+		$avi = TAVI::fromString($this->avi($packet(false, 1), $this->chunk(TRIFFChunkType::XmpRiff, TXMP::blank()->toPacketText())));
+		self::assertSame(1, $avi->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertNotNull($avi->getXMP());
+	}
+
+	public function testAListSetterRefusesWhatItCannotWrite(): void
+	{
+		// A list was taken as it came, and a value that is no text or no chunk stopped the
+		// next write with an Error: the file could no longer be written at all.
+		$avi = TAVI::fromString($bytes = $this->avi($this->infoList('IART', 'An Artist')));
+		$refused = [
+			'a tag that is a list' => fn () => $avi->setInfo(['INAM' => 'A Name', 'IART' => []]),
+			'a tag that is nothing' => fn () => $avi->setInfo(['IART' => null]),
+			'a chunk that is text' => fn () => $avi->getRIFF()->setChunks(['x']),
+			'a chunk of a list that is a number' => fn () => $avi->getRIFF()->getList(TRIFFChunkType::InfoList)->setChunks([1]),
+		];
+		$faults = [];
+		foreach ($refused as $what => $set) {
+			try {
+				$set();
+				$faults[] = "$what: taken";
+			} catch (TInvalidDataTypeException) {
+				if ($avi->toBinary() !== $bytes) {
+					$faults[] = "$what: the file was changed";
+				}
+			}
+		}
+		self::assertSame([], $faults);
+
+		// A number is text once it is written.
+		$avi->setInfo(['IDPI' => 300, 'ILGT' => 1.5]);
+		self::assertSame(['IDPI' => '300', 'ILGT' => '1.5'], $avi->getInfo());
 	}
 
 	public function testTheSegmentsOfAnOpenDmlMovieAreGoneThrough(): void

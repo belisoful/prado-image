@@ -1345,9 +1345,9 @@ class TLiveXMP extends TXMP
 
 	public static int $most = 0;
 
-	public static function parse(string $xml): false|static
+	public static function parse(string $xml, ?int $held = null): false|static
 	{
-		$xmp = parent::parse($xml);
+		$xmp = parent::parse($xml, $held);
 		if ($xmp !== false) {
 			self::$most = max(self::$most, ++self::$live);
 		}

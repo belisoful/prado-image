@@ -1,9 +1,11 @@
 <?php
 
 use Prado\Exceptions\TIOException;
+use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\BMFF\TBMFFFileBox;
 use Prado\IO\Image\BMFF\TBMFFItem;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TXMP;
@@ -551,21 +553,429 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		$handler = $this->fullBox('hdlr', pack('N', 0) . 'mdta' . str_repeat("\0", 12) . "SECRET-keyedhandler\0");
 		$key = 'com.apple.quicktime.live-photo.auto';
 		$inner = $handler . $this->fullBox('keys', pack('N', 1) . pack('N', 8 + strlen($key)) . 'mdta' . $key)
-			. $this->box('ilst', $this->box(pack('N', 1), $this->box('data', pack('NN', 1, 0) . 'KEEP-live')));
+			. $this->box('ilst', $this->box(pack('N', 1), $this->box('data', pack('NN', 22, 0) . "\x01")));
 		$keyed = pack('N', 1) . 'meta' . pack('J', 16 + strlen($inner)) . $inner;
 		$movie = $this->box('ftyp', 'qt  ' . pack('N', 0) . 'qt  ')
 			. $this->box('mdat', str_repeat("\x11", 32))
 			. $this->box('moov', $this->fullBox('mvhd', str_repeat("\0", 96)) . $keyed);
 
 		$file = TBMFF::fromString($movie);
-		self::assertSame([$key => 'KEEP-live'], $file->getKeyedMetadata());
+		self::assertSame([], $file->getUnreadData(), 'the key describes the video, and says a number of it');
 		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Software));
 		$out = $file->toBinary();
 		self::assertStringNotContainsString('SECRET', $out);
 		self::assertSame(strlen($movie), strlen($out));
 		self::assertSame(substr($keyed, 0, 16), substr($out, strpos($movie, $keyed), 16), 'the box keeps the header it had');
-		self::assertSame([$key => 'KEEP-live'], TBMFF::fromString($out)->getKeyedMetadata());
+		self::assertStringContainsString($key, $out, 'the key is still there');
 		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData(TPrivacyCategory::Software));
+	}
+
+	//
+	// ─── A removal names what it removes; what is kept is held to its form ───
+	//
+
+	/** A still whose picture is described by further items, each with its bytes. */
+	private function stillOfCopies(string $type, string $contentType, array $copies): string
+	{
+		$parts = [1 => 'PICTURE-BYTES!'] + array_combine(range(2, count($copies) + 1), $copies);
+		$iloc = function (int $at) use ($parts): string {
+			$rows = [];
+			foreach ($parts as $id => $bytes) {
+				$rows[] = [$id, $at, 0, strlen($bytes)];
+				$at += strlen($bytes);
+			}
+			return $this->iloc($rows);
+		};
+		$entries = [$this->infe(1, 'hvc1')];
+		$references = '';
+		foreach (array_slice(array_keys($parts), 1) as $id) {
+			$entries[] = $this->infe($id, $type, '', $contentType);
+			$references .= $this->reference('cdsc', $id, 1);
+		}
+		return $this->still($entries, $iloc, $references, implode('', $parts));
+	}
+
+	public function testEveryPairingOfCopiesThatReadAndCopiesThatDoNotIsScrubbedInOnePass(): void
+	{
+		// A removal names the boxes and the items it removes.  One that looked again for
+		// boxes of its kind found, once the first of two `uuid` boxes that are no packet
+		// had become free space, that the second was now the first: a scrub of everything
+		// left it, and the next scrub removed it.
+		$packet = function (bool $reads, int $n): string {
+			$xmp = new TXMP();
+			$xmp->setProperty(TXMP::NS_DC, 'creator', "SECRET-$n");
+			return $reads ? $xmp->toPacketText() : "SECRET-$n that is no packet";
+		};
+		$block = fn (bool $reads, int $n): string => pack('N', 0) . ($reads ? $this->exif("SECRET-$n")->toBinary() : "SECRET-$n that is no block");
+		$profile = fn (bool $reads, int $n): string => $reads ? ICCProfileBuilder::sRgb() : "SECRET-$n that is no profile";
+		$carriers = [
+			'the uuid box of a movie' => [$packet, fn (array $copies): string => $this->movie(...array_map(fn (string $text): string => $this->box('uuid', TBMFF::XmpUuid . $text), $copies))],
+			'the atom of a movie' => [$packet, fn (array $copies): string => $this->movieWithUserData(implode('', array_map(fn (string $text): string => $this->box('XMP_', $text), $copies)))],
+			'the packet item of a still' => [$packet, fn (array $copies): string => $this->stillOfCopies(TBMFFItem::MimeType, TBMFFItem::XmpContentType, $copies)],
+			'the Exif item of a still' => [$block, fn (array $copies): string => $this->stillOfCopies(TBMFFItem::ExifType, '', $copies)],
+			'the profile of a still' => [$profile, fn (array $copies): string => $this->heifWithProperties(array_map(fn (string $bytes): string => $this->colr('prof', $bytes), $copies))],
+		];
+		$faults = [];
+		foreach (['gg', 'gb', 'bg', 'bb', 'bgb', 'bbb', 'gbg'] as $pairing) {
+			foreach ($carriers as $carrier => [$make, $build]) {
+				$copies = [];
+				foreach (str_split($pairing) as $n => $form) {
+					$copies[] = $make($form === 'g', $n);
+				}
+				$bmff = TBMFF::fromString($bytes = $build($copies));
+				$bmff->clearPrivateData();
+				$out = $bmff->toBinary();
+				$again = TBMFF::fromString($out);
+				if (str_contains($out, 'SECRET') || strlen($out) !== strlen($bytes) || $again->getUnreadData() !== [] || $again->clearPrivateData() !== 0) {
+					$faults[] = "$carrier, $pairing";
+				}
+				// An Adobe box that reads is a copy of the packet wherever it stands, and is
+				// cleaned where it lies: every one that reads is still there, and no other.
+				if ($carrier === 'the uuid box of a movie' && substr_count($out, TBMFF::XmpUuid) !== substr_count($pairing, 'g')) {
+					$faults[] = "$carrier, $pairing: the boxes that stay";
+				}
+				// The lazy reader comes to the same file.
+				if (in_array($pairing, ['gg', 'bgb'], true)) {
+					$lazy = TBMFF::fromStreamLazy(TestIOHelper::dataResource($bytes));
+					$lazy->clearPrivateData();
+					if ($lazy->toBinary() !== $out) {
+						$faults[] = "$carrier, $pairing, read lazily";
+					}
+				}
+			}
+		}
+		self::assertSame([], $faults);
+
+		// A second Adobe box is cleaned by category like the first, and keeps its length; one
+		// more than a scrub reads is a box found again, and so is one that is no packet.
+		$boxes = array_map(fn (int $n): string => $this->box('uuid', TBMFF::XmpUuid . $packet(true, $n)), range(0, TBMFF::MaxFurtherCopies + 1));
+		$bmff = TBMFF::fromString($bytes = $this->movie(...$boxes));
+		self::assertSame(['boxes after the first of their kind' => sprintf('1 box, %d bytes: a box the format has once where it lies, found again', strlen(end($boxes)))], $bmff->getUnreadData());
+		self::assertSame(TBMFF::MaxFurtherCopies + 1, $bmff->clearPrivateData(TPrivacyCategory::Author), 'the first and each copy that is read');
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame(1, substr_count($out, 'SECRET'), 'the one that was not read is not cleaned by category');
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertStringNotContainsString('SECRET', $bmff->toBinary());
+		// What a copy is cleaned to is written where it lay.  A packet that would be longer
+		// than the one it replaces cannot be, and the box becomes free space.
+		$bmff = TBMFF::fromString($bytes = $this->movie($boxes[0], $boxes[1]));
+		$write = (fn () => $this->findFurtherCopies())->call($bmff)[0][2];
+		$write('shorter');
+		self::assertStringContainsString(TBMFF::XmpUuid . 'shorter   ', $bmff->toBinary());
+		$write(str_repeat('longer ', 1000));
+		self::assertSame(strlen($bytes), strlen($bmff->toBinary()));
+		self::assertSame(1, substr_count($bmff->toBinary(), TBMFF::XmpUuid));
+
+		// A profile after the first that is none is found beside a first that reads, and
+		// goes as the property it is: the first stays the profile of the file.
+		$bmff = TBMFF::fromString($this->heifWithProperties([$this->colr('prof', ICCProfileBuilder::sRgb()), $this->colr('rICC', 'SECRET-other')]));
+		self::assertSame(['ICC profiles of other pictures not read' => '1 profile, 24 bytes: properties that do not parse as one'], $bmff->getUnreadData());
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame(ICCProfileBuilder::sRgb(), $bmff->getICCProfile());
+		self::assertStringNotContainsString('SECRET', $bmff->toBinary());
+	}
+
+	public function testAProfileIsHeldToWhatAProfileIs(): void
+	{
+		// A profile stayed whole through every scrub, a writer's own tag with it.  The tag
+		// goes and the profile stays where it lay: nothing in the file moves.
+		$private = function (string $marker, bool $alone = false): string {
+			$profile = TICCProfile::parse($alone ? ICCProfileBuilder::build(['zzzz' => 'data' . "\0\0\0\0" . $marker]) : ICCProfileBuilder::sRgb());
+			$profile->setTag('zzzz', 'data' . "\0\0\0\0" . $marker);
+			return $profile->toBinary();
+		};
+		$tags = TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures();
+		$bytes = $this->heifWithProperties([$this->colr('prof', $private('SECRET-private'))]);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(['ICC profile data of unknown purpose' => '1 tag of no registered purpose or form (zzzz) and 0 bytes no tag holds, 22 bytes in all'], $bmff->getUnreadData());
+		self::assertSame(0, $bmff->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier));
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame(strpos($bytes, 'item bytes'), strpos($out, 'item bytes'), 'the picture is where it was');
+		self::assertStringNotContainsString('SECRET', $out);
+		$again = TBMFF::fromString($out);
+		self::assertSame($tags, TICCProfile::parse((string) $again->getICCProfile())->getTagSignatures());
+		self::assertSame([], $again->getUnreadData());
+		self::assertSame(0, $again->clearPrivateData(TPrivacyCategory::Unread));
+
+		// The profile of another picture is held to the same: one with a tag of a writer's
+		// own, and one that is nothing else, which goes as the property it is.
+		$bytes = $this->heifWithProperties([
+			$this->colr('prof', ICCProfileBuilder::sRgb()),
+			$this->colr('rICC', $private('SECRET-second')),
+			$this->fullBox('ispe', pack('NN', 6, 4)),
+			$this->colr('rICC', $private('SECRET-third', true)),
+		]);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(['ICC profile data of unknown purpose in the profiles of other pictures' => '2 profiles, 41 bytes: tags of no registered purpose or form, and bytes no tag holds'], $bmff->getUnreadData());
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame(strpos($bytes, 'item bytes'), strpos($out, 'item bytes'));
+		self::assertStringNotContainsString('SECRET', $out);
+		$again = TBMFF::fromString($out);
+		self::assertSame(ICCProfileBuilder::sRgb(), $again->getICCProfile(), 'the first is as it was');
+		self::assertSame([1, 1], [substr_count($out, 'colrprof'), substr_count($out, 'colrrICC')], 'the second stays, under the type its box had, and the third is free space');
+		self::assertSame([], $again->getUnreadData());
+		self::assertSame(0, $again->clearPrivateData(TPrivacyCategory::Unread));
+
+		// A few bytes no tag holds are fewer than the properties can turn into padding: a
+		// still is made that much shorter, and the picture is found where it then lies.
+		$laidOut = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$laidOut->setTag('zzzz', 'x');
+		$laidOut->removeTag('zzzz');   // changed, and so laid out as this library lays a profile out: only the four bytes go
+		$loose = $laidOut->toBinary() . 'SEC!';
+		$bytes = $this->heifWithProperties([$this->colr('prof', ICCProfileBuilder::sRgb()), $this->colr('rICC', pack('N', strlen($loose)) . substr($loose, 4))]);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(['ICC profile data of unknown purpose in the profiles of other pictures' => '1 profile, 6 bytes: tags of no registered purpose or form, and bytes no tag holds'], $bmff->getUnreadData());
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes) - 4, strlen($out));
+		self::assertStringNotContainsString('SEC!', $out);
+		self::assertSame(1, substr_count($out, 'colrrICC'), 'a restricted profile stays one');
+		$again = TBMFF::fromString($out);
+		self::assertSame('item bytes', $again->getItemData($again->getItems()[0]));
+		self::assertSame([], $again->getUnreadData());
+
+		// And a caller's profile takes the place of a restricted one under that type: only a
+		// property that is new is written as an unrestricted profile.
+		$bmff = TBMFF::fromString($this->heifWithProperties([$this->colr('rICC', ICCProfileBuilder::sRgb())]));
+		$bmff->setICCProfile(ICCProfileBuilder::wideGamut());
+		self::assertSame([0, 1], [substr_count($bmff->toBinary(), 'colrprof'), substr_count($bmff->toBinary(), 'colrrICC')]);
+		self::assertSame(ICCProfileBuilder::wideGamut(), $bmff->getICCProfile());
+	}
+
+	public function testAKeyThatDescribesTheVideoIsKeptForTheNumberItSays(): void
+	{
+		// The keys that describe the video were kept by their name, whatever they held:
+		// text under the name of a focal length stayed through a scrub of everything.
+		$handler = $this->box('hdlr', str_repeat("\0", 8) . 'mdta' . str_repeat("\0", 13));
+		$names = [
+			1 => 'com.apple.quicktime.camera.focal_length.35mm_equivalent',
+			2 => 'com.apple.quicktime.live-photo.auto',
+			3 => 'com.apple.quicktime.live-photo.vitality-score',
+			4 => 'com.apple.quicktime.full-frame-rate-playback-intent',
+			5 => 'com.android.capture.fps',
+			6 => 'com.apple.quicktime.live-photo.vitality-scoring-version',
+		];
+		$data = fn (int $type, string $value, int $locale = 0): string => $this->box('data', pack('NN', $type, $locale) . $value);
+		$movie = fn (string ...$values): string => $this->ftyp('qt  ', 'qt  ')
+			. $this->box('moov', $this->box('mvhd', str_repeat("\0", 100)) . $this->box('meta', $handler
+				. $this->box('keys', pack('NN', 0, count($names)) . implode('', array_map(fn (string $name): string => $this->box('mdta', $name), $names)))
+				. $this->box('ilst', implode('', $values))))
+			. $this->box('mdat', str_repeat("\x11", 32));
+		$value = fn (int $key, string $held): string => $this->box(pack('N', $key), $held);
+
+		// A number of each form the keys are written in: all of them stay.
+		$numbers = $movie($value(1, $data(22, "\x1C")), $value(2, $data(21, "\x01")), $value(3, $data(23, pack('G', 0.5))), $value(4, $data(22, pack('J', 1))), $value(5, $data(23, pack('G', 30.0))));
+		$bmff = TBMFF::fromString($numbers);
+		self::assertSame([], $bmff->getUnreadData());
+		self::assertSame(0, $bmff->clearPrivateData());
+		self::assertSame($numbers, $bmff->toBinary());
+
+		// Anything else under those names is nobody's: text, a number of a length its type
+		// does not have, one stated for a country, two boxes where one is the value, a
+		// value of no box at all, and a second value beside one that is a number.
+		$text = $movie(
+			$value(1, $data(1, 'SECRET-text')),
+			$value(2, $data(22, 'SECRET-length')),
+			$value(3, $data(23, 'SECR', 0x55530000)),
+			$value(4, $data(22, "\x01") . $this->box('name', 'SECRET-beside')),
+			$value(5, 'SECRET-nobox......'),
+			$value(6, $data(22, "\x02")),
+			$value(6, $data(1, 'SECRET-second')),
+		);
+		$bmff = TBMFF::fromString($text);
+		self::assertStringStartsWith('6 keys, ', $bmff->getUnreadData()['keyed metadata of unknown purpose']);
+		self::assertSame(0, $bmff->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+		self::assertSame(1, $bmff->clearPrivateData());
+		$out = $bmff->toBinary();
+		self::assertStringNotContainsString('SECR', $out);
+		self::assertSame(strlen($text), strlen($out), 'the media after the movie box has not moved');
+		self::assertSame([], TBMFF::fromString($out)->getUnreadData());
+	}
+
+	public function testAnItemPropertyIsHeldToTheFormItHas(): void
+	{
+		// A property is a box, and a box can be longer than what its type says is in it.
+		// The name of an auxiliary picture ends the property that states it, unless the
+		// name is one that goes on to describe the plane of a picture the file has.
+		$depth = "urn:mpeg:hevc:2015:auxid:2\0";
+		$properties = [
+			$this->fullBox('ispe', pack('NN', 6, 4) . 'SECRET-ispe'),
+			$this->box('irot', "\x01SECRET-irot"),
+			$this->fullBox('pixi', "\x03\x08\x08\x08SECRET-pixi"),
+			$this->colr('nclx', pack('nnn', 1, 13, 6) . "\x80SECRET-nclx"),
+			$this->fullBox('auxC', $depth . 'KEEP-depth-message'),
+			$this->fullBox('auxC', "urn:example:plane\0SECRET-unknown-name"),
+			$this->fullBox('auxC', $depth . 'SECRET-no-item'),
+			$this->fullBox('auxC', 'SECRET-name-with-no-end'),
+			$this->box('hvcC', 'KEEP-configuration'),
+			$this->box('altt', "\0\0\0\0SECRET-alt-text\0en\0"),
+			$this->box('pasp', pack('NN', 1, 1)),
+		];
+		$ipma = $this->ipma(1, [[false, 1], [false, 2], [false, 3], [false, 4], [false, 5], [false, 6], [true, 9], [false, 10], [false, 11]]);
+		$bytes = $this->heifWithProperties($properties, $ipma);
+		$bmff = TBMFF::fromString($bytes);
+		$report = $bmff->getUnreadData();
+		// The names of planes that are no picture's, an item being associated with neither; and what five others hold past their form.
+		self::assertSame(['item properties of unknown purpose', TBMFF::DefinedExcess], array_keys($report));
+		self::assertStringStartsWith('2 properties, ', $report['item properties of unknown purpose']);
+		self::assertSame('5 runs, 63 bytes: what an item property or a reference to media in this file holds past its form', $report[TBMFF::DefinedExcess]);
+		self::assertSame(0, $bmff->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($bytes, $bmff->toBinary());
+
+		self::assertSame(2, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out), 'each property keeps its length, so nothing moves');
+		self::assertSame(['SECRET-alt-text'], array_values(array_unique(preg_match_all('/SECRET-[a-z-]+/', $out, $left) ? $left[0] : [])), 'the text that stands for the picture is not of unknown purpose');
+		self::assertStringContainsString($depth . 'KEEP-depth-message', $out);
+		self::assertStringContainsString("urn:example:plane\0", $out, 'the name stays: it says what the plane is');
+		self::assertStringContainsString('KEEP-configuration', $out);
+		self::assertSame([], TBMFF::fromString($out)->getUnreadData());
+
+		// The text that stands for the picture goes with what describes it, as a user's
+		// description of it does, and keeps its place among the properties.
+		self::assertSame(2, $bmff->clearPrivateData(TPrivacyCategory::Description), 'that text, and the name the item has');
+		self::assertStringNotContainsString('SECRET', $bmff->toBinary());
+		self::assertSame(strlen($bytes), strlen($bmff->toBinary()));
+		self::assertSame(0, TBMFF::fromString($bmff->toBinary())->clearPrivateData());
+	}
+
+	/** A movie of one track: its handler, the entries of its data references and the descriptions of its samples. */
+	private function movieOfATrack(string $handler, string $references, string $descriptions, string $version = "\0"): string
+	{
+		$track = $this->box('trak', $this->box('tkhd', str_repeat("\0", 84)) . $this->box(
+			'mdia',
+			$this->box('hdlr', str_repeat("\0", 8) . $handler . str_repeat("\0", 13))
+			. $this->box('minf', $this->box('dinf', $this->box('dref', pack('NN', 0, 1) . $references))
+				. $this->box('stbl', $this->box('stsd', $version . "\0\0\0" . pack('N', 1) . $descriptions)))
+		));
+		return $this->ftyp('isom', 'isom', 'mp41') . $this->box('moov', $this->box('mvhd', str_repeat("\0", 100)) . $track) . $this->box('mdat', str_repeat("\x11", 32));
+	}
+
+	public function testAReferenceToMediaInThisFileHoldsNothingAndOneToAnotherFileIsTheCallersToRemove(): void
+	{
+		// An entry that says the media is in this file is defined to hold nothing more, and
+		// held a path all the same.  One that says the media is in another file says where:
+		// that is what plays the track, and is kept unless the caller asks.
+		$here = $this->box('url ', "\0\0\0\1" . 'SECRET-here') . $this->box('alis', "\0\0\0\1") . $this->box('urn ', "\0\0\0\1\0\0\0\0") . 'SECRET';
+		$picture = $this->box('mp4v', str_repeat("\0", 78));
+		$bytes = $this->movieOfATrack('vide', $here, $picture);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame([TBMFF::DefinedExcess => '2 runs, 17 bytes: what an item property or a reference to media in this file holds past its form'], $bmff->getUnreadData());
+		self::assertSame(0, $bmff->getDataReferenceLength());
+		self::assertSame(1, $bmff->clearPrivateData());
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringContainsString("url \0\0\0\1" . str_repeat("\0", 11) . pack('N', 12) . 'alis', $out, 'each entry keeps its flags and its length');
+		self::assertSame([], TBMFF::fromString($out)->getUnreadData());
+
+		$elsewhere = $this->box('url ', "\0\0\0\0" . "file:///Users/SECRET-name/movie.mp4\0") . $this->box('alis', "\0\0\0\0" . 'SECRET-alias-record');
+		$bytes = $this->movieOfATrack('vide', $elsewhere, $picture);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertFalse($bmff->getRemoveDataReferences());
+		self::assertSame([], $bmff->getUnreadData(), 'kept, and so not listed');
+		self::assertSame(55, $bmff->getDataReferenceLength(), 'and said to be there');
+		self::assertSame(0, $bmff->clearPrivateData());
+		self::assertSame($bytes, $bmff->toBinary());
+
+		$bmff->setRemoveDataReferences(true);
+		self::assertTrue($bmff->getRemoveDataReferences());
+		self::assertSame([TBMFF::DataReferences => '2 references, 55 bytes: where a track says its media lies outside this file'], $bmff->getUnreadData());
+		self::assertSame(0, $bmff->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+		self::assertSame(1, $bmff->clearPrivateData());
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame(0, TBMFF::fromString($out)->getDataReferenceLength());
+	}
+
+	public function testTheDescriptionOfATracksSamplesHoldsTheBoxesACodecHasThere(): void
+	{
+		// After its own fields the description of a track's samples is boxes, and a writer
+		// can put one of any type among them.  A box no codec has there becomes free space
+		// of its length, and nothing after it moves.
+		$fields = str_repeat("\0", 78);
+		$known = $this->box('avcC', 'KEEP-configuration') . $this->box('pasp', pack('NN', 1, 1));
+		$picture = $this->box('avc1', $fields . $known . $this->box('SECe', 'SECRET-vendor') . $this->box('free', 'SECRET-padding') . $this->box('skip', "\0\0") . 'SEC')
+			. $this->box('avc1', $fields . $this->box('uuid', str_repeat("\x77", 16) . 'SECRET-uuid') . "\0\0\0\0")
+			. $this->box('avc1', $fields . $known . pack('N', 999) . 'KEEP-not-boxes')   // boxes that do not end where it does
+			. $this->box('avc1', substr($fields, 0, 20));
+		$bytes = $this->movieOfATrack('vide', $this->box('url ', "\0\0\0\1"), $picture);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame([TBMFF::SampleEntryStrangers => "4 boxes, 73 bytes: not a box this library knows in the description of a track's samples, or bytes there that are no box"], $bmff->getUnreadData());
+		self::assertSame(1, $bmff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringContainsString($known . pack('N', 21) . 'free' . str_repeat("\0", 13) . pack('N', 22) . 'free' . str_repeat("\0", 14) . $this->box('skip', "\0\0") . "\0\0\0", $out);
+		self::assertStringContainsString('KEEP-not-boxes', $out, 'a description that is not what it was taken for is left as it is');
+		self::assertSame([], TBMFF::fromString($out)->getUnreadData());
+
+		// Sound, in the form of the format and in the two longer ones QuickTime writes.
+		$sound = fn (int $version, int $length): string => $this->box('mp4a', str_repeat("\0", 8) . pack('n', $version) . str_repeat("\0", $length - 10) . $this->box('esds', 'KEEP-esds') . $this->box('SECe', 'SECRET-sound'));
+		$faults = [];
+		foreach ([[0, 28, "\0"], [1, 44, "\0"], [2, 64, "\0"], [1, 28, "\1"]] as [$version, $length, $ofBox]) {
+			$bytes = $this->movieOfATrack('soun', $this->box('url ', "\0\0\0\1"), $sound($version, $length), $ofBox);
+			$bmff = TBMFF::fromString($bytes);
+			$bmff->clearPrivateData();
+			$out = $bmff->toBinary();
+			if (str_contains($out, 'SECRET') || !str_contains($out, $this->box('esds', 'KEEP-esds') . pack('N', 20) . 'free') || strlen($out) !== strlen($bytes)) {
+				$faults[] = "version $version of length $length";
+			}
+		}
+		self::assertSame([], $faults);
+
+		// A default scrub does not cost a track the configuration it is decoded by: a box a
+		// coding has there stays, in a picture track and in a sound track.
+		$kept = ['vide' => $this->box('avc1', $fields . $this->box('mvcC', 'KEEP-views') . $this->box('uncC', 'KEEP-raw') . $this->box('strf', 'KEEP-format')),
+			'soun' => $this->box('mp4a', str_repeat("\0", 28) . $this->box('mhaC', 'KEEP-mpegh') . $this->box('wfex', 'KEEP-wave') . $this->box('glbl', 'KEEP-global'))];
+		foreach ($kept as $handler => $description) {
+			$bytes = $this->movieOfATrack($handler, $this->box('url ', "\0\0\0\1"), $description);
+			$bmff = TBMFF::fromString($bytes);
+			self::assertSame([], $bmff->getUnreadData(), $handler);
+			self::assertSame(0, $bmff->clearPrivateData(), $handler);
+			self::assertSame($bytes, $bmff->toBinary(), $handler);
+		}
+
+		// A track of any other kind describes its samples in a form of its own, which is not gone into.
+		$text = $this->movieOfATrack('text', $this->box('url ', "\0\0\0\1"), $this->box('tx3g', $fields . $this->box('SECe', 'KEEP-not-read')));
+		self::assertSame([], TBMFF::fromString($text)->getUnreadData());
+	}
+
+	public function testAListSetterRefusesWhatItCannotWrite(): void
+	{
+		// A list was taken as it came: a value that is no box stopped the next write with
+		// an Error, and boxes without the box every file begins with were written as a
+		// file nothing would open.
+		$bmff = TBMFF::fromString($bytes = $this->heif());
+		$refused = [
+			'a value that is no box' => fn () => $bmff->setBoxes(['x']),
+			'no boxes at all' => fn () => $bmff->setBoxes([]),
+			'boxes without the ftyp box' => fn () => $bmff->setBoxes(array_slice($bmff->getBoxes(), 1)),
+			'a ftyp box that names no brand' => fn () => $bmff->setBoxes([new TBMFFFileBox('ftyp', 'heic')]),
+			'a value that is no box, after the ftyp box' => fn () => $bmff->setBoxes([$bmff->getBoxes()[0], null]),
+			'a child that is no box' => fn () => $bmff->getBoxes()[1]->setChildren([1]),
+			'a box made of a child that is no box' => fn () => new TBMFFFileBox('moov', '', ['x']),
+		];
+		$faults = [];
+		foreach ($refused as $what => $set) {
+			try {
+				$set();
+				$faults[] = "$what: taken";
+			} catch (TInvalidDataTypeException | TInvalidDataValueException) {
+				if ($bmff->toBinary() !== $bytes) {
+					$faults[] = "$what: the file was changed";
+				}
+			}
+		}
+		self::assertSame([], $faults);
+		$bmff->setBoxes($bmff->getBoxes());
+		self::assertSame($bytes, $bmff->toBinary());
 	}
 
 	/**
@@ -3002,7 +3412,7 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		$handler = $this->box('hdlr', str_repeat("\0", 8) . 'mdta' . str_repeat("\0", 13));
 		$keyed = fn (int $n): string => $this->box('meta', $handler
 			. $this->box('keys', pack('NN', 0, 2) . $this->box('mdta', 'com.apple.quicktime.location.ISO6709') . $this->box('mdta', 'com.apple.quicktime.live-photo.auto'))
-			. $this->box('ilst', $this->box(pack('N', 1), $this->box('data', pack('NN', 1, 0) . "+48.1+009.5/SECRET$n")) . $this->box(pack('N', 2), $this->box('data', pack('NN', 1, 0) . 'kept'))));
+			. $this->box('ilst', $this->box(pack('N', 1), $this->box('data', pack('NN', 1, 0) . "+48.1+009.5/SECRET$n")) . $this->box(pack('N', 2), $this->box('data', pack('NN', 22, 0) . "\x01"))));
 		$tracks = '';
 		for ($i = 0; $i < 40; $i++) {
 			$tracks .= $this->box('trak', $this->box('tkhd', str_repeat("\0", 84)) . $keyed($i));

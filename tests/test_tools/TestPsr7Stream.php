@@ -15,8 +15,9 @@ use Psr\Http\Message\StreamInterface;
  *
  * The library consumes {@see StreamInterface} but no longer implements one, so its tests
  * hand it a stream of foreign make.  This double stands in for any third-party PSR-7
- * implementation a caller might use, and {@see TestNonSeekableStream} and
- * {@see TestBoundedSeekStream} narrow it to the awkward cases the scan path must survive.
+ * implementation a caller might use, and {@see TestNonSeekableStream},
+ * {@see TestBoundedSeekStream} and {@see TestWindowStream} narrow it to the awkward cases
+ * the lazy readers must survive.
  */
 class TestPsr7Stream implements StreamInterface
 {
@@ -160,6 +161,36 @@ class TestBoundedSeekStream extends TestPsr7Stream
 		if ($whence === SEEK_SET && $offset > strlen($this->_data)) {
 			$this->refusals++;
 			throw new \RuntimeException("Cannot seek to $offset, past the end of the stream");
+		}
+		parent::seek($offset, $whence);
+	}
+}
+
+/**
+ * A window over part of a longer stream, as a caller hands a reader one block of a file: it
+ * seeks from its start and from where it stands, and refuses a seek from its end, which
+ * PSR-7 lets any stream do.  It states its size unless told not to.
+ */
+class TestWindowStream extends TestPsr7Stream
+{
+	/**
+	 * @param string $data The bytes of the window.
+	 * @param bool $sized Whether the window states its size. Default true.
+	 */
+	public function __construct(string $data = '', private bool $sized = true)
+	{
+		parent::__construct($data);
+	}
+
+	public function getSize(): ?int
+	{
+		return $this->sized ? parent::getSize() : null;
+	}
+
+	public function seek(int $offset, int $whence = SEEK_SET): void
+	{
+		if ($whence === SEEK_END) {
+			throw new \RuntimeException('This window does not seek from its end');
 		}
 		parent::seek($offset, $whence);
 	}

@@ -48,4 +48,25 @@ class TPackBitsCompressorTest extends PHPUnit\Framework\TestCase
 		$data = str_repeat('Q', 300);   // > 128, must split into multiple repeat packets
 		self::assertSame($data, TPackBitsCompressor::decompress(TPackBitsCompressor::compress($data)));
 	}
+
+	public function testMeasureFindsWhereTheDecodingOfALengthStops()
+	{
+		// PackBits has no code to end it: the data a strip is decoded from ends with the
+		// packet that completes its rows, and what follows is read by no decoder.
+		$text = 'abc' . str_repeat('Z', 40) . 'defg';
+		$data = TPackBitsCompressor::compress($text);
+		$length = strlen($text);
+		self::assertSame(strlen($data), TPackBitsCompressor::measure($data, $length));
+		self::assertSame(strlen($data), TPackBitsCompressor::measure($data . 'SECRET-after', $length));
+		self::assertSame(strlen($data), TPackBitsCompressor::measure($data, $length + 100), 'data that runs out is all used');
+		$used = TPackBitsCompressor::measure($data, 5);
+		self::assertLessThan(strlen($data), $used);
+		self::assertSame('abcZZ', TPackBitsCompressor::decompress(substr($data, 0, $used), 5));
+		self::assertSame(0, TPackBitsCompressor::measure($data, 0));
+		// The header that stands for nothing is gone past, and a packet cut short is used
+		// as far as it goes.
+		self::assertSame(4, TPackBitsCompressor::measure("\x80\x80\x00a" . 'SECRET', 1));
+		self::assertSame(3, TPackBitsCompressor::measure("\x05ab", 6));
+		self::assertSame(1, TPackBitsCompressor::measure("\xFE", 3));
+	}
 }

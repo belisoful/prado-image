@@ -92,4 +92,83 @@ class TLZWCompressorTest extends PHPUnit\Framework\TestCase
 		$this->expectException(TIOException::class);
 		TLZWCompressor::decompress($bytes);
 	}
+
+	/**
+	 * Packs codes the way a TIFF stores them: most significant bit first, the width
+	 * growing a code early.
+	 * @param int[] $codes The codes; a clear code resets the width as a decoder does.
+	 * @return string The LZW bytes.
+	 */
+	private function packed(array $codes): string
+	{
+		$out = '';
+		$buffer = 0;
+		$bits = 0;
+		$width = 9;
+		$next = 258;
+		$first = true;
+		foreach ($codes as $code) {
+			$buffer = ($buffer << $width) | $code;
+			$bits += $width;
+			while ($bits >= 8) {
+				$bits -= 8;
+				$out .= chr(($buffer >> $bits) & 0xFF);
+			}
+			$buffer &= (1 << $bits) - 1;
+			if ($code === 256) {
+				[$width, $next, $first] = [9, 258, true];
+			} elseif ($code !== 257 && !$first) {
+				$next = min(4096, $next + 1);
+				$width += $next + 1 === (1 << $width) && $width < 12 ? 1 : 0;
+			} else {
+				$first = false;
+			}
+		}
+		return $bits > 0 ? $out . chr(($buffer << (8 - $bits)) & 0xFF) : $out;
+	}
+
+	public function testMeasureFindsWhereTheDecodingOfALengthStops()
+	{
+		// What a strip holds after the codes its rows are decoded from is read by no
+		// decoder: measured, it can be told from the picture and taken away.
+		$text = 'TOBEORNOTTOBEORTOBEORNOT' . str_repeat('A', 9);   // repeats, and a code for the entry being made
+		$data = TLZWCompressor::compress($text);
+		$length = strlen($text);
+		self::assertSame(strlen($data), TLZWCompressor::measure($data, $length), 'through the code that ends it');
+		self::assertSame(strlen($data), TLZWCompressor::measure($data . 'SECRET-after', $length));
+		self::assertSame(strlen($data), TLZWCompressor::measure($data, $length + 100), 'data that ends itself early is all used');
+
+		// Asked for less, the codes that follow are no part of it; and the bytes that are
+		// decode to what was asked for.
+		$used = TLZWCompressor::measure($data, 5);
+		self::assertLessThan(strlen($data), $used);
+		self::assertSame('TOBEO', TLZWCompressor::decompress(substr($data, 0, $used), 5));
+		self::assertSame(0, TLZWCompressor::measure($data, 0), 'nothing asked for uses nothing');
+
+		// With no code to end it, the data is used to the code that completes the length.
+		$open = $this->packed([256, 65, 66, 67]);
+		self::assertSame('ABC', TLZWCompressor::decompress($open));
+		self::assertSame(strlen($open), TLZWCompressor::measure($open, 3));
+		self::assertSame(strlen($open), TLZWCompressor::measure($open, 9), 'and to its end where it runs out first');
+		self::assertSame(strlen($open), TLZWCompressor::measure($open . "\0\0", 3), 'a code past the length is no part of it');
+		// A clear code before the end is the encoder's own, and is gone past.
+		$cleared = $this->packed([256, 65, 66, 256, 257]);
+		self::assertSame(strlen($cleared), TLZWCompressor::measure($cleared . 'SECRET', 2));
+
+		// A code beyond the dictionary has no reading, first or later.
+		self::assertNull(TLZWCompressor::measure($this->packed([256, 300]), 10));
+		self::assertNull(TLZWCompressor::measure($this->packed([256, 65, 300]), 10));
+	}
+
+	public function testMeasureFollowsAFullDictionaryThroughEveryWidth()
+	{
+		// Every code after the first names the entry about to be made, each a byte longer
+		// than the last, until the dictionary is full; then its last entry, again and again.
+		$codes = [256, 0, ...range(258, 4095), 4095, 4095, 4095, 257];
+		$data = $this->packed($codes);
+		$length = strlen(TLZWCompressor::decompress($data));
+		self::assertGreaterThan(7000000, $length);
+		self::assertSame(strlen($data), TLZWCompressor::measure($data . 'SECRET', $length));
+		self::assertSame(strlen($data), TLZWCompressor::measure($data . 'SECRET', PHP_INT_MAX), 'nothing is decoded to measure it');
+	}
 }

@@ -1,6 +1,8 @@
 <?php
 
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
+use Prado\IO\Compression\THorizontalPredictorFilter;
 use Prado\IO\Compression\TLZWCompressor;
 use Prado\IO\Compression\TLZWFilter;
 use Prado\IO\Compression\TPackBitsCompressor;
@@ -96,6 +98,37 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 				$bounded->appendFilter($name, STREAM_FILTER_READ, ['maxLength' => $limit]);
 				self::assertSame(str_repeat("\0", min($limit, 600000)), $bounded->getContents(), "$name to $limit");
 				$bounded->close();
+			}
+		}
+	}
+
+	public function testAStreamIsItsOwnBytesAfterAFilterIsRefused()
+	{
+		// PHP attaches a user filter unless its onCreate() answers false, so the filter
+		// that threw to refuse its parameters is on the stream, never set up, and no
+		// handle was given to remove it with.  It passes the bytes on as they are: read
+		// through an engine that was never made, the stream ended in an Error at the
+		// next read, or at the flush of a write, outside any catch of the caller's.
+		THorizontalPredictorFilter::registerOnce();
+		$refused = [
+			[TLZWFilter::DecodeName, ['maxLength' => -1], TInvalidDataValueException::class],
+			[TPackBitsFilter::DecodeName, ['maxLength' => -1], TInvalidDataValueException::class],
+			[THorizontalPredictorFilter::DecodeName, ['columns' => 0], TIOException::class],
+		];
+		foreach ($refused as [$name, $params, $class]) {
+			foreach ([STREAM_FILTER_READ, STREAM_FILTER_WRITE] as $mode) {
+				$stream = TStream::fromString('the bytes');
+				try {
+					$stream->appendFilter($name, $mode, $params);
+					self::fail("$name was attached");
+				} catch (TInvalidDataValueException | TIOException $e) {
+					self::assertInstanceOf($class, $e, $name);
+				}
+				self::assertSame('the bytes', $stream->getContents(), "$name, mode $mode: read after the refusal");
+				self::assertSame(5, $stream->write(' more'), "$name, mode $mode: written after the refusal");
+				$stream->rewind();
+				self::assertSame('the bytes more', $stream->getContents(), "$name, mode $mode");
+				$stream->close();
 			}
 		}
 	}

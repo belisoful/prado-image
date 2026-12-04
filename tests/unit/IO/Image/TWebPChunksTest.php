@@ -157,6 +157,185 @@ class TWebPChunksTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	/**
+	 * Builds a lossy picture chunk of a size: the three bytes of a key frame's tag, its
+	 * start code and the two dimensions, then data.
+	 * @param int $width The width the picture states.
+	 * @param int $height The height it states.
+	 * @param string $data What follows the header.
+	 * @return string The chunk.
+	 */
+	private function lossy(int $width, int $height, string $data = 'data'): string
+	{
+		return $this->chunk('VP8 ', "\x10\x00\x00\x9D\x01\x2A" . pack('vv', $width, $height) . $data);
+	}
+
+	public function testWhatAnAlphaPlaneThatIsNotCompressedHoldsAfterItsPixelsIsRemoved(): void
+	{
+		// A plane that is not compressed is a byte for each pixel, after the one byte that
+		// says so: what its chunk holds past them is read by no decoder.
+		$header = $this->header(TWebP::Vp8xAlphaFlag);
+		$plane = "\x00" . str_repeat("\x80", 6);
+		$bytes = $this->webp($header, $this->chunk('ALPH', $plane . 'SECRET-alpha'), $this->lossy(3, 2));
+		$clean = $this->webp($header, $this->chunk('ALPH', $plane), $this->lossy(3, 2));
+		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
+			self::assertSame([TWebP::AlphaExcess => '1 chunk, 12 bytes: in an `ALPH` chunk that is not compressed, past the one byte it has for each pixel'], $webp->getUnreadData());
+			self::assertSame(0, $webp->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+			self::assertSame(1, $webp->clearPrivateData());
+			self::assertSame(bin2hex($clean), bin2hex($this->streamed($webp)));
+			self::assertSame([], $webp->getUnreadData());
+		}
+
+		// A plane left in its source is read to be cut, where it may be read whole.
+		$lazy = $this->lazy($bytes);
+		TImageFile::setMaxFileSize(8);
+		try {
+			$lazy->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			self::fail('a plane longer than may be read whole was read');
+		} catch (\Prado\Exceptions\TIOException $e) {
+			self::assertStringContainsString('may be read whole', $e->getMessage());
+		} finally {
+			TImageFile::setMaxFileSize(null);
+		}
+	}
+
+	public function testOnlyAPlaneWhoseLengthIsKnownIsHeldToIt(): void
+	{
+		$header = $this->header(TWebP::Vp8xAlphaFlag);
+		$tail = 'SECRET-alpha';
+		$said = [];
+		foreach ([
+			// A plane that is compressed is one stream with no stated length: where it ends
+			// is found by decoding it, so nothing is said of what follows it.
+			'compressed' => [$this->chunk('ALPH', "\x01" . str_repeat("\x80", 6) . $tail), $this->lossy(3, 2)],
+			// A plane that is as long as its pixels, or shorter, holds nothing past them.
+			'exact' => [$this->chunk('ALPH', "\x00" . str_repeat("\x80", 6)), $this->lossy(3, 2)],
+			'short' => [$this->chunk('ALPH', "\x00\x80"), $this->lossy(3, 2)],
+			'empty' => [$this->chunk('ALPH', ''), $this->lossy(3, 2)],
+			// The size is the picture's, which states it in a key frame's header alone.
+			'no start code' => [$this->chunk('ALPH', "\x00" . str_repeat("\x80", 6) . $tail), $this->chunk('VP8 ', "\x10\x00\x00\x00\x00\x00\x03\x00\x02\x00data")],
+			'short picture' => [$this->chunk('ALPH', "\x00" . str_repeat("\x80", 6) . $tail), $this->chunk('VP8 ', "\x10\x00\x00\x9D")],
+			// A picture with no plane before it.
+			'no plane' => [$this->lossy(3, 2)],
+		] as $case => $chunks) {
+			$webp = TWebP::fromString($this->webp($header, ...$chunks));
+			$said[$case] = array_keys($webp->getUnreadData());
+		}
+		self::assertSame(array_fill_keys(array_keys($said), []), $said);
+
+		// A plane that is no part of the picture is removed whole, and is not measured: a
+		// second one, one beside a lossless picture, which holds its own, and one that no
+		// picture follows.
+		$raw = $this->chunk('ALPH', "\x00" . str_repeat("\x80", 6) . $tail);
+		foreach ([
+			[$this->chunk('ALPH', "\x00" . str_repeat("\x80", 6)), $raw, $this->lossy(3, 2)],
+			[$raw, $this->chunk('VP8L', self::Picture)],
+			[$raw],
+		] as $chunks) {
+			foreach ([TWebP::fromString($this->webp($header, ...$chunks)), $this->lazy($this->webp($header, ...$chunks))] as $webp) {
+				self::assertSame([TWebP::StrayChunks => '1 chunk, 19 bytes: a second one, or one in a file of another kind'], $webp->getUnreadData());
+				self::assertSame(1, $webp->clearPrivateData());
+				self::assertStringNotContainsString('SECRET', $this->streamed($webp));
+				self::assertSame([], $webp->getUnreadData());
+			}
+		}
+	}
+
+	public function testTheAlphaPlaneOfAFrameIsHeldToItsLengthLikeThatOfAStill(): void
+	{
+		$plane = "\x00" . str_repeat("\x80", 6);
+		$frame = fn (string ...$chunks): string => $this->chunk('ANMF', str_repeat("\0", 16) . implode('', $chunks));
+		$file = fn (string $first, string $second, string $note): string => $this->webp(
+			$this->header(TWebP::Vp8xAnimationFlag | TWebP::Vp8xAlphaFlag),
+			$this->chunk('ANIM', str_repeat("\0", 6)),
+			// A plane that is not compressed, as long as its pixels and then some.
+			$frame($this->chunk('ALPH', $plane . $first), $this->lossy(3, 2)),
+			// One that is compressed states no length, and one of the right length holds no more.
+			$frame($this->chunk('ALPH', "\x01" . str_repeat("\x80", 6) . 'KEEP-compressed'), $this->lossy(3, 2)),
+			$frame($this->chunk('ALPH', $plane), $this->lossy(3, 2)),
+			// The size is a lossy picture's: a plane that none follows is not measured.
+			$frame($this->chunk('ALPH', $plane . 'KEEP-lossless'), $this->chunk('VP8L', self::Picture)),
+			$frame($this->chunk('ALPH', ''), $this->lossy(3, 2)),
+			// A chunk of no purpose between a plane and its picture goes, and the plane is still cut.
+			$frame($this->chunk('ALPH', $plane . $second), $note, $this->lossy(3, 2)),
+			$frame($this->lossy(3, 2)),
+		);
+		$bytes = $file('SECRET-plane1', 'SECRET-plane2', $this->chunk('note', 'SECRET-note'));
+		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
+			self::assertSame([
+				'chunks of unknown purpose in animation frames' => '1 chunk, 20 bytes: not a chunk a frame is made of',
+				TWebP::AlphaExcess => '2 chunks, 26 bytes: in an `ALPH` chunk that is not compressed, past the one byte it has for each pixel',
+			], $webp->getUnreadData());
+			self::assertSame(2, $webp->clearPrivateData());
+			self::assertSame(bin2hex($file('', '', '')), bin2hex($this->streamed($webp)));
+			self::assertSame([], $webp->getUnreadData());
+		}
+
+		// The planes alone, with nothing else in the frames to take out.
+		$bytes = $file('SECRET-plane1', '', '');
+		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
+			self::assertSame([TWebP::AlphaExcess], array_keys($webp->getUnreadData()));
+			self::assertSame(1, $webp->clearPrivateData(TPrivacyCategory::UnknownBlock));
+			self::assertSame(bin2hex($file('', '', '')), bin2hex($this->streamed($webp)));
+		}
+	}
+
+	public function testAFrameIsCleanedForWhatItIsAndNotForWhereItStood(): void
+	{
+		// A packet and a profile that do not read stand ahead of the frames and are removed
+		// first: the frame a scrub then cleaned was whichever stood where the one it had
+		// found had stood, and the chunk hidden in that one was left for the next scrub.
+		$bytes = $this->webp(
+			$this->header(TWebP::Vp8xAnimationFlag | TWebP::Vp8xICCFlag | TWebP::Vp8xXmpFlag),
+			$this->chunk('ICCP', 'SECRET-profile'),
+			$this->chunk('XMP ', '<SECRET-packet'),
+			$this->chunk('ANIM', str_repeat("\0", 6)),
+			$this->frame($this->chunk('note', 'SECRET-note')),
+			$this->frame(),
+		);
+		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
+			self::assertSame(3, $webp->clearPrivateData());
+			$out = $this->streamed($webp);
+			self::assertSame(bin2hex($this->webp($this->header(TWebP::Vp8xAnimationFlag), $this->chunk('ANIM', str_repeat("\0", 6)), $this->frame(), $this->frame())), bin2hex($out));
+			self::assertSame(0, TWebP::fromString($out)->clearPrivateData());
+		}
+	}
+
+	public function testAChunkIsRemovedForWhatItIsAndNotForWhereItStood(): void
+	{
+		// What a scrub removes it finds first and removes afterwards.  A file that opens
+		// with a chunk of no known purpose has its extended header out of place, and so
+		// its alpha plane too: once the first chunk had gone the header stood first, the
+		// plane was the picture's again by where it stood, and it was kept.
+		$bytes = $this->webp($this->chunk('note', 'SECRET-note'), $this->header(TWebP::Vp8xAlphaFlag), $this->chunk('ALPH', 'SECRET-alpha'), $this->lossy(3, 2));
+		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
+			self::assertSame(['chunks of unknown purpose', TWebP::StrayChunks], array_keys($webp->getUnreadData()));
+			self::assertSame(2, $webp->clearPrivateData());
+			$out = $this->streamed($webp);
+			self::assertStringNotContainsString('SECRET', $out);
+			self::assertSame(0, TWebP::fromString($out)->clearPrivateData());
+		}
+
+		// A packet and a profile that do not read are removed as the chunks they were read
+		// from, and the header no longer promises a kind the file then holds none of; a
+		// second packet that reads is a copy, cleaned by category and kept.
+		$xmp = new \Prado\IO\Image\Meta\TXMP();
+		$xmp->setProperty(\Prado\IO\Image\Meta\TXMP::NS_DC, 'format', 'image/webp');
+		$picture = $this->chunk('VP8L', self::Picture);
+		$bytes = $this->webp(
+			$this->header(TWebP::Vp8xAlphaFlag | TWebP::Vp8xICCFlag | TWebP::Vp8xXmpFlag),
+			$this->chunk('ICCP', 'SECRET-profile'),
+			$picture,
+			$this->chunk('XMP ', '<SECRET-packet'),
+			$this->chunk('XMP ', $xmp->toPacketText()),
+		);
+		$webp = TWebP::fromString($bytes);
+		self::assertSame(2, $webp->clearPrivateData());
+		self::assertSame(bin2hex($this->webp($this->header(TWebP::Vp8xAlphaFlag | TWebP::Vp8xXmpFlag), $picture, $this->chunk('XMP ', $xmp->toPacketText()))), bin2hex($webp->toBinary()));
+		self::assertSame('image/webp', $webp->getXMP()->getProperty(\Prado\IO\Image\Meta\TXMP::NS_DC, 'format'));
+		self::assertSame([], $webp->getUnreadData());
+	}
+
 	public function testASimpleLosslessPictureWithTransparencySaysSoInItsHeader(): void
 	{
 		$flags = static fn (TWebP $webp): int => ord($webp->getRIFF()->getChunk(TRIFFChunkType::Vp8Extended)->getData()[0]);
