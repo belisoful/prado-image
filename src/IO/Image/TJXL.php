@@ -10,12 +10,18 @@
 
 namespace Prado\IO\Image;
 
+use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\BMFF\TBMFFBox;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
+use Prado\IO\Stream\TBinaryStream;
+use Prado\IO\TStream;
+use Prado\Prado;
+use Psr\Http\Message\StreamInterface;
 
 /**
  * TJXL class.
@@ -58,8 +64,22 @@ use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
  * megabytes of compressed data a second) and safe: one byte releases at most one
  * meta-block, {@see BrotliBurst} bytes, and a stream is not opened at all where the
  * {@see TImageFile::getMemoryBudget() memory budget} could not hold that.
+ * The ceiling is one for the file and not one for each box: what a box was measured to
+ * is taken from what the boxes after it may be, whether it opened or not, and no more
+ * than {@see MaxOpenedBoxes} of them are measured, so that the time a file takes is
+ * bounded by its length and not by what its boxes claim to hold.  A box past either is
+ * not opened ({@see BrotliOverBudget}).
  * {@see getCanOpenBrotli()} tells whether compressed boxes are opened here, and
  * {@see getUnreadData()} says of each one that was not why it was not.
+ *
+ * A compressed box is the box it stands for and nothing more: what it holds after the
+ * end of its stream is no part of that box, is reported as of unknown purpose, and is
+ * cut off when that is asked, the stream staying as it is.
+ *
+ * A file longer than the {@see TImageFile::getMaxFileSize() file ceiling} is opened with
+ * {@see fromStreamLazy()}, which leaves the codestream in its source -- the `jxlc` box,
+ * every `jxlp` part, a bare codestream whole -- and holds every other box; it reads as a
+ * file read whole does, and {@see streamTo()} and {@see save()} write it without holding it.
  *
  * The pixel dimensions come from the codestream's bit-packed `SizeHeader`, read by
  * {@see TJXLSizeHeader}; {@see getCodestream()} assembles it from `jxlc`, or from the `jxlp`
@@ -175,6 +195,28 @@ class TJXL extends TImageFile
 	/** Why a compressed box was not opened: its bytes are not a Brotli stream, or not all of one. */
 	public const BrotliNotAStream = 'not a whole Brotli stream';
 
+	/**
+	 * Why a compressed box was not opened: the compressed boxes before it were measured to
+	 * all that the boxes of one file may be, or were as many as one file has measured
+	 * ({@see MaxOpenedBoxes}).
+	 */
+	public const BrotliOverBudget = 'past what the compressed boxes of one file are measured to';
+
+	/**
+	 * @var int The most compressed boxes of one file that are measured and opened.  A file
+	 *   has one or two; a scrub reads the first of each carrier and
+	 *   {@see TImageFile::MaxFurtherCopies} copies beside them, and the rest of this is for
+	 *   JUMBF boxes and padding.  Every box that is measured costs the making of a decoder
+	 *   whatever it holds -- measured, some ten microseconds, which twenty-five thousand
+	 *   boxes of thirteen bytes made a third of a second for every question asked of the
+	 *   file -- so the boxes after this many are not opened ({@see BrotliOverBudget}).  A
+	 *   subclass names a higher number here to have more opened.
+	 */
+	public const MaxOpenedBoxes = 64;
+
+	/** The name a scrub's report gives what compressed boxes hold after the end of their streams. */
+	public const StreamTails = 'bytes after the end of a compressed stream';
+
 	/** The JUMBF box. */
 	public const JumbfBox = 'jumb';
 
@@ -219,12 +261,18 @@ class TJXL extends TImageFile
 	/** @var string The bare codestream bytes, while the file is one. */
 	private string $_codestream = '';
 
+	/** @var ?TSourceRange A bare codestream that a lazy read left in its source; null for one that is held, and for a container. */
+	private ?TSourceRange $_bare = null;
+
+	/** @var ?int How many bytes a lazy read holds of its source; null for a file read whole. */
+	private ?int $_held = null;
+
 	/**
-	 * @var ?array{0: array<int, array{0: TBMFFBox, 1: string}>, 1: int|string, 2: array<int, array{0: bool, 1: ?string}>}
+	 * @var ?array{0: array<int, array{0: TBMFFBox, 1: string}>, 1: int|string, 2: array<int, array{0: bool, 1: ?string, 2: int}>}
 	 *   What was found of the compressed boxes: each with the bytes it was judged from, the
 	 *   ceiling they were judged within or why none is opened, and of each box, by its
-	 *   object id, whether it opens and why not.  Found again when a box, its bytes or the
-	 *   ceiling is no longer what it was.
+	 *   object id, whether it opens, why not, and how long its stream is.  Found again
+	 *   when a box, its bytes or the ceiling is no longer what it was.
 	 */
 	private ?array $_judged = null;
 
@@ -275,13 +323,22 @@ class TJXL extends TImageFile
 
 	/**
 	 * Replaces the boxes wholesale, which also makes the file a container.  Only the last
-	 * of them may run to the end of the file ({@see TBMFFBox::boundSequence()}).
+	 * of them may run to the end of the file ({@see TBMFFBox::boundSequence()}).  The first
+	 * is the signature box, as it is of every container: written without it, the boxes
+	 * were no JPEG XL file to this class or to any reader.
 	 * @param array<int, TBMFFBox> $value The boxes in file order.
+	 * @throws TInvalidDataTypeException When a value after the first is not a {@see TBMFFBox}.
+	 * @throws TInvalidDataValueException When the first is not the signature box.
 	 * @throws TIOException When a box follows one that is cut short.
 	 */
 	public function setBoxes(array $value): void
 	{
-		$this->_boxes = static::BoxClass::boundSequence(array_values($value));
+		// Checked before anything is changed: a list that is refused leaves the file as it was.
+		$first = reset($value);
+		if (!$first instanceof TBMFFBox || $first->toBinary() !== self::Signature) {
+			throw new TInvalidDataValueException('jxl_boxes_need_signature');
+		}
+		$this->_boxes = static::BoxClass::boundSequence($value);
 		$this->_isBareCodestream = false;
 	}
 
@@ -303,18 +360,60 @@ class TJXL extends TImageFile
 	/**
 	 * Returns the codestream: the whole file while it is bare, the `jxlc` box's payload, or
 	 * the `jxlp` parts joined in index order with each part's four-byte index removed.
+	 * @throws TIOException When the file was opened lazily and its codestream is longer
+	 *   than the {@see getMaxFileSize() file ceiling} lets be read whole, or its source
+	 *   can no longer be read.
 	 * @return ?string The codestream, or null when the file carries none.
 	 */
 	public function getCodestream(): ?string
 	{
 		if ($this->_isBareCodestream) {
-			return $this->_codestream;
+			return $this->composeBare();
 		}
+		$boxes = $this->findCodestreamBoxes();
+		// Asked of all of it before any is read: each part may fit where the whole does not.
+		TImageFile::assertHeldSize(array_sum(array_map(static fn (TBMFFBox $box): int => $box->getDeferredLength(), $boxes)));
 		$parts = [];
-		foreach ($this->findCodestreamBoxes() as $box) {
-			$parts[] = $box->getType() === self::CodestreamBox ? $box->getPayload() : substr($box->getPayload(), self::PartialCodestreamIndexLength);
+		foreach ($boxes as $box) {
+			$parts[] = $box->getType() === self::CodestreamBox ? $box->getPayload() : $box->readPayload(self::PartialCodestreamIndexLength, $box->getPayloadLength());
 		}
 		return $parts === [] ? null : implode('', $parts);
+	}
+
+	/**
+	 * Returns the bytes a codestream begins with, read from wherever it lies: of one left
+	 * in its source by a lazy read, those bytes and no others.
+	 * @param int $length How many bytes are wanted.
+	 * @return ?string The bytes, fewer where the codestream is shorter; null when the file carries none.
+	 */
+	protected function readCodestreamHead(int $length): ?string
+	{
+		if ($this->_isBareCodestream) {
+			return $this->_bare === null ? substr($this->_codestream, 0, $length) : $this->_bare->slice(0, $length)->read();
+		}
+		$head = null;
+		foreach ($this->findCodestreamBoxes() as $box) {
+			$head .= $box->readPayload($box->getType() === self::CodestreamBox ? 0 : self::PartialCodestreamIndexLength, $length - strlen((string) $head));
+			if (strlen($head) >= $length) {
+				break;
+			}
+		}
+		return $head;
+	}
+
+	/**
+	 * Returns a bare codestream whole, reading one a lazy read left in its source.
+	 * @throws TIOException When it was left in its source and is longer than may be read
+	 *   whole, or the source can no longer be read.
+	 * @return string The codestream.
+	 */
+	private function composeBare(): string
+	{
+		if ($this->_bare === null) {
+			return $this->_codestream;
+		}
+		TImageFile::assertHeldSize($this->_bare->getLength());
+		return $this->_bare->read();
 	}
 
 	/**
@@ -332,8 +431,8 @@ class TJXL extends TImageFile
 		}
 		$parts = [];
 		foreach ($this->_boxes as $box) {
-			if ($box->getType() === self::PartialCodestreamBox && strlen($box->getPayload()) >= self::PartialCodestreamIndexLength) {
-				$index = (int) unpack('N', substr($box->getPayload(), 0, self::PartialCodestreamIndexLength))[1];
+			if ($box->getType() === self::PartialCodestreamBox && $box->getPayloadLength() >= self::PartialCodestreamIndexLength) {
+				$index = (int) unpack('N', $box->readPayload(0, self::PartialCodestreamIndexLength))[1];
 				$parts[$index & ~self::PartialCodestreamLastFlag] = $box;
 			}
 		}
@@ -347,7 +446,8 @@ class TJXL extends TImageFile
 	 */
 	public function getSizeHeader(): ?TJXLSizeHeader
 	{
-		$codestream = $this->getCodestream();
+		// The signature, and the sixteen bytes after it that the header is read from.
+		$codestream = $this->readCodestreamHead(strlen(self::CodestreamSignature) + 16);
 		return $codestream === null ? null : static::SizeHeaderClass::fromCodestream($codestream);
 	}
 
@@ -414,43 +514,95 @@ class TJXL extends TImageFile
 	 * measured first, a byte at a time with nothing kept, and read whole only once that
 	 * shows what it holds.  A stream longer than the ceiling is not measured: it would hold
 	 * more than its own length, and the measuring is slow.
-	 * @param string $data The Brotli stream.
+	 *
+	 * The bytes may go on after the stream has ended, and the extension reads such bytes
+	 * as the stream alone, so where it ends is found as well ({@see readBrotli()}).
+	 * @param string $data The Brotli stream, and whatever follows it.
 	 * @param int $ceiling The most it may hold, in bytes.
-	 * @return array{0: ?string, 1: ?string} What the stream holds, and null; or null, and
-	 *   why it was not read: {@see BrotliOverCeiling} or {@see BrotliNotAStream}.
+	 * @return array{0: ?string, 1: ?string, 2: int, 3: int} What the stream holds, and
+	 *   null; or null, and why it was not read: {@see BrotliOverCeiling} or
+	 *   {@see BrotliNotAStream}.  Then how many bytes the measuring released, read or not,
+	 *   and how many of the bytes given are the stream.
 	 */
 	protected function inflateBrotli(string $data, int $ceiling): array
 	{
 		if (strlen($data) > $ceiling) {
-			return [null, self::BrotliOverCeiling];
+			return [null, self::BrotliOverCeiling, 0, 0];
 		}
-		[$begin, $add, $whole] = static::BrotliFunctions;
+		[$begin, $add] = static::BrotliFunctions;
 		$stream = $begin();
 		if ($stream === false) {
-			return [null, self::BrotliNotAStream];
+			return [null, self::BrotliNotAStream, 0, 0];
 		}
 		$length = 0;
+		$last = 0;
 		for ($i = 0, $count = strlen($data); $i < $count; $i++) {
 			$piece = @$add($stream, $data[$i]);
 			if ($piece === false) {
-				return [null, self::BrotliNotAStream];
+				return [null, self::BrotliNotAStream, $length, 0];
 			}
-			if (($length += strlen($piece)) > $ceiling) {
-				return [null, self::BrotliOverCeiling];
+			if ($piece !== '') {
+				$last = $i + 1;   // a stream that has ended gives nothing more
+				if (($length += strlen($piece)) > $ceiling) {
+					return [null, self::BrotliOverCeiling, $length, 0];
+				}
 			}
 		}
+		[$plain, $end] = $this->readBrotli($data, $last);
+		return $plain === null ? [null, self::BrotliNotAStream, $length, 0] : [$plain, null, $length, $end];
+	}
+
+	/**
+	 * Reads a stream that has been measured, and finds where it ends.  The extension reads
+	 * bytes that hold a whole stream and more as that stream, and refuses bytes that end
+	 * before it does: so the stream is the shortest run of the bytes that reads at all, and
+	 * no shorter than what had been given when the last of what it holds was released.
+	 * It is looked for by halving, and only where there is something to find: a stream may
+	 * close with two bits that give nothing, so one byte more that holds no more than
+	 * those is the stream's, or says as little as they do.  A stream as an encoder writes
+	 * it is therefore read once, with nothing asked that could be refused.
+	 * @param string $data The bytes the stream opens.
+	 * @param int $from How many of them had been given when the last of what the stream
+	 *   holds was released.
+	 * @return array{0: ?string, 1: int} What the stream holds and how many of the bytes it
+	 *   is; null and zero for bytes that hold no whole stream.
+	 */
+	protected function readBrotli(string $data, int $from): array
+	{
+		$whole = static::BrotliFunctions[2];
+		$count = strlen($data);
 		$plain = @$whole($data);
-		return $plain === false ? [null, self::BrotliNotAStream] : [$plain, null];
+		if ($plain === false) {
+			return [null, 0];
+		}
+		if ($from === $count || ($from + 1 === $count && ord($data[$from]) < 4)) {
+			return [$plain, $count];
+		}
+		$low = $from;
+		$high = $count;
+		while ($low < $high) {
+			$middle = ($low + $high) >> 1;
+			if (@$whole(substr($data, 0, $middle)) === false) {
+				$low = $middle + 1;
+			} else {
+				$high = $middle;
+			}
+		}
+		return [$plain, $low];
 	}
 
 	/**
 	 * Finds which of the file's compressed boxes open, all of them at once and in the
-	 * order of the file, within one ceiling for all of them together: what one box opens
-	 * to is taken from what the next may, so that a file of many, each a few bytes that
-	 * open to the ceiling, is not read to that many times the ceiling.  What is found is
-	 * kept until a box, its bytes or the ceiling changes.
-	 * @return array<int, array{0: bool, 1: ?string}> For each compressed box, by its object
-	 *   id: whether it opens, and why not, one of the `Brotli*` reasons.
+	 * order of the file, within one ceiling for all of them together: what one box was
+	 * measured to is taken from what the next may be, so that a file of many, each a few
+	 * bytes that open to the ceiling, is not read to that many times the ceiling.  A box
+	 * that was measured and not opened has spent what it was measured to all the same --
+	 * a file of three thousand boxes, each measured to the ceiling and refused, took half
+	 * a minute to be told so -- and no more than {@see MaxOpenedBoxes} are measured at
+	 * all.  What is found is kept until a box, its bytes or the ceiling changes.
+	 * @return array<int, array{0: bool, 1: ?string, 2: int}> For each compressed box, by
+	 *   its object id: whether it opens; why not, one of the `Brotli*` reasons; and how
+	 *   many bytes of it, after the type it stands for, are its stream.
 	 */
 	protected function judgeBoxes(): array
 	{
@@ -466,20 +618,24 @@ class TJXL extends TImageFile
 		}
 		$found = [];
 		$left = $within;
+		$measured = 0;
 		$this->_openedLast = null;
 		foreach ($compressed as [$box, $payload]) {
 			if (is_string($left)) {
-				$read = [null, $left];
-			} elseif (strlen($payload) < 4) {
-				$read = [null, self::BrotliNotAStream];
+				$read = [null, $left, 0, 0];
+			} elseif (strlen($payload) <= 4) {
+				$read = [null, self::BrotliNotAStream, 0, 0];   // a type, or less, and no stream at all
+			} elseif ($left <= 0 || $measured >= static::MaxOpenedBoxes) {
+				$read = [null, self::BrotliOverBudget, 0, 0];
 			} else {
+				$measured++;
 				$read = $this->inflateBrotli(substr($payload, 4), $left);
+				$left -= $read[2];
 			}
 			if ($read[0] !== null) {
-				$left -= strlen($read[0]);
 				$this->_openedLast = [$box, $read[0]];
 			}
-			$found[spl_object_id($box)] = [$read[0] !== null, $read[1]];
+			$found[spl_object_id($box)] = [$read[0] !== null, $read[1], $read[3]];
 		}
 		$this->_judged = [$compressed, $within, $found];
 		return $found;
@@ -489,16 +645,18 @@ class TJXL extends TImageFile
 	 * Tells what a box is and whether it can be read, without reading it: a box that is
 	 * not compressed can, and a `brob` box when {@see judgeBoxes()} found that it opens.
 	 * @param TBMFFBox $box A box of the file.
-	 * @param ?array<int, array{0: bool, 1: ?string}> $judged What {@see judgeBoxes()} found,
-	 *   from a caller that asks of many boxes: found again for each, a file of ten thousand
-	 *   small compressed boxes was gone through ten thousand times.
-	 * @return array{0: string, 1: bool, 2: ?string} The type the box is or stands for,
-	 *   whether it can be read, and why not, one of the `Brotli*` reasons.
+	 * @param ?array<int, array{0: bool, 1: ?string, 2: int}> $judged What
+	 *   {@see judgeBoxes()} found, from a caller that asks of many boxes: found again for
+	 *   each, a file of ten thousand small compressed boxes was gone through ten thousand
+	 *   times.
+	 * @return array{0: string, 1: bool, 2: ?string, 3: int} The type the box is or stands
+	 *   for, whether it can be read, why not, one of the `Brotli*` reasons, and for a
+	 *   compressed box that opens how many bytes of it are its stream.
 	 */
 	protected function judgeBox(TBMFFBox $box, ?array $judged = null): array
 	{
 		if ($box->getType() !== self::BrotliBox) {
-			return [$box->getType(), true, null];
+			return [$box->getType(), true, null, 0];
 		}
 		return [$this->standsFor($box), ...($judged ?? $this->judgeBoxes())[spl_object_id($box)]];
 	}
@@ -506,10 +664,11 @@ class TJXL extends TImageFile
 	/**
 	 * Reads a box as the box it is or stands for: a `brob` box is opened, its first four
 	 * bytes naming the type and the rest the compressed payload.  One opened payload is
-	 * held at a time, so a box asked for after another is read again.
+	 * held at a time, so a box asked for after another is read again: as the stream it was
+	 * measured to be, with no second measuring.
 	 * @param TBMFFBox $box A box of the file.
-	 * @param ?array<int, array{0: bool, 1: ?string}> $judged What {@see judgeBoxes()} found,
-	 *   from a caller that asks of many boxes.
+	 * @param ?array<int, array{0: bool, 1: ?string, 2: int}> $judged What
+	 *   {@see judgeBoxes()} found, from a caller that asks of many boxes.
 	 * @return array{0: string, 1: ?string, 2: ?string} The type; the payload, null for a
 	 *   compressed box that was not opened; and why it was not, one of the `Brotli*`
 	 *   reasons, null for a box that was read.
@@ -519,12 +678,12 @@ class TJXL extends TImageFile
 		if ($box->getType() !== self::BrotliBox) {
 			return [$box->getType(), $box->getPayload(), null];
 		}
-		[$type, $opens, $refused] = $this->judgeBox($box, $judged);
+		[$type, $opens, $refused, $end] = $this->judgeBox($box, $judged);
 		if (!$opens) {
 			return [$type, null, $refused];
 		}
 		if ($this->_openedLast === null || $this->_openedLast[0] !== $box) {
-			$this->_openedLast = [$box, (string) $this->inflateBrotli(substr($box->getPayload(), 4), (int) $this->_judged[1])[0]];
+			$this->_openedLast = [$box, (string) @(static::BrotliFunctions[2])(substr($box->getPayload(), 4, $end))];
 		}
 		return [$type, $this->_openedLast[1], null];
 	}
@@ -589,7 +748,7 @@ class TJXL extends TImageFile
 		if ($text === null) {
 			return null;
 		}
-		$xmp = static::XmpClass::parse($text);
+		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
 		return $xmp === false ? null : $xmp;
 	}
 
@@ -668,20 +827,36 @@ class TJXL extends TImageFile
 	 * Replaces the JUMBF boxes, writing one `jumb` box each.  An empty array drops them,
 	 * the compressed ones too.
 	 * @param array<int, TJUMBFBox> $boxes The JUMBF boxes.
+	 * @throws TInvalidDataTypeException When a value is not a {@see TJUMBFBox}.
 	 */
 	public function setJumbfBoxes(array $boxes): void
 	{
+		// Checked before anything is changed: a list that is refused leaves the file as it was.
+		$fresh = $this->toJumbBoxes($boxes);
 		$this->toContainer();
 		$kept = array_values(array_filter($this->_boxes, fn ($b) => $this->standsFor($b) !== self::JumbfBox));
 		$at = $this->metaInsertIndex($kept);
-		$fresh = [];
-		foreach ($boxes as $jumbf) {
-			foreach (static::BoxClass::parseBoxes($jumbf->toBinary()) as $parsed) {
-				$fresh[] = $parsed;
-			}
-		}
 		array_splice($kept, $at, 0, $fresh);
 		$this->setBoxes($kept);
+	}
+
+	/**
+	 * Makes the `jumb` boxes a list of JUMBF boxes is written as, refusing a list that
+	 * holds anything else: one that was taken stopped the write with an Error.
+	 * @param array<mixed> $boxes What was given as a list of JUMBF boxes.
+	 * @throws TInvalidDataTypeException When a value is not a {@see TJUMBFBox}.
+	 * @return array<int, TBMFFBox> The boxes of the file.
+	 */
+	private function toJumbBoxes(array $boxes): array
+	{
+		$fresh = [];
+		foreach ($boxes as $jumbf) {
+			if (!$jumbf instanceof TJUMBFBox) {
+				throw new TInvalidDataTypeException('jpeg_jumbf_invalid', get_debug_type($jumbf));
+			}
+			array_push($fresh, ...static::BoxClass::parseBoxes($jumbf->toBinary()));
+		}
+		return $fresh;
 	}
 
 	/**
@@ -736,14 +911,109 @@ class TJXL extends TImageFile
 	//
 
 	/**
-	 * Writes the JXL to a target.
-	 * @param mixed $target A writable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
+	 * Lazily reads a JPEG XL file from a seekable stream: every box is read but the
+	 * codestream (`jxlc`, and each `jxlp` part), whose bytes stay where they lie in the
+	 * still-open source, and a bare codestream is left there whole, its first bytes read for
+	 * the dimensions.  So a picture far longer than memory opens for its metadata.
+	 * Everything else is held, and counts against the {@see getMaxFileSize() file ceiling}.
+	 *
+	 * The file reads as one that was read whole does, and metadata set on a bare codestream
+	 * makes a container of it with the codestream still in its source.  Pair it with
+	 * {@see streamTo()} or {@see save()}; the source must stay open and seekable until then.
+	 * @param mixed $stream The seekable {@see StreamInterface} or PHP stream resource.
+	 * @throws TInvalidDataTypeException When the source is neither a stream nor a stream resource.
+	 * @throws TIOException When the stream is not seekable or ends before a box it holds
+	 *   does, the bytes are neither a codestream nor a container, the boxes that are held
+	 *   are together longer than the file ceiling, or the file holds more parts than its
+	 *   ceiling and length allow.
+	 * @return static The lazily parsed file.
+	 */
+	public static function fromStreamLazy(mixed $stream): static
+	{
+		if (static::isStreamResource($stream)) {
+			$stream = TStream::fromResource($stream, false);
+		}
+		if (!$stream instanceof StreamInterface) {
+			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($stream));
+		}
+		return static::guardStream(static function () use ($stream): static {
+			if (!$stream->isSeekable()) {
+				throw new TIOException('imagefile_stream_not_seekable', 'a JPEG XL file');
+			}
+			$binary = new TBinaryStream($stream);
+			$length = TImageFile::sourceEnd($binary);
+			$binary->seek(0);
+			$head = $binary->readBytes(min(strlen(self::Signature), $length));
+			$file = Prado::createComponent(static::class);
+			if (str_starts_with($head, self::CodestreamSignature)) {
+				$file->_isBareCodestream = true;
+				$file->_bare = new TSourceRange($stream, 0, $length);
+				$file->_held = 0;
+			} elseif ($head !== self::Signature) {
+				throw new TIOException('jxl_invalid', 'missing the codestream or container signature');
+			} else {
+				[$file->_boxes, $file->_remainder, , $file->_held] = static::BoxClass::parseSource($stream, $binary, $length, self::CodestreamBoxes);
+				foreach ($file->_boxes as $box) {
+					if ($box->getType() === self::PartialCodestreamBox && $box->getIsDeferred()) {
+						// The index a part opens with is held, so the parts are put in order
+						// without the source being read for each.
+						$box->patchPayload([[0, $box->readPayload(0, self::PartialCodestreamIndexLength)]]);
+					}
+				}
+			}
+			$file->readDimensions();
+			return $file;
+		});
+	}
+
+	/**
+	 * Tells how many bytes of the file are held: all of one that was read whole, and of
+	 * one opened lazily everything but the codestream left in its source.
+	 * @return int The bytes held.
+	 */
+	protected function getHeldSize(): int
+	{
+		return $this->_held ?? parent::getHeldSize();
+	}
+
+	/**
+	 * Tells how many bytes of the file a lazy read left in its source.
+	 * @return int The bytes of the codestream that were not read.
+	 */
+	protected function getDeferredSize(): int
+	{
+		return (int) $this->_bare?->getLength() + array_sum(array_map(static fn (TBMFFBox $box): int => $box->getDeferredLength(), $this->_boxes));
+	}
+
+	/**
+	 * Writes the JXL to a target.  A codestream that {@see fromStreamLazy()} left in its
+	 * source is copied from there in bounded memory, so a file opened that way is rewritten
+	 * around a change to its metadata without being held.
+	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
+	 * @throws TInvalidDataTypeException When the target is neither.
+	 * @throws TIOException When the target stops accepting bytes, or what a lazy read
+	 *   left in its source can no longer be read from it.
 	 * @return int The number of bytes written.
 	 */
 	public function streamTo(mixed $target): int
 	{
+		if (static::isStreamResource($target)) {
+			$target = TStream::fromResource($target, false);
+		}
+		if (!$target instanceof StreamInterface) {
+			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
+		}
 		return static::guardStream(function () use ($target): int {
-			return $this->writeTo($target);
+			$pieces = [$this->_bare ?? $this->_codestream];
+			foreach ($this->_isBareCodestream ? [] : $this->_boxes as $box) {
+				array_push($pieces, ...$box->toPieces());
+			}
+			$pieces[] = $this->_remainder;
+			$written = 0;
+			foreach ($pieces as $piece) {
+				$written += is_string($piece) ? static::writeBytes($target, $piece) : $piece->writeTo($target);
+			}
+			return $written;
 		});
 	}
 
@@ -755,7 +1025,7 @@ class TJXL extends TImageFile
 	protected function compose(): string
 	{
 		if ($this->_isBareCodestream) {
-			return $this->_codestream;
+			return $this->composeBare();
 		}
 		$parts = [];
 		foreach ($this->_boxes as $box) {
@@ -806,10 +1076,12 @@ class TJXL extends TImageFile
 		$this->_boxes = [
 			new (static::BoxClass)(self::SignatureBoxType, self::SignatureBoxContent),
 			new (static::BoxClass)(self::FileTypeBox, self::Brand . pack('N', 0) . self::Brand),
-			new (static::BoxClass)(self::CodestreamBox, $this->_codestream),
+			// A codestream a lazy read left in its source stays there, as the payload of its box.
+			$this->_bare === null ? new (static::BoxClass)(self::CodestreamBox, $this->_codestream) : static::BoxClass::deferred(self::CodestreamBox, $this->_bare),
 		];
 		$this->_isBareCodestream = false;
 		$this->_codestream = '';
+		$this->_bare = null;
 	}
 
 	/**
@@ -882,8 +1154,13 @@ class TJXL extends TImageFile
 
 	/**
 	 * Finds what the container holds that this class does not read: boxes
-	 * ({@see classifyUnreadBoxes()}), what the Exif box holds before its block
+	 * ({@see classifyUnreadBoxes()}), what a compressed box holds after its stream
+	 * ({@see findStreamTails()}), what the Exif box holds before its block
 	 * ({@see findExifPrefix()}), and bytes after the last box.
+	 *
+	 * Each function removes the boxes that were found when it was made, and no others: one
+	 * that looked again for boxes of its kind found, once another had run, that the file
+	 * no longer held the first copy a second one was a second copy of, and left it.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
 	 *   it is and how much (for compressed boxes that were not opened, each reason one of
 	 *   them was not), and a function that removes it.
@@ -892,17 +1169,26 @@ class TJXL extends TImageFile
 	{
 		$kinds = [];
 		foreach ($this->classifyUnreadBoxes() as $index => [$name, $category, $what]) {
-			$kinds[$name] ??= [$category, [], 0, 0];
+			$kinds[$name] ??= [$category, [], 0, []];
 			$kinds[$name][1][$what] = true;
-			$kinds[$name][2]++;
-			$kinds[$name][3] += strlen($this->_boxes[$index]->getPayload());
+			$kinds[$name][2] += $this->_boxes[$index]->getPayloadLength();
+			$kinds[$name][3][spl_object_id($this->_boxes[$index])] = $this->_boxes[$index];
 		}
 		$found = [];
-		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
-			$found[$name] = [$category, self::describeUnread($count, 'box', $bytes, implode('; ', array_keys($what))), function () use ($name): void {
-				$unread = array_filter($this->classifyUnreadBoxes(), static fn (array $kind): bool => $kind[0] === $name);
-				$this->_boxes = array_values(array_diff_key($this->_boxes, $unread));
-			}];
+		foreach ($kinds as $name => [$category, $what, $bytes, $boxes]) {
+			$found[$name] = [$category, self::describeUnread(count($boxes), 'box', $bytes, implode('; ', array_keys($what))), fn () => $this->removeBoxes($boxes)];
+		}
+		$tails = $this->findStreamTails();
+		if ($tails !== []) {
+			$found[self::StreamTails] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($tails), 'run', array_sum(array_map(static fn (array $tail): int => strlen($tail[0]->getPayload()) - $tail[1], $tails)), 'what a compressed box holds that is no part of the box it opens to'),
+				static function () use ($tails): void {
+					foreach ($tails as [$box, $length]) {
+						$box->setPayload(substr($box->getPayload(), 0, $length));
+					}
+				},
+			];
 		}
 		$prefix = $this->findExifPrefix();
 		if ($prefix !== null) {
@@ -920,6 +1206,55 @@ class TJXL extends TImageFile
 			];
 		}
 		return $found;
+	}
+
+	/**
+	 * Takes boxes out of the file: these boxes, whatever the file holds beside them by
+	 * the time it is asked.
+	 * @param array<int, TBMFFBox> $boxes The boxes to remove, each by its object id.
+	 */
+	private function removeBoxes(array $boxes): void
+	{
+		$this->_boxes = array_values(array_filter($this->_boxes, static fn (TBMFFBox $box): bool => !isset($boxes[spl_object_id($box)])));
+	}
+
+	/**
+	 * Finds an XMP packet that does not read as one, as every container does, and removes
+	 * the box it was read from and no other: {@see setXmpText()} given nothing takes every
+	 * `xml ` box, and a second one that does read is cleaned by category and kept.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The packet, in the form
+	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
+	 */
+	protected function findUnreadPacket(): array
+	{
+		$found = parent::findUnreadPacket();
+		$box = $this->findMetaBox(self::XmlBox);
+		foreach (array_keys($found) as $name) {
+			$found[$name][2] = fn () => $this->removeBoxes([spl_object_id($box) => $box]);
+		}
+		return $found;
+	}
+
+	/**
+	 * Finds the compressed boxes that hold more than their stream.  A Brotli stream says
+	 * where it ends, and the extension reads no further, so what a `brob` box holds after
+	 * that is read by nothing and is no part of the box it stands for.  Zeros say nothing
+	 * and are left.  The bytes are cut off the box where it lies, the stream staying as it
+	 * is: written plain instead, a box of padding a few bytes long became megabytes.
+	 * @return array<int, array{0: TBMFFBox, 1: int}> Each such box that opens, and how much
+	 *   of its payload is the type it stands for and its stream.
+	 */
+	protected function findStreamTails(): array
+	{
+		$tails = [];
+		$judged = $this->judgeBoxes();
+		foreach ($this->_boxes as $box) {
+			[$opens, , $end] = $judged[spl_object_id($box)] ?? [false, null, 0];
+			if ($opens && trim(substr($box->getPayload(), 4 + $end), "\0") !== '') {
+				$tails[] = [$box, 4 + $end];
+			}
+		}
+		return $tails;
 	}
 
 	/**

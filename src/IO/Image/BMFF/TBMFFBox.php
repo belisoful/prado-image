@@ -10,10 +10,14 @@
 
 namespace Prado\IO\Image\BMFF;
 
+use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TImageFile;
+use Prado\IO\Image\TSourceRange;
 use Prado\IO\Image\TStreamIOTrait;
+use Prado\IO\Stream\TBinaryStream;
 use Prado\TComponent;
+use Psr\Http\Message\StreamInterface;
 
 /**
  * TBMFFBox class.
@@ -43,6 +47,14 @@ use Prado\TComponent;
  * {@see getUserPayload()} split it, and {@see uuidBox()} builds one.  The payload itself is
  * always stored whole, user type included, so composing it back cannot lose bytes.
  *
+ * A payload may be **left in the source** it was read from ({@see deferred()}): a lazy
+ * reader does that with the media data of a movie or a still, which is most of the file
+ * and none of its metadata.  Such a box knows its length and where its bytes lie, gives
+ * any run of them ({@see readPayload()}), and takes runs written over them
+ * ({@see patchPayload()}) that it holds beside the source: those bytes are in the source,
+ * but for these runs, which are held.  {@see toPieces()} hands the payload on as the
+ * range it is, so a file is written from its source without being read whole.
+ *
  * A subclass must keep the constructor signature: the walk builds boxes of the class it is
  * called on, so every format's box type is constructed the same way.
  *
@@ -63,6 +75,9 @@ class TBMFFBox extends TComponent
 	/** The length of a `uuid` box's user type. */
 	public const UserTypeLength = 16;
 
+	/** How many bytes of a payload left in its source are read at once to look through it. */
+	public const BlockLength = 1048576;
+
 	/**
 	 * The box types whose payload is a child box sequence.  The base grammar declares none —
 	 * a subclass names the containers its format defines.
@@ -82,6 +97,16 @@ class TBMFFBox extends TComponent
 
 	/** @var string The payload of a box that is not a container. */
 	private string $_payload = '';
+
+	/** @var ?TSourceRange The payload where it lies in the source of a lazy read; null for one that is held. */
+	private ?TSourceRange $_source = null;
+
+	/**
+	 * @var array<int, array{0: int, 1: int|string}> The runs written over a payload left in
+	 *   its source, in the order they lie and none over another: where each starts, and
+	 *   the bytes it is or how many zeros.
+	 */
+	private array $_patches = [];
 
 	/** @var array<int, TBMFFBox> The child boxes of a container. */
 	private array $_children = [];
@@ -122,13 +147,64 @@ class TBMFFBox extends TComponent
 	 * @param string $type The four-character type.
 	 * @param string $payload The payload (ignored for a container with children).
 	 * @param array<int, TBMFFBox> $children The child boxes, for a container.
+	 * @throws TInvalidDataTypeException When a child is not a box.
 	 */
 	public function __construct(string $type = '', string $payload = '', array $children = [])
 	{
+		static::assertBoxes($children);
 		$this->_type = substr(str_pad($type, 4), 0, 4);
 		$this->_payload = $payload;
 		$this->_children = $children;
 		parent::__construct();
+	}
+
+	/**
+	 * Makes a box whose payload is left where it lies in a source: a lazy reader's box for
+	 * media data.  It is never a container, whatever its type.
+	 * @param string $type The four-character type.
+	 * @param TSourceRange $payload Where the payload lies.
+	 * @param bool $usesLargeSize Whether the box states its length in the 64-bit form.
+	 * @param bool $isSizeToEnd Whether the box states no length and runs to the end of the data.
+	 * @param ?int $statedLength The whole length the box states, where that is more than the
+	 *   source holds of it ({@see getIsCutShort()}); null for a box that holds all it states.
+	 * @return static The box.
+	 */
+	public static function deferred(string $type, TSourceRange $payload, bool $usesLargeSize = false, bool $isSizeToEnd = false, ?int $statedLength = null): static
+	{
+		$box = new static($type);
+		$box->_source = $payload;
+		$box->_isOpaque = true;
+		$box->_usesLargeSize = $usesLargeSize;
+		$box->_isSizeToEnd = $isSizeToEnd;
+		$box->_statedLength = $statedLength;
+		return $box;
+	}
+
+	/**
+	 * Copies the boxes this one holds with it, so that a copy of a box is a copy of all of
+	 * it: what a file keeps of itself while an edit is tried, to go back to.  What the
+	 * component holds beside its boxes -- its behaviors, its event handlers -- is copied as
+	 * the framework copies it for any component.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_children = array_map(static fn (TBMFFBox $child): TBMFFBox => clone $child, $this->_children);
+	}
+
+	/**
+	 * Refuses a list that holds anything but boxes: one that was taken could not be
+	 * written, and the file it was set on was then no file at all.
+	 * @param array<mixed> $boxes What was given as a list of boxes.
+	 * @throws TInvalidDataTypeException When a value of the list is not a box.
+	 */
+	protected static function assertBoxes(array $boxes): void
+	{
+		foreach ($boxes as $box) {
+			if (!$box instanceof self) {
+				throw new TInvalidDataTypeException('bmff_box_invalid', get_debug_type($box));
+			}
+		}
 	}
 
 	/**
@@ -179,12 +255,15 @@ class TBMFFBox extends TComponent
 	 * @param int $count The boxes counted so far in the walk, by reference; a caller starting
 	 *   a walk leaves it out.
 	 * @param ?int $total The length of the data the walk started on; null for these bytes.
+	 *   From a lazy reader, the bytes it holds of its source so far.
+	 * @param ?int $length The length of the source of a lazy read; null for a walk of data
+	 *   that is all held.
 	 * @throws TIOException When the walk meets more boxes than its ceiling and length allow.
 	 * @return array{0: array<int, static>, 1: string} The boxes and the trailing remainder.
 	 */
-	public static function parseSequence(string $bytes, int $depth = 0, int &$count = 0, ?int $total = null): array
+	public static function parseSequence(string $bytes, int $depth = 0, int &$count = 0, ?int $total = null, ?int $length = null): array
 	{
-		return static::parseRange($bytes, 0, strlen($bytes), $depth, $count, $total ?? strlen($bytes));
+		return static::parseRange($bytes, 0, strlen($bytes), $depth, $count, $total ?? strlen($bytes), $length);
 	}
 
 	/**
@@ -199,14 +278,15 @@ class TBMFFBox extends TComponent
 	 * @param int $depth The nesting depth of the sequence.
 	 * @param int $count The boxes counted so far in the walk, by reference.
 	 * @param int $total The length of the data the walk started on.
+	 * @param ?int $length The length of the source of a lazy read; null for data that is all held.
 	 * @throws TIOException When the walk meets more boxes than its ceiling and length allow.
 	 * @return array{0: array<int, static>, 1: string} The boxes and the trailing remainder.
 	 */
-	protected static function parseRange(string $bytes, int $pos, int $end, int $depth, int &$count, int $total): array
+	protected static function parseRange(string $bytes, int $pos, int $end, int $depth, int &$count, int $total, ?int $length = null): array
 	{
 		$boxes = [];
 		foreach (static::scan($bytes, $pos, $end) as [$type, $at, $payloadAt, $next, $usesLargeSize, $isSizeToEnd]) {
-			TImageFile::assertPartCount(++$count, $total);
+			TImageFile::assertPartCount(++$count, $total, $length);
 			$box = new static($type);
 			$box->_usesLargeSize = $usesLargeSize;
 			$box->_isSizeToEnd = $isSizeToEnd;
@@ -214,7 +294,7 @@ class TBMFFBox extends TComponent
 			if (static::isContainerType($type) && $depth < static::MaxDepth && $next - $payloadAt >= $prefix) {
 				$box->_fullBoxHeader = substr($bytes, $payloadAt, $prefix);
 				$box->_keepsHeader = true;
-				[$box->_children, $box->_remainder] = static::parseRange($bytes, $payloadAt + $prefix, $next, $depth + 1, $count, $total);
+				[$box->_children, $box->_remainder] = static::parseRange($bytes, $payloadAt + $prefix, $next, $depth + 1, $count, $total, $length);
 			} else {
 				// A container stopped by the depth cap, and one too short to hold the version
 				// and flags its type opens with: neither can hold a box, and each is written
@@ -227,6 +307,64 @@ class TBMFFBox extends TComponent
 			$pos = $next;
 		}
 		return [$boxes, substr($bytes, $pos, $end - $pos)];
+	}
+
+	/**
+	 * Walks the box sequence of a source that is not held, leaving in it the payload of
+	 * each box of the types named and reading every other box whole.  The walk is the one
+	 * {@see scan()} makes of data that is held: it stops at the first length that does not
+	 * fit, and what follows is the bytes that are no box -- but for a box of a type named
+	 * that states more than the source holds, which is the box it is with what there is
+	 * of it ({@see parseCutShort()}), as a lazy reader's format reads it when it is held.
+	 * What the boxes read whole hold counts against the {@see TImageFile::getMaxFileSize() file ceiling},
+	 * and every box against the part allowance of what is held and the length of the source.
+	 * @param StreamInterface $stream The seekable source, for the ranges left in it.
+	 * @param TBinaryStream $binary The reader of the source.
+	 * @param int $length Where the source ends.
+	 * @param string[] $deferTypes The types of the boxes whose payloads stay in the source.
+	 * @throws TIOException When what is read whole is longer than the file ceiling, the
+	 *   walk meets more boxes than the ceiling and the length allow, or the source ends
+	 *   before a box it holds does.
+	 * @return array{0: array<int, static>, 1: string, 2: int, 3: int} The boxes, the trailing
+	 *   remainder, how many boxes were counted at every depth, and how many bytes are held.
+	 */
+	public static function parseSource(StreamInterface $stream, TBinaryStream $binary, int $length, array $deferTypes): array
+	{
+		$boxes = [];
+		$count = 0;
+		$kept = 0;
+		$at = 0;
+		while ($at + 8 <= $length) {
+			$binary->seek($at);
+			$header = $binary->readBytes(min(16, $length - $at));
+			$stated = unpack('N', $header)[1];
+			$isLarge = $stated === 1 && strlen($header) === 16;
+			$isToEnd = $stated === 0;
+			$stated = $isLarge ? unpack('J', substr($header, 8))[1] : ($isToEnd ? $length - $at : $stated);
+			$headerLength = $isLarge ? 16 : 8;
+			$isWhole = $stated >= $headerLength && $stated <= $length - $at;
+			$isDeferred = in_array(substr($header, 4, 4), $deferTypes, true) && ($isWhole || $stated > $length - $at);
+			if (!$isWhole && !$isDeferred) {
+				break;
+			}
+			if ($isDeferred) {
+				// Left where it lies: its record is all it costs, however long it is.
+				$end = $isWhole ? $at + $stated : $length;
+				TImageFile::assertPartCount(++$count, $kept, $length);
+				$boxes[] = static::deferred(substr($header, 4, 4), new TSourceRange($stream, $at + $headerLength, $end - $at - $headerLength), $isLarge, $isToEnd, $isWhole ? null : $stated);
+				$at = $end;
+				continue;
+			}
+			// What a box holds is what is counted, as the other lazy readers count a chunk: before it is read.
+			TImageFile::assertHeldSize($kept += $stated - $headerLength);
+			$binary->seek($at);
+			[$read] = static::parseSequence($binary->readBytes($stated), 0, $count, $kept, $length);
+			array_push($boxes, ...$read);
+			$at += $stated;
+		}
+		TImageFile::assertHeldSize($kept += $length - $at);
+		$binary->seek($at);
+		return [$boxes, $length > $at ? $binary->readBytes($length - $at) : '', $count, $kept];
 	}
 
 	/**
@@ -306,18 +444,26 @@ class TBMFFBox extends TComponent
 	 * made to state its length, which changes four bytes of its header and moves nothing.
 	 * A box that is {@see getIsCutShort() cut short} cannot be given a length it does not
 	 * have, so nothing can follow one.
+	 *
+	 * The run is checked before any box of it is changed, so one that is refused leaves
+	 * every box as it was.
 	 * @param array<int, TBMFFBox> $boxes The boxes, in the order they are written.
+	 * @throws TInvalidDataTypeException When a value of the list is not a box.
 	 * @throws TIOException When a box follows one that is cut short.
 	 * @return array<int, TBMFFBox> The same boxes, keyed from zero.
 	 */
 	public static function boundSequence(array $boxes): array
 	{
+		static::assertBoxes($boxes);
 		$boxes = array_values($boxes);
-		for ($i = count($boxes) - 2; $i >= 0; $i--) {
-			if ($boxes[$i]->_statedLength !== null) {
-				throw new TIOException('bmff_box_cut_short', $boxes[$i]->_type);
+		$bound = array_slice($boxes, 0, -1);
+		foreach ($bound as $box) {
+			if ($box->_statedLength !== null) {
+				throw new TIOException('bmff_box_cut_short', $box->_type);
 			}
-			$boxes[$i]->_isSizeToEnd = false;
+		}
+		foreach ($bound as $box) {
+			$box->_isSizeToEnd = false;
 		}
 		return $boxes;
 	}
@@ -397,24 +543,175 @@ class TBMFFBox extends TComponent
 	}
 
 	/**
-	 * Returns the payload of a box that is not a container.
+	 * Returns the payload of a box that is not a container.  One left in its source is read
+	 * from there, whole and with what was written over it, where it is no longer than may be
+	 * read whole; {@see readPayload()} gives part of one of any length.
+	 * @throws TIOException When the payload was left in its source and is longer than the
+	 *   {@see TImageFile::getMaxFileSize() file ceiling} lets be read whole, or the source
+	 *   can no longer be read.
 	 * @return string The payload bytes.
 	 */
 	public function getPayload(): string
 	{
-		return $this->_payload;
+		return $this->_source === null ? $this->_payload : $this->readPayload(0, $this->_source->getLength());
 	}
 
+	/**
+	 * Returns the length of the payload of a box that is not a container, which reads
+	 * nothing of one left in its source.
+	 * @return int The length in bytes.
+	 */
+	public function getPayloadLength(): int
+	{
+		return $this->_source === null ? strlen($this->_payload) : $this->_source->getLength();
+	}
+
+	/**
+	 * Tells whether the payload was left in the source it was read from ({@see deferred()}).
+	 * @return bool Whether it was.
+	 */
+	public function getIsDeferred(): bool
+	{
+		return $this->_source !== null;
+	}
+
+	/**
+	 * Returns a payload left in its source as the range it is, with what was written over
+	 * it: what copies it to a file without reading it whole.
+	 * @return ?TSourceRange The range; null for a payload that is held.
+	 */
+	public function getPayloadRange(): ?TSourceRange
+	{
+		return $this->_source?->withPatches($this->_patches);
+	}
+
+	/**
+	 * Returns part of the payload of a box that is not a container.  Of a payload left in
+	 * its source only that part is read.
+	 * @param int $at Where the part begins in the payload.
+	 * @param int $length Its length; what there is of it is given where the payload ends first.
+	 * @throws TIOException When the part is of a payload left in its source and is longer
+	 *   than the {@see TImageFile::getMaxFileSize() file ceiling} lets be read whole, or the
+	 *   source can no longer be read.
+	 * @return string The bytes.
+	 */
+	public function readPayload(int $at, int $length): string
+	{
+		$part = $this->getPayloadRange()?->slice($at, $length);
+		if ($part === null) {
+			return substr($this->_payload, $at, max(0, $length));
+		}
+		TImageFile::assertHeldSize($part->getLength());
+		return $part->read();
+	}
+
+	/**
+	 * Tells whether a run of the payload holds anything but zeros.  A payload left in its
+	 * source is read a block at a time, and never held.
+	 * @param int $at Where the run begins in the payload.
+	 * @param int $length Its length.
+	 * @throws TIOException When the source can no longer be read.
+	 * @return bool Whether it holds data.
+	 */
+	public function holdsData(int $at, int $length): bool
+	{
+		$range = $this->getPayloadRange();
+		if ($range === null) {
+			return strspn($this->_payload, "\0", $at, max(0, $length)) < min(max(0, $length), max(0, strlen($this->_payload) - $at));
+		}
+		$end = min($at + $length, $range->getLength());
+		for (; $at < $end; $at += self::BlockLength) {
+			if (trim($range->slice($at, min(self::BlockLength, $end - $at))->read(), "\0") !== '') {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Writes runs of bytes over the payload of a box that is not a container, which keeps
+	 * its length.  A payload that is held is rebuilt once, however many the runs; over one
+	 * left in its source the runs are held beside it, each taking the place of whatever was
+	 * written there before, and the source is not read.
+	 * @param array<int, array{0: int, 1: int|string}> $runs For each run, where it begins in
+	 *   the payload and the bytes to write there, or a number of zeros to write.  A run is
+	 *   cut where the payload ends, and where two of one call overlap the one that begins
+	 *   first is written whole.
+	 */
+	public function patchPayload(array $runs): void
+	{
+		usort($runs, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
+		$length = $this->getPayloadLength();
+		$fitted = [];
+		$at = 0;
+		foreach ($runs as [$from, $bytes]) {
+			$to = min($length, $from + (is_int($bytes) ? $bytes : strlen($bytes)));
+			$start = max($at, $from);
+			if ($to > $start) {
+				$fitted[] = [$start, is_int($bytes) ? $to - $start : substr($bytes, $start - $from, $to - $start)];
+				$at = $to;
+			}
+		}
+		if ($fitted === []) {
+			return;
+		}
+		if ($this->_source === null) {
+			$parts = [];
+			$at = 0;
+			foreach ($fitted as [$from, $bytes]) {
+				$parts[] = substr($this->_payload, $at, $from - $at);
+				$parts[] = is_int($bytes) ? str_repeat("\0", $bytes) : $bytes;
+				$at = $from + strlen($parts[count($parts) - 1]);
+			}
+			$parts[] = substr($this->_payload, $at);
+			$this->setPayload(implode('', $parts));
+			return;
+		}
+		// What was written before stays where no new run covers it.  Both lists are in
+		// order, so they are gone through together and once.
+		$kept = [];
+		$next = 0;
+		foreach ($this->_patches as [$from, $bytes]) {
+			$to = $from + (is_int($bytes) ? $bytes : strlen($bytes));
+			while ($next < count($fitted) && self::runEnd($fitted[$next]) <= $from) {
+				$next++;
+			}
+			$at = $from;
+			for ($over = $next; $over < count($fitted) && $fitted[$over][0] < $to; $over++) {
+				if ($fitted[$over][0] > $at) {
+					$kept[] = [$at, is_int($bytes) ? $fitted[$over][0] - $at : substr($bytes, $at - $from, $fitted[$over][0] - $at)];
+				}
+				$at = max($at, self::runEnd($fitted[$over]));
+			}
+			if ($at < $to) {
+				$kept[] = [$at, is_int($bytes) ? $to - $at : substr($bytes, $at - $from)];
+			}
+		}
+		$this->_patches = [...$kept, ...$fitted];
+		usort($this->_patches, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
+	}
+
+	/**
+	 * Returns where a run ends.
+	 * @param array{0: int, 1: int|string} $run The run, as {@see patchPayload()} takes it.
+	 * @return int The offset after its last byte.
+	 */
+	private static function runEnd(array $run): int
+	{
+		return $run[0] + (is_int($run[1]) ? $run[1] : strlen($run[1]));
+	}
 	/**
 	 * Sets the payload of a box that is not a container.
 	 * @param string $value The payload bytes.
 	 */
 	public function setPayload(string $value): void
 	{
-		if (strlen($value) !== strlen($this->_payload)) {
+		if (strlen($value) !== $this->getPayloadLength()) {
 			$this->_statedLength = null;   // a box given other bytes states what it now holds
 		}
 		$this->_payload = $value;
+		$this->_source = null;   // and holds them: nothing of it is in a source any more
+		$this->_patches = [];
 		$this->_isOpaque = true;   // these bytes are the payload, whatever the type means
 	}
 
@@ -431,6 +728,7 @@ class TBMFFBox extends TComponent
 	 * Sets the child boxes of a container.  Only the last of them may run to the end of the
 	 * data ({@see boundSequence()}).
 	 * @param array<int, TBMFFBox> $value The children.
+	 * @throws TInvalidDataTypeException When a value of the list is not a box.
 	 * @throws TIOException When a child follows one that is cut short.
 	 */
 	public function setChildren(array $value): void
@@ -595,18 +893,72 @@ class TBMFFBox extends TComponent
 	 */
 	public function toParts(): array
 	{
-		$parts = [$this->_payload];
+		return array_map(static fn (string|TSourceRange $piece): string => is_string($piece) ? $piece : self::readWhole($piece), $this->toPieces());
+	}
+
+	/**
+	 * Reads a payload left in its source whole, where it may be.
+	 * @param TSourceRange $range The payload.
+	 * @throws TIOException When it is longer than may be read whole, or the source can no
+	 *   longer be read.
+	 * @return string The bytes.
+	 */
+	private static function readWhole(TSourceRange $range): string
+	{
+		TImageFile::assertHeldSize($range->getLength());
+		return $range->read();
+	}
+
+	/**
+	 * Returns the length the box is written in, header included.  Nothing is joined and
+	 * nothing left in a source is read to learn it.
+	 * @return int The length in bytes.
+	 */
+	public function getLength(): int
+	{
+		return self::piecesLength($this->toPieces());
+	}
+
+	/**
+	 * Returns how many bytes of the box, and of the boxes it holds, were left in a source.
+	 * @return int The bytes; none for a box that is held.
+	 */
+	public function getDeferredLength(): int
+	{
+		return self::piecesLength(array_filter($this->toPieces(), static fn (string|TSourceRange $piece): bool => !is_string($piece)));
+	}
+
+	/**
+	 * Adds up the lengths of pieces.
+	 * @param array<int, string|TSourceRange> $pieces The pieces ({@see toPieces()}).
+	 * @return int Their length together.
+	 */
+	private static function piecesLength(array $pieces): int
+	{
+		return array_sum(array_map(static fn (string|TSourceRange $piece): int => is_string($piece) ? strlen($piece) : $piece->getLength(), $pieces));
+	}
+
+	/**
+	 * Returns the box as the run of pieces that, written one after another, are the box: as
+	 * {@see toParts()} gives them, but for a payload left in its source, which is given as
+	 * the range it is with what was written over it.  Whoever writes a file from these
+	 * copies that payload from the source and never holds it.
+	 * @return array<int, string|TSourceRange> The pieces, in order.
+	 */
+	public function toPieces(): array
+	{
+		$parts = [$this->getPayloadRange() ?? $this->_payload];
 		if ($this->getIsContainer()) {
 			// A FullBox container built from nothing always writes its version and flags:
 			// without them a re-read takes the first four bytes of the first child for the
 			// header and loses a box.  One that was read writes what it was read with.
 			$parts = [$this->_keepsHeader ? $this->_fullBoxHeader : str_pad($this->_fullBoxHeader, static::fullBoxHeaderLength($this->_type), "\0")];
 			foreach ($this->_children as $child) {
-				array_push($parts, ...$child->toParts());
+				array_push($parts, ...$child->toPieces());
 			}
 			$parts[] = $this->_remainder;
 		}
-		$payload = array_sum(array_map('strlen', $parts));
+		$payload = self::piecesLength($parts);
 		if ($this->_isSizeToEnd) {
 			return [pack('N', 0) . $this->_type, ...$parts];
 		}
