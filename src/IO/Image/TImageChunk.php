@@ -91,6 +91,19 @@ class TImageChunk extends TComponent
 	}
 
 	/**
+	 * Gives a chunk that was left in its source the range it is written from: the range it
+	 * had with some of its bytes changed where they lie ({@see TSourceRange::withPatches()}),
+	 * its length the same.  The chunk stays the chunk it was to whatever holds it; a new
+	 * one made in its place was no longer the chunk a container had read as its last, and
+	 * was written with a byte of padding the file did not have.
+	 * @param TSourceRange $wholeChunk The whole chunk range (length + type + payload + CRC).
+	 */
+	public function setDeferredRange(TSourceRange $wholeChunk): void
+	{
+		$this->_range = $wholeChunk;
+	}
+
+	/**
 	 * Returns the four-character chunk type.
 	 * @return string The chunk type.
 	 */

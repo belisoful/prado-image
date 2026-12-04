@@ -91,6 +91,15 @@ class TWebP extends TImageFile
 	/** The name a scrub's report gives the chunks of a picture that lie where no decoder reads them. */
 	public const StrayChunks = 'chunks of the picture where no decoder reads them';
 
+	/** The name a scrub's report gives what the chunk of an alpha plane holds after the plane. */
+	public const AlphaExcess = 'bytes after the alpha plane';
+
+	/** The name a report gives what an `ICCP` chunk holds past the length its profile states. */
+	public const ProfileExcess = 'bytes after the color profile';
+
+	/** The two bits of the byte an `ALPH` chunk opens with that say how the plane is compressed: zero when it is not. */
+	public const AlphaCompressionMask = 0x03;
+
 	/** @var array<string, int> The metadata chunk ids and the `VP8X` flag each one sets. */
 	public const MetaChunkFlags = [
 		TRIFFChunkType::ICCProfile => self::Vp8xICCFlag,
@@ -183,7 +192,7 @@ class TWebP extends TImageFile
 		if ($text === null) {
 			return null;
 		}
-		$xmp = static::XmpClass::parse($text);
+		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
 		return $xmp === false ? null : $xmp;
 	}
 
@@ -294,7 +303,8 @@ class TWebP extends TImageFile
 	 * Re-encodes the WebP from a graphics-library image, carrying the existing ICC
 	 * profile and EXIF/XMP metadata onto the new bitstream so an edit does not strip it.
 	 * @param \GdImage|\Imagick $image The source image.
-	 * @param int $quality The WebP quality. Default 80.
+	 * @param int $quality The WebP quality, from 0 to 100; one outside that is taken as
+	 *   the nearer of the two. Default 80.
 	 * @throws TIOException When the image's graphics library cannot write WebP.
 	 */
 	public function setImage(\GdImage|\Imagick $image, int $quality = 80): void
@@ -320,7 +330,8 @@ class TWebP extends TImageFile
 	/**
 	 * Creates a WebP from a graphics-library image.
 	 * @param \GdImage|\Imagick $image The source image.
-	 * @param int $quality The WebP quality. Default 80.
+	 * @param int $quality The WebP quality, from 0 to 100; one outside that is taken as
+	 *   the nearer of the two. Default 80.
 	 * @throws TIOException When the image's graphics library cannot write WebP.
 	 * @return static The new WebP.
 	 */
@@ -526,9 +537,10 @@ class TWebP extends TImageFile
 		$chunks = $this->_riff?->getChunks() ?? [];
 		$kinds = [];
 		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
-			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name] ??= [$category, $what, 0, 0, []];
 			$kinds[$name][2]++;
 			$kinds[$name][3] += $chunks[$index]->getHeldSize();
+			$kinds[$name][4][] = $chunks[$index];
 		}
 		$found = [];
 		// A frame of an animation is its place, its picture and nothing more: a chunk of
@@ -536,32 +548,59 @@ class TWebP extends TImageFile
 		// left in its source by a lazy read is gone through there, a chunk header at a
 		// time, so that the two readers say the same of a file.
 		$inFrames = [0, 0];
+		$planes = [0, 0];
 		$frames = [];
-		foreach ($chunks as $index => $chunk) {
+		foreach ($chunks as $chunk) {
 			if ($chunk->getType() !== TRIFFChunkType::AnimationFrame) {
 				continue;
 			}
 			$range = $chunk->getDeferredRange();
-			[$count, $bytes] = $range === null ? static::sortFrame($chunk->getData()) : static::measureFrame($range->slice(8, $chunk->getHeldSize()));
-			if ($count > 0) {
-				$inFrames = [$inFrames[0] + $count, $inFrames[1] + $bytes];
-				$frames[] = $index;
+			[$count, $bytes, $cut, $past] = $range === null ? static::sortFrame($chunk->getData()) : static::measureFrame($range->slice(8, $chunk->getHeldSize()));
+			$inFrames = [$inFrames[0] + $count, $inFrames[1] + $bytes];
+			$planes = [$planes[0] + $cut, $planes[1] + $past];
+			if ($count + $cut > 0) {
+				$frames[] = $chunk;
 			}
 		}
+		// The frames that were found, and not the chunks that stand where they stood when
+		// the function is called: by then a chunk ahead of them may be gone, and the frame
+		// a scrub had just reported was left as it was for the next one to find.
+		$sort = static function () use ($frames): void {
+			$held = 0;
+			foreach ($frames as $frame) {
+				// Only a frame that holds what is taken out is read, and no more of them
+				// than may be held beside the picture.
+				if ($frame->getDeferredRange() !== null) {
+					self::assertHeldSize($held += $frame->getHeldSize());
+				}
+				$frame->setData(static::sortFrame($frame->getData())[4]);
+			}
+		};
 		if ($inFrames[0] > 0) {
 			$found['chunks of unknown purpose in animation frames'] = [
 				TPrivacyCategory::UnknownBlock,
 				self::describeUnread($inFrames[0], 'chunk', $inFrames[1], 'not a chunk a frame is made of'),
-				function () use ($frames): void {
-					$all = $this->_riff->getChunks();
-					$held = 0;
-					foreach ($frames as $index) {
-						// Only a frame that holds such a chunk is read, and no more of
-						// them than may be held beside the picture.
-						if ($all[$index]->getDeferredRange() !== null) {
-							self::assertHeldSize($held += $all[$index]->getHeldSize());
+				$sort,
+			];
+		}
+		// An alpha plane that is not compressed is a byte for each pixel, and what its chunk
+		// holds after them no decoder reads: the plane of a still, and of each frame.
+		$alpha = $this->findAlphaExcess();
+		if ($alpha !== null) {
+			$planes = [$planes[0] + 1, $planes[1] + $alpha[0]->getHeldSize() - $alpha[1]];
+		}
+		if ($planes[0] > 0) {
+			$found[self::AlphaExcess] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread($planes[0], 'chunk', $planes[1], 'in an `ALPH` chunk that is not compressed, past the one byte it has for each pixel'),
+				static function () use ($alpha, $sort): void {
+					$sort();
+					if ($alpha !== null) {
+						[$chunk, $plane] = $alpha;
+						if ($chunk->getDeferredRange() !== null) {
+							self::assertHeldSize($chunk->getHeldSize());   // read to be cut, and no more of it than may be held
 						}
-						$all[$index]->setData(static::sortFrame($all[$index]->getData())[2]);
+						$chunk->setData(substr($chunk->getData(), 0, $plane));
 					}
 				},
 			];
@@ -578,18 +617,146 @@ class TWebP extends TImageFile
 				},
 			];
 		}
-		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
-			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
-				$unread = array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name);
-				$this->_riff->setChunks(array_values(array_diff_key($this->_riff->getChunks(), $unread)));
-				foreach (self::MetaChunkFlags as $id => $flag) {
-					if ($this->_riff->getChunk($id) === null) {
-						$this->setVp8xFlag($flag, false);   // the header no longer promises a chunk that is gone
-					}
-				}
-			}];
+		foreach ($kinds as $name => [$category, $what, $count, $bytes, $unread]) {
+			// The chunks that were found, and not the ones that would be told apart when the
+			// function is called: by then a chunk ahead of one of them may be gone, a second
+			// copy the first of its kind or a header the first chunk of the file, and a
+			// scrub of everything would have kept what it had just reported.
+			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), fn () => $this->dropChunks($unread)];
 		}
 		return $found;
+	}
+
+	/**
+	 * Finds an XMP packet that does not read as one ({@see TImageFile::findUnreadPacket()}).
+	 * What is removed is the chunk it was read from and no other: a second `XMP ` chunk is
+	 * a copy, cleaned by category where it reads and removed under its own name where it
+	 * does not ({@see classifyUnreadChunks()}), so that no chunk is one scrub's to remove
+	 * twice, nor a chunk that reads lost for the one before it.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The packet, in the form
+	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
+	 */
+	protected function findUnreadPacket(): array
+	{
+		$found = parent::findUnreadPacket();
+		foreach (array_keys($found) as $name) {
+			$chunk = $this->_riff->getChunk(TRIFFChunkType::Xmp);
+			$found[$name][2] = fn () => $this->dropChunks([$chunk]);
+		}
+		return $found;
+	}
+
+	/**
+	 * Finds a color profile that does not read as one, or that reads and holds more than
+	 * a profile is ({@see TImageFile::findUnreadProfile()}).  What is removed, or written
+	 * without what it held beside a profile, is the `ICCP` chunk it was read from: one
+	 * after it is an unread carrier under its own name, which a scrub that is asked for
+	 * this one removes as well.  A profile that stays is written into that chunk, which is
+	 * then still the chunk it is to whatever else a scrub found in it.
+	 *
+	 * The chunk of a profile that reads is held to where the profile ends as well
+	 * ({@see TImageFile::profileLength()}, {@see ProfileExcess}): what follows is no part
+	 * of it, and no reader of the profile looks there.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The profile, in the form
+	 *   {@see findUnreadData()} gives; empty when there is none, or it reads and holds
+	 *   nothing but a profile.
+	 */
+	protected function findUnreadProfile(): array
+	{
+		$profile = $this->getICCProfile();
+		if ($profile === null) {
+			return [];
+		}
+		$chunk = $this->_riff->getChunk(TRIFFChunkType::ICCProfile);
+		$parsed = static::IccClass::parse($profile);
+		$found = parent::findUnreadProfile();
+		foreach (array_keys($found) as $name) {
+			$found[$name][2] = function () use ($chunk, $parsed): void {
+				$parsed?->removeUnknownData();
+				if ($parsed === null || $parsed->getTagSignatures() === []) {
+					$this->dropChunks([$chunk]);   // no profile, or one that describes no color
+					return;
+				}
+				$chunk->setData($parsed->toBinary());
+			};
+		}
+		$excess = $parsed === null ? 0 : strlen($profile) - self::profileLength($profile);
+		if ($excess > 0) {
+			// Cut where the profile the chunk then holds ends: it may have been written
+			// afresh by the time the function is called, and ends where it then states.
+			$found[self::ProfileExcess] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(1, 'chunk', $excess, 'past the length the profile states'),
+				static fn () => $chunk->setData(substr($chunk->getData(), 0, self::profileLength($chunk->getData()))),
+			];
+		}
+		return $found;
+	}
+
+	/**
+	 * Removes chunks, each known by what it is and not by where it stood when it was
+	 * found, and takes out of the extended header the promise of a kind of chunk the file
+	 * then holds none of.
+	 * @param TImageChunk[] $chunks The chunks to remove.
+	 */
+	private function dropChunks(array $chunks): void
+	{
+		$gone = [];
+		foreach ($chunks as $chunk) {
+			$gone[spl_object_id($chunk)] = true;
+		}
+		$this->_riff->setChunks(array_filter($this->_riff->getChunks(), static fn (TImageChunk $chunk): bool => !isset($gone[spl_object_id($chunk)])));
+		foreach (self::MetaChunkFlags as $id => $flag) {
+			if ($this->_riff->getChunk($id) === null) {
+				$this->setVp8xFlag($flag, false);
+			}
+		}
+	}
+
+	/**
+	 * Tells how long the chunk of an alpha plane is defined to be, where that can be told.
+	 * An `ALPH` chunk opens with one byte that says how the plane is stored.  Stored as it is,
+	 * the plane is a byte for each pixel of the lossy picture it belongs to, whose size that
+	 * picture's own header states, and whatever follows is read by no decoder.  A plane
+	 * that is compressed is one stream with no stated length, as the pictures themselves
+	 * are: where such a stream ends is found only by decoding it, and nothing is said of
+	 * what may follow it in its chunk.
+	 * @param string $first The first byte of the plane's chunk, or '' where it holds none.
+	 * @param string $head The first ten bytes of the `VP8 ` chunk the plane belongs to.
+	 * @return ?int The length, or null where the plane is compressed or the picture does
+	 *   not open as a key frame, which alone states a size.
+	 */
+	protected static function planeLength(string $first, string $head): ?int
+	{
+		if ($first === '' || (ord($first) & self::AlphaCompressionMask) !== 0 || strlen($head) < 10 || substr($head, 3, 3) !== "\x9d\x01\x2a") {
+			return null;
+		}
+		return 1 + ((ord($head[6]) | (ord($head[7]) << 8)) & 0x3FFF) * ((ord($head[8]) | (ord($head[9]) << 8)) & 0x3FFF);
+	}
+
+	/**
+	 * Finds the alpha plane of a still picture whose chunk holds more than the plane
+	 * ({@see planeLength()}).
+	 * @return ?array{0: TImageChunk, 1: int} The chunk and the length of what it is defined
+	 *   to hold, or null when the file has no such plane or its chunk holds no more.
+	 */
+	protected function findAlphaExcess(): ?array
+	{
+		$chunks = $this->_riff?->getChunks() ?? [];
+		$unread = $this->classifyUnreadChunks();
+		$alpha = null;
+		foreach ($chunks as $index => $chunk) {
+			if (isset($unread[$index])) {
+				continue;
+			}
+			if ($chunk->getType() === TRIFFChunkType::Alpha) {
+				$alpha = $chunk;
+			} elseif ($chunk->getType() === TRIFFChunkType::Vp8 && $alpha !== null) {
+				$plane = static::planeLength(self::readHead($alpha, 1), self::readHead($chunk, 10));
+				return $plane !== null && $alpha->getHeldSize() > $plane ? [$alpha, $plane] : null;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -598,67 +765,105 @@ class TWebP extends TImageFile
 	 * there.  Nothing is kept of the walk but the count, so a frame of any number of
 	 * chunks costs no more than its length.  A frame opened lazily is not held, and is not
 	 * gone through.
+	 *
+	 * A frame's alpha plane is held to its length like a still's ({@see planeLength()}):
+	 * what the chunk of a plane that is not compressed holds after its pixels is cut, the
+	 * size being that of the `VP8 ` chunk the plane is followed by.
 	 * @param string $data The frame chunk's payload.
-	 * @return array{0: int, 1: int, 2: string} The chunks that are no part of the picture,
-	 *   bytes that are no chunk counted as one; their length; and the frame without them.
+	 * @return array{0: int, 1: int, 2: int, 3: int, 4: string} The chunks that are no part
+	 *   of the picture, bytes that are no chunk counted as one; their length; the alpha
+	 *   planes whose chunks hold more than the plane; the length of what they hold past
+	 *   it; and the frame without any of it.
 	 */
 	protected static function sortFrame(string $data): array
 	{
 		$length = strlen($data);
 		$kept = substr($data, 0, self::FrameHeaderLength);
 		$count = 0;
+		$bytes = 0;
+		$planes = 0;
+		$past = 0;
+		$alpha = null;   // the plane no picture has followed yet: where its chunk begins in what is kept, and what it holds
 		$at = self::FrameHeaderLength;
 		while ($at + 8 <= $length) {
 			$size = unpack('V', substr($data, $at + 4, 4))[1];
 			$whole = min($length - $at, 8 + $size + ($size & 1));
-			if (in_array(substr($data, $at, 4), self::FramePictureChunks, true)) {
-				$kept .= substr($data, $at, $whole);
-			} else {
+			$type = substr($data, $at, 4);
+			if (!in_array($type, self::FramePictureChunks, true)) {
 				$count++;
+				$bytes += $whole;
+				$at += $whole;
+				continue;
 			}
+			$plane = $type === TRIFFChunkType::Vp8 && $alpha !== null ? static::planeLength(substr($kept, $alpha[0] + 8, 1), substr($data, $at + 8, 10)) : null;
+			if ($plane !== null && $alpha[1] > $plane) {
+				// The plane's chunk is the last that was kept: it is kept again as long as the plane.
+				$kept = substr($kept, 0, $alpha[0]) . TRIFFChunkType::Alpha . pack('V', $plane) . substr($kept, $alpha[0] + 8, $plane) . str_repeat("\0", $plane & 1);
+				$planes++;
+				$past += $alpha[1] - $plane;
+			}
+			$alpha = $type === TRIFFChunkType::Alpha ? [strlen($kept), min($size, $whole - 8)] : null;
+			$kept .= substr($data, $at, $whole);
 			$at += $whole;
 		}
 		if ($at < $length && trim(substr($data, $at), "\0") !== '') {
 			$count++;   // what is left is no chunk, and is not padding either
+			$bytes += $length - $at;
 		} else {
 			$kept .= substr($data, $at);
 		}
-		return [$count, $length - strlen($kept), $kept];
+		return [$count, $bytes, $planes, $past, $kept];
 	}
 
 	/**
 	 * Counts what {@see sortFrame()} would take out of a frame that was left in its source,
 	 * reading no more of it than the eight bytes each of its chunks opens with -- a window
 	 * of the frame at a time, so a frame of very many small chunks is not a read apiece.
+	 * With them it reads the first byte of an alpha plane and the ten a lossy picture opens
+	 * with, which is all that the length of a plane is told by.
 	 * @param TSourceRange $frame The frame chunk's payload, in its source.
-	 * @return array{0: int, 1: int} The chunks that are no part of the picture, bytes that
-	 *   are no chunk counted as one; and their length.
+	 * @return array{0: int, 1: int, 2: int, 3: int} The chunks that are no part of the
+	 *   picture, bytes that are no chunk counted as one; their length; the alpha planes
+	 *   whose chunks hold more than the plane; and the length of what they hold past it.
 	 */
 	protected static function measureFrame(TSourceRange $frame): array
 	{
 		$length = $frame->getLength();
 		$count = 0;
 		$bytes = 0;
+		$planes = 0;
+		$past = 0;
+		$alpha = null;   // the plane no picture has followed yet: its first byte, and what its chunk holds
 		$at = self::FrameHeaderLength;
 		$window = '';
 		$from = 0;
 		while ($at + 8 <= $length) {
-			if ($at + 8 > $from + strlen($window)) {
+			// A chunk is told by its eight bytes, and a picture by the ten after them.
+			if ($at + 18 > $from + strlen($window) && $from + strlen($window) < $length) {
 				$window = $frame->slice($from = $at, 65536)->read();
 			}
 			$size = unpack('V', substr($window, $at - $from + 4, 4))[1];
 			$whole = min($length - $at, 8 + $size + ($size & 1));
-			if (!in_array(substr($window, $at - $from, 4), self::FramePictureChunks, true)) {
+			$type = substr($window, $at - $from, 4);
+			if (!in_array($type, self::FramePictureChunks, true)) {
 				$count++;
 				$bytes += $whole;
+				$at += $whole;
+				continue;
 			}
+			$plane = $type === TRIFFChunkType::Vp8 && $alpha !== null ? static::planeLength($alpha[0], substr($window, $at - $from + 8, 10)) : null;
+			if ($plane !== null && $alpha[1] > $plane) {
+				$planes++;
+				$past += $alpha[1] - $plane;
+			}
+			$alpha = $type === TRIFFChunkType::Alpha ? [substr($window, $at - $from + 8, min(1, $whole - 8)), min($size, $whole - 8)] : null;
 			$at += $whole;
 		}
 		if ($at < $length && trim($frame->slice($at, $length - $at)->read(), "\0") !== '') {
 			$count++;   // what is left is no chunk, and is not padding either
 			$bytes += $length - $at;
 		}
-		return [$count, $bytes];
+		return [$count, $bytes, $planes, $past];
 	}
 
 	/**
@@ -695,8 +900,9 @@ class TWebP extends TImageFile
 	 * second color profile.  A chunk of the picture is the picture's in its own place only:
 	 * the extended header where a file opens with it; one `ANIM` chunk and the frames in a
 	 * file whose header says it is an animation; in any other, the first `VP8 ` or `VP8L`
-	 * chunk, and one `ALPH` chunk before it under an extended header.  A decoder reads no
-	 * other -- a second header, a frame in a still, a picture after the picture -- so
+	 * chunk, and one `ALPH` chunk before a `VP8 ` one under an extended header.  A decoder
+	 * reads no other -- a second header, a frame in a still, a picture after the picture,
+	 * an alpha plane beside a lossless picture, which holds its own -- so
 	 * whatever such a chunk holds is not the picture, and it is a block of unknown purpose
 	 * like a chunk of any other name.
 	 * @return array<int, array{0: string, 1: int, 2: string}> By the chunk's place in the
@@ -712,13 +918,24 @@ class TWebP extends TImageFile
 		$extended = isset($chunks[0]) && $chunks[0]->getType() === TRIFFChunkType::Vp8Extended;
 		$animated = $extended && (ord($chunks[0]->getData()[0] ?? "\0") & self::Vp8xAnimationFlag) !== 0;
 		$picture = false;
+		// An alpha plane is the plane of a lossy picture: a lossless one holds its own, and
+		// a decoder given both reads the picture's.
+		$lossy = false;
+		foreach ($chunks as $chunk) {
+			if ($chunk->getType() === TRIFFChunkType::Vp8 || $chunk->getType() === TRIFFChunkType::Vp8Lossless) {
+				$lossy = $chunk->getType() === TRIFFChunkType::Vp8;
+				break;
+			}
+		}
 		foreach ($chunks as $index => $chunk) {
 			$type = $chunk->getType();
 			$again = isset($seen[$type]);
 			$seen[$type] = true;
 			if ($type === TRIFFChunkType::Exif || $type === TRIFFChunkType::Xmp) {
 				$second = $again && !isset($further[$index]);
-				if ($second || ($type === TRIFFChunkType::Exif && $chunk->getSize() > 0 && $this->getEXIF() === null)) {
+				// The first `EXIF` chunk is the one that is read: a second one answers for
+				// itself, and is no unread carrier for the first not reading.
+				if ($second || (!$again && $type === TRIFFChunkType::Exif && $chunk->getSize() > 0 && $this->getEXIF() === null)) {
 					$unread[$index] = ['metadata chunks not read', TPrivacyCategory::UnreadCarrier, 'a second copy, or one that did not parse'];
 				}
 				continue;
@@ -738,7 +955,7 @@ class TWebP extends TImageFile
 				TRIFFChunkType::Vp8Extended => $index === 0,
 				TRIFFChunkType::Animation => $animated && !$again,
 				TRIFFChunkType::AnimationFrame => $animated,
-				TRIFFChunkType::Alpha => $extended && !$animated && !$again && !$picture,
+				TRIFFChunkType::Alpha => $extended && !$animated && !$again && !$picture && $lossy,
 				default => !$animated && !$picture,
 			};
 			$picture = $picture || $isPicture;

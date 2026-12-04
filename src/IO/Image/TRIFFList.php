@@ -10,6 +10,8 @@
 
 namespace Prado\IO\Image;
 
+use Prado\Exceptions\TInvalidDataTypeException;
+
 /**
  * TRIFFList class.
  *
@@ -173,9 +175,11 @@ class TRIFFList extends TImageChunk
 	/**
 	 * Replaces the child chunks wholesale.
 	 * @param array<int, TImageChunk> $value The child chunks in order.
+	 * @throws TInvalidDataTypeException When a value of the list is not a chunk.
 	 */
 	public function setChunks(array $value): void
 	{
+		static::RiffClass::assertChunks($value);
 		$this->getChunks();  // materialize, so the list type and remainder are known
 		$this->_children = array_values($value);
 	}
