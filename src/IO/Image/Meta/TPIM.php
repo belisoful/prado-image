@@ -43,6 +43,9 @@ class TPIM extends TComponent
 	/** @var bool Whether the block packs big-endian. */
 	private bool $_bigEndian = true;
 
+	/** @var int The bytes of the block that was parsed which are no part of what a block is ({@see getLooseLength()}). */
+	private int $_loose = 0;
+
 	/**
 	 * Indicates whether data is a PrintIM block.
 	 * @param string $data The candidate bytes.
@@ -69,9 +72,11 @@ class TPIM extends TComponent
 		$len = strlen($data);
 		$versionEnd = strpos($data, "\0", 8);
 		if ($versionEnd === false) {
+			$pim->_loose = $len - 8;
 			return $pim;
 		}
 		$pim->_version = substr($data, 8, $versionEnd - 8);
+		$pim->_loose = preg_match('/^\d{4}$/D', $pim->_version) === 1 ? 0 : strlen($pim->_version);
 		// Panasonic writes an extra NUL after the version: prefer the count position
 		// whose entries fill the block exactly, then any position that fits.
 		$countPos = null;
@@ -91,6 +96,7 @@ class TPIM extends TComponent
 			}
 		}
 		if ($countPos === null) {
+			$pim->_loose += self::countHeld(substr($data, $versionEnd));
 			return $pim;
 		}
 		for ($i = 0; $i < $count; $i++) {
@@ -100,7 +106,31 @@ class TPIM extends TComponent
 				'data' => substr($data, $entry + 2, 4),
 			];
 		}
+		$pim->_loose += self::countHeld(substr($data, $countPos + 2 + $count * 6));
 		return $pim;
+	}
+
+	/**
+	 * Counts the bytes of a run that hold something: every byte that is not a zero.
+	 * @param string $bytes The run.
+	 * @return int How many of its bytes are not padding.
+	 */
+	private static function countHeld(string $bytes): int
+	{
+		return strlen($bytes) - substr_count($bytes, "\0");
+	}
+
+	/**
+	 * Returns how many bytes of the block that was parsed are no part of what a PrintIM
+	 * block is: a version that is not four digits, and whatever follows the last entry --
+	 * or the version, where the entries could not be found -- that is not zeros.  A block
+	 * is its signature, its version, a count and that many entries of six bytes; anything
+	 * else in the field is whatever was put there, and {@see toBinary()} does not write it.
+	 * @return int The bytes; none for a block that was built, or holds only what it defines.
+	 */
+	public function getLooseLength(): int
+	{
+		return $this->_loose;
 	}
 
 	/**

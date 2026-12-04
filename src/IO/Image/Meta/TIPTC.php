@@ -109,6 +109,12 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	/** The character set text is taken to be in when a block declares none and it is neither ASCII nor UTF-8. */
 	public const UndeclaredCharset = 'CP1252';
 
+	/** @var string[] The names Latin-1 goes by, in upper case: the set whose every byte is the character of that number. */
+	protected const Latin1Names = ['ISO-8859-1', 'ISO_8859-1', 'LATIN1', 'L1'];
+
+	/** @var string[] The names Windows-1252 goes by, in upper case: Latin-1 but for the bytes 0x80 to 0x9F. */
+	protected const Windows1252Names = ['CP1252', 'WINDOWS-1252'];
+
 	public const TAGID_REGEX = '/^(240|[123789])#((?:0?|1)(?:0?|[1-9])\d|2(?:[0-4]\d|5[0-5]))$/';
 	public const DATEVALUE_REGEX = '/^\d{4}(?:0[\d]|1[012])(?:[012]\d|3[01])$/i'; // "CCYYMMDD"
 	/**
@@ -147,6 +153,19 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 *   nowhere else, so they last as long as the set is written back as those bytes.
 	 */
 	private int $_loose = 0;
+
+	/**
+	 * @var array<string, array<string, array{0: string, 1: ?string}>> The text that was
+	 *   read with nothing to convert it by, by tag id and by the text it is held as: the
+	 *   bytes it was read in, and the character set they were declared to be in (null
+	 *   where the block named none).  Such text is held as what its bytes spell in another
+	 *   set, so it is written back as those bytes for as long as it is not changed and the
+	 *   set still declares what it did.
+	 */
+	private array $_unconverted = [];
+
+	/** @var bool Whether text can be converted at all, as {@see read()} found it. */
+	private bool $_converts = true;
 
 	public const TYPE_UINT8 = 1 << 0;
 	public const TYPE_UINT16 = 1 << 1;
@@ -456,6 +475,18 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * Resolves the key a dataset is asked for by to its tag id.  A key is a tag name, a
+	 * tag id or a whole number: anything else -- a fraction, a list, an object, a truth
+	 * value -- names no dataset, and is answered so and not handed on to be converted.
+	 * @param mixed $key The key.
+	 * @return ?string The canonical `record#dataset` tag id, or null when it names none.
+	 */
+	protected static function keyToTagId(mixed $key): ?string
+	{
+		return is_int($key) || is_string($key) ? self::mapToIPTCTagId($key) : null;
+	}
+
+	/**
 	 * Resolves a tag id or tag name to its canonical tag name.
 	 * @param string $tag The tag id or tag name.
 	 * @return ?string The tag name, or null when invalid.
@@ -590,6 +621,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		$end = $position + max(0, (int) $size);
 
 		$this->clear();
+		$this->_converts = static::canConvert();
 		$first = true;
 		// A repeatable dataset is gathered here and added once, when the walk ends: adding
 		// each value as it is met would filter and copy every earlier one again, which is
@@ -665,6 +697,14 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		foreach ($repeated as $tag => $values) {
 			$this->_d[$tag] = $values;
 		}
+		// The bytes of text that was not converted are the text of the set the block
+		// declares in the end, wherever in the block it says so.
+		$under = $this->declaredName();
+		foreach ($this->_unconverted as $tag => $texts) {
+			foreach ($texts as $text => $bytes) {
+				$this->_unconverted[$tag][$text] = [$bytes, $under];
+			}
+		}
 		$this->_loose = $loose;
 		$this->_asRead = true;
 		$this->_raw = substr($iptc_block, $start, $end - $start);
@@ -708,20 +748,121 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			return $charset = $name;
 		}
 		if ($record > 1 && $metaType === self::TYPE_STRING) {
-			if ($this->_charsetUndeclared) {
-				return static::decodeUndeclared($value);
-			}
-			// Silenced: iconv raises a notice on bytes the charset does not hold, and the
-			// converter already answers with the text unconverted when that happens.
-			$text = static::hasIconv() ? @TUtf8Converter::toUTF8($value, $charset) : $value;
-			// Text is held as UTF-8.  A block that declares one set and holds another, or a
-			// conversion there was nothing to make with, leaves bytes that are not: read
-			// then as undeclared text is, where held as they were the first edit wrote
-			// the by-line, the copyright and the caption empty.
-			return preg_match('//u', $text) === 1 ? $text : static::decodeUndeclared($value);
+			return $this->decodeText($tag, $value, $this->_charsetUndeclared ? null : $charset);
 		}
 		return $value;
 	}
+
+	/**
+	 * Reads the text of a dataset as UTF-8, which is what text is held as.  A block that
+	 * declares one set and holds another leaves bytes that are not: read then as
+	 * undeclared text is, where held as they were the first edit wrote the by-line, the
+	 * copyright and the caption empty.
+	 *
+	 * Where there is nothing to convert with, text beyond ASCII in any set but UTF-8 is
+	 * held as what its bytes spell in another set, and that is not what it says.  The
+	 * bytes are noted, so that a write of the set puts them back and not the misreading
+	 * of them.  Where there is, a conversion that fails says the bytes are not of the set,
+	 * and the reading of last resort is all they have.
+	 * @param string $tag The canonical tag id.
+	 * @param string $value The value bytes.
+	 * @param ?string $charset The character set they are declared to be in, or null
+	 *   where the block names none.
+	 * @return string The text.
+	 */
+	private function decodeText(string $tag, string $value, ?string $charset): string
+	{
+		if ($charset !== null) {
+			$text = static::convertText($value, $charset, true);
+			if (preg_match('//u', $text) === 1) {
+				if (!$this->_converts && strcasecmp($charset, 'UTF-8') !== 0 && preg_match('/[\x80-\xFF]/', $value) === 1) {
+					$this->_unconverted[$tag][$text] = $value;
+				}
+				return $text;
+			}
+		}
+		$text = static::decodeUndeclared($value);
+		if (!$this->_converts && $text !== $value && !static::readsAsLatin1($value, $charset)) {
+			$this->_unconverted[$tag][$text] = $value;
+		}
+		return $text;
+	}
+
+	/**
+	 * Tells whether bytes read by the reading of last resort -- each byte a character of
+	 * Latin-1 -- were read as what they are, and so converted after all: where the set
+	 * they are in is Latin-1, or is Windows-1252 and none of them is one of the bytes the
+	 * two sets differ in.  The set is the one the block declares, or the one text that
+	 * declares nothing (or declares UTF-8 and is not UTF-8) is taken to be in.
+	 * @param string $value The value bytes.
+	 * @param ?string $charset The character set they are declared to be in, or null
+	 *   where the block names none.
+	 * @return bool Whether the text they were read as is the text they hold.
+	 */
+	protected static function readsAsLatin1(string $value, ?string $charset): bool
+	{
+		$set = strtoupper($charset === null || strcasecmp($charset, 'UTF-8') === 0 ? static::guessedCharset() : $charset);
+		return in_array($set, self::Latin1Names, true)
+			|| (in_array($set, self::Windows1252Names, true) && preg_match('/[\x80-\x9F]/', $value) !== 1);
+	}
+
+	/**
+	 * Names the character set text that declares none is taken to be in when it is not
+	 * UTF-8: the fallback character set -- or, where that is the ASCII or the UTF-8 such
+	 * bytes cannot be, Windows-1252.
+	 * @return string The name.
+	 */
+	protected static function guessedCharset(): string
+	{
+		$fallback = static::defaultCharset();
+		// ASCII cannot hold these bytes and they are not UTF-8, so neither is what they are in.
+		return in_array(strtoupper($fallback), ['ASCII', 'US-ASCII', 'UTF-8'], true) ? self::UndeclaredCharset : $fallback;
+	}
+
+	/**
+	 * Indicates whether text can be converted from one character set to another here:
+	 * whether there is an iconv, and one that converts.
+	 * @return bool Whether a conversion is to be had.
+	 */
+	protected static function canConvert(): bool
+	{
+		return static::convertText("\xC3\xA9", 'ISO-8859-1', false) === "\xE9";
+	}
+
+	/**
+	 * Answers the character set the set declares, where that is one this library can
+	 * name: the one its text is written in.
+	 * @return ?string The name, or null where the set declares none it can be written by.
+	 */
+	private function declaredName(): ?string
+	{
+		$declared = $this->_d[TIPTCTags::CodedCharacterSet] ?? null;
+		return $declared === null || static::encodeEscapeCharset((string) $declared) === null ? null : (string) $declared;
+	}
+
+	/**
+	 * Lists the text the set holds that was read with nothing to convert it by and is
+	 * still the text it was read as.
+	 * @param bool $every Whether to list all of it, and not only what was read under
+	 *   the character set the set declares now.
+	 * @return array<string, array<int, string>> The bytes each was read in, by tag id and
+	 *   by its place among the values of its dataset.
+	 */
+	private function findUnconverted(bool $every = false): array
+	{
+		$found = [];
+		$under = $this->declaredName();
+		foreach ($this->_unconverted as $id => $texts) {
+			foreach ((array) ($this->_d[$id] ?? []) as $index => $value) {
+				[$bytes, $declared] = $texts[(string) $value] ?? [null, null];
+				if ($bytes !== null && ($every || $declared === $under)) {
+					$found[$id][$index] = $bytes;
+				}
+			}
+		}
+		return $found;
+	}
+
 
 	/**
 	 * Decodes text whose block declares no character set.  The standard's default is
@@ -738,10 +879,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		if (preg_match('//u', $value) === 1) {
 			return $value;
 		}
-		$fallback = static::defaultCharset();
-		// ASCII cannot hold these bytes and they are not UTF-8, so neither is what they are in.
-		$sevenBit = in_array(strtoupper($fallback), ['ASCII', 'US-ASCII', 'UTF-8'], true);
-		$text = static::hasIconv() ? @TUtf8Converter::toUTF8($value, $sevenBit ? self::UndeclaredCharset : $fallback) : $value;
+		$text = static::convertText($value, static::guessedCharset(), true);
 		if (preg_match('//u', $text) === 1) {
 			return $text;
 		}
@@ -756,16 +894,18 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 
 	/**
 	 * Indicates whether any text of the application records holds a byte beyond ASCII.
+	 * @param array<string, array<int, string>> $held The text that is written as the bytes
+	 *   it was read in, which is not asked about: {@see findUnconverted()}.
 	 * @return bool Whether writing the set needs a character set to be declared.
 	 */
-	protected function holdsTextBeyondAscii(): bool
+	protected function holdsTextBeyondAscii(array $held = []): bool
 	{
 		foreach ($this->_d as $id => $values) {
 			if (self::TAG_MAP[$id][self::TYPE_KEY] !== self::TYPE_STRING || str_starts_with($id, '1#')) {
 				continue;
 			}
-			foreach ((array) $values as $value) {
-				if (preg_match('/[\x80-\xFF]/', (string) $value) === 1) {
+			foreach ((array) $values as $index => $value) {
+				if (!isset($held[$id][$index]) && preg_match('/[\x80-\xFF]/', (string) $value) === 1) {
 					return true;
 				}
 			}
@@ -845,7 +985,8 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * orientation in one -- and so is held to that: read as it lies, it holds whatever was
 	 * put there under its number.
 	 *
-	 * Text is fitted to the length and the characters of its dataset.  A number read from
+	 * Text is fitted to the length and the characters of its dataset, and a reference to
+	 * an object type or attribute to {@see fitReference() the form of one}.  A number read from
 	 * a value that is not the size of a number is no number, whatever its first bytes
 	 * spell; a character set designation is the escape sequences this library knows, and
 	 * a colour profile is a profile: each of those is held or is not, and one that is not
@@ -878,11 +1019,41 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				if (strlen($profile) < 132 || substr($profile, 36, 4) !== 'acsp' || unpack('N', $profile)[1] !== strlen($profile)) {
 					$found[$id] = null;
 				}
+			} elseif (isset(self::ReferenceDatasets[$id])) {
+				$fitted = $this->fitReference($id);
+				if ($fitted !== $value) {
+					$found[$id] = $fitted;
+				}
 			} elseif (($fitted = $this->fitDataset($id)) !== null) {
 				$found[$id] = $fitted;
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * Fits a reference dataset to the form IIM gives it: a number of so many digits, a
+	 * colon, and the name of that number.  The name may be in any language, so nothing
+	 * tells one from whatever else was put after the colon: it is kept where it is the
+	 * name IIM itself gives the number, and otherwise the number and its colon are what
+	 * the dataset is kept for.
+	 * @param string $id The tag id of one of the {@see ReferenceDatasets} the set holds.
+	 * @return null|array|string What the dataset holds in that form: null where none of
+	 *   it is a reference.
+	 */
+	private function fitReference(string $id): null|array|string
+	{
+		[$digits, $names] = self::ReferenceDatasets[$id];
+		$fitted = [];
+		foreach ((array) $this->_d[$id] as $value) {
+			if (preg_match('/^(\d{' . $digits . '}):(.*)$/Ds', (string) $value, $parts) === 1) {
+				$fitted[] = $parts[1] . ':' . (strcasecmp($names[$parts[1]] ?? '', $parts[2]) === 0 ? $parts[2] : '');
+			}
+		}
+		if ($fitted === []) {
+			return null;
+		}
+		return is_array($this->_d[$id]) ? $fitted : $fitted[0];
 	}
 
 	/**
@@ -942,7 +1113,9 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * had them, a repeated dataset's values together where the first of them stood.
 	 * @param null|bool|string $charset The fallback charset, or a bool standing in for $photoshopEncode.
 	 * @param bool $photoshopEncode Whether to wrap the result in a Photoshop 8BIM block (true for JPEG).
-	 * @throws TIOException When a character set is named and cannot hold the text.
+	 * @throws TIOException When a character set is named and cannot hold the text, or
+	 *   when the set holds text that was read with no iconv extension to convert it and
+	 *   can only be written whole by converting it.
 	 * @return string The IPTC binary block.
 	 */
 	public function toBinary(null|bool|string $charset = null, bool $photoshopEncode = true): string
@@ -968,14 +1141,24 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		// without saying so, a reader takes it for Latin-1.  A caller that names a
 		// character set for a set that declares none has chosen, and nothing is declared
 		// for it; text that set cannot hold is refused.
+		//
+		// Text that was read with nothing to convert it by is not the text it is held
+		// as, and is written as the bytes it was read in, under the declaration it was
+		// read with.  It cannot follow the set into UTF-8, and a set that would have to go
+		// there -- for text put beside it that its own character set cannot be shown to
+		// hold -- is not written: as UTF-8, the misreading of it was all the file kept.
 		$declared = $this->_d[TIPTCTags::CodedCharacterSet] ?? null;
 		$escape = $declared === null ? null : static::encodeEscapeCharset((string) $declared);
 		$target = $escape === null ? $charset : (string) $declared;
-		$text = $this->encodeDatasets($target);
+		$held = $this->findUnconverted();
+		$text = $this->encodeDatasets($target, $held);
 		if ($text === null && $escape === null && !$free) {
 			throw new TIOException('iptc_text_not_in_charset', $charset);
 		}
-		$unicode = $text === null || ($escape === null && $free && $this->holdsTextBeyondAscii());
+		$unicode = $text === null || ($escape === null && $free && $this->holdsTextBeyondAscii($held));
+		if ($unicode && $this->findUnconverted(true) !== []) {
+			throw new TIOException('iptc_text_unconverted', $target);
+		}
 		if ($unicode) {
 			$text = [];
 			$escape = (string) static::encodeEscapeCharset('UTF-8');
@@ -1025,11 +1208,13 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	/**
 	 * Answers the text of the application records as the bytes it has in a character set.
 	 * @param string $charset The character set.
+	 * @param array<string, array<int, string>> $held The bytes of the text that is
+	 *   written as it was read, and so not asked of the character set.
 	 * @return ?array<string, array<int, string>> The bytes of each text value, by tag id
 	 *   and by its place among the values of its dataset, or null when any of them cannot
 	 *   be written in that character set.
 	 */
-	protected function encodeDatasets(string $charset): ?array
+	protected function encodeDatasets(string $charset, array $held = []): ?array
 	{
 		$encoded = [];
 		foreach ($this->_d as $id => $values) {
@@ -1037,7 +1222,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				continue;
 			}
 			foreach (is_array($values) ? $values : [$values] as $index => $value) {
-				$bytes = static::encodeText((string) $value, $charset);
+				$bytes = $held[$id][$index] ?? static::encodeText((string) $value, $charset);
 				if ($bytes === null) {
 					return null;
 				}
@@ -1282,7 +1467,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	public function itemAt($key): mixed
 	{
-		if ($key = self::mapToIPTCTagId($key)) {
+		if ($key = self::keyToTagId($key)) {
 			return parent::itemAt($key);
 		}
 		return null;
@@ -1320,8 +1505,8 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	public function add($key, $value): mixed
 	{
-		if (!($mapped = self::mapToIPTCTagId($okey = $key))) {
-			throw new TInvalidDataValueException('iptc_not_a_valid_tagid', $okey);
+		if (!($mapped = self::keyToTagId($key))) {
+			throw new TInvalidDataValueException('iptc_not_a_valid_tagid', is_int($key) || is_string($key) ? (string) $key : get_debug_type($key));
 		}
 		$key = $mapped;
 		$metaType = self::TAG_MAP[$key][self::TYPE_KEY];
@@ -1487,6 +1672,57 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		$this->_declared = null;
 		$this->_misfit = [];
 		$this->_loose = 0;
+		$this->_unconverted = [];
+	}
+
+	/**
+	 * Merges datasets in, keeping existing ones and overwriting on a repeated key.  Each
+	 * pair goes through {@see add()}, so names resolve and values coerce as usual.  A
+	 * merge that is refused -- a key that is no dataset -- leaves the set as it was.
+	 * @param mixed $data The datasets to merge in: an array or a {@see \Traversable}.
+	 * @throws TInvalidDataTypeException When the data is neither.
+	 * @throws TInvalidDataValueException When a key of the data is not a dataset.
+	 */
+	public function mergeWith($data): void
+	{
+		$this->changeWhole(function () use ($data): bool {
+			parent::mergeWith($data);
+			// Text another set read with nothing to convert it by is no more the text it
+			// is held as here, and is written from here as the bytes that set read.
+			foreach ($data instanceof self ? $data->_unconverted : [] as $id => $texts) {
+				foreach ((array) ($this->_d[$id] ?? []) as $value) {
+					if (isset($texts[(string) $value])) {
+						$this->_unconverted[$id][(string) $value] = $texts[(string) $value];
+					}
+				}
+			}
+			return true;
+		});
+	}
+
+	/**
+	 * Makes a change of several steps whole or not at all: where a step is refused, the
+	 * set is put back as it was before the first of them, and the refusal passed on.
+	 * @param \Closure $change The change; it answers whether it was made.
+	 * @return bool What the change answered.
+	 */
+	private function changeWhole(\Closure $change): bool
+	{
+		$before = get_object_vars($this);
+		try {
+			$made = $change();
+		} catch (\Throwable $refusal) {
+			$made = false;
+		}
+		if (!$made) {
+			foreach ($before as $name => $held) {
+				$this->$name = $held;
+			}
+		}
+		if (isset($refusal)) {
+			throw $refusal;
+		}
+		return $made;
 	}
 
 	/**
@@ -1496,7 +1732,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	public function remove($key): mixed
 	{
-		if ($key = self::mapToIPTCTagId($key)) {
+		if ($key = self::keyToTagId($key)) {
 			if ($key === TIPTCTags::EnvelopeNumber && $this->contains(TIPTCTags::ServiceIdentifier) && $this->contains(TIPTCTags::DateSent)) {
 				$oldValue = $this[TIPTCTags::EnvelopeNumber];
 				$this[TIPTCTags::EnvelopeNumber] = self::computeEnvelopeNumber($this[TIPTCTags::ServiceIdentifier], $this[TIPTCTags::DateSent]);
@@ -1588,6 +1824,23 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		TIPTCTags::BitsPerComponent, TIPTCTags::MaximumDensityRange, TIPTCTags::GammaCompensatedValue,
 		TIPTCTags::SizeMode, TIPTCTags::MaxSubfileSize, TIPTCTags::ObjectSizeAnnounced, TIPTCTags::MaximumObjectSize,
 		TIPTCTags::ConfirmedObjectSize,
+	];
+
+	/**
+	 * @var array<string, array{0: int, 1: array<string, string>}> The datasets that refer
+	 *   to an entry of a list IIM keeps, each with the digits of its number and the names
+	 *   IIM gives the numbers: the object types and the object attributes.
+	 */
+	protected const ReferenceDatasets = [
+		TIPTCTags::ObjectTypeReference => [2, ['01' => 'News', '02' => 'Data', '03' => 'Advisory']],
+		TIPTCTags::ObjectAttributeReference => [3, [
+			'001' => 'Current', '002' => 'Analysis', '003' => 'Archive material', '004' => 'Background',
+			'005' => 'Feature', '006' => 'Forecast', '007' => 'History', '008' => 'Obituary', '009' => 'Opinion',
+			'010' => 'Polls and surveys', '011' => 'Profile', '012' => 'Results listings and statistics',
+			'013' => 'Side bar and supporting information', '014' => 'Summary', '015' => 'Transcript and verbatim',
+			'016' => 'Interview', '017' => 'From the scene', '018' => 'Retrospective', '019' => 'Statistics',
+			'020' => 'Update', '021' => 'Wrap-up', '022' => 'Press release',
+		]],
 	];
 
 	/**
@@ -1716,7 +1969,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	public function contains($key): bool
 	{
-		if ($key = self::mapToIPTCTagId($key)) {
+		if ($key = self::keyToTagId($key)) {
 			return parent::contains($key);
 		}
 		return false;
@@ -1818,19 +2071,24 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 
 	/**
 	 * Replaces the record set: clears every dataset, then reads a binary IPTC block or
-	 * merges another record set or traversable of datasets.  A null empties the set.
+	 * merges another record set or traversable of datasets.  A null empties the set.  A
+	 * replacement that is refused -- a block that does not parse, a list with a key that
+	 * is no dataset -- leaves the set as it was.
 	 * @param null|array|self|string|\Traversable $value The replacement IPTC data.
+	 * @throws TInvalidDataValueException When a key of the data is not a dataset.
 	 * @return bool Whether the replacement was stored (a binary block may fail to parse).
 	 */
 	public function setIPTC(null|string|self|array|\Traversable $value): bool
 	{
-		$this->clear();
-		if (is_string($value)) {
-			return $this->read($value);
-		} elseif ($value) {
-			$this->mergeWith($value);
-		}
-		return true;
+		return $this->changeWhole(function () use ($value): bool {
+			$this->clear();
+			if (is_string($value)) {
+				return $this->read($value);
+			} elseif ($value) {
+				$this->mergeWith($value);
+			}
+			return true;
+		});
 	}
 
 	/**

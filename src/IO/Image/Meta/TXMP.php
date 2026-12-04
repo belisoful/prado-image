@@ -18,6 +18,7 @@ use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\IPrivacyScrubbable;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\TComponent;
+use Prado\Util\TMultibyteString;
 
 /**
  * TXMP class.
@@ -198,10 +199,6 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	private array $_prefixes = [];
 
 	/**
-	 * @var string What the text of a packet may consist of: the characters XML 1.0 allows,
-	 *   as UTF-8.  Text that is not valid UTF-8 does not match at all.
-	 */
-	/**
 	 * @var int The most attributes one tag of a packet may have.  A packet written by any
 	 *   tool has a few hundred on its fullest: the parser of libxml2 before 2.12 compares
 	 *   each attribute of a tag with every other, so that 40,000 on one tag took it three
@@ -209,6 +206,39 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public const MaxAttributes = 4096;
 
+	/**
+	 * @var int The bytes of the {@see TImageFile::getMemoryBudget() memory budget} that pay
+	 *   for one byte a packet grows by when it is rewritten as UTF-8, which is the text it
+	 *   is opened as, scrubbed as and written back as.  A packet that is UTF-8 already is
+	 *   read from the bytes it lies in and costs what any other part of its file costs,
+	 *   which {@see TImageFile::BudgetBytesPerFileByte} pays for.  A packet in Latin-1 is
+	 *   as long again for every byte over 127, and one in UTF-16 half as long again where
+	 *   its text is of the scripts that take three bytes a character: that growth is in
+	 *   the text the packet is opened as, in the two copies a write holds, in the text the
+	 *   container then keeps and in the file composed.  Measured with a file that is one
+	 *   packet of 4 MiB of Latin-1, every byte of its text over 127, against one of the
+	 *   same length with none, each read, scrubbed of one property and written back: a
+	 *   byte of growth cost 2.0 bytes at the peak in a PNG, WebP, JPEG XL, AVI and TIFF
+	 *   file, 3.0 in a GIF and in a movie, and 4.0 in a JPEG whose packet lies in
+	 *   extension segments.  A packet of UTF-16 measured the same against one of UTF-8.
+	 */
+	public const BudgetBytesPerGrownByte = 4;
+
+	/**
+	 * @var int The most padding a packet may be {@see setPacketPadding() given}: a
+	 *   mebibyte, where the specification suggests two to four kilobytes.  The padding is
+	 *   written out as that many bytes, so a number that is no length of anything was a
+	 *   fatal error at the next write.
+	 */
+	public const MaxPacketPadding = 0x100000;
+
+	/** @var int The bytes of a packet that are re-encoded, or looked through, at a time. */
+	protected const BlockLength = 0x10000;
+
+	/**
+	 * @var string What the text of a packet may consist of: the characters XML 1.0 allows,
+	 *   as UTF-8.  Text that is not valid UTF-8 does not match at all.
+	 */
 	public const TextPattern = '/^[\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]*$/Du';
 
 	/**
@@ -314,13 +344,23 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * was not read.  The markup is counted in the text {@see normalizeText()} answers,
 	 * which is the text the parser is then given: UTF-8, with no XML declaration to say
 	 * it is anything else.
+	 *
+	 * Nor is one the {@see TImageFile::getMemoryBudget() memory budget} has no room to open
+	 * ({@see allowsOpening()}): a packet in Latin-1 or in UTF-16 is rewritten as UTF-8,
+	 * and what that makes it longer by is paid for out of the one budget, beside the bytes
+	 * of the file it was read out of.
+	 * @param ?int $held The bytes held that the packet was read out of: the length of a
+	 *   file read whole, with anything the container put together beside it to have the
+	 *   packet.  Null for a packet that is all there is, which is counted beside its own
+	 *   length, as is one in more bytes than the container says it holds.
 	 * @return false|static The parsed XMP, or false when the text is empty, is in no
 	 *   encoding a packet has, the XML does not parse, it declares a document type, it
-	 *   holds more markup than is read, or it carries no rdf:RDF element.
+	 *   holds more markup than is read, it would grow by more than the memory budget has
+	 *   room for, or it carries no rdf:RDF element.
 	 */
-	public static function parse(string $xml): false|static
+	public static function parse(string $xml, ?int $held = null): false|static
 	{
-		if (!static::hasDom()) {
+		if (!static::hasDom() || !static::allowsOpening($xml, $held)) {
 			return false;
 		}
 		$xml = static::normalizeText($xml);
@@ -340,9 +380,99 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		// said.  Given this library's own two kilobytes, a packet that had none came back
 		// from a scrub longer than it went in, and no longer fitted where it had lain.
 		$end = strrpos($xml, '<?xpacket end=');
-		$xmp->_packetPadding = $end === false ? 0 : max(0, $end - strlen(rtrim(substr($xml, 0, $end), " \t\r\n")) - 1);
+		$xmp->_packetPadding = $end === false ? 0 : max(0, static::countSpaceBefore($xml, $end) - 1);
 		$xmp->_writable = $end === false || substr($xml, $end + 15, 1) !== 'r';
 		return $xmp;
+	}
+
+	/**
+	 * Tells whether the {@see TImageFile::getMemoryBudget() memory budget} has room to open
+	 * a packet, beside the bytes it was read out of.  A packet that is not opened reads as
+	 * absent, and its container reports it as a carrier that was not read; this is how a
+	 * caller tells that one from text that is no packet.
+	 *
+	 * What opening costs is what the packet {@see growthOf() grows by} as UTF-8, at
+	 * {@see BudgetBytesPerGrownByte} a byte, and it is paid for out of what the budget has
+	 * left once the bytes held are paid for ({@see TImageFile::allowsCost()}).  So a packet
+	 * of UTF-8 is opened wherever the file it lies in is, a short packet in any encoding
+	 * nearly so, and megabytes of Latin-1 or UTF-16 only where the file leaves the room.
+	 * A process with no memory limit has no budget and opens every packet; a caller who
+	 * has {@see TImageFile::setMaxFileSize() set the file ceiling} has answered for the
+	 * bytes held, and only the growth is counted; and a larger
+	 * {@see TImageFile::setMemoryBudget() budget} opens a longer packet.
+	 * @param string $xml The packet text as it was stored.
+	 * @param ?int $held The bytes held that the packet was read out of; null for the
+	 *   packet's own length, which is also the least it is counted beside.
+	 * @return bool Whether the packet is opened.
+	 */
+	public static function allowsOpening(string $xml, ?int $held = null): bool
+	{
+		return TImageFile::allowsCost(static::growthOf($xml) * static::BudgetBytesPerGrownByte, max((int) $held, strlen($xml)));
+	}
+
+	/**
+	 * Says how many bytes longer a packet is as UTF-8 than as it was stored, at the most,
+	 * from what it opens with and without rewriting any of it.  Latin-1 grows by a byte
+	 * for each byte over 127, and those are counted.  UTF-16 grows by a byte for each unit
+	 * that takes three, and is taken to be made of those: half its length.  UTF-32 takes
+	 * four bytes for what UTF-8 writes in four or fewer, and UTF-8 is what it is.
+	 * @param string $xml The packet text as it was stored.
+	 * @return int The bytes of growth.
+	 */
+	protected static function growthOf(string $xml): int
+	{
+		foreach (self::UnicodeSignatures as $signature => [$width]) {
+			if (str_starts_with($xml, (string) $signature)) {
+				return $width === 2 ? intdiv(strlen($xml), 2) : 0;
+			}
+		}
+		$declared = static::readDeclaration($xml, str_starts_with($xml, "\xEF\xBB\xBF") ? 3 : 0);
+		if (!is_array($declared) || !in_array(strtoupper($declared[1]), self::LatinEncodings, true)) {
+			return 0;
+		}
+		return array_sum(array_slice(count_chars($xml, 0), 0x80));
+	}
+
+	/**
+	 * Reads the XML declaration a packet's text begins with, held to {@see DeclarationPattern}.
+	 * @param string $xml The text, as bytes of which `<` is one.
+	 * @param int $start Where in it a declaration would begin.
+	 * @return null|array{0: int, 1: string}|false Its length and the encoding it names,
+	 *   which is empty where it names none; null where the text does not begin with a
+	 *   declaration, and false where it begins with one the pattern does not allow.
+	 */
+	protected static function readDeclaration(string $xml, int $start): null|array|false
+	{
+		if (preg_match('/^<\?xml[ \t\r\n]/', substr($xml, $start, 6)) !== 1) {
+			return null;
+		}
+		// As far as its first `>`, which is where a declaration ends: the pattern allows
+		// none before that, so the text need not be copied to be matched from here.
+		if (preg_match(self::DeclarationPattern, substr($xml, $start, strcspn($xml, '>', $start) + 1), $match) !== 1) {
+			return false;
+		}
+		return [strlen($match[0]), $match[1] ?? ''];
+	}
+
+	/**
+	 * Counts the white space that ends at a place in a packet's text, a block at a time:
+	 * taken as one piece, the text before its trailer was copied whole to be measured.
+	 * @param string $xml The packet text.
+	 * @param int $end Where the white space ends.
+	 * @return int The bytes of white space before that place.
+	 */
+	protected static function countSpaceBefore(string $xml, int $end): int
+	{
+		$at = $end;
+		while ($at > 0) {
+			$from = max(0, $at - self::BlockLength);
+			$kept = strlen(rtrim(substr($xml, $from, $at - $from), " \t\r\n"));
+			$at = $from + $kept;
+			if ($kept > 0) {
+				break;
+			}
+		}
+		return $end - $at;
 	}
 
 	/**
@@ -366,6 +496,11 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * padding a writer of fixed-length fields leaves and are taken off; a zero byte with
 	 * anything else after it makes the text no packet, since the parser reads no further
 	 * than the first and what followed would be neither read nor counted.
+	 *
+	 * The text is made once.  What is to be taken off either end of it is found first and
+	 * taken off together, and text in another encoding is rewritten a block at a time into
+	 * the one string that is answered: made in steps, each a copy of the last, megabytes
+	 * of packet were held three times over while they were read.
 	 * @param string $xml The packet text as it was stored.
 	 * @return ?string The text as UTF-8 without its XML declaration, or null.
 	 */
@@ -374,7 +509,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$bits = 8;
 		foreach (self::UnicodeSignatures as $signature => [$width, $format, $skip]) {
 			if (str_starts_with($xml, (string) $signature)) {
-				$xml = static::decodeUnits(substr($xml, $skip), $width, $format);
+				$xml = static::decodeUnits($xml, $width, $format, $skip);
 				$bits = $width * 8;
 				break;
 			}
@@ -382,61 +517,85 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		if ($xml === null) {
 			return null;
 		}
-		if (str_starts_with($xml, "\xEF\xBB\xBF")) {
-			$xml = substr($xml, 3);
-		}
-		$zero = strpos($xml, "\0");
+		$start = str_starts_with($xml, "\xEF\xBB\xBF") ? 3 : 0;
+		$end = strlen($xml);
+		$zero = strpos($xml, "\0", $start);
 		if ($zero !== false) {
 			// Zero bytes after a packet are padding, and the parser has always stopped at
 			// the first.  With anything else behind it, a zero byte hides that from the
 			// parser and from the count alike.
-			if (strspn($xml, "\0 \t\r\n", $zero) !== strlen($xml) - $zero) {
+			if (strspn($xml, "\0 \t\r\n", $zero) !== $end - $zero) {
 				return null;
 			}
-			$xml = substr($xml, 0, $zero);
+			$end = $zero;
 		}
 		if (str_contains($xml, '<!DOCTYPE')) {
 			return null;
 		}
-		if (preg_match('/^<\?xml[ \t\r\n]/', $xml) === 1) {
-			if (preg_match(self::DeclarationPattern, $xml, $match) !== 1) {
+		$latin = false;
+		$declared = static::readDeclaration($xml, $start);
+		if ($declared === false) {
+			return null;
+		}
+		if ($declared !== null) {
+			$start += $declared[0];
+			$latin = $bits === 8 && in_array(strtoupper($declared[1]), self::LatinEncodings, true);
+			if (!$latin && preg_match($bits === 8 ? '/^(?:UTF-?8)?$/Di' : '/^(?:UTF-?' . $bits . '(?:[BL]E)?)?$/Di', $declared[1]) !== 1) {
 				return null;
 			}
-			$encoding = $match[1] ?? '';
-			$xml = substr($xml, strlen($match[0]));
-			if ($bits === 8 && in_array(strtoupper($encoding), self::LatinEncodings, true)) {
-				$xml = (string) preg_replace_callback(
-					'/[\x80-\xFF]/',
-					static fn (array $byte): string => chr(0xC0 | (ord($byte[0]) >> 6)) . chr(0x80 | (ord($byte[0]) & 0x3F)),
-					$xml,
-				);
-			} elseif (preg_match($bits === 8 ? '/^(?:UTF-?8)?$/Di' : '/^(?:UTF-?' . $bits . '(?:[BL]E)?)?$/Di', $encoding) !== 1) {
-				return null;
-			}
-			if (preg_match('/^<\?xml[ \t\r\n]/', $xml) === 1) {
+			if (static::readDeclaration($xml, $start) !== null) {
 				return null;   // the parser would take this one for the declaration
 			}
 		}
-		return $xml === '' ? null : $xml;   // DOMDocument::loadXML() throws a \ValueError on an empty source
+		if ($start >= $end) {
+			return null;   // DOMDocument::loadXML() throws a \ValueError on an empty source
+		}
+		if ($latin) {
+			return static::encodeLatin($xml, $start, $end - $start);
+		}
+		return $end - $start === strlen($xml) ? $xml : substr($xml, $start, $end - $start);
+	}
+
+	/**
+	 * Rewrites Latin-1 text as UTF-8, a block at a time and without an extension: a byte
+	 * over 127 is the character of that number, which UTF-8 writes in two bytes.
+	 * @param string $text The text that holds it.
+	 * @param int $offset Where in that text it begins.
+	 * @param int $length Its length in bytes.
+	 * @return string The text as UTF-8.
+	 */
+	protected static function encodeLatin(string $text, int $offset, int $length): string
+	{
+		$pairs = [];
+		for ($byte = 0x80; $byte <= 0xFF; $byte++) {
+			$pairs[chr($byte)] = chr(0xC0 | $byte >> 6) . chr(0x80 | $byte & 0x3F);
+		}
+		$encoded = '';
+		for ($end = $offset + $length; $offset < $end; $offset += self::BlockLength) {
+			$encoded .= strtr(substr($text, $offset, min(self::BlockLength, $end - $offset)), $pairs);
+		}
+		return $encoded;
 	}
 
 	/**
 	 * Rewrites UTF-16 or UTF-32 text as UTF-8, a block at a time and without an extension.
-	 * @param string $text The text, after any byte order mark.
+	 * @param string $text The text.
 	 * @param int $width The bytes of one code unit: 2 or 4.
 	 * @param string $format The {@see unpack()} code of one unit in the text's byte order.
+	 * @param int $offset Where in the text its units begin, which is after any byte order
+	 *   mark. Default 0.
 	 * @return ?string The text as UTF-8, or null when it is not whole units, a surrogate
 	 *   stands without its pair, or a unit is no character.
 	 */
-	protected static function decodeUnits(string $text, int $width, string $format): ?string
+	protected static function decodeUnits(string $text, int $width, string $format, int $offset = 0): ?string
 	{
 		$length = strlen($text);
-		if ($length % $width !== 0) {
+		if (($length - $offset) % $width !== 0) {
 			return null;
 		}
-		$decoded = [];
+		$decoded = '';
 		$high = null;
-		for ($offset = 0; $offset < $length; $offset += 8192) {
+		for (; $offset < $length; $offset += 8192) {
 			$block = '';
 			foreach (unpack($format . '*', substr($text, $offset, 8192)) as $unit) {
 				if ($high !== null) {
@@ -458,9 +617,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 					default => chr(0xF0 | $unit >> 18) . chr(0x80 | $unit >> 12 & 0x3F) . chr(0x80 | $unit >> 6 & 0x3F) . chr(0x80 | $unit & 0x3F),
 				};
 			}
-			$decoded[] = $block;
+			$decoded .= $block;   // the one string: gathered as a list, the blocks were all held again while they were joined
 		}
-		return $high === null ? implode('', $decoded) : null;
+		return $high === null ? $decoded : null;
 	}
 
 	/**
@@ -483,8 +642,13 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			return false;
 		}
 		if ($attributes > static::MaxAttributes) {
-			foreach (explode('<', $xml) as $tag) {
-				if (substr_count($tag, '=') > static::MaxAttributes) {
+			// From one `<` to the next, counted where the text lies: cut into its tags, the
+			// packet was held a second time, with a string for every tag.
+			$length = strlen($xml);
+			for ($at = 0; $at < $length; $at = $next) {
+				$next = strpos($xml, '<', $at + 1);
+				$next = $next === false ? $length : $next;
+				if (substr_count($xml, '=', $at, $next - $at) > static::MaxAttributes) {
 					return false;
 				}
 			}
@@ -524,10 +688,14 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Sets the whitespace padding {@see toPacketText()} appends, which lets an editor
 	 * grow the packet in place.
-	 * @param int $value The padding in bytes.
+	 * @param int $value The padding in bytes; a negative number is none.
+	 * @throws TInvalidDataValueException When it is more than {@see MaxPacketPadding}.
 	 */
 	public function setPacketPadding(int $value): void
 	{
+		if ($value > static::MaxPacketPadding) {
+			throw new TInvalidDataValueException('xmp_padding_too_long', static::MaxPacketPadding, $value);
+		}
 		$this->_packetPadding = max(0, $value);
 	}
 
@@ -580,7 +748,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * has no way to write (a NUL, most control characters).  Written anyway, the first
 	 * makes the whole packet unreadable and the second cuts the text short, and neither
 	 * says so.  An array is checked through: its items, and the names of a structure's
-	 * fields.
+	 * fields.  And what is not text is refused where it has no way to be written as text:
+	 * an object, and a number that is none -- written anyway, the first was an error of
+	 * PHP's own after the old value had gone, and the second its warning.
 	 * @param mixed $value The value about to be written.
 	 * @param bool $namesFields Whether the string keys of an array are field names, as
 	 *   they are everywhere but in a language alternative. Default true.
@@ -600,13 +770,36 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		if (is_string($value) && preg_match(self::TextPattern, $value) !== 1) {
 			throw new TInvalidDataValueException('xmp_text_invalid');
 		}
+		if (is_float($value) ? !is_finite($value) : $value !== null && !is_scalar($value)) {
+			throw new TInvalidDataValueException('xmp_value_invalid');
+		}
+	}
+
+	/**
+	 * Refuses a language alternative that holds, for any language, what cannot be written
+	 * as its text: what {@see assertValue()} refuses of a value, and an array, which is a
+	 * value elsewhere and here was written as the word PHP has for one, with its warning.
+	 * @param array<int|string, mixed> $values The language to text map, as a caller gave it.
+	 * @throws TInvalidDataValueException When a language or its text cannot be written.
+	 */
+	protected static function assertAlternatives(array $values): void
+	{
+		self::assertValue($values, false);
+		foreach ($values as $text) {
+			if (is_array($text)) {
+				throw new TInvalidDataValueException('xmp_alternative_invalid');
+			}
+		}
 	}
 
 	/**
 	 * Refuses a name no XML element, attribute or prefix can have.  The pattern says what
 	 * a name is made of; which letters and digits those are is the XML library's to say,
 	 * and it is asked, since a name it refuses when the property is made is refused after
-	 * the old value has gone.
+	 * the old value has gone.  It is asked twice, to make an element of the name and then
+	 * to read that element back, because it reads by rules of its own: a name longer than
+	 * its parser takes (fifty thousand bytes, in the one this was written against) was
+	 * made into a packet that no longer read.
 	 * @param string $name The property name, field name or prefix.
 	 * @throws TInvalidDataValueException When it is not a name.
 	 */
@@ -614,30 +807,93 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	{
 		$named = preg_match(self::NamePattern, $name) === 1;
 		if ($named) {
+			$probe = new \DOMDocument();
 			try {
-				(new \DOMDocument())->createElementNS('urn:x', 'x:' . $name);
+				$named = static::isReadable((string) $probe->saveXML($probe->createElementNS('urn:x', 'x:' . $name)));
 			} catch (\DOMException) {
 				$named = false;
 			}
 		}
 		if (!$named) {
-			throw new TInvalidDataValueException('xmp_name_invalid', $name);
+			throw new TInvalidDataValueException('xmp_name_invalid', strlen($name) > 64 ? TMultibyteString::cut($name, 0, 64) . '...' : $name);
 		}
 	}
 
 	/**
 	 * Refuses a namespace that is empty, is not text a packet can hold, or is one of the
 	 * two XML keeps for itself: nothing but `xml:lang` and its like is in the first, and
-	 * nothing but a namespace declaration in the second.
+	 * nothing but a namespace declaration in the second.  And one that would not be read
+	 * back as it was written: the XML library is asked, as it is {@see assertName() of a
+	 * name}, by declaring the namespace and reading the declaration.  The one this was
+	 * written against writes a declaration as it holds it, so that an `&` in one made the
+	 * packet unreadable, and one written as `&amp;` came back another namespace, under
+	 * which the property was not found.
 	 * @param string $namespace The namespace URI.
 	 * @throws TInvalidDataValueException When it cannot name a schema.
 	 */
 	protected static function assertNamespace(string $namespace): void
 	{
-		if (preg_match(self::TextPattern, $namespace) !== 1 || preg_match('/^\S+$/u', $namespace) !== 1
-			|| $namespace === self::NS_XML || $namespace === self::NS_XMLNS) {
+		$named = preg_match(self::TextPattern, $namespace) === 1 && preg_match('/^\S+$/u', $namespace) === 1
+			&& $namespace !== self::NS_XML && $namespace !== self::NS_XMLNS;
+		if ($named && !isset(self::Prefixes[$namespace])) {
+			$probe = new \DOMDocument();
+			$read = static::readXml(static::escapeDeclarations((string) $probe->saveXML($probe->createElementNS($namespace, 'x:x'))));
+			$named = $read !== null && $read->documentElement->namespaceURI === $namespace;
+		}
+		if (!$named) {
 			throw new TInvalidDataValueException('xmp_namespace_invalid', $namespace);
 		}
+	}
+
+	/**
+	 * Reads text as XML, saying nothing where it is none.
+	 * @param string $xml The text.
+	 * @return ?\DOMDocument The document, or null when the XML library does not parse the
+	 *   text; no text at all is not XML.
+	 */
+	protected static function readXml(string $xml): ?\DOMDocument
+	{
+		if ($xml === '') {
+			return null;   // DOMDocument::loadXML() throws a \ValueError on an empty source
+		}
+		$read = new \DOMDocument();
+		$useErrors = libxml_use_internal_errors(true);
+		$loaded = $read->loadXML($xml);
+		libxml_clear_errors();
+		libxml_use_internal_errors($useErrors);
+		return $loaded ? $read : null;
+	}
+
+	/**
+	 * Tells whether text is XML that reads.
+	 * @param string $xml The text.
+	 * @return bool Whether the XML library parses it.
+	 */
+	protected static function isReadable(string $xml): bool
+	{
+		return static::readXml($xml) !== null;
+	}
+
+	/**
+	 * Escapes the `<` of every namespace declaration in XML the library under this class
+	 * has written.  It writes the text of an element and the value of an attribute
+	 * escaped, and a namespace declaration as it holds it: a packet that declared
+	 * `xmlns:a="urn:&lt;x&gt;"`, which is XML, was written back with `urn:<x>`, which is
+	 * not, and nothing read it again.  In what that library writes a start tag holds a
+	 * `<` after its first in no other place, so each tag is found whole, its quoted values
+	 * with it, and comments, character data sections and processing instructions are
+	 * stepped over as what they are.
+	 * @param string $xml The XML as it was serialized.
+	 * @return string The XML with its declarations as XML; no text at all where the text
+	 *   could not be gone through, which nothing then takes for XML that reads.
+	 */
+	protected static function escapeDeclarations(string $xml): string
+	{
+		return (string) preg_replace_callback(
+			'/<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<[^<>"\'!?\/][^<>"\']*+(?:(?:"[^"]*+"|\'[^\']*+\')[^<>"\']*+)*+>/s',
+			static fn (array $tag): string => $tag[0][1] === '!' || $tag[0][1] === '?' ? $tag[0] : '<' . str_replace('<', '&lt;', substr($tag[0], 1)),
+			$xml,
+		);
 	}
 
 	/**
@@ -956,6 +1212,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * @param string $name The property local name.
 	 * @param mixed $value The item value (a string, a structure array, or a nested array).
 	 * @param string $arrayType The array form to create: 'Bag', 'Seq', or 'Alt'. Default 'Bag'.
+	 * @throws TInvalidDataValueException When the item is what {@see setProperty()} refuses.
 	 */
 	public function addArrayItem(string $namespace, string $name, mixed $value, ?string $arrayType = null): void
 	{
@@ -1033,12 +1290,14 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * @param string $namespace The property namespace URI.
 	 * @param string $name The property local name.
 	 * @param array<string, string> $values The language to text map.
+	 * @throws TInvalidDataValueException When the namespace or the name is none, or a text
+	 *   is one a packet cannot hold or is no text at all.
 	 */
 	public function setLangAlt(string $namespace, string $name, array $values): void
 	{
 		self::assertNamespace($namespace);
 		self::assertName($name);
-		self::assertValue($values, false);   // before anything is removed: a refusal leaves the packet as it was
+		self::assertAlternatives($values);   // before anything is removed: a refusal leaves the packet as it was
 		$this->removeProperty($namespace, $name);
 		if ($values === []) {
 			return;
@@ -1293,7 +1552,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * @var array<int, array<int, array{0: string, 1: string}>> The XMP properties each
 	 *   {@see TPrivacyCategory} flag removes, as [namespace, property] pairs — the same
-	 *   facts the EXIF and IPTC scrubs remove, in their XMP schema homes.
+	 *   facts the EXIF and IPTC scrubs remove, in their XMP schema homes.  A name that is
+	 *   the field of a structure is removed by its own category wherever it lies
+	 *   ({@see classifyFields()}): the program and the time of an event in
+	 *   `xmpMM:History`, which is itself an identifier's.  Of the dynamic media namespace
+	 *   the names here are the ones that identify; what it says of the sound and the
+	 *   frames is left of unknown purpose, which reports it and removes it with the rest.
 	 */
 	protected const PrivacyProperties = [
 		TPrivacyCategory::Location => [
@@ -1307,7 +1571,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_PHOTOSHOP, 'City'], [self::NS_PHOTOSHOP, 'State'], [self::NS_PHOTOSHOP, 'Country'],
 			[self::NS_IPTC_CORE, 'Location'], [self::NS_IPTC_CORE, 'CountryCode'],
 			[self::NS_IPTC_EXT, 'LocationCreated'], [self::NS_IPTC_EXT, 'LocationShown'],
-			[self::NS_DC, 'coverage'],
+			[self::NS_DC, 'coverage'], [self::NS_DM, 'shotLocation'],
 		],
 		TPrivacyCategory::Author => [
 			[self::NS_DC, 'creator'], [self::NS_DC, 'rights'], [self::NS_DC, 'publisher'], [self::NS_DC, 'contributor'],
@@ -1327,6 +1591,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_EXIF, 'CameraOwnerName'], [self::NS_EXIFEX, 'CameraOwnerName'],
 			[self::NS_EXIFEX, 'Photographer'], [self::NS_EXIFEX, 'ImageEditor'],
 			[self::NS_EXIF_AUX, 'OwnerName'], [self::NS_XMP, 'Author'], [self::NS_PDF, 'Author'],
+			// Who made a recording, and who changed a version of a document.
+			[self::NS_DM, 'artist'], [self::NS_DM, 'composer'], [self::NS_DM, 'director'], [self::NS_DM, 'directorPhotography'],
+			[self::NS_DM, 'engineer'], [self::NS_DM, 'client'], [self::NS_DM, 'copyright'], [self::NS_STVER, 'modifier'],
 		],
 		TPrivacyCategory::Description => [
 			[self::NS_DC, 'title'], [self::NS_DC, 'description'], [self::NS_DC, 'subject'],
@@ -1344,6 +1611,14 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_CRS, 'MaskName'], [self::NS_CRS, 'NegativeCachePath'],
 			[self::NS_DC, 'relation'], [self::NS_DC, 'source'], [self::NS_XMP, 'BaseURL'],
 			[self::NS_PDF, 'Keywords'], [self::NS_PDF, 'Title'], [self::NS_PDF, 'Subject'],
+			[self::NS_EXIFEX, 'ImageTitle'],
+			// What a recording, its shot, its tape and its project are called, what was noted
+			// of them, and where on the writer's disk the files beside it were kept.
+			[self::NS_DM, 'logComment'], [self::NS_DM, 'comment'], [self::NS_DM, 'album'], [self::NS_DM, 'genre'],
+			[self::NS_DM, 'scene'], [self::NS_DM, 'shotName'], [self::NS_DM, 'shotDay'], [self::NS_DM, 'projectName'],
+			[self::NS_DM, 'projectRef'], [self::NS_DM, 'tapeName'], [self::NS_DM, 'altTapeName'], [self::NS_DM, 'lyrics'],
+			[self::NS_DM, 'cameraLabel'], [self::NS_DM, 'instrument'], [self::NS_DM, 'absPeakAudioFilePath'],
+			[self::NS_DM, 'relativePeakAudioFilePath'], [self::NS_STVER, 'comments'], [self::NS_STREF, 'filePath'],
 		],
 		TPrivacyCategory::CameraModel => [
 			[self::NS_TIFF, 'Make'], [self::NS_TIFF, 'Model'],
@@ -1356,6 +1631,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_CRS, 'LensProfileMatchKeyCameraModelName'], [self::NS_CRS, 'LensProfileMatchKeyExifMake'],
 			[self::NS_CRS, 'LensProfileMatchKeyExifModel'], [self::NS_CRS, 'LensProfileMatchKeyLensID'],
 			[self::NS_CRS, 'LensProfileMatchKeyLensInfo'], [self::NS_CRS, 'LensProfileMatchKeyLensName'],
+			[self::NS_DM, 'cameraModel'],
 		],
 		TPrivacyCategory::SerialNumber => [
 			[self::NS_EXIF, 'BodySerialNumber'], [self::NS_EXIF, 'LensSerialNumber'], [self::NS_EXIF, 'ImageUniqueID'],
@@ -1365,9 +1641,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_MM, 'DerivedFrom'], [self::NS_MM, 'History'], [self::NS_MM, 'Ingredients'],
 			[self::NS_MM, 'Pantry'], [self::NS_MM, 'ManageTo'], [self::NS_MM, 'ManageUI'], [self::NS_MM, 'Manager'],
 			[self::NS_MM, 'ManagedFrom'], [self::NS_MM, 'RenditionOf'], [self::NS_MM, 'VersionID'], [self::NS_MM, 'Versions'],
-			[self::NS_IPTC_EXT, 'DigitalImageGUID'], [self::NS_IPTC_EXT, 'RegistryId'],
+			[self::NS_EXIFEX, 'ImageUniqueID'],
+			// The identifier of the digital image under the name its schema gives it, and
+			// under the one a widely used tool shows it by.
+			[self::NS_IPTC_EXT, 'DigImageGUID'], [self::NS_IPTC_EXT, 'DigitalImageGUID'], [self::NS_IPTC_EXT, 'RegistryId'],
 			[self::NS_DC, 'identifier'], [self::NS_XMP, 'Identifier'],
 			[self::NS_CRS, 'UUID'], [self::NS_CRS, 'CorrectionSyncID'], [self::NS_CRS, 'MaskSyncID'],
+			// The fields of an event and of a reference that identify, wherever they lie.
+			[self::NS_STEVT, 'instanceID'], [self::NS_STREF, 'instanceID'], [self::NS_STREF, 'documentID'],
+			[self::NS_STREF, 'originalDocumentID'],
 		],
 		TPrivacyCategory::Timestamp => [
 			[self::NS_XMP, 'CreateDate'], [self::NS_XMP, 'ModifyDate'], [self::NS_XMP, 'MetadataDate'],
@@ -1376,6 +1658,11 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_EXIFEX, 'OffsetTime'], [self::NS_EXIFEX, 'OffsetTimeOriginal'], [self::NS_EXIFEX, 'OffsetTimeDigitized'],
 			[self::NS_TIFF, 'DateTime'], [self::NS_PHOTOSHOP, 'DateCreated'],
 			[self::NS_DC, 'date'], [self::NS_GPANO, 'FirstPhotoDate'], [self::NS_GPANO, 'LastPhotoDate'],
+			[self::NS_DM, 'shotDate'], [self::NS_DM, 'releaseDate'], [self::NS_DM, 'videoModDate'], [self::NS_DM, 'audioModDate'],
+			[self::NS_DM, 'metadataModDate'],
+			// When an event of a document's history took place, and when a version or a
+			// file it refers to was last changed: fields of structures, removed where they lie.
+			[self::NS_STEVT, 'when'], [self::NS_STREF, 'lastModifyDate'], [self::NS_STVER, 'modifyDate'],
 		],
 		TPrivacyCategory::Software => [
 			[self::NS_XMP, 'CreatorTool'], [self::NS_TIFF, 'Software'],
@@ -1386,6 +1673,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_EXIFEX, 'RAWDevelopingSoftware'], [self::NS_EXIFEX, 'ImageEditingSoftware'], [self::NS_EXIFEX, 'MetadataEditingSoftware'],
 			[self::NS_GPANO, 'CaptureSoftware'], [self::NS_GPANO, 'StitchingSoftware'],
 			[self::NS_X, 'xmptk'],   // the toolkit that wrote the packet, on its outermost element
+			[self::NS_STEVT, 'softwareAgent'],   // the program behind an event of a document's history
 		],
 		TPrivacyCategory::MakerNote => [
 			[self::NS_EXIF, 'MakerNote'],
@@ -1683,8 +1971,8 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * text beside the fields of a structure -- is not this property's, and the property
 	 * is then no longer one this class knows.
 	 * @param \DOMElement $property The property element.
-	 * @param array<int, array{0: \DOMNode, 1: int, 2: ?string, 3?: true}> $found What
-	 *   {@see classifyNodes()} has found, to which the fields a category removes are added.
+	 * @param array<int, array{0: \DOMNode, 1: int, 2: ?string, 3?: true, within?: int}> $found
+	 *   What {@see classifyNodes()} has found, to which the fields a category removes are added.
 	 * @return bool Whether the property holds to its definition.
 	 */
 	protected static function classifyHeld(\DOMElement $property, array &$found): bool
@@ -1727,12 +2015,64 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 						$sound = false;
 					} else {
 						$found[] = [$child, $held, null];
+						self::classifyFields($child, $held, $found);
 					}
 				}
 			}
 			$sound = $sound && ($elements > 0 ? trim($text) === '' : self::isSettingText($field->namespaceURI . ' ' . $field->localName, $text));
 		}
 		return $sound;
+	}
+
+	/**
+	 * Goes through a property that is not kept for the fields in it that another category
+	 * removes.  A field of a structure belongs to its own category wherever it lies: the
+	 * history of a document is an identifier's and is removed whole as one, but the
+	 * program an event of it names is software and the time of it a time, and a scrub of
+	 * either left both where they were, in a property it had no reason to remove.  So does
+	 * a field held in a property of no known purpose.  What is found is noted with the
+	 * categories of everything it lies in, since removed with any of those it is not
+	 * removed, or counted, again.
+	 * @param \DOMElement $property The property, or a field of one, that a category removes.
+	 * @param int $within The {@see TPrivacyCategory} flags that remove it, or what it lies in.
+	 * @param array<int, array{0: \DOMNode, 1: int, 2: ?string, 3?: true, within?: int}> $found
+	 *   What {@see classifyNodes()} has found, to which the fields are added.
+	 */
+	protected static function classifyFields(\DOMElement $property, int $within, array &$found): void
+	{
+		$pending = [[$property, $within]];
+		while ($pending !== []) {
+			[$node, $within] = array_pop($pending);
+			foreach ($node->attributes as $attribute) {
+				$held = self::fieldCategory($attribute) & ~$within;
+				if ($held !== 0) {
+					$found[] = [$attribute, $held, null, 'within' => $within];
+				}
+			}
+			foreach ($node->childNodes as $child) {
+				if ($child instanceof \DOMElement) {
+					$held = self::fieldCategory($child) & ~$within;
+					if ($held !== 0) {
+						$found[] = [$child, $held, null, 'within' => $within];
+					}
+					$pending[] = [$child, $within | $held];
+				}
+			}
+		}
+	}
+
+	/**
+	 * Says which category removes a field of a structure, if one does.
+	 * @param \DOMAttr|\DOMElement $field The field: an element or an attribute.
+	 * @return int The {@see TPrivacyCategory} flags, or 0 for a field that is kept, is of
+	 *   no known purpose or is part of the syntax of a value.
+	 */
+	protected static function fieldCategory(\DOMElement|\DOMAttr $field): int
+	{
+		if ($field->namespaceURI === null || $field->namespaceURI === self::NS_RDF || $field->namespaceURI === self::NS_XML) {
+			return 0;
+		}
+		return self::propertyCategory($field->namespaceURI, $field->localName) & ~TPrivacyCategory::UnknownBlock;
 	}
 
 	/**
@@ -1871,10 +2211,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * two processing instructions that wrap a packet are its own, at the top of the
 	 * document and saying what {@see WrapperPattern} allows; one that says more, or
 	 * stands anywhere else, is not.
-	 * @return array<int, array{0: \DOMNode, 1: int, 2: ?string, 3?: true}> For each: the
-	 *   node; the {@see TPrivacyCategory} flag; for a property of an `rdf:Description`, its
-	 *   namespace, a space and its name, which one property stated twice shares; and
-	 *   true for a property that is known and holds more than it is defined to.
+	 * @return array<int, array{0: \DOMNode, 1: int, 2: ?string, 3?: true, within?: int}> For
+	 *   each: the node; the {@see TPrivacyCategory} flag; for a property of an
+	 *   `rdf:Description`, its namespace, a space and its name, which one property stated
+	 *   twice shares; true for a property that is known and holds more than it is defined
+	 *   to; and, for a field found in a property that is not kept
+	 *   ({@see classifyFields()}), the flags that remove what it lies in.
 	 */
 	protected function classifyNodes(): array
 	{
@@ -1933,6 +2275,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 				$category = self::propertyCategory($property->namespaceURI, $property->localName);
 				if ($category !== 0) {
 					$found[] = [$property, $category, $property->namespaceURI . ' ' . $property->localName];
+					self::classifyFields($property, $category, $found);
 					continue;
 				}
 				// Kept: what it holds is its own, but for a field that is a property a
@@ -1966,8 +2309,10 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = [];
-		foreach ($this->classifyNodes() as $index => [$node, $category, $property]) {
-			if (($category & $types) === 0) {
+		foreach ($this->classifyNodes() as $index => $found) {
+			[$node, $category, $property] = $found;
+			// A field goes with the property it lies in where that is removed, and is not one more.
+			if (($category & $types) === 0 || (($found['within'] ?? 0) & $types) !== 0) {
 				continue;
 			}
 			$removed[$property ?? $index] = true;
@@ -1982,9 +2327,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		// After the nodes have gone: a namespace is loose once nothing is left that uses it.
 		$loose = ($types & TPrivacyCategory::UnknownBlock) === 0 ? 0 : $this->findLooseMarkup();
 		if ($loose > 0) {
-			$length = strlen($this->toXml());
+			$length = strlen($this->serialize());
 			$this->rebuild();
-			$this->_packetPadding = max(0, $this->_packetPadding - max(0, strlen($this->toXml()) - $length));
+			$this->_packetPadding = max(0, $this->_packetPadding - max(0, strlen($this->serialize()) - $length));
 		}
 		return count($removed) + $loose;
 	}
@@ -2003,13 +2348,19 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * @param null|array|bool|float|int|string $value The value, or null to remove.
 	 * @param ?string $arrayType The collection form for list arrays: 'Bag', 'Seq', or
 	 *   'Alt'; null takes the schema's form, falling back to 'Bag'.
+	 * @throws TInvalidDataValueException When the namespace or the name is one no packet can
+	 *   have, or the value holds what cannot be written: text that is not UTF-8 or holds a
+	 *   character XML has none of, a field name that is no name, a number that is not
+	 *   finite, or anything that is neither text, a number, a boolean nor an array of those.
 	 */
 	public function setProperty(string $namespace, string $name, null|string|int|float|bool|array $value, ?string $arrayType = null): void
 	{
 		self::assertNamespace($namespace);
 		self::assertName($name);
-		if ($value !== null && ($arrayType !== null || !TXMPSchemas::isLangAlt($namespace, $name))) {
-			self::assertValue($value);   // before anything is removed: a refusal leaves the packet as it was
+		if ($value !== null) {
+			// Before anything is removed: a refusal leaves the packet as it was.  The keys of
+			// a language alternative are languages, and those of anything else field names.
+			self::assertValue($value, $arrayType !== null || !TXMPSchemas::isLangAlt($namespace, $name));
 		}
 		if ($value !== null && $arrayType === null && TXMPSchemas::isLangAlt($namespace, $name)) {
 			$this->setLangAlt($namespace, $name, $this->langMap(is_array($value) ? $value : (string) $value));
@@ -2225,6 +2576,8 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Normalizes a language-alternative argument to a language map.
 	 * @param null|array|string $value The text, a language map, or null.
+	 * @throws TInvalidDataValueException When a text is one a packet cannot hold, or is a
+	 *   number that is not finite or an object.
 	 * @return array<string, string> The language map (empty for null).
 	 */
 	protected function langMap(null|string|array $value): array
@@ -2232,6 +2585,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		if ($value === null) {
 			return [];
 		}
+		self::assertValue($value, false);   // before a number that is none is made text of
 		if (is_string($value)) {
 			return [self::DefaultLanguage => $value];
 		}
@@ -2244,12 +2598,48 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * Serializes the packet body (the x:xmpmeta element, no xpacket wrapper).
+	 * Serializes the packet body (the x:xmpmeta element, no xpacket wrapper), and hands
+	 * back nothing that does not read ({@see assertReadable()}).
+	 * @throws TIOException When the packet cannot be written as XML that reads back.
 	 * @return string The RDF/XML.
 	 */
 	public function toXml(): string
 	{
+		return static::assertReadable($this->serialize());
+	}
+
+	/**
+	 * Serializes the packet body as the XML library writes it, unread.
+	 * @return string The text, which {@see toXml()} holds to being XML.
+	 */
+	private function serialize(): string
+	{
 		return (string) $this->_dom->saveXML($this->_dom->documentElement);
+	}
+
+	/**
+	 * Holds what is about to be handed back to being XML that reads.  What the XML library
+	 * wrote is read once before it is answered: where that fails, the namespace
+	 * declarations are {@see escapeDeclarations() written as XML}, which is the one thing
+	 * that library is known to write otherwise, and the text is read again.  A packet that
+	 * still does not read is not written at all, since a file given it holds metadata no
+	 * reader can open and no later scrub can reach: a name or a value the parser has a
+	 * limit for, or what a caller put in the {@see getDom() DOM} with its own hands.  The
+	 * cost is one parse of the packet for each time it is written.
+	 * @param string $xml The text as it was serialized.
+	 * @throws TIOException When it cannot be made XML that reads back.
+	 * @return string The text, as it was or with its declarations escaped.
+	 */
+	protected static function assertReadable(string $xml): string
+	{
+		if (static::isReadable($xml)) {
+			return $xml;
+		}
+		$xml = static::escapeDeclarations($xml);
+		if (!static::isReadable($xml)) {
+			throw new TIOException('xmp_packet_unreadable');
+		}
+		return $xml;
 	}
 
 	/**
@@ -2258,6 +2648,8 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * padding, and the end instruction — `end="w"` for a writable packet, `end="r"`
 	 * for a read-only one.
 	 * @param bool $pad Whether to append the {@see getPacketPadding() padding}. Default true.
+	 * @throws TIOException When the packet cannot be written as XML that reads back
+	 *   ({@see assertReadable()}).
 	 * @return string The packet text.
 	 */
 	public function toPacketText(bool $pad = true): string
@@ -2268,10 +2660,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			$padding = str_repeat(str_repeat(' ', 63) . "\n", intdiv($this->_packetPadding, 64))
 				. ($this->_packetPadding % 64 > 0 ? str_repeat(' ', $this->_packetPadding % 64 - 1) . "\n" : '');
 		}
-		return "<?xpacket begin=\"\u{FEFF}\" id=\"" . self::XPACKET_ID . "\"?>\n"
-			. $this->toXml() . "\n"
+		// Read as the whole it is handed back as: the parser has limits that depend on
+		// what follows, so that the body alone can read where the packet does not.
+		return static::assertReadable("<?xpacket begin=\"\u{FEFF}\" id=\"" . self::XPACKET_ID . "\"?>\n"
+			. $this->serialize() . "\n"
 			. $padding
-			. '<?xpacket end="' . ($this->_writable ? 'w' : 'r') . '"?>';
+			. '<?xpacket end="' . ($this->_writable ? 'w' : 'r') . '"?>');
 	}
 
 	/**
