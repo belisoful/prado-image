@@ -102,6 +102,46 @@ class TICCProfile
 	/** @var string[] The tag signatures whose content is a multi-dimensional lookup table. */
 	public const LutTags = ['A2B0', 'A2B1', 'A2B2', 'B2A0', 'B2A1', 'B2A2', 'gamt', 'pre0', 'pre1', 'pre2'];
 
+	/** Past this a number is no whole number a field of a profile could hold, whatever its scale. */
+	protected const MaxWhole = 1.0E+15;
+
+	/** @var string[] The types a tag of text is stored in: plain, described, and in several languages. */
+	protected const TextTypes = ['text', 'desc', 'mluc'];
+
+	/** @var string[] The types a lookup table is stored in. */
+	protected const LutTypes = ['mft1', 'mft2', 'mAB ', 'mBA '];
+
+	/**
+	 * @var array<string, string[]> The tags this class knows, each with the types its
+	 *   content may have: those of the ICC specification, versions 2 and 4, and the few of
+	 *   Apple's and of ArgyllCMS that profiles in the wild carry and color management
+	 *   reads (`vcgt`, `mmod`, `ndin`, `dscm`, the three `aa?g` curves, `arts`).  A tag
+	 *   with any other signature is one its writer kept for itself, and one of these in
+	 *   another type is whatever was put under its name: either is of unknown purpose
+	 *   ({@see getUnknownTags()}).  The text of a tag that is text -- a description, a
+	 *   copyright -- is the profile's own, which software tells profiles apart by.
+	 */
+	public const KnownTags = [
+		'A2B0' => self::LutTypes, 'A2B1' => self::LutTypes, 'A2B2' => self::LutTypes,
+		'B2A0' => self::LutTypes, 'B2A1' => self::LutTypes, 'B2A2' => self::LutTypes,
+		'gamt' => self::LutTypes, 'pre0' => self::LutTypes, 'pre1' => self::LutTypes, 'pre2' => self::LutTypes,
+		'B2D0' => ['mpet'], 'B2D1' => ['mpet'], 'B2D2' => ['mpet'], 'B2D3' => ['mpet'],
+		'D2B0' => ['mpet'], 'D2B1' => ['mpet'], 'D2B2' => ['mpet'], 'D2B3' => ['mpet'],
+		'rTRC' => ['curv', 'para'], 'gTRC' => ['curv', 'para'], 'bTRC' => ['curv', 'para'], 'kTRC' => ['curv', 'para'],
+		'aarg' => ['curv', 'para'], 'aagg' => ['curv', 'para'], 'aabg' => ['curv', 'para'],
+		'rXYZ' => ['XYZ '], 'gXYZ' => ['XYZ '], 'bXYZ' => ['XYZ '], 'wtpt' => ['XYZ '], 'bkpt' => ['XYZ '], 'lumi' => ['XYZ '],
+		'chad' => ['sf32'], 'arts' => ['sf32'], 'chrm' => ['chrm'], 'cicp' => ['cicp'],
+		'clro' => ['clro'], 'clrt' => ['clrt'], 'clot' => ['clrt'],
+		'calt' => ['dtim'], 'meas' => ['meas'], 'view' => ['view'], 'meta' => ['dict'],
+		'tech' => ['sig '], 'ciis' => ['sig '], 'rig0' => ['sig '], 'rig2' => ['sig '],
+		'cprt' => self::TextTypes, 'desc' => self::TextTypes, 'dmnd' => self::TextTypes, 'dmdd' => self::TextTypes,
+		'vued' => self::TextTypes, 'scrd' => self::TextTypes, 'targ' => self::TextTypes, 'dscm' => self::TextTypes,
+		'ncol' => ['ncol'], 'ncl2' => ['ncl2'], 'pseq' => ['pseq'], 'psid' => ['psid'], 'resp' => ['rcs2'],
+		'crdi' => ['crdi'], 'devs' => ['devs'], 'scrn' => ['scrn'], 'bfd ' => ['bfd '],
+		'psd0' => ['data'], 'psd1' => ['data'], 'psd2' => ['data'], 'psd3' => ['data'], 'ps2s' => ['data'], 'ps2i' => ['data'],
+		'vcgt' => ['vcgt'], 'mmod' => ['mmod'], 'ndin' => ['ndin'],
+	];
+
 	/** @var string The 128-byte header. */
 	private string $_header;
 
@@ -118,6 +158,13 @@ class TICCProfile
 	 *   is the digest of.
 	 */
 	private ?string $_asRead = null;
+
+	/**
+	 * @var int The bytes of the profile as it was parsed that lie in no tag this class
+	 *   holds and are not padding.  They are in {@see $_asRead} and nowhere else, so they
+	 *   last as long as the profile is written as those bytes.
+	 */
+	private int $_loose = 0;
 
 	/**
 	 * A profile is built by {@see parse()} or {@see fromStream()}; the constructor is
@@ -152,6 +199,7 @@ class TICCProfile
 		// times, each entry naming all of it but for a byte.
 		$ranges = [];
 		$held = 0;
+		$places = [];
 		for ($i = 0; $i < $count; $i++) {
 			$entry = substr($bytes, self::HeaderSize + 4 + $i * 12, 12);
 			$signature = substr($entry, 0, 4);
@@ -168,9 +216,43 @@ class TICCProfile
 				$ranges["$offset:$size"] = substr($bytes, $offset, $size);
 			}
 			$profile->_tags[$signature] = $ranges["$offset:$size"];
+			$places[$signature] = [$offset, $size];   // of a signature stated twice, the last is the tag
 		}
 		$profile->_asRead = $bytes;
+		$profile->_loose = self::measureLoose($bytes, self::HeaderSize + 4 + $count * 12, $places);
 		return $profile;
+	}
+
+	/**
+	 * Measures the bytes of a profile that lie in no tag and hold something: between the
+	 * tag table and the tags, between one tag and the next, after the last, and where a
+	 * tag lay that the table names a second time.  A run of zeros is padding, which the
+	 * specification puts after every tag, and is not counted.  The profile ends where its
+	 * header says or where its last tag does, whichever is later: what the bytes hold
+	 * past that is not the profile's, and is for whatever holds the profile to answer for.
+	 * @param string $bytes The profile.
+	 * @param int $head The length of its header and tag table together.
+	 * @param array<string, array{0: int, 1: int}> $places Where each tag lies, and its length.
+	 * @return int The length of the runs that hold something.
+	 */
+	private static function measureLoose(string $bytes, int $head, array $places): int
+	{
+		usort($places, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+		$length = unpack('N', $bytes)[1];
+		foreach ($places as [$offset, $size]) {
+			$length = max($length, $offset + $size);
+		}
+		$length = min($length, strlen($bytes));
+		$places[] = [$length, 0];
+		$loose = 0;
+		$position = $head;
+		foreach ($places as [$offset, $size]) {
+			if ($offset > $position && strspn($bytes, "\0", $position, $offset - $position) < $offset - $position) {
+				$loose += $offset - $position;
+			}
+			$position = max($position, $offset + $size);
+		}
+		return $loose;
 	}
 
 	/**
@@ -734,6 +816,84 @@ class TICCProfile
 	}
 
 	/**
+	 * Lists the tags of unknown purpose: one whose signature is none of {@see KnownTags},
+	 * one of those whose content is in a type its signature does not take, and one whose
+	 * content is longer than its type makes it ({@see isHeldToType()}).  A profile says how
+	 * the colors of a picture are to be shown and stays through a scrub; a tag its writer
+	 * kept for itself says something else, which nothing here can read.
+	 * @return string[] Their signatures, in tag-table order.
+	 */
+	public function getUnknownTags(): array
+	{
+		$unknown = [];
+		foreach ($this->_tags as $signature => $content) {
+			$signature = (string) $signature;   // a signature of digits is an integer as a key
+			if (!in_array(substr($content, 0, 4), static::KnownTags[$signature] ?? [], true) || !static::isHeldToType($content)) {
+				$unknown[] = $signature;
+			}
+		}
+		return $unknown;
+	}
+
+	/**
+	 * Tells whether the content of a tag is as long as its type makes it, for the types
+	 * whose length their own fields state: a signature, a date, numbers and curves.  Up to
+	 * three bytes of zeros past that are the padding some writers count in.  The content
+	 * of any other type is not measured.
+	 * @param string $content The tag content, type signature included.
+	 * @return bool Whether it holds no more than its type defines.
+	 */
+	protected static function isHeldToType(string $content): bool
+	{
+		$length = strlen($content);
+		$type = substr($content, 0, 4);
+		$count = $length >= 12 ? unpack('N', $content, 8)[1] : 0;
+		$whole = match ($type) {
+			'sig ' => 12,
+			'dtim' => 20,
+			'XYZ ' => $length < 20 ? 20 : $length - ($length - 8) % 12,
+			'sf32' => $length < 12 ? 12 : $length - ($length - 8) % 4,
+			'curv' => 12 + 2 * $count,
+			'para' => 12 + 4 * (self::ParametricParameterCounts[$count >> 16] ?? 0),
+			default => $length,
+		};
+		return $length >= $whole && $length - $whole < 4 && strspn($content, "\0", $whole) === $length - $whole;
+	}
+
+	/**
+	 * Returns how many bytes of the profile as it was read lie in no tag and are not
+	 * padding: what was put between the tags or after them, and a tag hidden behind a
+	 * second one of its signature.  They are written back while the profile is written as
+	 * the bytes it was read from, and are gone at the first change to it.
+	 * @return int The bytes; none for a profile that was built or has been changed.
+	 */
+	public function getLooseLength(): int
+	{
+		return $this->_asRead === null ? 0 : $this->_loose;
+	}
+
+	/**
+	 * Removes what {@see getUnknownTags()} and {@see getLooseLength()} report: the tags of
+	 * unknown purpose, and the bytes no tag holds, which go by the profile being laid out
+	 * afresh.  The tags that convert colors and the text that names the profile stay, so
+	 * the profile is the one it was to whatever reads it.
+	 * @return int How many tags were removed, and one more where bytes no tag holds went.
+	 */
+	public function removeUnknownData(): int
+	{
+		$removed = $this->getLooseLength() > 0 ? 1 : 0;
+		foreach ($this->getUnknownTags() as $signature) {
+			unset($this->_tags[$signature]);
+			$removed++;
+		}
+		if ($removed > 0) {
+			$this->_edited = true;
+			$this->_asRead = null;
+		}
+		return $removed;
+	}
+
+	/**
 	 * Points a tag at another tag's content, so the two share one data element the way a
 	 * real profile's identical red, green, and blue tone curves do.  {@see toBinary()}
 	 * writes shared content once and points both table entries at it.
@@ -1115,12 +1275,12 @@ class TICCProfile
 	public function setTagCurve(string $signature, array|float $curve): void
 	{
 		if (is_float($curve)) {
-			$data = 'curv' . "\0\0\0\0" . pack('Nn', 1, max(0, min(0xFFFF, (int) round($curve * 256))));
+			$data = 'curv' . "\0\0\0\0" . pack('Nn', 1, max(0, min(0xFFFF, static::wholeOf($curve * 256))));
 		} elseif ($curve === []) {
 			$data = 'curv' . "\0\0\0\0" . pack('N', 0);
 		} else {
 			$values = array_map(
-				static fn ($v): int => max(0, min(0xFFFF, (int) round((float) $v * 65535))),
+				static fn ($v): int => max(0, min(0xFFFF, static::wholeOf((float) $v * 65535))),
 				array_values($curve),
 			);
 			$data = 'curv' . "\0\0\0\0" . pack('N', count($values)) . pack('n*', ...$values);
@@ -1261,7 +1421,23 @@ class TICCProfile
 	 */
 	protected static function packS15Fixed16(float $value): string
 	{
-		return pack('N', ((int) round($value * 65536)) & 0xFFFFFFFF);
+		return pack('N', static::wholeOf($value * 65536) & 0xFFFFFFFF);
+	}
+
+	/**
+	 * Rounds a number to the whole number a profile stores it as, and refuses one that
+	 * has none: a value that is not a number, or is past every whole number, was written
+	 * as zero, and is a warning of PHP's own from PHP 8.5 on.
+	 * @param float $value The number, scaled to the units of its field.
+	 * @throws TInvalidDataValueException When it is not a number a field could hold.
+	 * @return int The whole number.
+	 */
+	protected static function wholeOf(float $value): int
+	{
+		if (!(abs($value) < static::MaxWhole)) {
+			throw new TInvalidDataValueException('iccprofile_number_not_finite', var_export($value, true));
+		}
+		return (int) round($value);
 	}
 
 	/**

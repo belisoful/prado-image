@@ -91,4 +91,70 @@ class TLZWCompressor implements ICompressor
 		$decoder = new TLZWDecoder($maxLength);
 		return $decoder->add($data) . $decoder->finish();
 	}
+
+	/**
+	 * Measures how much of LZW data the decoding of a length uses: the bytes up to the
+	 * one that holds the last bit of the code completing that length, and of the
+	 * end-of-information code where one follows it.  What lies past them is not read by
+	 * {@see decompress()} given that length, and is no part of what the data decodes to.
+	 *
+	 * Nothing is decoded: the codes are followed by the lengths of what they stand for,
+	 * so data that would decode to any size costs the reading of its own bytes.
+	 * @param string $data The LZW-encoded bytes.
+	 * @param int $length The bytes the data is to decode to.
+	 * @return ?int The number of leading bytes that are used, or null when the data holds
+	 *   a code beyond the dictionary and so has no reading.
+	 */
+	public static function measure(string $data, int $length): ?int
+	{
+		$lengths = array_fill(0, self::FirstCode, 1);
+		$next = self::FirstCode;
+		$codeSize = self::MinCodeSize;
+		$full = 1 << self::MaxCodeSize;
+		$prev = null;
+		$buffer = 0;
+		$bits = 0;
+		$decoded = 0;
+		$used = 0;
+		for ($i = 0, $size = strlen($data); $i < $size; $i++) {
+			$buffer = ($buffer << 8) | ord($data[$i]);
+			$bits += 8;
+			while ($bits >= $codeSize) {
+				$bits -= $codeSize;
+				$code = ($buffer >> $bits) & ((1 << $codeSize) - 1);
+				$buffer &= (1 << $bits) - 1;
+				if ($code === self::EndOfInformation) {
+					return $i + 1;
+				}
+				if ($code === self::ClearCode) {
+					$next = self::FirstCode;
+					$codeSize = self::MinCodeSize;
+					$prev = null;
+					continue;
+				}
+				if ($decoded >= $length) {
+					return $used;   // a code for more than the length: where the decoding stopped
+				}
+				if ($prev === null) {
+					if ($code >= self::FirstCode) {
+						return null;
+					}
+					$decoded++;
+				} elseif ($code > $next) {
+					return null;
+				} else {
+					$decoded += $code < $next ? $lengths[$code] : $lengths[$prev] + 1;
+					if ($next < $full) {   // a full dictionary takes no more until it is cleared
+						$lengths[$next++] = $lengths[$prev] + 1;
+					}
+					if ($next + 1 === (1 << $codeSize)) {
+						$codeSize = min(self::MaxCodeSize, $codeSize + 1);   // a code early, and no wider than the widest
+					}
+				}
+				$prev = $code;
+				$used = $i + 1;
+			}
+		}
+		return $decoded >= $length ? $used : $size;
+	}
 }

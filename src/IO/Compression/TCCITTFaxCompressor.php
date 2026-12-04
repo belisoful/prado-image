@@ -64,6 +64,24 @@ class TCCITTFaxCompressor implements ICompressor
 	 */
 	public const ChangeListBytesPerColumn = 32;
 
+	/**
+	 * @var int The widest row the codec is made for: the widest picture a TIFF states, in
+	 *   the four bytes of its width.  Past it the bytes of a row are no number to count in.
+	 */
+	public const MaxColumns = 0xFFFFFFFF;
+
+	/** The zero bits an end-of-line code begins with, ahead of its one. */
+	protected const EolZeros = 11;
+
+	/** The most fill bits ahead of an end-of-line code that end it on a whole byte. */
+	protected const MaxFillBits = 7;
+
+	/** The end-of-line codes a return to control is made of, which ends Group 3 data. */
+	protected const ReturnToControlCodes = 6;
+
+	/** The end-of-line codes an end of facsimile block is made of, which ends Group 4 data. */
+	protected const EndOfBlockCodes = 2;
+
 	/** @var array<int, array{0: int, 1: int}> The white run codes: run => [bit length, code]. */
 	protected const WhiteCodes = [
 		0 => [8, 0x35], 1 => [6, 0x07], 2 => [4, 0x07], 3 => [4, 0x08], 4 => [4, 0x0B],
@@ -137,8 +155,8 @@ class TCCITTFaxCompressor implements ICompressor
 	 */
 	public function __construct(int $columns = 1728, int $mode = self::Group4)
 	{
-		if ($columns < 1) {
-			throw new TInvalidDataValueException('ccittfax_columns_invalid', $columns);
+		if ($columns < 1 || $columns > self::MaxColumns) {
+			throw new TInvalidDataValueException('ccittfax_columns_invalid', $columns, self::MaxColumns);
 		}
 		if ($mode < self::ModifiedHuffman || $mode > self::Group4) {
 			throw new TInvalidDataValueException('ccittfax_mode_invalid', $mode);
@@ -268,12 +286,116 @@ class TCCITTFaxCompressor implements ICompressor
 	 */
 	public function decode(string $data, ?int $rows = null): string
 	{
-		$maxRows = $rows ?? PHP_INT_MAX;
-		// In memory for the reason encode() gives: the reader is to see every byte.
+		return $this->decodeRows($this->readerOf($data), $rows ?? PHP_INT_MAX, true)[1];
+	}
+
+	/**
+	 * Measures how much of encoded data its rows are coded in, with the given geometry:
+	 * the data is decoded as {@see decompress()} decodes it, row by row and with nothing
+	 * kept of a row but what the next is coded against, to where the last row ends.  The
+	 * codes that end the data are the picture's as well: the end-of-line code after the
+	 * last row of Group 3 data, or the six of a return to control, and the two of the end
+	 * of a Group 4 block, with the fill bits that end one on a whole byte.  What follows
+	 * that in the data is no part of what a decoder of those rows reads.
+	 * @param string $data The encoded bytes.
+	 * @param int $columns The row width in pixels.
+	 * @param int $mode The coding mode.
+	 * @param int $rows The rows the data is to decode to.
+	 * @return ?int The bytes of the data the rows and their end are coded in, or null
+	 *   where the data does not decode to that many rows.
+	 */
+	public static function measure(string $data, int $columns, int $mode, int $rows): ?int
+	{
+		return (new static($columns, $mode))->findEnd($data, $rows);
+	}
+
+	/**
+	 * Finds where the rows of encoded data end ({@see measure()}).
+	 * @param string $data The encoded bytes.
+	 * @param int $rows The rows the data is to decode to.
+	 * @return ?int The bytes the rows and their end are coded in, or null where the data
+	 *   holds a code that is none or does not decode to that many rows.
+	 */
+	protected function findEnd(string $data, int $rows): ?int
+	{
+		$reader = $this->readerOf($data);
+		try {
+			$decoded = $this->decodeRows($reader, $rows, false)[0];
+		} catch (TIOException) {
+			return null;
+		}
+		return $decoded < $rows ? null : intdiv($this->skipEndCodes($data, $reader->getCurrentBitIndex()) + 7, 8);
+	}
+
+	/**
+	 * Steps over the codes that end the data, from the bit after its last row: each
+	 * eleven zero bits and a one, alone or after the few fill bits that end it on a whole
+	 * byte.  Group 3 data has as many as six, each followed in the two-dimensional coding
+	 * by the bit that says how the next row is coded; Group 4 data has two; Modified
+	 * Huffman data has none.  Bits that are no such code are left where they are: a run of
+	 * zeros longer than a code with its fill is padding, and what follows it is not the
+	 * picture's.
+	 * @param string $data The encoded bytes.
+	 * @param int $bit The bit the last row ended before.
+	 * @return int The bit the last of the ending codes ended before.
+	 */
+	protected function skipEndCodes(string $data, int $bit): int
+	{
+		$total = strlen($data) * 8;
+		$most = match ($this->_mode) {
+			self::ModifiedHuffman => 0,
+			self::Group4 => self::EndOfBlockCodes,
+			default => self::ReturnToControlCodes,
+		};
+		$tagged = $this->_mode === self::Group3TwoD;
+		$bitAt = static fn (int $index): int => $index < $total ? (ord($data[$index >> 3]) >> (7 - ($index & 7))) & 1 : -1;
+		$rowsEnd = $bit;
+		for ($codes = 0; $codes < $most; $codes++) {
+			$at = $bit;
+			if ($tagged && $bit > $rowsEnd && $bitAt($at) === 1) {
+				$at++;   // the tag of the code before, which is there only where another code follows
+			}
+			$zeros = 0;
+			while ($zeros <= self::EolZeros + self::MaxFillBits && $bitAt($at) === 0) {
+				$at++;
+				$zeros++;
+			}
+			$filled = $zeros > self::EolZeros;
+			if ($bitAt($at) !== 1 || $zeros < self::EolZeros || $zeros > self::EolZeros + self::MaxFillBits || ($filled && ($at + 1) % 8 !== 0)) {
+				break;
+			}
+			$bit = $at + 1;
+		}
+		if ($tagged && $codes === $most && $bitAt($bit) === 1) {
+			$bit++;   // the tag of the last code of a return to control
+		}
+		return $bit;
+	}
+
+	/**
+	 * Opens a bit reader over encoded data.  The data is held in memory for the reason
+	 * {@see encode()} gives: the reader is to see every byte.
+	 * @param string $data The encoded bytes.
+	 * @return TBitReader The reader, at the first bit.
+	 */
+	protected function readerOf(string $data): TBitReader
+	{
 		$source = TStream::fromMemory();
 		$source->write($data);
 		$source->rewind();
-		$reader = new TBitReader($source);
+		return new TBitReader($source);
+	}
+
+	/**
+	 * Decodes rows, to pack them or only to pass over them.
+	 * @param TBitReader $reader The bit source, left after the last row that was decoded.
+	 * @param int $maxRows The most rows to decode.
+	 * @param bool $pack Whether the rows are packed and answered.
+	 * @return array{0: int, 1: string} The rows decoded, and those rows packed where that
+	 *   was asked for.
+	 */
+	protected function decodeRows(TBitReader $reader, int $maxRows, bool $pack): array
+	{
 		$out = '';
 		$reference = [];
 		$rows = 0;
@@ -297,14 +419,16 @@ class TCCITTFaxCompressor implements ICompressor
 			if ($changes === null) {
 				break;
 			}
-			$out .= $this->packRow($changes);
+			if ($pack) {
+				$out .= $this->packRow($changes);
+			}
 			$reference = $changes;
 			$rows++;
 			if ($this->_mode === self::ModifiedHuffman) {
 				$reader->align();
 			}
 		}
-		return $out;
+		return [$rows, $out];
 	}
 
 	/**

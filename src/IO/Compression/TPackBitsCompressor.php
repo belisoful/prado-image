@@ -80,4 +80,32 @@ class TPackBitsCompressor implements ICompressor
 		$decoder = new TPackBitsDecoder($maxLength);
 		return $decoder->add($data) . $decoder->finish();
 	}
+
+	/**
+	 * Measures how much of PackBits data the decoding of a length uses: the packets up to
+	 * the one that completes it.  What lies past them is not read by {@see decompress()}
+	 * given that length, and is no part of what the data decodes to.
+	 * @param string $data The PackBits-encoded bytes.
+	 * @param int $length The bytes the data is to decode to.
+	 * @return int The number of leading bytes that are used: all of them where the data
+	 *   ends before the length does.
+	 */
+	public static function measure(string $data, int $length): int
+	{
+		$at = 0;
+		$size = strlen($data);
+		for ($decoded = 0; $at < $size && $decoded < $length;) {
+			$header = ord($data[$at]);
+			if ($header === 128) {
+				$at++;   // the header that stands for nothing
+			} elseif ($header < 128) {
+				$decoded += $header + 1;
+				$at += $header + 2;
+			} else {
+				$decoded += 257 - $header;
+				$at += 2;
+			}
+		}
+		return min($at, $size);   // a last packet cut short is used as far as it goes
+	}
 }

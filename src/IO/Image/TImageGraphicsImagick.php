@@ -11,6 +11,7 @@
 namespace Prado\IO\Image;
 
 use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TInvalidDataValueException;
 
 /**
  * TImageGraphicsImagick class.
@@ -103,13 +104,32 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	}
 
 	/**
+	 * Narrows an image to an ImageMagick image that holds a picture.  An object made with
+	 * none in it has no size and no pixels: asked for either, ImageMagick throws an
+	 * exception of its own, which is none a caller of this library was told of.
+	 * @param \GdImage|\Imagick $image The image.
+	 * @throws TInvalidDataTypeException When the image belongs to another library.
+	 * @throws TInvalidDataValueException When the image holds no picture.
+	 * @return \Imagick The ImageMagick image.
+	 */
+	protected function pictureOf(\GdImage|\Imagick $image): \Imagick
+	{
+		$image = $this->imagickImage($image);
+		if ($image->getNumberImages() < 1) {
+			throw new TInvalidDataValueException('imagegraphics_image_empty', TImageGraphicsMode::Imagick);
+		}
+		return $image;
+	}
+
+	/**
 	 * Returns the pixel dimensions of an image.
 	 * @param \GdImage|\Imagick $image The image.
+	 * @throws TInvalidDataValueException When the image holds no picture.
 	 * @return array The [width, height] in pixels.
 	 */
 	public function getSize(\GdImage|\Imagick $image): array
 	{
-		$image = $this->imagickImage($image);
+		$image = $this->pictureOf($image);
 		return [$image->getImageWidth(), $image->getImageHeight()];
 	}
 
@@ -245,7 +265,8 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	/**
 	 * Encodes an image, leaving the source image untouched.  A format is written only
 	 * when the build's delegates carry it, which {@see supports()} reports; PNG is
-	 * lossless and ignores the quality.
+	 * lossless and ignores the quality.  A quality outside {@see MinQuality} to
+	 * {@see MaxQuality} is taken as the nearer of the two.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param string $format A `Format*` constant. Default {@see FormatJpeg}.
 	 * @param int $quality The quality of a lossy encoding. Default 75.
@@ -266,7 +287,7 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 		try {
 			$encoded->setImageFormat($format);
 			if ($format !== self::FormatPng) {
-				$encoded->setImageCompressionQuality($quality);
+				$encoded->setImageCompressionQuality(max(self::MinQuality, min(self::MaxQuality, $quality)));
 			}
 			$bytes = $encoded->getImageBlob();
 		} catch (\ImagickException $e) {
@@ -403,11 +424,12 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 * black pixel and "\x01" for a white pixel.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param bool $dither Whether to dither the reduction. Default true.
+	 * @throws TInvalidDataValueException When the image holds no picture.
 	 * @return false|string The per-pixel bit bytes, or false on failure.
 	 */
 	public function monoPixels(\GdImage|\Imagick $image, bool $dither = true): false|string
 	{
-		$mono = clone $this->imagickImage($image);
+		$mono = clone $this->pictureOf($image);
 		$mono->quantizeImage(2, \Imagick::COLORSPACE_GRAY, 0, $dither, false);
 		$values = $this->exportBytes($mono, 'R');
 		$mono->clear();
@@ -428,11 +450,12 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 * Quantizes an image to at most 256 colors, returning the 768-byte RGB palette and
 	 * one palette-index byte per pixel, row-major.
 	 * @param \GdImage|\Imagick $image The source image.
+	 * @throws TInvalidDataValueException When the image holds no picture.
 	 * @return array The [palette, pixels] pair.
 	 */
 	public function paletteQuantize(\GdImage|\Imagick $image): array
 	{
-		$quantized = clone $this->imagickImage($image);
+		$quantized = clone $this->pictureOf($image);
 		$quantized->quantizeImage(256, \Imagick::COLORSPACE_SRGB, 0, false, false);
 		$values = $this->exportBytes($quantized, 'RGB');
 		$quantized->clear();

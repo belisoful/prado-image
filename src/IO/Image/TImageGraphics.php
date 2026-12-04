@@ -460,6 +460,8 @@ class TImageGraphics
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param string $format An {@see IImageGraphicsLibrary} `Format*` constant. Default JPEG.
 	 * @param int $quality The quality of a lossy encoding; PNG is lossless. Default 75.
+	 *   One outside {@see IImageGraphicsLibrary::MinQuality} to
+	 *   {@see IImageGraphicsLibrary::MaxQuality} is taken as the nearer of the two.
 	 * @return false|string The encoded bytes, or false when unsupported or on failure.
 	 */
 	public static function encode(\GdImage|\Imagick $image, string $format = IImageGraphicsLibrary::FormatJpeg, int $quality = 75): false|string
@@ -470,7 +472,8 @@ class TImageGraphics
 	/**
 	 * Encodes an image to JPEG bytes, the encoding the thumbnail carriers use.
 	 * @param \GdImage|\Imagick $image The source image.
-	 * @param int $quality The JPEG quality. Default 75.
+	 * @param int $quality The JPEG quality, from 0 to 100; one outside that is taken as
+	 *   the nearer of the two. Default 75.
 	 * @return string The JPEG bytes, or an empty string when the build cannot write JPEG.
 	 */
 	public static function encodeJpeg(\GdImage|\Imagick $image, int $quality = 75): string
@@ -550,15 +553,20 @@ class TImageGraphics
 
 	/**
 	 * Resamples an image to the given dimensions, answering in the image's own library.
+	 * The library makes a picture of the size it is asked for, so one past the
+	 * {@see getMaxDecodedPixels() ceiling} on what a library is given to decode is not
+	 * asked of it: GD refuses a size it cannot hold with a warning or an error of PHP's
+	 * own.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param int $width The target width in pixels.
 	 * @param int $height The target height in pixels.
-	 * @return false|\GdImage|\Imagick The resampled image, or false on failure.
+	 * @return false|\GdImage|\Imagick The resampled image, or false on failure, which a
+	 *   size of no pixels or one past the ceiling is.
 	 */
 	public static function resampled(\GdImage|\Imagick $image, int $width, int $height): false|\GdImage|\Imagick
 	{
-		if ($width < 1 || $height < 1) {
-			return false;   // no picture of that size exists
+		if ($width < 1 || $height < 1 || $width * $height > self::getMaxDecodedPixels()) {
+			return false;   // no picture of that size exists, or none a library is asked for
 		}
 		return static::getLibraryOf($image)->resampled($image, $width, $height);
 	}

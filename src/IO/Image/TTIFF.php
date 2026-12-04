@@ -131,7 +131,7 @@ class TTIFF extends TImageFile
 		50706, 50707, 50710, 50711, 50712, 50713, 50714, 50715, 50716, 50717, 50718, 50719,
 		50720, 50721, 50722, 50723, 50724, 50725, 50726, 50727, 50728, 50729, 50730, 50731,
 		50732, 50733, 50734, 50737, 50738, 50739, 50741, 50778, 50779, 50780, 50829, 50830,
-		50831, 50832, 50833, 50834, 50879, 50931, 50932, 50934, 50935, 50936, 50937, 50938,
+		50831, 50832, 50833, 50834, 50879, 50935, 50937, 50938,
 		50939, 50940, 50941, 50964, 50965, 50969, 50970, 50972, 50973, 50974, 50975, 50981,
 		50982, 51008, 51009, 51022, 51041, 51044, 51058, 51089, 51090, 51091, 51107, 51108,
 		51109, 51110, 51111, 51112, 51125,
@@ -182,6 +182,15 @@ class TTIFF extends TImageFile
 
 	/** @var bool Whether a file nothing was changed in is written as the bytes it was read from. */
 	private bool $_writeAsRead = false;
+
+	/** @var ?int The {@see TPrivacyCategory} flags of the scrub or the report in hand; null outside one. */
+	private ?int $_asked = null;
+
+	/** @var int How many strips and tiles the report in hand found it could not measure. */
+	private int $_unmeasured = 0;
+
+	/** The longest run of bytes after the picture data of a block left in its source that is read to see whether it holds anything. */
+	protected const MaxSlackRead = 65536;
 
 	/**
 	 * Indicates whether the bytes begin with a TIFF byte-order mark and magic number.
@@ -705,7 +714,130 @@ class TTIFF extends TImageFile
 				},
 			];
 		}
+		if ($this->_asked === null || ($this->_asked & TPrivacyCategory::UnknownBlock)) {
+			[$slack, $blocks, $bytes] = $this->measureImageData();
+			if ($slack !== []) {
+				$found['bytes after the image data'] = [
+					TPrivacyCategory::UnknownBlock,
+					self::describeUnread($blocks, 'block', $bytes, 'what a strip or a tile holds after the last byte its rows are decoded from'),
+					static function () use ($slack): void {
+						foreach ($slack as [$tag, $lengths]) {
+							$held = $tag->getExternalData();
+							foreach ($lengths as $index => $length) {
+								$held[$index] = is_string($held[$index]) ? substr($held[$index], 0, $length) : $held[$index]->withLength($length);
+							}
+							$tag->setExternalData($held);
+						}
+					},
+				];
+			}
+		}
 		return $found;
+	}
+
+	/**
+	 * Measures the strips and tiles of every image the file holds
+	 * ({@see TTIFFRaster::measureBlocks()}), and finds the ones that hold something after
+	 * their picture data.  Zeros there are padding and are left as they are.  What
+	 * follows the rows of an uncompressed block a lazy read left in its source is read
+	 * to see which it is, up to {@see MaxSlackRead} bytes of it, and past that is taken
+	 * to hold something.
+	 * @return array{0: array<int, array{0: TTIFFTag, 1: array<int, int>}>, 1: int, 2: int}
+	 *   For each offsets field with such a block, the field and the length of the picture
+	 *   data of each by its place among the blocks; how many blocks that is; and how many
+	 *   bytes they hold after their picture data.  The blocks that could not be measured
+	 *   are counted for {@see getUnreadData()}.
+	 */
+	protected function measureImageData(): array
+	{
+		$slack = [];
+		$count = 0;
+		$bytes = 0;
+		$this->_unmeasured = 0;
+		foreach ($this->_exif?->getTiff()->getAllIfds() ?? [] as $ifd) {
+			[$used, $missed] = static::RasterClass::measureBlocks($ifd);
+			$this->_unmeasured += $missed;
+			foreach ($used as $id => $lengths) {
+				$tag = $ifd->getTag($id);
+				$held = $tag->getExternalData();
+				foreach ($lengths as $index => $length) {
+					$block = $held[$index];
+					if (is_string($block)) {
+						$empty = strspn($block, "\0", $length) === strlen($block) - $length;
+					} else {
+						$after = $block->slice($length, $block->getLength() - $length);
+						$empty = $after->getLength() <= static::MaxSlackRead && trim($after->read(), "\0") === '';
+					}
+					if ($empty) {
+						unset($lengths[$index]);
+					} else {
+						$bytes += (is_string($block) ? strlen($block) : $block->getLength()) - $length;
+					}
+				}
+				if ($lengths !== []) {
+					$slack[] = [$tag, $lengths];
+					$count += count($lengths);
+				}
+			}
+		}
+		return [$slack, $count, $bytes];
+	}
+
+	/**
+	 * Removes identifying information from the whole file ({@see TImageFile::clearPrivateData()}).
+	 * The flags are noted for as long as the scrub lasts, so that it does only the work
+	 * they ask for: the image data is measured only for {@see TPrivacyCategory::UnknownBlock}.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
+	 * @return int The number of fields, records, resources and directories removed.
+	 */
+	public function clearPrivateData(int $types = TPrivacyCategory::All): int
+	{
+		$this->_asked = $types;
+		try {
+			return parent::clearPrivateData($types);
+		} finally {
+			$this->_asked = null;
+		}
+	}
+
+	/**
+	 * Reports what the file holds that the library does not read
+	 * ({@see TImageFile::getUnreadData()}), and the image data it could not measure to its
+	 * end: strips and tiles in a coding that tells only a decoder of the picture where
+	 * they end -- the older JPEG, and any this library does not decode -- fax-coded ones
+	 * that do not decode to their rows or whose rows are wider than are decoded, those of
+	 * a raster it does not model, and compressed ones a lazy read left in the source,
+	 * which measuring would read whole.  That is reported and not removed, being the
+	 * picture: what such a block holds after its picture data, if anything, stays.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name, with what it is and its size.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$this->_asked = $types;
+		$this->takeUnmeasured();
+		try {
+			$unread = parent::getUnreadData($types);
+		} finally {
+			$this->_asked = null;
+		}
+		$unmeasured = $this->takeUnmeasured();
+		if ($unmeasured > 0) {
+			$unread['image data not measured'] = sprintf('%1$d strip%2$s or tile%2$s whose coding, raster or place does not let the end of the picture data be told without decoding the picture: kept, with whatever follows that end', $unmeasured, $unmeasured === 1 ? '' : 's');
+		}
+		return $unread;
+	}
+
+	/**
+	 * Answers how many strips and tiles the last measuring could not measure, and
+	 * forgets it: the count is of one report.
+	 * @return int The count.
+	 */
+	private function takeUnmeasured(): int
+	{
+		$count = $this->_unmeasured;
+		$this->_unmeasured = 0;
+		return $count;
 	}
 
 	/**

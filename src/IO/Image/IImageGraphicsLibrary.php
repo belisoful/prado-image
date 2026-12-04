@@ -69,6 +69,12 @@ interface IImageGraphicsLibrary
 	/** @var string The WebP encoding of {@see encode()}; lossy, so it honors the quality. */
 	public const FormatWebP = 'webp';
 
+	/** @var int The lowest quality {@see encode()} writes at; a lower one is taken as this. */
+	public const MinQuality = 0;
+
+	/** @var int The highest quality {@see encode()} writes at; a higher one is taken as this. */
+	public const MaxQuality = 100;
+
 	/**
 	 * Returns the library's {@see TImageGraphicsMode} name.
 	 * @return string The mode name.
@@ -139,7 +145,8 @@ interface IImageGraphicsLibrary
 
 	/**
 	 * Encodes an image, leaving the source image untouched.  The quality applies to the
-	 * lossy formats; PNG is lossless and ignores it.
+	 * lossy formats; PNG is lossless and ignores it.  A quality outside
+	 * {@see MinQuality} to {@see MaxQuality} is taken as the nearer of the two.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param string $format A `Format*` constant. Default {@see FormatJpeg}.
 	 * @param int $quality The quality of a lossy encoding. Default 75.

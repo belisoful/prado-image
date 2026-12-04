@@ -14,6 +14,7 @@ use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\IConformable;
 use Prado\IO\Image\TConformanceCategory;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\IPrivacyScrubbable;
 use Prado\IO\Image\TPhotoshopIRB;
@@ -66,6 +67,12 @@ use Prado\TComponent;
 class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 {
 	use \Prado\IO\Image\TStreamIOTrait;
+
+	/**
+	 * @var class-string<TICCProfile> The class color profiles are read with.
+	 *   A subclass names its own here to have that used instead.
+	 */
+	public const IccClass = TICCProfile::class;
 
 	/**
 	 * @var class-string<TTIFFIfd> The class created for TIFF directories.
@@ -121,11 +128,37 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/** The IFD0 XMP packet tag. */
 	public const XmpTag = 700;
 
+	/**
+	 * @var array<string, int> How a packet that is not UTF-8 begins, and the bytes of one
+	 *   code unit of it: the byte order marks of UTF-32 and UTF-16, and the `<` a packet
+	 *   opens with in each.  The four-byte openings come first, since UTF-32 in the
+	 *   low-byte-first order begins as UTF-16 does.
+	 */
+	protected const PacketUnits = [
+		"\x00\x00\xFE\xFF" => 4,
+		"\xFF\xFE\x00\x00" => 4,
+		"\x00\x00\x00<" => 4,
+		"<\x00\x00\x00" => 4,
+		"\xFE\xFF" => 2,
+		"\xFF\xFE" => 2,
+		"\x00<" => 2,
+		"<\x00" => 2,
+	];
+
 	/** The IFD0 Photoshop IRB tag. */
 	public const IrbTag = 34377;
 
 	/** The IFD0 PrintIM tag. */
 	public const PimTag = 50341;
+
+	/** The ICC color profile tag (InterColorProfile). */
+	public const IccTag = 34675;
+
+	/** The highest and the deepest altitude, in metres, the altitude field has room for: it counts thousandths in 32 bits. */
+	public const MaxAltitude = 4294967.295;
+
+	/** The most a Rational counted in millionths has room for, which is how {@see setValueByName()} writes a float. */
+	public const MaxMillionths = 4294.967295;
 
 	/** The EXIF-IFD makernote tag. */
 	public const MakerNoteTag = 37500;
@@ -288,8 +321,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			$offset = $ifd1?->getTagValue(self::ThumbnailOffsetTag);
 			$length = $ifd1?->getTagValue(self::ThumbnailLengthTag);
 			$binary = new \Prado\IO\Stream\TBinaryStream($stream);
-			$binary->seek(0, SEEK_END);
-			if (is_int($offset) && is_int($length) && $offset >= 0 && $length > 0 && $offset + $length <= $binary->tell() - $base) {
+			if (is_int($offset) && is_int($length) && $offset >= 0 && $length > 0 && $offset + $length <= TImageFile::sourceEnd($binary) - $base) {
 				TImageFile::assertHeldSize($length);
 				try {
 					$binary->seek($base + $offset);
@@ -637,6 +669,8 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * Rational.
 	 * @param string $name The tag name.
 	 * @param null|array|float|int|string $value The value; null removes the tag.
+	 * @throws TInvalidDataValueException When a float is not a number, or is more
+	 *   millionths than a Rational has room for.
 	 * @return bool Whether the name resolved and the tag was written or removed.
 	 */
 	public function setValueByName(string $name, null|int|float|string|array $value): bool
@@ -644,6 +678,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		$found = TEXIFTags::findByName($name);
 		if ($found === null) {
 			return false;
+		}
+		if (is_float($value)) {
+			static::assertWithin(sprintf('The Exif field \'%s\'', $name), $value, static::MaxMillionths);
 		}
 		[$group, $id] = $found;
 		$ifd = $this->groupIfd($group, true);
@@ -863,7 +900,29 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	public function getXmpText(): ?string
 	{
 		$tag = $this->getIfd0()->getTag(self::XmpTag);
-		return $tag === null ? null : rtrim($this->tagBytes($tag), "\0");
+		return $tag === null ? null : static::trimPacket($this->tagBytes($tag));
+	}
+
+	/**
+	 * Takes the padding off the end of a packet as its field holds it: the zero bytes a
+	 * writer of fixed-length fields leaves after the text.  They are taken off a whole
+	 * code unit at a time.  A packet in UTF-16 or UTF-32 that stores the low byte of a
+	 * unit first ends its last character in zero bytes; with those cut off as padding
+	 * the text was no longer whole units, and the packet read as absent.
+	 * @param string $bytes The bytes of the field.
+	 * @return string The packet, ending with its last code unit that is not zero.
+	 */
+	protected static function trimPacket(string $bytes): string
+	{
+		$width = 1;
+		foreach (self::PacketUnits as $opening => $units) {
+			if (str_starts_with($bytes, (string) $opening)) {
+				$width = $units;
+				break;
+			}
+		}
+		$length = strlen(rtrim($bytes, "\0"));
+		return substr($bytes, 0, $length + ($width - $length % $width) % $width);
 	}
 
 	/**
@@ -1049,9 +1108,11 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Sets (or removes, when null) the GPS latitude from signed decimal degrees.
 	 * @param ?float $degrees The latitude (-90..90), or null to remove it.
+	 * @throws TInvalidDataValueException When the latitude is not a number in that range.
 	 */
 	public function setLatitude(?float $degrees): void
 	{
+		static::assertWithin('GPS latitude', $degrees, 90.0);
 		$this->setGpsCoordinate(2, 1, $degrees, 'N', 'S');
 	}
 
@@ -1067,9 +1128,11 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Sets (or removes, when null) the GPS longitude from signed decimal degrees.
 	 * @param ?float $degrees The longitude (-180..180), or null to remove it.
+	 * @throws TInvalidDataValueException When the longitude is not a number in that range.
 	 */
 	public function setLongitude(?float $degrees): void
 	{
+		static::assertWithin('GPS longitude', $degrees, 180.0);
 		$this->setGpsCoordinate(4, 3, $degrees, 'E', 'W');
 	}
 
@@ -1091,9 +1154,12 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Sets (or removes, when null) the GPS altitude in metres.
 	 * @param ?float $metres The altitude (negative for below sea level), or null to remove it.
+	 * @throws TInvalidDataValueException When the altitude is not a number, or is more
+	 *   thousandths of a metre than the field has room for.
 	 */
 	public function setAltitude(?float $metres): void
 	{
+		static::assertWithin('GPS altitude', $metres, static::MaxAltitude);
 		if ($metres === null) {
 			$this->getGpsIfd()?->removeTag(5);
 			$this->getGpsIfd()?->removeTag(6);
@@ -1102,6 +1168,23 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		$gps = $this->gpsIfdForWrite();
 		$gps->setTagValues(5, TTIFFDataType::UByte, [$metres < 0 ? 1 : 0]);
 		$gps->setTagValues(6, TTIFFDataType::URational, [[(int) round(abs($metres) * 1000), 1000]]);
+	}
+
+	/**
+	 * Refuses a measure that is no number, or one outside what its field can say.  It is
+	 * asked before anything is changed: converted to the whole numbers a field holds, a
+	 * value that is not a number or is past every whole number is a warning of PHP's own
+	 * from PHP 8.5 on, and before that was written as zero.
+	 * @param string $name What the measure is, for the message.
+	 * @param ?float $value The measure, or null for none.
+	 * @param float $bound The most it may be, either side of zero.
+	 * @throws TInvalidDataValueException When it is not a number from -$bound to $bound.
+	 */
+	protected static function assertWithin(string $name, ?float $value, float $bound): void
+	{
+		if ($value !== null && !(abs($value) <= $bound)) {
+			throw new TInvalidDataValueException('exif_number_out_of_range', $name, (string) $bound, var_export($value, true));
+		}
 	}
 
 	/**
@@ -1276,12 +1359,18 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			50201,   // Kodak Meta: ImageContainerSourceImageFileName
 			50202,   // Kodak Meta: ImageContainerSourceImageVolumeName
 			50827,   // DNG OriginalRawFileName
+			50934,   // DNG AsShotProfileName: a name someone gave a profile, as free as any title
+			50936,   // DNG ProfileName
 			51081,   // CinemaDNG ReelName
 		],
 		TPrivacyCategory::CameraModel => [
 			271,     // Make
 			272,     // Model
 			33405,   // Model2
+			34852,   // SpectralSensitivity: text that describes the sensor of one camera
+			34856,   // OECF: what was measured of that sensor, under names of the writer's choosing
+			41484,   // SpatialFrequencyResponse: likewise
+			41995,   // DeviceSettingDescription: the settings of one model of camera, as text
 			42034,   // LensSpecification
 			42035,   // LensMake
 			42036,   // LensModel
@@ -1322,6 +1411,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			305,     // Software
 			316,     // HostComputer
 			337,     // TargetPrinter
+			41998,   // DevelopmentTypeDescription: how the picture was developed, as text
 			42041,   // CameraFirmware
 			42042,   // RAWDevelopingSoftware
 			42043,   // ImageEditingSoftware
@@ -1371,11 +1461,197 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		50706, 50707, 50710, 50711, 50712, 50713, 50714, 50715, 50716, 50717, 50718, 50719,
 		50720, 50721, 50722, 50723, 50724, 50725, 50726, 50727, 50728, 50729, 50730, 50731,
 		50732, 50733, 50734, 50737, 50738, 50739, 50741, 50778, 50779, 50780, 50829, 50830,
-		50831, 50832, 50833, 50834, 50879, 50931, 50932, 50934, 50935, 50936, 50937, 50938,
+		50831, 50832, 50833, 50834, 50879, 50935, 50937, 50938,
 		50939, 50940, 50941, 50964, 50965, 50969, 50970, 50972, 50973, 50974, 50975, 50981,
 		50982, 51008, 51009, 51022, 51041, 51044, 51058, 51089, 51090, 51091, 51107, 51108,
 		51109, 51110, 51111, 51112, 51125,
 	];
+
+	/**
+	 * @var int[] The fields this class has a name for and can say nothing more of: the
+	 *   exposure times of a composite's source images, bytes whose layout nothing here can
+	 *   check, and the two calibration signatures of DNG, text of the writer's choosing that
+	 *   a converter only ever compares one with the other ({@see CalibrationTags}).  They
+	 *   are of unknown purpose like a field with no definition, reported as such and removed
+	 *   when that is asked for.
+	 */
+	protected const UnvouchedTags = [42082, 50931, 50932];
+
+	/** The CameraCalibrationSignature field of DNG. */
+	protected const CameraSignatureTag = 50931;
+
+	/** The ProfileCalibrationSignature field of DNG. */
+	protected const ProfileSignatureTag = 50932;
+
+	/**
+	 * @var int[] The CameraCalibration1 and CameraCalibration2 fields of DNG.  A converter
+	 *   applies them only where the two signatures ({@see CameraSignatureTag},
+	 *   {@see ProfileSignatureTag}) are the same text, a missing one being the empty text.
+	 *   Where they differ the calibrations are tables the picture does not use, and are of
+	 *   unknown purpose with the signatures: removed with them, the picture is developed as
+	 *   it was, where the signatures removed alone would bring the calibrations into use.
+	 */
+	protected const CalibrationTags = [50723, 50724];
+
+	/** A whole number of two or four bytes, signed or not: SHORT, LONG, SSHORT, SLONG, IFD. */
+	protected const FormInteger = 1;
+
+	/** A rational, signed or not, or a floating-point number. */
+	protected const FormReal = 2;
+
+	/** A number of one byte, signed or not. */
+	protected const FormByte = 4;
+
+	/** Bytes of no stated type (UNDEFINED). */
+	protected const FormOpaque = 8;
+
+	/** Text: ASCII, or the UTF-8 of Exif 3.0. */
+	protected const FormText = 16;
+
+	/** A number of more than a byte, whichever way it is stored. */
+	protected const FormNumber = self::FormInteger | self::FormReal;
+
+	/** Bytes, typed as numbers or not typed at all: writers use both for the same field. */
+	protected const FormBytes = self::FormByte | self::FormOpaque;
+
+	/** @var array<int, int> The form each TIFF data type is. */
+	protected const TypeForms = [
+		TTIFFDataType::UByte => self::FormByte,
+		TTIFFDataType::SByte => self::FormByte,
+		TTIFFDataType::Ascii => self::FormText,
+		TTIFFDataType::Utf8 => self::FormText,
+		TTIFFDataType::UShort => self::FormInteger,
+		TTIFFDataType::SShort => self::FormInteger,
+		TTIFFDataType::ULong => self::FormInteger,
+		TTIFFDataType::SLong => self::FormInteger,
+		TTIFFDataType::Ifd => self::FormInteger,
+		TTIFFDataType::URational => self::FormReal,
+		TTIFFDataType::SRational => self::FormReal,
+		TTIFFDataType::Float => self::FormReal,
+		TTIFFDataType::Double => self::FormReal,
+		TTIFFDataType::Undefined => self::FormOpaque,
+	];
+
+	/**
+	 * @var array<string, array<int, array<int, int|int[]|string>>> The
+	 *   form each field a scrub keeps is kept in, by the run of tag ids its directory
+	 *   holds: the forms it may be stored in, the fewest and the most values it may have,
+	 *   the tag ids that is true of, and for some the name of a further rule
+	 *   ({@see keepsRule()}).  A field is kept for what it says of the picture, and so is
+	 *   held to saying it: stored in another type or at another length it is whatever was
+	 *   put under its number, and of unknown purpose.
+	 *
+	 *   The types are those of TIFF 6.0, Exif 3.1 and DNG 1.7, taken as widely as writers
+	 *   take them -- a short where a long is defined and the reverse, a signed number for
+	 *   an unsigned one, a rational for a float -- and no wider: a number is never text.
+	 *   What a number says is not judged once its type and count are right.  Every field
+	 *   that is kept has its form here; one that has none is of unknown purpose.
+	 */
+	protected const FieldForms = [
+		self::MainSpace => [
+			// One whole number: a dimension, a count, one of an enumeration.
+			[self::FormInteger, 1, 1, [
+				254, 255, 256, 257, 259, 262, 263, 264, 265, 266, 274, 277, 278, 284, 290, 292, 293,
+				296, 317, 322, 323, 332, 334, 346, 512, 513, 514, 515, 531, 32995, 32997, 32998, 37399,
+				34850, 34864, 34865, 34866, 34867, 34868, 34869, 37383, 37384, 37385, 40961, 40962,
+				40963, 41488, 41495, 41985, 41986, 41987, 41989, 41990, 41991, 41992, 41993, 41994,
+				41996, 41997, 41999, 42000, 42001, 42002, 42080,
+				50711, 50733, 50741, 50778, 50779, 50879, 50941, 50970, 50975, 51107, 51108, 51110,
+				TTIFFDocument::ExifIfdTag, 50030, 50031,   // a pointer whose directory was not read
+			]],
+			// A few whole numbers: a pair, a triple, an area.
+			[self::FormInteger, 2, 2, [297, 321, 530, 33421, 41492, 42081, 50713, 50974, 51089, 51090]],
+			[self::FormInteger, 3, 3, [50937, 50981]],
+			[self::FormInteger, 2, 4, [37396]],
+			[self::FormInteger, 4, 4, [50829]],
+			[self::FormInteger, 6, 6, [342]],
+			// Whole numbers, as many as the picture has samples, strips, tiles or table entries.
+			[self::FormInteger, 1, PHP_INT_MAX, [
+				258, 273, 279, 280, 281, 288, 289, 291, 301, 324, 325, 338, 339, 517, 518, 519, 520,
+				521, 559, 32996, 34855, 50712, 50717, 50830, TTIFFDocument::SubIfdsTag,
+			]],
+			// One number: a resolution, an exposure, a level.
+			[self::FormNumber, 1, 1, [
+				282, 283, 286, 287, 33434, 33437, 37122, 37377, 37378, 37379, 37380, 37381, 37382,
+				37386, 37888, 37889, 37890, 37891, 37892, 37893, 41483, 41486, 41487, 41493, 41988,
+				42240, 50730, 50731, 50732, 50734, 50737, 50738, 50739, 50780, 50935, 51044, 51109,
+				51112,
+			]],
+			// A few numbers.
+			[self::FormNumber, 2, 2, [318, 50718, 50719, 50720, 50729, 51091]],
+			[self::FormNumber, 1, 2, [51058]],
+			[self::FormNumber, 3, 3, [529]],
+			[self::FormNumber, 4, 4, [51125]],
+			[self::FormNumber, 6, 6, [319, 532]],
+			// Numbers, as many as the picture has color planes or its tables have entries.
+			[self::FormNumber, 1, PHP_INT_MAX, [
+				50714, 50715, 50716, 50721, 50722, 50723, 50724, 50725, 50726, 50727, 50728, 50832,
+				50834, 50938, 50939, 50940, 50964, 50965, 50982, 51041,
+			]],
+			// The least and the greatest of each sample, in the type of the samples, and the
+			// range of the dots: no more of them than the picture has samples.
+			[self::FormNumber | self::FormByte, 1, PHP_INT_MAX, [340, 341], 'samples'],
+			[self::FormInteger | self::FormByte, 2, PHP_INT_MAX, [336], 'samples'],
+			// Bytes of a stated length: versions and digests.
+			[self::FormBytes, 4, 4, [37398, 50706, 50707]],
+			[self::FormBytes, 16, 16, [50969, 50972, 50973, 51111]],
+			[self::FormBytes | self::FormText, 4, 4, [36864, 40960], 'digits'],
+			[self::FormBytes | self::FormInteger, 1, 4, [41728, 41729]],
+			// Bytes that each name a color.
+			[self::FormBytes, 4, 4, [37121], 'colors'],
+			[self::FormBytes, 1, PHP_INT_MAX, [33422, 50710], 'colors'],
+			[self::FormBytes, 4, PHP_INT_MAX, [41730], 'pattern'],
+			// Bytes with a layout of their own.
+			[self::FormBytes, 6, PHP_INT_MAX, [37511], 'intentions'],
+			[self::FormBytes, 4, PHP_INT_MAX, [51008, 51009, 51022], 'opcodes'],
+			[self::FormBytes, 1, PHP_INT_MAX, [self::PimTag], 'printim'],
+			[self::FormBytes, 132, PHP_INT_MAX, [self::IccTag, 50831, 50833], 'profile'],
+			// What is the picture's only where the picture is of the kind that uses it.
+			[self::FormInteger, 1, PHP_INT_MAX, [320], 'palette'],
+			[self::FormText, 1, PHP_INT_MAX, [333], 'inks'],
+			[self::FormBytes, 4, PHP_INT_MAX, [347], 'tables'],
+			// The carriers, which are read and held to their own definitions by what reads them.
+			[self::FormNumber | self::FormBytes | self::FormText, 0, PHP_INT_MAX, self::CarrierTags],
+			// Kodak's fields of a film and its processing, whose types no public document
+			// states: numbers, and a few of them.
+			[self::FormNumber, 1, 16, [
+				50000, 50001, 50002, 50009, 50010, 50011, 50013, 50014, 50015, 50016, 50017, 50018,
+				50019, 50022, 50023, 50028, 50029, 50042, 50284, 50286,
+			]],
+		],
+		// The fields of the GPS directory go with it under Location, and the two times under
+		// Timestamp; kept, its text is the position's own and its numbers are held like any.
+		TEXIFTags::GPS => [
+			[self::FormBytes, 4, 4, [0]],
+			[self::FormText, 1, 4, [1, 3, 9, 10, 12, 14, 16, 19, 21, 23, 25]],
+			[self::FormNumber, 1, 3, [2, 4, 20, 22]],
+			[self::FormByte | self::FormInteger, 1, 1, [5, 30]],
+			[self::FormNumber, 1, 1, [6, 11, 13, 15, 17, 24, 26, 31]],
+			[self::FormText, 1, PHP_INT_MAX, [8, 18]],
+			[self::FormBytes | self::FormText, 1, PHP_INT_MAX, [27, 28]],
+		],
+		TEXIFTags::Interoperability => [
+			[self::FormText, 1, 4, [1]],
+			[self::FormBytes | self::FormText, 4, 4, [2], 'digits'],
+			[self::FormText, 1, PHP_INT_MAX, [4096]],
+			[self::FormInteger, 1, 1, [4097, 4098]],
+		],
+	];
+
+	/**
+	 * @var int[] The opcodes DNG defines for its three lists (WarpRectilinear to
+	 *   WarpRectilinear2): an opcode of any other number is one no converter runs.
+	 */
+	protected const KnownOpcodes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+
+	/** The Compression field. */
+	protected const CompressionTag = 259;
+
+	/** The old way of storing a JPEG stream in a TIFF file (Compression 6), which names its stream by {@see ThumbnailOffsetTag}. */
+	protected const CompressionOldJpeg = 6;
+
+	/** @var int[] The ways of storing a picture as JPEG streams that read their tables from the JPEGTables field: JPEG, and the lossy JPEG of DNG. */
+	protected const JpegCompressions = [7, 34892];
 
 	/** @var string The fields of the chain's directories, the ones under them and their Exif directories: one run of tag ids. */
 	protected const MainSpace = 'main';
@@ -1406,6 +1682,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/** @var ?array<int, int> What each known field of the main run is to a scrub, by tag id; built when first asked. */
 	private static ?array $_fieldCategories = null;
 
+	/** @var ?array<string, array<int, array{0: int, 1: int, 2: int, 3: ?string}>> {@see FieldForms} by run and tag id; built when first asked. */
+	private static ?array $_fieldForms = null;
+
 	/**
 	 * Reports what the carriers held as fields of the first directory hold unread: an XMP
 	 * packet, an IPTC record set and a Photoshop resource block.  In a TIFF file those
@@ -1420,26 +1699,32 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	{
 		$unread = [];
 		$kinds = [
-			TPrivacyCategory::UnknownBlock => ['fields of unknown purpose', 'not a field this library knows'],
-			TPrivacyCategory::UnreadCarrier => ['carrier fields not read', 'an XMP packet, an IPTC record set or a Photoshop resource block in a directory it is not read from'],
+			'unknown' => [TPrivacyCategory::UnknownBlock, 'fields of unknown purpose', 'not a field this library knows'],
+			'misheld' => [TPrivacyCategory::UnknownBlock, 'fields holding other than they are defined to', 'kept for the picture by their number, and stored in a type, at a length or in a layout that number does not have'],
+			'carrier' => [TPrivacyCategory::UnreadCarrier, 'carrier fields not read', 'an XMP packet, an IPTC record set or a Photoshop resource block in a directory it is not read from'],
 		];
 		// A field that points at directories takes them with it when it goes, so what they
 		// hold is not counted beside it: a scrub does not count it either.
 		$found = [];
 		$under = [];
-		foreach ($this->classifyFields() as [$directory, $tag, $category]) {
+		foreach ($this->classifyFields() as [$directory, $tag, $category, $misheld]) {
 			$below = isset($under[spl_object_id($directory)]);
-			if (isset($kinds[$category]) && !$below) {
-				$found[$category][0] = ($found[$category][0] ?? 0) + 1;
-				$found[$category][1] = ($found[$category][1] ?? 0) + TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
+			$kind = match ($category) {
+				TPrivacyCategory::UnknownBlock => $misheld ? 'misheld' : 'unknown',
+				TPrivacyCategory::UnreadCarrier => 'carrier',
+				default => null,
+			};
+			if ($kind !== null && !$below) {
+				$found[$kind][0] = ($found[$kind][0] ?? 0) + 1;
+				$found[$kind][1] = ($found[$kind][1] ?? 0) + TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
 			}
-			foreach ($below || isset($kinds[$category]) ? $tag->getSubIfds() : [] as $child) {
+			foreach ($below || $kind !== null ? $tag->getSubIfds() : [] as $child) {
 				$under[spl_object_id($child)] = true;
 			}
 		}
-		foreach ($kinds as $category => [$name, $what]) {
-			if (($types & $category) && isset($found[$category])) {
-				[$count, $bytes] = $found[$category];
+		foreach ($kinds as $kind => [$category, $name, $what]) {
+			if (($types & $category) && isset($found[$kind])) {
+				[$count, $bytes] = $found[$kind];
 				$unread[$name] = sprintf('%d field%s, %d bytes: %s', $count, $count === 1 ? '' : 's', $bytes, $what);
 			}
 		}
@@ -1624,13 +1909,15 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Says what every field of the block is to a scrub: the fields of each directory of
 	 * the chain and of the directories under it, a directory always after the field that
-	 * points at it.
-	 * @return array<int, array{0: TTIFFIfd, 1: TTIFFTag, 2: int}> For each field: the
+	 * points at it.  A field that describes the picture is kept only as what its
+	 * definition makes it ({@see keptCategory()}).
+	 * @return array<int, array{0: TTIFFIfd, 1: TTIFFTag, 2: int, 3: bool}> For each field: the
 	 *   directory holding it, the field, and what it is -- 0 for one that describes the
 	 *   picture and is kept, the {@see TPrivacyCategory} flag that removes it,
 	 *   {@see TPrivacyCategory::UnknownBlock} for one of no known purpose, or
 	 *   {@see TPrivacyCategory::UnreadCarrier} for a {@see CarrierTags carrier} in a
-	 *   directory it is not read from.
+	 *   directory it is not read from -- and whether it is of unknown purpose only for
+	 *   the form it is held in, its number being one that is kept.
 	 */
 	protected function classifyFields(): array
 	{
@@ -1639,21 +1926,30 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		// The carriers of the first directory are read by this class or by the container
 		// of a TIFF file, which reads those of its other pages as well.
 		$pages = $this->describesTiffFile();
+		$first = $this->_tiff->getIfd(0);
 		foreach (array_reverse($this->_tiff->getIfds(), true) as $index => $ifd) {
 			$pending[] = [$ifd, self::MainSpace, $index === 0 || $pages];
 		}
 		while ($pending !== []) {
 			[$directory, $space, $read] = array_pop($pending);
+			// Calibrations the two signatures withhold from the picture are no part of it.
+			$unused = $space === self::MainSpace
+				&& static::signatureOf($directory, self::CameraSignatureTag) !== static::signatureOf($directory, self::ProfileSignatureTag);
 			foreach ($directory->getTags() as $id => $tag) {
 				$category = static::fieldCategory($space, $id);
-				if ($category === 0 && !$read && in_array($id, static::CarrierTags, true)) {
+				$kept = $category === 0;
+				$misheld = false;
+				if ($kept && !$read && in_array($id, static::CarrierTags, true)) {
 					$category = TPrivacyCategory::UnreadCarrier;
-				} elseif ($category === 0 && is_string($tag->getValues()) && $tag->getCount() > 4 && static::isEnumeration($space, $id)) {
-					// One of a few numbered values is what the field is for: text in its
-					// place is not that field, whatever its id says.
+				} elseif ($kept && $unused && in_array($id, static::CalibrationTags, true)) {
 					$category = TPrivacyCategory::UnknownBlock;
+				} elseif ($kept && !($pages && $directory === $first && $id === self::IccTag)) {
+					// The color profile of a TIFF file is the file's: its container reads it,
+					// reports on it and cleans it, whatever the field holds.
+					$category = $this->keptCategory($space, $directory, $tag, $pages);
+					$misheld = $category === TPrivacyCategory::UnknownBlock;
 				}
-				$fields[] = [$directory, $tag, $category];
+				$fields[] = [$directory, $tag, $category, $misheld];
 				foreach ($tag->getSubIfds() as $child) {
 					$pending[] = [$child, $space === self::MainSpace ? (self::PointerSpaces[$id] ?? '') : '', false];
 				}
@@ -1663,19 +1959,170 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * Tells whether a field is defined as one of an enumeration of values.
+	 * Returns the text of one of the two calibration signatures of a directory.
+	 * @param TTIFFIfd $directory The directory.
+	 * @param int $id {@see CameraSignatureTag} or {@see ProfileSignatureTag}.
+	 * @return string The text; empty for a directory with no such field, as DNG reads it.
+	 */
+	protected static function signatureOf(TTIFFIfd $directory, int $id): string
+	{
+		return rtrim((string) $directory->getTag($id)?->getBytes(), "\0");
+	}
+
+	/**
+	 * Says what a field that describes the picture is to a scrub, once it is looked at as
+	 * well as named.  It is kept where it is what its definition makes it: stored in a
+	 * type and at a length its tag takes ({@see FieldForms}), and laid out as that tag is.
+	 * In any other form it is whatever was put under its number, and of unknown purpose:
+	 * text under the width of the picture said nothing of the picture, and stayed through
+	 * every scrub unreported.
+	 *
+	 * The offset and length of a JPEG stream (513, 514) are the picture only in a TIFF
+	 * file that stores its picture that way.  Anywhere else they name a preview, in an
+	 * Exif block the thumbnail whichever directory they stand in, and go with the
+	 * thumbnails, their stream with them.
+	 * @param string $space The run of tag ids the directory holds.
+	 * @param TTIFFIfd $directory The directory.
+	 * @param TTIFFTag $tag The field, one {@see fieldCategory()} says is kept.
+	 * @param bool $pages Whether this is the directory of a TIFF file.
+	 * @return int 0 for a field that is kept, else the {@see TPrivacyCategory} flag.
+	 */
+	protected function keptCategory(string $space, TTIFFIfd $directory, TTIFFTag $tag, bool $pages): int
+	{
+		$id = $tag->getId();
+		if ($space === self::MainSpace && ($id === self::ThumbnailOffsetTag || $id === self::ThumbnailLengthTag)
+			&& !($pages && static::wholeNumber($directory, self::CompressionTag, 1) === self::CompressionOldJpeg)) {
+			return TPrivacyCategory::Thumbnail;
+		}
+		if ($tag->getSubIfds() !== []) {
+			return 0;   // a pointer is the directories it leads to, whose fields are judged each
+		}
+		$form = static::fieldForm($space, $id);
+		$count = $tag->getCount();
+		if ($form === null || (($form[0] & (self::TypeForms[$tag->getType()] ?? 0)) === 0) || $count < $form[1] || $count > $form[2]) {
+			return TPrivacyCategory::UnknownBlock;
+		}
+		return $form[3] === null || $this->keepsRule($form[3], $directory, $tag) ? 0 : TPrivacyCategory::UnknownBlock;
+	}
+
+	/**
+	 * Returns the form a field that is kept is kept in.
 	 * @param string $space The run of tag ids its directory holds.
 	 * @param int $id The tag id.
-	 * @return bool Whether {@see TEXIFTags} defines the field as a lookup.
+	 * @return ?array{0: int, 1: int, 2: int, 3: ?string} The forms it may be stored in, the
+	 *   fewest and the most values it may have and the name of a further rule, or null for
+	 *   a field {@see FieldForms} does not name.
 	 */
-	protected static function isEnumeration(string $space, int $id): bool
+	protected static function fieldForm(string $space, int $id): ?array
 	{
-		foreach ($space === self::MainSpace ? [TEXIFTags::TIFF, TEXIFTags::EXIF, TEXIFTags::Meta] : [$space] as $group) {
-			if (isset(TEXIFTags::Definitions[$group][$id])) {
-				return TEXIFTags::Definitions[$group][$id]['type'] === 'Lookup';
+		if (self::$_fieldForms === null) {
+			$forms = [];
+			foreach (self::FieldForms as $run => $groups) {
+				foreach ($groups as $group) {
+					foreach ($group[3] as $each) {
+						$forms[$run][$each] = [$group[0], $group[1], $group[2], $group[4] ?? null];
+					}
+				}
 			}
+			self::$_fieldForms = $forms;
 		}
-		return false;
+		return self::$_fieldForms[$space][$id] ?? null;
+	}
+
+	/**
+	 * Returns the first whole number a field of a directory holds.
+	 * @param TTIFFIfd $directory The directory.
+	 * @param int $id The tag id.
+	 * @param int $default What to answer for a directory with no such field, or one that
+	 *   holds no whole number.
+	 * @return int The number.
+	 */
+	protected static function wholeNumber(TTIFFIfd $directory, int $id, int $default): int
+	{
+		return $directory->getTag($id)?->getIntegers()[0] ?? $default;
+	}
+
+	/**
+	 * Tells whether a field of the right type and length is laid out as its tag is, for
+	 * the tags whose bytes have a layout of their own or belong to one kind of picture.
+	 * @param string $rule The rule {@see FieldForms} names for the field: `samples` (no
+	 *   more values than the picture has samples, or twice that for the range of its dots),
+	 *   `digits` (a version: four digits), `colors` (each byte one of the seven colors of a
+	 *   mosaic), `pattern` (the mosaic of Exif: two counts and that many colors),
+	 *   `intentions` ({@see getLearningIntentions()}: a count and that many pairs),
+	 *   `opcodes` (a DNG opcode list: a count and that many {@see KnownOpcodes known}
+	 *   opcodes, to the last byte), `printim` (a PrintIM block that holds nothing beside its
+	 *   entries), `profile` (a color profile with no tag of unknown purpose), `palette` (a
+	 *   color map, in a picture that is palette-colored and of the length its depth gives),
+	 *   `inks` (the names of the inks of a separated picture that is not CMYK, one for each
+	 *   ink), or `tables` (the tables of a picture stored as JPEG streams, and nothing else).
+	 * @param TTIFFIfd $directory The directory holding the field.
+	 * @param TTIFFTag $tag The field.
+	 * @return bool Whether the field is what its tag defines.
+	 */
+	protected function keepsRule(string $rule, TTIFFIfd $directory, TTIFFTag $tag): bool
+	{
+		// The two rules that count values look at no bytes, and theirs are not bytes to pack.
+		$bytes = $rule === 'samples' || $rule === 'palette' ? '' : $tag->getBytes();
+		$length = strlen($bytes);
+		$size = 0;
+		switch ($rule) {
+			case 'samples':
+				return $tag->getCount() <= max(1, static::wholeNumber($directory, 277, 1)) * ($tag->getId() === 336 ? 2 : 1);
+			case 'digits':
+				return strspn($bytes, '0123456789') === $length;
+			case 'colors':
+				return strspn($bytes, "\0\1\2\3\4\5\6") === $length;
+			case 'pattern':
+				// Two counts, in either byte order: cameras write both whatever the block's is.
+				foreach (['n2', 'v2'] as $order) {
+					[$across, $down] = array_values(unpack($order, $bytes));
+					if (4 + $across * $down === $length) {
+						return strspn($bytes, "\0\1\2\3\4\5\6", 4) === $length - 4;
+					}
+				}
+				return false;
+			case 'intentions':
+				$sets = unpack($this->_tiff->getIsBigEndian() ? 'n' : 'v', $bytes)[1];
+				return $sets > 0 && $length === 2 + 4 * $sets;
+			case 'opcodes':
+				$at = 4;
+				for ($left = unpack('N', $bytes)[1]; $left > 0 && $at + 16 <= $length; $left--) {
+					$opcode = unpack('Nid/Nversion/Nflags/Nsize', $bytes, $at);
+					if (!in_array($opcode['id'], static::KnownOpcodes, true)) {
+						return false;
+					}
+					$at += 16 + $opcode['size'];
+				}
+				return $left === 0 && $at === $length;
+			case 'printim':
+				$pim = static::PrintImClass::parse($bytes, $this->_tiff->getIsBigEndian());
+				return $pim !== false && $pim->getLooseLength() === 0;
+			case 'profile':
+				$profile = static::IccClass::parse($bytes);
+				return $profile !== null && $profile->getUnknownTags() === [] && $profile->getLooseLength() === 0;
+			case 'palette':
+				$bits = static::wholeNumber($directory, 258, 1);
+				return (static::wholeNumber($directory, 262, -1) === 3 || static::wholeNumber($directory, 346, 0) === 1)
+					&& $bits >= 1 && $bits <= 16 && $tag->getCount() === 3 << $bits;
+			case 'inks':
+				return static::wholeNumber($directory, 262, -1) === 5 && static::wholeNumber($directory, 332, 1) === 2
+					&& str_ends_with($bytes, "\0") && substr_count($bytes, "\0") === static::wholeNumber($directory, 334, 4);
+			default:   // 'tables'
+				if (!in_array(static::wholeNumber($directory, self::CompressionTag, 1), static::JpegCompressions, true)
+					|| !str_starts_with($bytes, "\xFF\xD8") || !str_ends_with($bytes, "\xFF\xD9")) {
+					return false;
+				}
+				// Between the two markers, tables and a restart interval: each a marker, its
+				// length and that many bytes, to the byte before the last marker.
+				for ($at = 2; $at + 4 <= $length - 2; $at += 2 + $size) {
+					$size = unpack('n', $bytes, $at + 2)[1];
+					if ($bytes[$at] !== "\xFF" || !in_array($bytes[$at + 1], ["\xDB", "\xC4", "\xDD"], true) || $size < 2) {
+						return false;
+					}
+				}
+				return $at === $length - 2;
+		}
 	}
 
 	/**
@@ -1689,7 +2136,8 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 *   {@see TEXIFTags::Interoperability}; the fields of any other directory are of no
 	 *   known purpose, there being no table to know them by.
 	 * @param int $id The tag id.
-	 * @return int 0 for a field that is kept, else the {@see TPrivacyCategory} flag.
+	 * @return int 0 for a field that is kept where it has the form of its definition
+	 *   ({@see keptCategory()}), else the {@see TPrivacyCategory} flag.
 	 */
 	protected static function fieldCategory(string $space, int $id): int
 	{
@@ -1702,7 +2150,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			return isset(TEXIFTags::Definitions[$space][$id]) ? 0 : TPrivacyCategory::UnknownBlock;
 		}
 		if (self::$_fieldCategories === null) {
-			$categories = [];
+			$categories = array_fill_keys(self::UnvouchedTags, TPrivacyCategory::UnknownBlock);
 			foreach (self::PrivacyTags as $flag => $ids) {
 				$categories += array_fill_keys($ids, $flag);
 			}
@@ -1756,7 +2204,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			$id = $tag->getId();
 			$carriers[] = [
 				$kind,
-				fn (): string => $id === self::XmpTag ? rtrim($this->tagBytes($tag), "\0") : $this->tagBytes($tag),
+				fn (): string => $id === self::XmpTag ? static::trimPacket($this->tagBytes($tag)) : $this->tagBytes($tag),
 				function (?string $bytes) use ($page, $id, $tag): void {
 					if ($bytes === null || $bytes === '') {
 						$page->removeTag($id);

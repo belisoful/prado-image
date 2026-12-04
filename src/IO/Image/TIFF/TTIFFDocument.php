@@ -170,6 +170,19 @@ class TTIFFDocument extends TComponent
 	private array $_unplaced = [];
 
 	/**
+	 * @var array<int, array{0: int, 1: int}> For the layout in progress, the fields whose
+	 *   values share a run of bytes ({@see findSharedValues()}), by object id: the run, and
+	 *   where in it the value begins.
+	 */
+	private array $_shared = [];
+
+	/** @var array<int, array{0: string, 1: ?int}> For the layout in progress, the bytes of each shared run and where it was placed. */
+	private array $_runs = [];
+
+	/** @var int For the layout in progress, the bytes its out-of-line values and blocks will claim when it is read. */
+	private int $_claims = 0;
+
+	/**
 	 * Constructs an empty big-endian document.
 	 */
 	final public function __construct()
@@ -446,8 +459,7 @@ class TTIFFDocument extends TComponent
 			throw new TIOException('tiff_invalid', 'shorter than the 8-byte header');
 		}
 		$this->_readIfds = [];
-		$binary->seek(0, SEEK_END);
-		$length = $binary->tell() - $base;
+		$length = TImageFile::sourceEnd($binary) - $base;
 		// The length earns a scan the parts it earns a file read whole, and no more than
 		// the longest such file would: a scan holds the structure of a file of any length.
 		$this->startCounts(min($length, TImageFile::getMaxFileSize() ?? $length), $length);
@@ -823,7 +835,7 @@ class TTIFFDocument extends TComponent
 	 * directories its fields point at, and theirs.
 	 * @return TTIFFIfd[] The directories.
 	 */
-	protected function getAllIfds(): array
+	public function getAllIfds(): array
 	{
 		$all = [];
 		$pending = array_reverse($this->_ifds);
@@ -1203,6 +1215,8 @@ class TTIFFDocument extends TComponent
 		usort($pins, fn ($a, $b) => $a[0] <=> $b[0]);
 
 		// Layout pass: place IFD tables and out-of-line values around the pins.
+		[$this->_shared, $this->_runs] = $this->findSharedValues($all);
+		$this->_claims = 0;
 		$cursor = 8;
 		$plan = [];
 		foreach ($this->_ifds as $index => $ifd) {
@@ -1223,6 +1237,7 @@ class TTIFFDocument extends TComponent
 					$blockOffset = $this->allocate($cursor, $this->blockLength($block), $pins);
 					$offsets[] = $blockOffset;
 					$blockWrites[] = [$blockOffset, $block];
+					$this->_claims += $this->blockLength($block);
 				}
 				$tag->setValues($offsets);
 			}
@@ -1241,7 +1256,89 @@ class TTIFFDocument extends TComponent
 		foreach ($blockWrites as $write) {
 			$writes[] = $write;
 		}
+		foreach ($this->_runs as [$bytes, $at]) {
+			$writes[] = [$at, $bytes];   // once, for every field that reads its value from it
+		}
+		// Values that share their bytes are each claimed in full when the document is read
+		// again ({@see claimBytes()}), so one written with them is no shorter than the
+		// reader allows for what it claims: zeros make up the difference.  It is never
+		// longer for that than the document those values were read from, which held to the
+		// same rule, and a document that shares nothing claims less than it is long.
+		$least = intdiv($this->_claims + static::MaxClaimShare - 1, static::MaxClaimShare);
+		if ($least > $total) {
+			$writes[] = [$least - 1, "\0"];
+			$total = $least;
+		}
+		$this->_shared = [];
+		$this->_runs = [];
 		return [$writes, $total];
+	}
+
+	/**
+	 * Finds the out-of-line values that were read from the same bytes of the data and
+	 * still hold them: one value area named by several fields, or areas that lie over one
+	 * another.  A compact writer stores equal values once, and a document of such fields
+	 * written with a copy for each grows by every copy -- an Exif block of fifty kilobytes
+	 * came to ninety, which no JPEG segment holds, and the file could not be written after
+	 * any change to it.  Each run of values that overlapped as they were read is written
+	 * once, and every field that read its value from it reads it from there again.
+	 *
+	 * The fields are told by where they were read ({@see TTIFFTag::getOffset()}) and held to
+	 * what they hold now: a value changed since no longer agrees with the bytes it lay
+	 * over, and is given a place of its own.  Nothing is packed to find that out but the
+	 * values whose places overlap, which a document read from an ordinary file has none of.
+	 * @param TTIFFIfd[] $all Every directory of the document.
+	 * @return array{0: array<int, array{0: int, 1: int}>, 1: array<int, array{0: string, 1: ?int}>}
+	 *   The fields that share, by object id, each with its run and its place in it; and the
+	 *   bytes of each run, with no place yet.
+	 */
+	protected function findSharedValues(array $all): array
+	{
+		$values = [];
+		foreach ($all as $ifd) {
+			foreach ($ifd->getTags() as $tag) {
+				$size = TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
+				if ($size > 4 && $tag->getOffset() !== null && $tag->getSubIfds() === [] && $tag->getExternalData() === null && !$this->isPinned($tag)) {
+					$values[] = [$tag->getOffset(), $size, $tag];
+				}
+			}
+		}
+		usort($values, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+		// The values in the order they were read in, gathered into the runs they overlapped in.
+		$groups = [];
+		$end = -1;
+		foreach ($values as $value) {
+			if ($value[0] >= $end) {
+				$groups[] = [];
+			}
+			$groups[count($groups) - 1][] = $value;
+			$end = max($end, $value[0] + $value[1]);
+		}
+		$shared = [];
+		$runs = [];
+		foreach ($groups as $group) {
+			if (count($group) < 2) {
+				continue;
+			}
+			$start = $group[0][0];
+			$bytes = '';
+			$members = [];
+			foreach ($group as [$offset, $size, $tag]) {
+				$at = $offset - $start;
+				$data = TTIFFDataType::pack($tag->getType(), $tag->getValues(), $this->_bigEndian);
+				$over = min(strlen($bytes) - $at, $size);
+				if ($over < 0 || ($over > 0 && substr_compare($bytes, $data, $at, $over) !== 0)) {
+					continue;   // changed since it was read, or left past the run by one that was
+				}
+				$bytes .= substr($data, $over);
+				$members[spl_object_id($tag)] = [count($runs), $at];
+			}
+			if (count($members) > 1) {
+				$shared += $members;
+				$runs[] = [$bytes, null];
+			}
+		}
+		return [$shared, $runs];
 	}
 
 	/**
@@ -1373,7 +1470,7 @@ class TTIFFDocument extends TComponent
 	 */
 	protected function layoutIfd(TTIFFIfd $ifd, int &$cursor, array $pins): array
 	{
-		$layout = ['ifd' => $ifd, 'table' => 0, 'values' => [], 'subs' => []];
+		$layout = ['ifd' => $ifd, 'table' => 0, 'values' => [], 'shared' => [], 'subs' => []];
 		$layout['table'] = $this->allocate($cursor, 2 + count($ifd->getTags()) * 12 + 4, $pins);
 		foreach ($ifd->getTags() as $id => $tag) {
 			$size = TTIFFDataType::getSize($tag->getType()) * $tag->getCount();
@@ -1384,7 +1481,13 @@ class TTIFFDocument extends TComponent
 				$layout['values'][$id] = $tag->getOffset();
 				continue;
 			}
-			if ($size > 4) {
+			$share = $this->_shared[spl_object_id($tag)] ?? null;
+			if ($share !== null) {
+				// One of several fields over one run of bytes: placed with the first of them.
+				$this->_runs[$share[0]][1] ??= $this->allocate($cursor, strlen($this->_runs[$share[0]][0]), $pins);
+				$layout['values'][$id] = $this->_runs[$share[0]][1] + $share[1];
+				$layout['shared'][$id] = true;
+			} elseif ($size > 4) {
 				$layout['values'][$id] = $this->allocate($cursor, $size, $pins);
 			}
 		}
@@ -1420,7 +1523,10 @@ class TTIFFDocument extends TComponent
 			$table .= $this->packUShort($id) . $this->packUShort($type) . $this->packULong($count);
 			if (isset($layout['values'][$id])) {
 				$table .= $this->packULong($layout['values'][$id]);
-				$writes[] = [(int) $layout['values'][$id], $data];
+				$this->_claims += strlen($data);
+				if (!isset($layout['shared'][$id])) {
+					$writes[] = [(int) $layout['values'][$id], $data];   // a shared value is written with its run
+				}
 			} else {
 				$table .= str_pad(substr($data, 0, 4), 4, "\0");
 			}

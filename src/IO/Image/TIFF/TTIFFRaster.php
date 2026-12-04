@@ -121,6 +121,13 @@ class TTIFFRaster
 	public const FaxCompressions = [2, 3, 4];
 
 	/**
+	 * The Compression values whose strips and tiles are each a JPEG stream: JPEG as TIFF
+	 * has had it since its sixth revision's supplement, and the lossy JPEG of DNG.  The
+	 * older JPEG (6) is laid out by fields of its own and is not among them.
+	 */
+	public const JpegCompressions = [7, 34892];
+
+	/**
 	 * Decodes an IFD's raster to RGB24 pixels, row-major, three bytes per pixel.
 	 * @param TTIFFIfd $ifd The image IFD, carrying its strip or tile data as the
 	 *   offsets tag's {@see TTIFFTag::getExternalData() external data}.
@@ -174,6 +181,255 @@ class TTIFFRaster
 			return null;
 		}
 		return static::samplesToRgb($samples, $geometry, $width, $height, $ifd);
+	}
+
+	/** @var int[] The compressions that are a zlib stream: Deflate, and the number Adobe gave it first. */
+	public const DeflateCompressions = [8, 32946];
+
+	/** @var int How many bytes of a zlib stream are handed to zlib at once to find where it ends. */
+	protected const InflateStep = 2048;
+
+	/** @var int The most samples a pixel a raster is measured with: past it the file states no picture. */
+	protected const MaxMeasuredSamples = 0xFFFF;
+
+	/**
+	 * Measures how much of each strip or tile of an image is the picture: the bytes its
+	 * rows are decoded from.  A strip is as long as its byte count says and the picture
+	 * as long as its rows, so what a count states beyond them is read by no decoder, and
+	 * is whatever was put there.
+	 *
+	 * Where a block ends is told by the coding: an uncompressed one after the bytes of
+	 * its rows, an LZW, a PackBits or a fax-coded one where the decoding of those rows
+	 * stops ({@see TCCITTFaxCompressor::measure()}, which takes the codes that end the data
+	 * with them), a Deflate one where its stream ends and a JPEG one at the marker that
+	 * ends its stream ({@see measureJpeg()}).  The older JPEG says where it ends only
+	 * through fields of its own, and a block in that, or in any other coding, or of a
+	 * raster this class does not model, is not measured; neither is a compressed block a
+	 * lazy read left in its source, which measuring would read whole, nor a fax-coded one
+	 * whose rows are wider than may be decoded ({@see assertFaxColumns()}).  A block the
+	 * picture has no rows for is none of it.
+	 *
+	 * Nothing is decoded and nothing is sized by what the file states: the work is the
+	 * reading of the bytes the blocks hold.
+	 * @param TTIFFIfd $ifd The image IFD, carrying its strip or tile data as the offsets
+	 *   tag's {@see TTIFFTag::getExternalData() external data}.
+	 * @return array{0: array<int, array<int, int>>, 1: int} By the id of the offsets tag
+	 *   and the place of a block among its blocks, how many leading bytes of the block
+	 *   are the picture's, where that is fewer than it holds; and how many blocks were
+	 *   not measured.
+	 */
+	public static function measureBlocks(TTIFFIfd $ifd): array
+	{
+		$held = [];
+		foreach ([273, 324] as $id) {
+			$blocks = $ifd->getTag($id)?->getExternalData();
+			if ($blocks !== null && $blocks !== []) {
+				$held[$id] = $blocks;
+			}
+		}
+		if ($held === []) {
+			return [[], 0];
+		}
+		$unmeasured = [[], array_sum(array_map('count', $held))];
+		$first = static fn (int $id): int => $ifd->getTag($id)?->getIntegers()[0] ?? 0;
+		$width = $first(256);
+		$height = $first(257);
+		$geometry = $width < 1 || $height < 1 ? null : static::readGeometry($ifd, $width, $height, false);
+		if ($geometry === null || $geometry['samples'] > static::MaxMeasuredSamples) {
+			return $unmeasured;
+		}
+		// Color laid out in units is rows of another length, which only a JPEG stream,
+		// ending where its own marker says, is measured without.
+		if ($geometry['photometric'] === self::YCbCr && $geometry['subsampling'] !== [1, 1] && !in_array($geometry['compression'], self::JpegCompressions, true)) {
+			return $unmeasured;
+		}
+		$planes = $geometry['planar'] === 2 ? $geometry['samples'] : 1;
+		$perPlane = $geometry['planar'] === 2 ? 1 : $geometry['samples'];
+		$tiled = $geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0;
+		if (in_array($geometry['compression'], self::FaxCompressions, true)) {
+			try {
+				static::assertFaxColumns(
+					$tiled ? $geometry['tileWidth'] : $width,
+					$tiled ? $geometry['tileLength'] : min($height, max(1, $geometry['rowsPerStrip'])),
+					$width,
+					$height,
+				);
+			} catch (TIOException) {
+				return $unmeasured;   // rows wider than are decoded are not decoded to be measured
+			}
+		}
+		$id = $tiled ? 324 : 273;
+		$placed = static::gatherBlocks($ifd, $geometry, $width, $height, $planes);
+		if ($placed === null) {
+			return $unmeasured;
+		}
+		$used = [];
+		$missed = count($held[$id === 273 ? 324 : 273] ?? []);   // blocks of the form the picture is not stored in
+		foreach ($held[$id] as $index => $block) {
+			$rowBytes = isset($placed[$index]) ? intdiv($placed[$index]['width'] * $geometry['bits'] * $perPlane + 7, 8) : 0;
+			$rows = $placed[$index]['rows'] ?? 0;
+			$length = is_string($block) ? strlen($block) : $block->getLength();
+			$needed = $rowBytes > intdiv(PHP_INT_MAX, max(1, $rows)) ? null : $rowBytes * $rows;
+			$picture = $needed === null ? null : static::measureBlock($block, $geometry, $needed, $placed[$index]['width'] ?? 0, $rows);
+			if ($picture === null) {
+				$missed++;
+			} elseif ($picture < $length) {
+				$used[$id][$index] = $picture;
+			}
+		}
+		return [$used, $missed];
+	}
+
+	/**
+	 * Measures how much of one block is the picture.
+	 * @param string|TSourceRange $block The block: its bytes, or the range a lazily opened
+	 *   file left them in.
+	 * @param array $geometry The geometry of the image.
+	 * @param int $needed The bytes the rows of the block decode to: none for a block the
+	 *   picture has no rows for.
+	 * @param int $width The pixels in a row of the block.
+	 * @param int $rows The rows of the block.
+	 * @return ?int The number of leading bytes that are the picture's, or null when the
+	 *   block is not measured.
+	 */
+	protected static function measureBlock(TSourceRange|string $block, array $geometry, int $needed, int $width, int $rows): ?int
+	{
+		$compression = $geometry['compression'];
+		if ($compression === 1 || $needed === 0) {
+			return min($needed, is_string($block) ? strlen($block) : $block->getLength());
+		}
+		if (!is_string($block)) {
+			return null;
+		}
+		if ($compression === 5) {
+			return TLZWCompressor::measure($block, $needed);
+		}
+		if ($compression === 32773) {
+			return TPackBitsCompressor::measure($block, $needed);
+		}
+		if (in_array($compression, self::FaxCompressions, true)) {
+			// One sample of one bit, as the decoder takes it; the codes in the order of
+			// their bits, which the reversed fill order stores the other way about.
+			return $geometry['bits'] !== 1 || $geometry['samples'] !== 1 ? null : static::FaxCompressorClass::measure(
+				$geometry['fillOrder'] === 2 ? static::reverseBits($block) : $block,
+				$width,
+				static::faxMode($geometry),
+				$rows,
+			);
+		}
+		if (in_array($compression, self::JpegCompressions, true)) {
+			return static::measureJpeg($block);
+		}
+		return in_array($compression, self::DeflateCompressions, true) ? static::measureDeflate($block, $needed) : null;
+	}
+
+	/**
+	 * Says which of the fax codings a fax-coded image is in.
+	 * @param array $geometry The geometry of the image.
+	 * @return int A coding mode of {@see TCCITTFaxCompressor}.
+	 */
+	protected static function faxMode(array $geometry): int
+	{
+		return match ($geometry['compression']) {
+			2 => TCCITTFaxCompressor::ModifiedHuffman,
+			3 => ($geometry['t4options'] & 1) ? TCCITTFaxCompressor::Group3TwoD : TCCITTFaxCompressor::Group3,
+			default => TCCITTFaxCompressor::Group4,
+		};
+	}
+
+	/**
+	 * Measures a JPEG block: a JPEG stream, which ends with its end-of-image marker.  The
+	 * marker is come to and not searched for, since the two bytes of it may stand inside
+	 * a segment as anything: each segment is stepped over by the length it states, and
+	 * the coded data of a scan by its own rule, in which the byte 0xFF is followed by a
+	 * zero where it is data and by a restart marker where the coding starts again.
+	 * @param string $data The block.
+	 * @return ?int The length of the stream, its end-of-image marker included, or null
+	 *   when the block is no JPEG stream or has no end.
+	 */
+	protected static function measureJpeg(string $data): ?int
+	{
+		$length = strlen($data);
+		if (!str_starts_with($data, "\xFF\xD8")) {
+			return null;
+		}
+		$at = 2;
+		while ($at + 1 < $length) {
+			$marker = ord($data[$at + 1]);
+			if ($data[$at] !== "\xFF" || $marker === 0x00) {
+				return null;   // between two segments stands a marker and nothing else
+			}
+			if ($marker === 0xFF) {
+				$at++;   // a fill byte ahead of a marker
+				continue;
+			}
+			$at += 2;
+			if ($marker === 0xD9) {
+				return $at;
+			}
+			if ($marker === 0x01 || ($marker >= 0xD0 && $marker <= 0xD8)) {
+				continue;   // a marker that stands alone
+			}
+			$size = $at + 2 <= $length ? unpack('n', $data, $at)[1] : 0;
+			if ($size < 2 || $at + $size > $length) {
+				return null;
+			}
+			$at += $size;
+			while ($marker === 0xDA) {
+				// The coded data of the scan, to the first 0xFF that is neither data nor a restart.
+				$next = strpos($data, "\xFF", $at);
+				if ($next === false || $next + 1 >= $length) {
+					return null;
+				}
+				$code = ord($data[$next + 1]);
+				if ($code !== 0x00 && ($code < 0xD0 || $code > 0xD7)) {
+					$at = $next;
+					break;
+				}
+				$at = $next + 2;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Measures a Deflate block: where its zlib stream ends.  The stream is inflated a
+	 * step at a time and what it inflates to is let go, so nothing is held; one that
+	 * inflates to more than the rows of its block is given up, since where the rows end
+	 * within it is then for a decoder to say.
+	 * @param string $data The block.
+	 * @param int $needed The bytes the rows of the block decode to.
+	 * @return ?int The length of the stream -- all of the block where the stream has no
+	 *   end in it -- or null when it is not measured: no stream, one that inflates past
+	 *   its rows, or no ext-zlib to follow it with.
+	 */
+	protected static function measureDeflate(string $data, int $needed): ?int
+	{
+		if (!static::hasZlib()) {
+			return null;
+		}
+		$context = inflate_init(ZLIB_ENCODING_DEFLATE);
+		$inflated = 0;
+		for ($at = 0, $length = strlen($data); $at < $length; $at += static::InflateStep) {
+			// Silenced: the warning is how zlib says the bytes are no stream.
+			$piece = @inflate_add($context, substr($data, $at, static::InflateStep), ZLIB_SYNC_FLUSH);
+			if ($piece === false || ($inflated += strlen($piece)) > $needed) {
+				return null;
+			}
+			if (inflate_get_status($context) === ZLIB_STREAM_END) {
+				return inflate_get_read_len($context);
+			}
+		}
+		return $length;
+	}
+
+	/**
+	 * Indicates whether ext-zlib, which is suggested rather than required, is loaded.
+	 * @return bool Whether a zlib stream can be followed to its end.
+	 */
+	protected static function hasZlib(): bool
+	{
+		return function_exists('inflate_init');
 	}
 
 	/**
@@ -488,12 +744,11 @@ class TTIFFRaster
 				if ($bits !== 1 || $perPlane !== 1) {
 					return null;
 				}
-				$mode = match ($geometry['compression']) {
-					2 => TCCITTFaxCompressor::ModifiedHuffman,
-					3 => (($geometry['t4options'] ?? 0) & 1) ? TCCITTFaxCompressor::Group3TwoD : TCCITTFaxCompressor::Group3,
-					default => TCCITTFaxCompressor::Group4,
-				};
-				$data = (new (static::FaxCompressorClass)($blockWidth, $mode))->decode($data, $rows);
+				// The reversed fill order is the order of the bits of the codes, which are
+				// read in the other; the rows they decode to are in the order rows are held in.
+				$coded = $geometry['fillOrder'] === 2 ? static::reverseBits($data) : $data;
+				$data = (new (static::FaxCompressorClass)($blockWidth, static::faxMode($geometry)))->decode($coded, $rows);
+				$geometry['fillOrder'] = 1;
 				break;
 			case 5:
 				$data = TLZWCompressor::decompress($data, $rowBytes * $rows);
