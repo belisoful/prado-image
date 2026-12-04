@@ -10,6 +10,7 @@
 
 namespace Prado\IO\Image\GIF;
 
+use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\TGIFLZWCompressor;
@@ -324,7 +325,10 @@ class TGIFFrame extends TComponent
 	 * which is how the bytes past the four it defines ({@see getGraphicControlExcess()})
 	 * are removed.
 	 * @param ?array<int, string> $value The sub-blocks, or null.
-	 * @throws TInvalidDataValueException When the sub-blocks hold fewer than four bytes.
+	 * @throws TInvalidDataTypeException When a value is not a string; the frame is left as
+	 *   it was.
+	 * @throws TInvalidDataValueException When the sub-blocks hold fewer than four bytes;
+	 *   the frame is left as it was.
 	 */
 	public function setGraphicControlSubBlocks(?array $value): void
 	{
@@ -334,6 +338,9 @@ class TGIFFrame extends TComponent
 		}
 		$blocks = [];
 		foreach ($value as $block) {
+			if (!is_string($block)) {
+				throw new TInvalidDataTypeException('gif_sub_block_invalid', get_debug_type($block));
+			}
 			foreach ($block === '' ? [] : str_split($block, self::MaxSubBlock) as $piece) {
 				$blocks[] = $piece;
 			}
@@ -561,9 +568,16 @@ class TGIFFrame extends TComponent
 	 * Replaces the LZW data sub-blocks, keeping the given framing and loading the frame (a
 	 * deferred range is dropped, since the data is now held directly).
 	 * @param array<int, string> $value The sub-blocks, each at most 255 bytes.
+	 * @throws TInvalidDataTypeException When a value is not a string; the frame keeps the
+	 *   data it had.
 	 */
 	public function setDataSubBlocks(array $value): void
 	{
+		foreach ($value as $block) {
+			if (!is_string($block)) {
+				throw new TInvalidDataTypeException('gif_sub_block_invalid', get_debug_type($block));
+			}
+		}
 		// A sub-block of no bytes is the terminator, so it is never one of the data's.
 		$this->_dataSubBlocks = array_values(array_filter($value, static fn (string $block): bool => $block !== ''));
 		$this->_dataRange = null;

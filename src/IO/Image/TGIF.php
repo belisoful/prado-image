@@ -395,9 +395,16 @@ class TGIF extends TImageFile
 	/**
 	 * Replaces the whole block stream.
 	 * @param array<int, TGIFExtension|TGIFFrame> $value The frames and extensions, in order.
+	 * @throws TInvalidDataTypeException When a value is neither a {@see TGIFFrame} nor a
+	 *   {@see TGIFExtension}; the blocks the file has are left as they are.
 	 */
 	public function setBlocks(array $value): void
 	{
+		foreach ($value as $block) {
+			if (!$block instanceof TGIFFrame && !$block instanceof TGIFExtension) {
+				throw new TInvalidDataTypeException('gif_block_invalid', get_debug_type($block));
+			}
+		}
 		$this->_blocks = array_values($value);
 		$this->_frames = null;
 	}
@@ -801,28 +808,6 @@ class TGIF extends TImageFile
 	}
 
 	/**
-	 * Tells where a color profile ends in the bytes it was read from: at the length its
-	 * header states, or where the last of its tags ends when that lies further, since a
-	 * tag is the profile's wherever the header says the profile stops.
-	 * @param string $bytes The bytes, which read as a profile.
-	 * @return int The length of the profile, at most that of the bytes.
-	 */
-	private static function profileLength(string $bytes): int
-	{
-		$table = static::IccClass::HeaderSize + 4;
-		$count = unpack('N', $bytes, $table - 4)[1];
-		// The header and the table of tags are the profile's whatever length it states.
-		$length = max(unpack('N', $bytes)[1], $table + $count * 12);
-		for ($i = 0; $i < $count; $i++) {
-			$tag = unpack('Noffset/Nsize', $bytes, $table + $i * 12 + 4);   // past the four bytes of its signature
-			if ($tag['offset'] + $tag['size'] <= strlen($bytes)) {
-				$length = max($length, $tag['offset'] + $tag['size']);
-			}
-		}
-		return min($length, strlen($bytes));
-	}
-
-	/**
 	 * Returns the animation loop count from the NETSCAPE2.0 application extension.
 	 * @return ?int The loop count (0 meaning forever), or null when the file plays once.
 	 */
@@ -996,7 +981,7 @@ class TGIF extends TImageFile
 		if ($text === null) {
 			return null;
 		}
-		$xmp = static::XmpClass::parse($text);
+		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
 		return $xmp === false ? null : $xmp;
 	}
 
@@ -1544,8 +1529,7 @@ class TGIF extends TImageFile
 		// some streams refuse that seek and others allow it, and the same bytes then opened
 		// or failed by the stream they came in.
 		$origin = $stream->tell();
-		$stream->seek(0, SEEK_END);
-		$length = $stream->tell();
+		$length = self::sourceEnd($stream);
 		$stream->seek($origin);
 		$header = TStreamHelper::copyToString($stream, 13);
 		if (strlen($header) < 13 || !static::isGIF($header)) {

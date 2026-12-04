@@ -10,6 +10,7 @@
 
 namespace Prado\IO\Image\GIF;
 
+use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\TComponent;
 
 /**
@@ -111,9 +112,16 @@ class TGIFExtension extends TComponent
 	/**
 	 * Replaces the data sub-blocks, keeping the given framing.
 	 * @param array<int, string> $value The sub-blocks, each at most 255 bytes.
+	 * @throws TInvalidDataTypeException When a value is not a string; the extension keeps
+	 *   the sub-blocks it had.
 	 */
 	public function setSubBlocks(array $value): void
 	{
+		foreach ($value as $block) {
+			if (!is_string($block)) {
+				throw new TInvalidDataTypeException('gif_sub_block_invalid', get_debug_type($block));
+			}
+		}
 		$this->_subBlocks = array_values($value);
 	}
 

@@ -13,6 +13,7 @@ namespace Prado\IO\Image;
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\PNG\TAPNGFrame;
 use Prado\IO\Image\PNG\TPNGChunkType;
@@ -439,7 +440,7 @@ class TPNG extends TImageFile
 		if ($text === null) {
 			return null;
 		}
-		$xmp = static::XmpClass::parse($text);
+		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
 		return $xmp === false ? null : $xmp;
 	}
 
@@ -590,6 +591,28 @@ class TPNG extends TImageFile
 			$this->addChunk($chunk);
 		}
 		$this->forgetFacts();
+	}
+
+	/**
+	 * Tells where chunks stand now.  A scrub finds what it removes before it removes any of
+	 * it, and by then a chunk found in one place may stand in another, an earlier one
+	 * having gone: it is known by what it is, and never by where it stood.
+	 * @param TImageChunk[] $chunks The chunks.
+	 * @return int[] The places of those the file still holds.
+	 */
+	private function placesOf(array $chunks): array
+	{
+		$wanted = [];
+		foreach ($chunks as $chunk) {
+			$wanted[spl_object_id($chunk)] = true;
+		}
+		$places = [];
+		foreach ($this->_chunks as $place => $chunk) {
+			if (isset($wanted[spl_object_id($chunk)])) {
+				$places[] = $place;
+			}
+		}
+		return $places;
 	}
 
 	/**
@@ -1312,10 +1335,10 @@ class TPNG extends TImageFile
 	 * Tells what is known of a color profile: of the `iCCP` chunk, or of one of the raw
 	 * profiles another tool keeps one in ({@see ColorProfileKeywords}).
 	 * @param TImageChunk $chunk The chunk.
-	 * @return array{0: bool, 1: int, 2: int} Whether it holds a profile that reads; how
-	 *   many bytes an `iCCP` chunk holds after the end of its zlib stream; and how many
-	 *   bytes of the profile lie past the length it states for itself, where it still
-	 *   reads without them.
+	 * @return array{0: bool, 1: int, 2: int, 3: ?TICCProfile} Whether it holds a profile
+	 *   that reads; how many bytes an `iCCP` chunk holds after the end of its zlib stream;
+	 *   how many bytes lie past where the profile ends ({@see TImageFile::profileLength()});
+	 *   and the profile as it reads, which is inflated and read the once for all three.
 	 */
 	private function colorFacts(TImageChunk $chunk): array
 	{
@@ -1324,15 +1347,8 @@ class TPNG extends TImageFile
 			$chunked = $chunk->getType() === TPNGChunkType::ICCProfile;
 			$profile = $chunked ? $this->inflateProfile($chunk) : ($this->carrierValue($chunk, false) ?? false);
 			$tail = $chunked && $profile !== false ? strlen($chunk->getData()) - (int) strpos($chunk->getData(), "\0") - 2 - $this->_inflateRead : 0;
-			$reads = $profile !== false && static::IccClass::parse($profile) !== null;
-			$excess = 0;
-			if ($reads) {
-				$stated = (int) unpack('N', str_pad(substr((string) $profile, 0, 4), 4, "\0"))[1];
-				if ($stated < strlen((string) $profile) && static::IccClass::parse(substr((string) $profile, 0, $stated)) !== null) {
-					$excess = strlen((string) $profile) - $stated;
-				}
-			}
-			$this->_facts[$id]['color'] = [$reads, $tail, $excess];
+			$parsed = $profile === false ? null : static::IccClass::parse($profile);
+			$this->_facts[$id]['color'] = [$parsed !== null, $tail, $parsed === null ? 0 : strlen((string) $profile) - self::profileLength((string) $profile), $parsed];
 		}
 		return $this->_facts[$id]['color'];
 	}
@@ -1550,25 +1566,68 @@ class TPNG extends TImageFile
 	}
 
 	/**
+	 * Finds an XMP packet that does not read as one ({@see TImageFile::findUnreadPacket()}).
+	 * What is removed is the chunk it was read from and no other: a second chunk that holds
+	 * a packet is a copy, cleaned by category where it reads and removed under its own name
+	 * where it does not ({@see classifyChunks()}), so that no chunk is one scrub's to remove
+	 * twice, nor a chunk that reads lost for the one before it.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The packet, in the form
+	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
+	 */
+	protected function findUnreadPacket(): array
+	{
+		$found = parent::findUnreadPacket();
+		foreach (array_keys($found) as $name) {
+			$chunk = $this->_chunks[$this->findPlaces()['XMP']];
+			$found[$name][2] = fn () => $this->swapChunk($chunk, null);
+		}
+		return $found;
+	}
+
+	/**
 	 * Finds an `iCCP` chunk that does not hold a profile: one that does not inflate --
 	 * not a zlib stream, one that inflates past the ceiling, any at all where ext-zlib is
 	 * not loaded -- or that inflates to something else.  A profile says how the picture's
 	 * colors are to be shown and stays through a scrub; bytes in its place that are none
 	 * say nothing of the kind.
+	 *
+	 * A profile that reads is held to what a profile is
+	 * ({@see TImageFile::findUnknownProfileData()}): the tags of no registered purpose and
+	 * the bytes no tag holds go, and the rest is written into the chunk it was read from,
+	 * under the name it had there and deflated as it was.  The chunk stays the chunk it
+	 * is to whatever else a scrub found in it; a profile left with no tag goes whole.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The chunk, in the form
-	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
+	 *   {@see findUnreadData()} gives; empty when there is none, or it reads and holds
+	 *   nothing but a profile.
 	 */
 	protected function findUnreadProfile(): array
 	{
 		$chunk = $this->getChunk(TPNGChunkType::ICCProfile);
-		if ($chunk === null || $this->colorFacts($chunk)[0]) {
+		if ($chunk === null) {
 			return [];
 		}
-		return ['ICC profile not read' => [
-			TPrivacyCategory::UnreadCarrier,
-			sprintf('%d bytes that do not inflate to a profile', $chunk->getHeldSize()),
-			fn () => $this->swapChunk($chunk, null),
-		]];
+		$parsed = $this->colorFacts($chunk)[3];
+		if ($parsed === null) {
+			return ['ICC profile not read' => [
+				TPrivacyCategory::UnreadCarrier,
+				sprintf('%d bytes that do not inflate to a profile', $chunk->getHeldSize()),
+				fn () => $this->swapChunk($chunk, null),
+			]];
+		}
+		$found = $this->findUnknownProfileData($parsed);
+		foreach (array_keys($found) as $name) {
+			$found[$name][2] = function () use ($chunk, $parsed): void {
+				$parsed->removeUnknownData();
+				if ($parsed->getTagSignatures() === []) {
+					$this->swapChunk($chunk, null);   // it describes no color, and is no profile to keep
+					return;
+				}
+				$data = $chunk->getData();
+				$chunk->setData(substr($data, 0, (int) strpos($data, "\0") + 2) . $this->deflate($parsed->toBinary()));
+				$this->forgetFacts();
+			};
+		}
+		return $found;
 	}
 
 	/**
@@ -1590,9 +1649,10 @@ class TPNG extends TImageFile
 			if ($described && $name === self::UnknownText[0]) {
 				continue;
 			}
-			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name] ??= [$category, $what, 0, 0, []];
 			$kinds[$name][2]++;
 			$kinds[$name][3] += $this->_chunks[$place]->getHeldSize();
+			$kinds[$name][4][] = $this->_chunks[$place];
 		}
 		$found = [];
 		$trailing = $this->getTrailingLength();
@@ -1603,16 +1663,20 @@ class TPNG extends TImageFile
 				fn () => $this->removeTrailingData(),
 			];
 		}
-		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
-			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
-				$this->dropChunks(array_keys(array_filter($this->classifyChunks(true)['unread'], static fn (array $kind): bool => $kind[0] === $name)));
-			}];
+		foreach ($kinds as $name => [$category, $what, $count, $bytes, $chunks]) {
+			// The chunks that were found, and not the ones that would be told apart when the
+			// function is called: by then a chunk ahead of one of them may be gone -- the
+			// profile that was none, a calibration that was not in form -- the one found
+			// "a second" the first of its type, and a scrub of everything would have left
+			// it for the next one to find.
+			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), fn () => $this->dropChunks($this->placesOf($chunks))];
 		}
 		if ($sorted['beside'] !== []) {
+			$beside = array_values(array_intersect_key($this->_chunks, $sorted['beside']));
 			$found['bytes a chunk has no place for'] = [
 				TPrivacyCategory::UnknownBlock,
 				self::describeUnread(count($sorted['beside']), 'chunk', array_sum($sorted['beside']), 'past the length a chunk is defined to have, after the end of its compressed stream, or in a name, a tag or a line that nothing reads'),
-				fn () => $this->tidyChunks(),
+				fn () => $this->tidyChunks($beside),
 			];
 		}
 		$after = $this->isAsked(TPrivacyCategory::UnknownBlock) ? $this->measureImageData()[0] : [];
@@ -1839,10 +1903,12 @@ class TPNG extends TImageFile
 	 * the name and the length of what it holds and nothing among its hexadecimal, and a
 	 * compressed chunk ending where its stream does.  Each keeps what it is read as, and
 	 * a compressed one stays compressed.
+	 * @param TImageChunk[] $chunks The chunks that were found to hold more: the ones of
+	 *   them the file still holds are written, wherever they now stand.
 	 */
-	private function tidyChunks(): void
+	private function tidyChunks(array $chunks): void
 	{
-		foreach (array_keys($this->classifyChunks(true)['beside']) as $place) {
+		foreach ($this->placesOf($chunks) as $place) {
 			$chunk = $this->_chunks[$place];
 			$type = $chunk->getType();
 			$keyword = self::keywordOf($chunk);
@@ -2306,6 +2372,8 @@ class TPNG extends TImageFile
 	 *   unless the animation keeps one of its own.
 	 * @param int $playCount The number of plays (0 loops forever). Default 0.
 	 * @throws TIOException When the frame list is empty.
+	 * @throws TInvalidDataTypeException When a value is not a {@see TAPNGFrame}; nothing
+	 *   is changed.
 	 * @throws TInvalidDataValueException When the animation keeps a default image of its
 	 *   own and a frame does not lie within it; nothing is changed.
 	 */
@@ -2314,6 +2382,11 @@ class TPNG extends TImageFile
 		$frames = array_values($frames);
 		if ($frames === []) {
 			throw new TIOException('png_frames_empty');
+		}
+		foreach ($frames as $frame) {
+			if (!$frame instanceof TAPNGFrame) {
+				throw new TInvalidDataTypeException('png_frame_invalid', get_debug_type($frame));
+			}
 		}
 
 		// The canvas spans every frame's placed extent.
@@ -2373,6 +2446,8 @@ class TPNG extends TImageFile
 	 * @param int $disposeOp A {@see TAPNGFrame} `Dispose*` constant. Default DisposeNone.
 	 * @param int $blendOp A {@see TAPNGFrame} `Blend*` constant. Default BlendSource.
 	 * @throws TIOException When the graphics library cannot write PNG.
+	 * @throws TInvalidDataValueException When the delay is not a finite number; nothing is
+	 *   changed.
 	 */
 	public function addApngFrame(\GdImage|\Imagick $image, float $delaySeconds = 0.1, int $disposeOp = TAPNGFrame::DisposeNone, int $blendOp = TAPNGFrame::BlendSource): void
 	{
@@ -2396,6 +2471,8 @@ class TPNG extends TImageFile
 	 * @param float $delaySeconds The per-frame display delay in seconds. Default 0.1.
 	 * @param int $playCount The number of plays (0 loops forever). Default 0.
 	 * @throws TIOException When the image list is empty or PNG cannot be written.
+	 * @throws TInvalidDataTypeException When a value is not an image of a graphics library.
+	 * @throws TInvalidDataValueException When the delay is not a finite number.
 	 * @return static The animated PNG.
 	 */
 	public static function fromApngImages(array $images, float $delaySeconds = 0.1, int $playCount = 0): static
@@ -2403,6 +2480,11 @@ class TPNG extends TImageFile
 		$images = array_values($images);
 		if ($images === []) {
 			throw new TIOException('png_frames_empty');
+		}
+		foreach ($images as $image) {
+			if (!static::GraphicsClass::isImage($image)) {
+				throw new TInvalidDataTypeException('png_frame_image_invalid', get_debug_type($image));
+			}
 		}
 		$png = static::fromImage($images[0]);
 		$frames = [];
@@ -2633,10 +2715,7 @@ class TPNG extends TImageFile
 		}
 		$binary = new TBinaryStream($stream);
 		$origin = $binary->tell();
-		// The end of the file is where a seek to it lands: a stream need not know its own
-		// length, and one that reads ahead of itself says only how far it has read.
-		$binary->seek(0, SEEK_END);
-		$end = $binary->tell();
+		$end = self::sourceEnd($binary);
 		$binary->seek($origin);
 		if (TStreamHelper::copyToString($binary, 8) !== self::Signature) {
 			throw new TIOException('png_invalid', 'missing PNG signature');

@@ -16,9 +16,40 @@ parameters:
         # setChunks() promises array<int, TImageChunk> to its callers but still checks
         # at runtime, because a caller that ignores the docblock must get the documented
         # png_chunk_invalid exception rather than a fatal later on.  Covered by a test.
+        # setApngFrames() checks its frames for the same reason.
         -
             identifier: instanceof.alwaysTrue
             path: src/IO/Image/TPNG.php
+            count: 2
+        # The other setters that take a list do as setChunks() does: each promises the
+        # type of its entries in its docblock and checks them all the same, before it
+        # changes anything, since a list taken as it came was a PHP Error from the write
+        # that followed.  JPEG's JUMBF boxes, GIF's blocks (either of two classes, so the
+        # check is two tests joined), the sub-blocks of a GIF extension and of a frame,
+        # and the pieces LZW data is measured from.  TSetterArgumentsTest covers each.
+        -
+            identifier: instanceof.alwaysTrue
+            path: src/IO/Image/TJPEG.php
+            count: 1
+        -
+            identifier: instanceof.alwaysTrue
+            path: src/IO/Image/TGIF.php
+            count: 1
+        -
+            identifier: booleanAnd.alwaysFalse
+            path: src/IO/Image/TGIF.php
+            count: 1
+        -
+            identifier: function.alreadyNarrowedType
+            path: src/IO/Image/GIF/TGIFExtension.php
+            count: 1
+        -
+            identifier: function.alreadyNarrowedType
+            path: src/IO/Image/GIF/TGIFFrame.php
+            count: 2
+        -
+            identifier: function.alreadyNarrowedType
+            path: src/IO/Compression/TGIFLZWCompressor.php
             count: 1
         # pack()/unpack() call getSize($type) first, which throws for a non-TIFF type,
         # so the match only ever sees the twelve real data types.
