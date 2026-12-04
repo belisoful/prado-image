@@ -24,8 +24,9 @@ use Prado\IO\Filter\TStreamCodecFilter;
  *
  * The row geometry is passed as the attach-time parameter array: `columns` (pixels per
  * row, required) and `samples` (channels per pixel, default 1), each a whole number.  A
- * geometry the filter cannot use is refused when it is attached.  The filter holds no
- * algorithm of its own: it drives the same incremental
+ * geometry the filter cannot use is refused when it is attached, with an exception, and
+ * the stream is then read and written as if the filter had never been.  The filter holds
+ * no algorithm of its own: it drives the same incremental
  * {@see THorizontalPredictorEncoder}/{@see THorizontalPredictorDecoder} engine that
  * {@see THorizontalPredictor} uses, so it carries at most one partial row between chunks
  * and transforms a trailing partial row at close, exactly as the whole-string form does.
@@ -48,8 +49,12 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	/** @var string The filter name that accumulates (undoes the differencing). */
 	public const DecodeName = 'prado.tiffpredictor.decode';
 
-	/** @var IStreamCodec The engine for this instance's direction and geometry. */
-	private IStreamCodec $_codec;
+	/**
+	 * @var ?IStreamCodec The engine for this instance's direction and geometry.  Null in a
+	 *   filter that refused its parameters: PHP attaches a filter whose {@see onCreate()}
+	 *   throws, and hands back no handle to remove it with.
+	 */
+	private ?IStreamCodec $_codec = null;
 
 	/**
 	 * Returns the default (encode) filter name.
@@ -105,7 +110,9 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 */
 	protected function process(string $data): string
 	{
-		return $this->_codec->add($data);
+		// A filter that refused its parameters is still on the stream, and passes the
+		// bytes on as they are: the caller was told it is not there.
+		return $this->_codec === null ? $data : $this->_codec->add($data);
 	}
 
 	/**
@@ -114,6 +121,6 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 */
 	protected function finish(): string
 	{
-		return $this->_codec->finish();
+		return $this->_codec === null ? '' : $this->_codec->finish();
 	}
 }

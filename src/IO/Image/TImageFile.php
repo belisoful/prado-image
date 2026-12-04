@@ -279,7 +279,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * and the first two stop reading at the ceiling rather than find out by running out of
 	 * memory.  The lazy readers (`fromStreamLazy()`) hold only a file's structure and leave
 	 * its payloads where they are, so they are not subject to it: they are how a file
-	 * longer than the ceiling is opened and, with {@see streamTo()}, rewritten.
+	 * longer than the ceiling is opened and, with {@see streamTo()}, rewritten.  Every
+	 * container has one: JPEG, PNG, GIF, WebP, AVI, TIFF, ISO base media files -- HEIF,
+	 * AVIF, MP4 and QuickTime -- and JPEG XL.
 	 * @return ?int The ceiling in bytes: the one {@see setMaxFileSize() set}, else the
 	 *   {@see getMemoryBudget() memory budget}'s, else null -- a process with no memory limit
 	 *   has no ceiling on the length of a file.
@@ -326,6 +328,33 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 		$ceiling = self::getMaxFileSize();
 		if ($ceiling !== null && $bytes > $ceiling) {
 			throw new TIOException('imagefile_parts_too_long', $ceiling);
+		}
+	}
+
+	/**
+	 * Answers where a seekable source ends.  The source is left at its end or where it
+	 * stood, whichever its answer came from: the caller seeks to where it reads next.
+	 *
+	 * A lazy reader needs the length of its source before it reads by offsets, so that
+	 * a part said to run past the end is refused and never looked for.  The source is
+	 * sought to its end and asked where it is: a stream need not know its own length,
+	 * and one that reads ahead of itself says only how far it has read.  One that
+	 * refuses that seek and still seeks from its start -- a window over part of a longer
+	 * stream is one, the framework's {@see \Prado\IO\Stream\TLimitStream} among them,
+	 * and PSR-7 lets any stream refuse -- is asked its size instead.  A size that is more
+	 * than the source goes on to give is found out by the reads that follow, as a source
+	 * that ends early is.
+	 * @param StreamInterface $stream The source.
+	 * @throws \RuntimeException When the source neither seeks to its end nor states a size.
+	 * @return int The position at which the source ends.
+	 */
+	public static function sourceEnd(StreamInterface $stream): int
+	{
+		try {
+			$stream->seek(0, SEEK_END);
+			return $stream->tell();
+		} catch (\RuntimeException $e) {
+			return $stream->getSize() ?? throw $e;
 		}
 	}
 
@@ -404,13 +433,14 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * Returns what a ceiling is under the {@see getMemoryBudget() memory budget}.
-	 * @param int $bytesPerUnit The bytes of budget that allow one of what the ceiling counts.
+	 * @param int $bytesPerUnit The bytes of budget that allow one of what the ceiling counts;
+	 *   a number under one is taken as one.
 	 * @return ?int The ceiling, or null when there is no budget.
 	 */
 	public static function getBudgetCeiling(int $bytesPerUnit): ?int
 	{
 		$budget = self::getMemoryBudget();
-		return $budget === null ? null : intdiv($budget, $bytesPerUnit);
+		return $budget === null ? null : intdiv($budget, max(1, $bytesPerUnit));
 	}
 
 	/**
@@ -490,9 +520,17 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public static function getPartAllowance(int $bytes = 0, ?int $length = null): int
 	{
+		// A length under zero is no length: taken as none, it cannot carry the sums below
+		// past what an integer holds.
+		$bytes = max(0, $bytes);
+		$length = $length === null ? null : max(0, $length);
 		$budget = self::$_maxParts === null ? self::getMemoryBudget() : null;
 		if ($budget === null) {
-			return self::getMaxParts() + intdiv($length ?? $bytes, self::BytesPerExtraPart);
+			// Added without overflow: a ceiling set to the largest integer, which is how a
+			// caller says there is none, plus the allowance for the length is no integer.
+			$extra = intdiv($length ?? $bytes, self::BytesPerExtraPart);
+			$ceiling = self::getMaxParts();
+			return $ceiling > PHP_INT_MAX - $extra ? PHP_INT_MAX : $ceiling + $extra;
 		}
 		if (self::$_maxFileSize !== null) {
 			$bytes = 0;
@@ -515,6 +553,37 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	public static function allowsPartCount(int $count, int $bytes = 0, ?int $length = null): bool
 	{
 		return $count <= self::getPartAllowance($bytes, $length);
+	}
+
+	/**
+	 * Indicates whether the {@see getMemoryBudget() memory budget} has room for what it
+	 * costs to open part of the data held, beside the bytes it is held in.  It is the
+	 * reckoning of {@see getPartAllowance()} for a cost that is not a count of parts: what
+	 * a carrier takes that grows as it is read, as an XMP packet in another encoding does
+	 * when it is rewritten as UTF-8.  {@see BudgetBytesPerFileByte} bytes of the budget
+	 * are paid for every byte held and the cost out of what is left, so that the two are
+	 * never the budget each.  A carrier asks this before it makes anything, and reads as
+	 * absent where the answer is no.
+	 *
+	 * A process with no memory limit has no budget, and nothing is refused.  A file
+	 * ceiling {@see setMaxFileSize() set} on its own takes the bytes held out of the
+	 * reckoning, as it does for the parts: the caller has answered for them, and the cost
+	 * alone is held to the budget.
+	 * @param int $cost The bytes of the budget the opening takes.
+	 * @param int $bytes The bytes held that it is opened out of; zero when unknown.
+	 * @return bool Whether there is room.
+	 */
+	public static function allowsCost(int $cost, int $bytes = 0): bool
+	{
+		$budget = self::getMemoryBudget();
+		if ($budget === null) {
+			return true;
+		}
+		if (self::$_maxFileSize !== null) {
+			$bytes = 0;
+		}
+		// Compared by division, so that a length no budget could pay for cannot overflow.
+		return $bytes <= intdiv($budget, self::BudgetBytesPerFileByte) && $cost <= $budget - $bytes * self::BudgetBytesPerFileByte;
 	}
 
 	/**
@@ -740,6 +809,19 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	protected function getDeferredSize(): int
 	{
 		return 0;
+	}
+
+	/**
+	 * Tells how many bytes of the file are held: all of it for a file that was read
+	 * whole, which is what a carrier is opened beside and so what the
+	 * {@see allowsCost() cost} of opening one is reckoned with.  A file that was opened
+	 * lazily holds none of it here, and a carrier of such a file is reckoned beside its
+	 * own length alone.
+	 * @return int The bytes held.
+	 */
+	protected function getHeldSize(): int
+	{
+		return strlen($this->_bytes);
 	}
 
 	/**
@@ -1116,8 +1198,12 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	protected function readFurtherCarrier(string $kind, string $bytes): null|TEXIF|TXMP|TIPTC|TPhotoshopIRB
 	{
+		if ($kind === 'XMP') {
+			// A packet is opened beside the file it lies in, as the first of its kind is.
+			return static::XmpClass::parse($bytes, $this->getHeldSize()) ?: null;
+		}
 		if ($kind !== 'Exif') {
-			$class = ['XMP' => static::XmpClass, 'IPTC' => static::IptcClass, 'Photoshop' => static::IrbClass][$kind];
+			$class = ['IPTC' => static::IptcClass, 'Photoshop' => static::IrbClass][$kind];
 			$carrier = $class::parse($bytes);
 			return $carrier === false ? null : $carrier;
 		}
@@ -1170,20 +1256,28 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * Finds an XMP packet the file holds that does not read as one: text that is not a
-	 * packet, or any packet at all where ext-dom is not loaded.  A scrub by category has
-	 * nothing to clean, so the packet is an unread carrier like any other.
+	 * packet, any packet at all where ext-dom is not loaded, or one the
+	 * {@see \Prado\IO\Image\Meta\TXMP::allowsOpening() memory budget has no room to open}.
+	 * A scrub by category has nothing to clean, so the packet is an unread carrier like
+	 * any other.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The packet, in the form
 	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
 	 */
 	protected function findUnreadPacket(): array
 	{
-		$text = $this->getXmpText();
-		if ($text === null || $text === '' || $this->getXMP() !== null) {
+		// The packet is asked for before its text: with the text in hand first, a packet
+		// that reads was read out of a second copy of it.
+		if ($this->getXMP() !== null) {
 			return [];
 		}
+		$text = $this->getXmpText();
+		if ($text === null || $text === '') {
+			return [];
+		}
+		$opened = static::XmpClass::allowsOpening($text, $this->getHeldSize());
 		return ['XMP packet not read' => [
 			TPrivacyCategory::UnreadCarrier,
-			sprintf('%d bytes that do not parse as a packet', strlen($text)),
+			sprintf($opened ? '%d bytes that do not parse as a packet' : '%d bytes of a packet the memory budget has no room to open', strlen($text)),
 			fn () => $this->setXmpText(null),
 		]];
 	}
@@ -1198,14 +1292,70 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	protected function findUnreadProfile(): array
 	{
 		$profile = $this->getICCProfile();
-		if ($profile === null || static::IccClass::parse($profile) !== null) {
+		if ($profile === null) {
 			return [];
+		}
+		$parsed = static::IccClass::parse($profile);
+		if ($parsed !== null) {
+			return $this->findUnknownProfileData($parsed);
 		}
 		return ['ICC profile not read' => [
 			TPrivacyCategory::UnreadCarrier,
 			sprintf('%d bytes that do not parse as a profile', strlen($profile)),
 			fn () => $this->setICCProfile(null),
 		]];
+	}
+
+	/**
+	 * Finds what an ICC profile that reads holds beside what a profile is: tags of no
+	 * registered purpose, and bytes no tag holds.  They are removed from the profile, which
+	 * stays: its other tags are the ones that say how the colors are to be shown.
+	 * @param TICCProfile $profile The profile, as read.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> What it holds of the
+	 *   kind, in the form {@see findUnreadData()} gives; empty when it holds none.
+	 */
+	protected function findUnknownProfileData(TICCProfile $profile): array
+	{
+		$tags = $profile->getUnknownTags();
+		$loose = $profile->getLooseLength();
+		if ($tags === [] && $loose === 0) {
+			return [];
+		}
+		$bytes = $loose + array_sum(array_map(static fn (string $signature): int => strlen((string) $profile->getTag($signature)), $tags));
+		return ['ICC profile data of unknown purpose' => [
+			TPrivacyCategory::UnknownBlock,
+			sprintf('%d tag%s of no registered purpose or form (%s) and %d bytes no tag holds, %d bytes in all', count($tags), count($tags) === 1 ? '' : 's', implode(', ', $tags) ?: 'none', $loose, $bytes),
+			function () use ($profile): void {
+				$profile->removeUnknownData();
+				// A profile left with no tag describes no color, and is no profile to keep.
+				$this->setICCProfile($profile->getTagSignatures() === [] ? null : $profile->toBinary());
+			},
+		]];
+	}
+
+	/**
+	 * Tells where a color profile ends in the bytes it was read from: at the length its
+	 * header states, or where the last of its tags ends when that lies further, since a
+	 * tag is the profile's wherever the header says the profile stops.  What the bytes
+	 * hold past that is not the profile's, and is the container's to answer for: each
+	 * that keeps a profile in a place longer than the profile reports the rest and cuts
+	 * it there.
+	 * @param string $bytes The bytes, which read as a profile.
+	 * @return int The length of the profile, at most that of the bytes.
+	 */
+	protected static function profileLength(string $bytes): int
+	{
+		$table = static::IccClass::HeaderSize + 4;
+		$count = unpack('N', $bytes, $table - 4)[1];
+		// The header and the table of tags are the profile's whatever length it states.
+		$length = max(unpack('N', $bytes)[1], $table + $count * 12);
+		for ($i = 0; $i < $count; $i++) {
+			$tag = unpack('Noffset/Nsize', $bytes, $table + $i * 12 + 4);   // past the four bytes of its signature
+			if ($tag['offset'] + $tag['size'] <= strlen($bytes)) {
+				$length = max($length, $tag['offset'] + $tag['size']);
+			}
+		}
+		return min($length, strlen($bytes));
 	}
 
 	/**
@@ -1231,7 +1381,11 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	protected static function describeUnread(int $count, string $noun, int $bytes, string $what): string
 	{
-		$plural = $noun . (str_ends_with($noun, 'x') ? 'es' : 's');
+		$plural = match (true) {
+			str_ends_with($noun, 'x') => $noun . 'es',
+			preg_match('/[^aeiou]y$/', $noun) === 1 => substr($noun, 0, -1) . 'ies',
+			default => $noun . 's',
+		};
 		return sprintf('%d %s, %d bytes: %s', $count, $count === 1 ? $noun : $plural, $bytes, $what);
 	}
 

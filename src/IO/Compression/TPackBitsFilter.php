@@ -37,7 +37,8 @@ use Prado\IO\Filter\TStreamCodecFilter;
  * The decoding direction takes one attach-time parameter, `maxLength`: the most bytes it
  * decodes, after which the data counts as ended.  A few bytes of compressed data can
  * stand for megabytes, and a caller that reads a stream to its end has no other limit to
- * set.  Parameters the filter cannot use are refused when it is attached.
+ * set.  Parameters the filter cannot use are refused when it is attached, with an
+ * exception, and the stream is then read and written as if the filter had never been.
  *
  * ```php
  * $s->appendFilter(TPackBitsFilter::DecodeName, STREAM_FILTER_READ, ['maxLength' => $rowBytes * $rows]);
@@ -57,8 +58,12 @@ class TPackBitsFilter extends TStreamCodecFilter
 	/** @var string The filter name that decompresses. */
 	public const DecodeName = 'prado.packbits.decode';
 
-	/** @var IStreamCodec The engine for this instance's direction (set from the filter name). */
-	private IStreamCodec $_codec;
+	/**
+	 * @var ?IStreamCodec The engine for this instance's direction (set from the filter name).  Null in a filter that
+	 *   refused its parameters: PHP attaches a filter whose {@see onCreate()} throws, and
+	 *   hands back no handle to remove it with.
+	 */
+	private ?IStreamCodec $_codec = null;
 
 	/**
 	 * Returns the default (encode) filter name.
@@ -133,7 +138,9 @@ class TPackBitsFilter extends TStreamCodecFilter
 	 */
 	protected function process(string $data): string
 	{
-		return $this->_codec->add($data);
+		// A filter that refused its parameters is still on the stream, and passes the
+		// bytes on as they are: the caller was told it is not there.
+		return $this->_codec === null ? $data : $this->_codec->add($data);
 	}
 
 	/**
@@ -142,6 +149,6 @@ class TPackBitsFilter extends TStreamCodecFilter
 	 */
 	protected function finish(): string
 	{
-		return $this->_codec->finish();
+		return $this->_codec === null ? '' : $this->_codec->finish();
 	}
 }
