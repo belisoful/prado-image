@@ -573,11 +573,16 @@ Five things are left by decision, and a scrub of everything does not take them:
   holds is zeroed by a scrub of everything.
 - **A `PLTE` chunk in a truecolor PNG**, which is the suggested palette the PNG specification
   defines, and is kept as it is.
-- **A fax-coded TIFF block past the pixel ceiling.** Where the picture data of a fax-coded
-  strip or tile ends is found by decoding its rows, which for a dense page takes tens of
-  seconds, so it is measured only within the pixel ceiling (`TImageGraphics::getMaxPixels()`):
-  a large scan under a small memory limit is reported as `image data not measured` and
-  kept, with whatever follows its picture data.
+- **Fax-coded TIFF data past what one file has measured.** Where the picture data of a
+  fax-coded strip or tile ends is found by passing over its rows, which takes longer than
+  any other coding does. A block is counted as its bytes and its rows together, and one
+  report or scrub of a file measures `TTIFF::MaxFaxWork` of them (2^22): some seventy
+  pages of text at 300 pixels an inch in under two seconds, and three seconds for the
+  densest data that many bytes can hold, where that was measured. A block past it is
+  reported as `image data not measured` and kept, with whatever follows its picture data;
+  `TTIFF::setMaxFaxWork()` gives a file more, `PHP_INT_MAX` for any amount, or none.
+  The pixels of the picture do not come into it: the rows are passed over through the
+  lists of their changes of color and no picture is held.
 - **What an AVI stream holds for its codec**: a `strd` chunk, and whatever its format chunk
   (`strf`) holds after the format's own header, which is the codec's to define. Nothing here
   reads either and some codecs cannot play the stream without them, so a scrubbed movie
@@ -619,7 +624,8 @@ Image data that cannot be measured to its end is the case that is reported, as
 `image data not measured`, and kept: a PNG's with a stream that has no end or more than a
 gibibyte of picture; and the strips or tiles of a TIFF in the older JPEG coding (6) or a
 coding with no decoder here, of a raster not modelled, fax-coded ones that do not decode to
-their rows or lie over the pixel ceiling, and compressed ones a lazy read left in the source.
+their rows or are past what one file has measured (`setMaxFaxWork()`), and compressed ones a
+lazy read left in the source.
 
 Bytes of a TIFF file or an Exif block that no directory, value, strip or tile accounts for —
 what a vendor's private pointer leads to, or what an editor left when it removed a field by

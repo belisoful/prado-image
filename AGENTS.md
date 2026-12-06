@@ -130,7 +130,7 @@
   seconds. It is run as many short processes (`tests/test_tools/branch-run.php`) for the reason
   CLAUDE.md gives under Checks. Branch coverage is the stronger measure: it
   catches a decision that only ever goes one way, which a covered line hides. Every one of the
-  remaining untaken branches — 15 at last measure, capped at 24 — is unreachable by
+  remaining untaken branches — 12 at last measure, capped at 21 — is unreachable by
   construction, and most are not code anyone wrote — PHP emits an implicit
   `UnhandledMatchError` edge for a `match` behind a range guard, an implicit `return null`
   after a `while (true)` that only exits by return or throw, an implicit `default` for a
