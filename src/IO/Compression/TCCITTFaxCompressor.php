@@ -13,7 +13,6 @@ namespace Prado\IO\Compression;
 use Prado\Exceptions\TIOException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\TStream;
-use Prado\IO\Util\TBitReader;
 use Prado\IO\Util\TBitWriter;
 
 /**
@@ -138,8 +137,47 @@ class TCCITTFaxCompressor implements ICompressor
 		2560 => [12, 0x1F],
 	];
 
-	/** @var ?array<int, array<string, int>> The lazily built decode maps ("len:code" => run) per color. */
-	private static ?array $_decodeMaps = null;
+	/** The bits a run code is looked up by: the length of the longest of them. */
+	protected const RunPeekBits = 13;
+
+	/** The bits a mode code is looked up by: the length of the longest but the end-of-line code. */
+	protected const ModePeekBits = 7;
+
+	/**
+	 * The bits after which bits that begin no run code are given up: all zero, they are
+	 * the fill a block ends in, and anything else is no fax data.
+	 */
+	protected const RunGiveUpBits = 15;
+
+	/** The bits of an end-of-line code, the longest a two-dimensional row is read for. */
+	protected const EolBits = 12;
+
+	/** The vertical mode, as an entry of the mode table holds it. */
+	protected const ModeVertical = 0x10;
+
+	/** The horizontal mode, as an entry of the mode table holds it. */
+	protected const ModeHorizontal = 0x20;
+
+	/** The pass mode, as an entry of the mode table holds it. */
+	protected const ModePass = 0x30;
+
+	/**
+	 * @var array<int, array{0: int, 1: int, 2: int, 3: int}> The mode codes of the
+	 *   two-dimensional codings: [bit length, code, mode, vertical offset].
+	 */
+	protected const ModeCodes = [
+		[1, 0x1, self::ModeVertical, 0], [3, 0x1, self::ModeHorizontal, 0],
+		[3, 0x3, self::ModeVertical, 1], [3, 0x2, self::ModeVertical, -1],
+		[4, 0x1, self::ModePass, 0],
+		[6, 0x3, self::ModeVertical, 2], [6, 0x2, self::ModeVertical, -2],
+		[7, 0x3, self::ModeVertical, 3], [7, 0x2, self::ModeVertical, -3],
+	];
+
+	/**
+	 * @var ?array{0: array<int, int>, 1: array<int, int>, 2: array<int, int>} The lazily
+	 *   built decode tables: the white runs, the black runs and the modes.
+	 */
+	private static ?array $_decodeTables = null;
 
 	/** @var int The row width in pixels. */
 	private int $_columns;
@@ -286,7 +324,7 @@ class TCCITTFaxCompressor implements ICompressor
 	 */
 	public function decode(string $data, ?int $rows = null): string
 	{
-		return $this->decodeRows($this->readerOf($data), $rows ?? PHP_INT_MAX, true)[1];
+		return $this->decodeRows($data, $rows ?? PHP_INT_MAX, true)[1];
 	}
 
 	/**
@@ -318,13 +356,12 @@ class TCCITTFaxCompressor implements ICompressor
 	 */
 	protected function findEnd(string $data, int $rows): ?int
 	{
-		$reader = $this->readerOf($data);
 		try {
-			$decoded = $this->decodeRows($reader, $rows, false)[0];
+			[$decoded, , $bit] = $this->decodeRows($data, $rows, false);
 		} catch (TIOException) {
 			return null;
 		}
-		return $decoded < $rows ? null : intdiv($this->skipEndCodes($data, $reader->getCurrentBitIndex()) + 7, 8);
+		return $decoded < $rows ? null : intdiv($this->skipEndCodes($data, $bit) + 7, 8);
 	}
 
 	/**
@@ -373,49 +410,41 @@ class TCCITTFaxCompressor implements ICompressor
 	}
 
 	/**
-	 * Opens a bit reader over encoded data.  The data is held in memory for the reason
-	 * {@see encode()} gives: the reader is to see every byte.
+	 * Decodes rows, to pack them or only to pass over them.  The data is read where it
+	 * lies, by the place of a bit in it, and a code is found by the bits ahead of that
+	 * place in one step ({@see decodeTables()}): read a bit at a time through a reader,
+	 * a page of text took half a second to pass over and a page of half-tone eighteen.
 	 * @param string $data The encoded bytes.
-	 * @return TBitReader The reader, at the first bit.
-	 */
-	protected function readerOf(string $data): TBitReader
-	{
-		$source = TStream::fromMemory();
-		$source->write($data);
-		$source->rewind();
-		return new TBitReader($source);
-	}
-
-	/**
-	 * Decodes rows, to pack them or only to pass over them.
-	 * @param TBitReader $reader The bit source, left after the last row that was decoded.
 	 * @param int $maxRows The most rows to decode.
 	 * @param bool $pack Whether the rows are packed and answered.
-	 * @return array{0: int, 1: string} The rows decoded, and those rows packed where that
-	 *   was asked for.
+	 * @return array{0: int, 1: string, 2: int} The rows decoded, those rows packed where
+	 *   that was asked for, and the bit the last row that was decoded ended before.
 	 */
-	protected function decodeRows(TBitReader $reader, int $maxRows, bool $pack): array
+	protected function decodeRows(string $data, int $maxRows, bool $pack): array
 	{
+		$tables = self::decodeTables();
+		$total = strlen($data) << 3;
+		$mode = $this->_mode;
 		$out = '';
 		$reference = [];
 		$rows = 0;
-		$twoDRow = false;
+		$bit = 0;
+		$twoDRow = $mode === self::Group4;
 		while ($rows < $maxRows) {
-			if ($this->_mode === self::Group3 || $this->_mode === self::Group3TwoD) {
-				if (!$this->skipToEol($reader)) {
+			if ($mode === self::Group3 || $mode === self::Group3TwoD) {
+				if (!$this->skipToEol($data, $bit)) {
 					break;
 				}
-				if ($this->_mode === self::Group3TwoD) {
-					$tag = $reader->readBits(1);
-					if ($tag === false) {
+				if ($mode === self::Group3TwoD) {
+					if ($bit >= $total) {
 						break;
 					}
-					$twoDRow = $tag === 0;   // tag bit: 1 = 1D row, 0 = 2D row
+					// tag bit: 1 = 1D row, 0 = 2D row
+					$twoDRow = ((ord($data[$bit >> 3]) >> (7 - ($bit & 7))) & 1) === 0;
+					$bit++;
 				}
 			}
-			$changes = $this->_mode === self::Group4 || ($this->_mode === self::Group3TwoD && $twoDRow)
-				? $this->decodeRow2D($reader, $reference)
-				: $this->decodeRow1D($reader);
+			$changes = $twoDRow ? $this->decodeRow2D($data, $bit, $reference, $tables) : $this->decodeRow1D($data, $bit, $tables);
 			if ($changes === null) {
 				break;
 			}
@@ -424,29 +453,39 @@ class TCCITTFaxCompressor implements ICompressor
 			}
 			$reference = $changes;
 			$rows++;
-			if ($this->_mode === self::ModifiedHuffman) {
-				$reader->align();
+			if ($mode === self::ModifiedHuffman) {
+				$bit = ($bit + 7) & ~7;
 			}
 		}
-		return [$rows, $out];
+		return [$rows, $out, $bit];
 	}
 
 	/**
 	 * Returns the changing-element positions of a packed row (a transition list; the
-	 * row starts white).
+	 * row starts white).  Bytes that are all of the color the row is in hold no change
+	 * and are passed over together; the others are gone through a pixel at a time.
 	 * @param string $data The packed rows.
 	 * @param int $offset The row's byte offset.
 	 * @return int[] The change positions, ascending.
 	 */
 	protected function rowChanges(string $data, int $offset): array
 	{
+		$columns = $this->_columns;
+		$rowBytes = $this->getRowBytes();
 		$changes = [];
 		$color = 0;   // white
-		for ($x = 0; $x < $this->_columns; $x++) {
-			$bit = (ord($data[$offset + ($x >> 3)]) >> (7 - ($x & 7))) & 1;
-			if ($bit !== $color) {
-				$changes[] = $x;
-				$color = $bit;
+		for ($byte = 0; $byte < $rowBytes; $byte++) {
+			$byte += strspn($data, $color === 0 ? "\0" : "\xFF", $offset + $byte, $rowBytes - $byte);
+			if ($byte >= $rowBytes) {
+				break;
+			}
+			$value = ord($data[$offset + $byte]);
+			for ($x = $byte << 3, $end = min($x + 8, $columns); $x < $end; $x++) {
+				$bit = ($value >> (7 - ($x & 7))) & 1;
+				if ($bit !== $color) {
+					$changes[] = $x;
+					$color = $bit;
+				}
 			}
 		}
 		return $changes;
@@ -455,39 +494,37 @@ class TCCITTFaxCompressor implements ICompressor
 	/**
 	 * Packs a change list back to row bytes.  The list is read and never added to: the row
 	 * edge that ends the last run is supplied here, because appending it to the list copied
-	 * the whole of it, a number for every change of the row.
+	 * the whole of it, a number for every change of the row.  A black run, which every
+	 * second change begins, sets the part it has of its first byte and of its last and
+	 * the bytes between them whole.
 	 * @param int[] $changes The change positions.
 	 * @return string The packed row.
 	 */
 	protected function packRow(array $changes): string
 	{
+		$columns = $this->_columns;
 		$row = str_repeat("\0", $this->getRowBytes());
-		$black = false;
-		$position = 0;
-		foreach ($changes as $change) {
-			if ($black) {
-				$this->fillRun($row, $position, $change);
+		for ($index = 0, $count = count($changes); $index < $count; $index += 2) {
+			$from = $changes[$index];
+			$to = $index + 1 < $count ? min($changes[$index + 1], $columns) : $columns;
+			if ($from >= $to) {
+				continue;   // a run of no length, or one that begins at the row edge
 			}
-			$position = $change;
-			$black = !$black;
-		}
-		if ($black) {
-			$this->fillRun($row, $position, $this->_columns);
+			$first = $from >> 3;
+			$last = ($to - 1) >> 3;
+			$head = 0xFF >> ($from & 7);
+			$tail = (0xFF00 >> ((($to - 1) & 7) + 1)) & 0xFF;
+			if ($first === $last) {
+				$row[$first] = chr(ord($row[$first]) | ($head & $tail));
+				continue;
+			}
+			$row[$first] = chr(ord($row[$first]) | $head);
+			for ($byte = $first + 1; $byte < $last; $byte++) {
+				$row[$byte] = "\xFF";
+			}
+			$row[$last] = chr(ord($row[$last]) | $tail);
 		}
 		return $row;
-	}
-
-	/**
-	 * Sets the bits of one black run in a packed row.
-	 * @param string $row The packed row, by reference.
-	 * @param int $from The first pixel of the run.
-	 * @param int $to The pixel after its last; the run is cut at the row edge.
-	 */
-	protected function fillRun(string &$row, int $from, int $to): void
-	{
-		for ($x = $from; $x < $to && $x < $this->_columns; $x++) {
-			$row[$x >> 3] = chr(ord($row[$x >> 3]) | (0x80 >> ($x & 7)));
-		}
 	}
 
 	/**
@@ -612,189 +649,261 @@ class TCCITTFaxCompressor implements ICompressor
 	}
 
 	/**
-	 * Builds the run decode maps once per process.
-	 * @return array<int, array<string, int>> The white/black "len:code" => run maps.
+	 * Builds the decode tables once per process.  A table is indexed by the bits ahead in
+	 * the data, as many as the longest code it holds, and every index a code begins gives
+	 * that code: its meaning above the low four bits, its length in them, and zero where
+	 * no code begins the bits.  That is one answer for any bits because no code word
+	 * begins another, which is what lets a decoder read them without a mark between.
+	 * @return array{0: array<int, int>, 1: array<int, int>, 2: array<int, int>} The white
+	 *   runs and the black runs (run length << 4 | bit length, by {@see RunPeekBits} bits)
+	 *   and the modes (vertical offset + 3 << 6 | mode | bit length, by {@see ModePeekBits}).
 	 */
-	protected static function decodeMaps(): array
+	protected static function decodeTables(): array
 	{
-		if (self::$_decodeMaps === null) {
-			$maps = [[], []];
-			foreach ([0 => self::WhiteCodes, 1 => self::BlackCodes] as $color => $table) {
-				foreach ($table as $run => [$bits, $code]) {
-					$maps[$color]["$bits:$code"] = $run;
-				}
-				foreach (self::ExtendedCodes as $run => [$bits, $code]) {
-					$maps[$color]["$bits:$code"] = $run;
-				}
-			}
-			self::$_decodeMaps = $maps;
-		}
-		return self::$_decodeMaps;
-	}
-
-	/**
-	 * Decodes one full run (make-up chain plus terminating code) of a color.
-	 * @param TBitReader $reader The bit source.
-	 * @param bool $white Whether the run color is white.
-	 * @throws TIOException When the bits match no code word.
-	 * @return ?int The run length, or null at end of data.
-	 */
-	protected function readRun(TBitReader $reader, bool $white): ?int
-	{
-		$maps = self::decodeMaps();
-		$map = $maps[$white ? 0 : 1];
-		$total = 0;
-		while (true) {
-			$bits = 0;
-			$code = 0;
-			while (true) {
-				$bit = $reader->readBits(1);
-				if ($bit === false) {
-					return null;
-				}
-				$code = ($code << 1) | $bit;
-				$bits++;
-				if (isset($map["$bits:$code"])) {
-					break;
-				}
-				if ($bits > 14) {
-					if ($code === 0) {
-						return null;   // a zero-fill / padding region, not a code word
+		if (self::$_decodeTables === null) {
+			$tables = [];
+			foreach ([self::WhiteCodes, self::BlackCodes] as $codes) {
+				$table = array_fill(0, 1 << self::RunPeekBits, 0);
+				foreach ($codes + self::ExtendedCodes as $run => [$bits, $code]) {
+					$spare = self::RunPeekBits - $bits;
+					$first = $code << $spare;
+					for ($index = $first + (1 << $spare) - 1; $index >= $first; $index--) {
+						$table[$index] = ($run << 4) | $bits;
 					}
-					throw new TIOException('ccittfax_code_invalid', $bits, sprintf('0x%X', $code));
+				}
+				$tables[] = $table;
+			}
+			$table = array_fill(0, 1 << self::ModePeekBits, 0);
+			foreach (self::ModeCodes as [$bits, $code, $mode, $offset]) {
+				$spare = self::ModePeekBits - $bits;
+				$first = $code << $spare;
+				for ($index = $first + (1 << $spare) - 1; $index >= $first; $index--) {
+					$table[$index] = (($offset + 3) << 6) | $mode | $bits;
 				}
 			}
-			$run = $map["$bits:$code"];
-			$total += $run;
-			if ($run < 64) {
-				return $total;
-			}
+			$tables[] = $table;
+			self::$_decodeTables = $tables;
 		}
+		return self::$_decodeTables;
 	}
 
 	/**
-	 * Decodes one one-dimensional row.
-	 * @param TBitReader $reader The bit source.
+	 * Ends the reading of codes at bits that begin none.  They are the end of the data
+	 * where fewer are left than the longest thing that can be read there, and the one
+	 * thing that may stand there where they are that: the zero fill a block of runs ends
+	 * in, or the end-of-line code a two-dimensional row can be read up to.  Anything else
+	 * is no fax data.
+	 * @param string $data The encoded bytes.
+	 * @param int $bit The bit the reading stopped at.
+	 * @param int $bits The bits that are read there.
+	 * @param int $accepted The value they may have.
+	 * @throws TIOException When the bits match no code word.
+	 * @return int The bit the reading goes on from: the end of the data, or the bit after
+	 *   what was read.
+	 */
+	protected function endOfCodes(string $data, int $bit, int $bits, int $accepted): int
+	{
+		$total = strlen($data) << 3;
+		if ($total - $bit < $bits) {
+			return $total;
+		}
+		[, $word] = unpack('N', "\0" . substr($data, $bit >> 3, 3) . "\0\0");
+		$code = ($word >> (24 - $bits - ($bit & 7))) & ((1 << $bits) - 1);
+		if ($code !== $accepted) {
+			throw new TIOException('ccittfax_code_invalid', $bits, sprintf('0x%X', $code));
+		}
+		return $bit + $bits;
+	}
+
+	/**
+	 * Decodes one one-dimensional row: runs of white and black in turn, each a chain of
+	 * make-up codes and the terminating code that ends it, read from a few bytes held
+	 * ahead of the place in the data.
+	 * @param string $data The encoded bytes.
+	 * @param int $bit The bit the row is read from, left after what was read of it.
+	 * @param array<int, array<int, int>> $tables The decode tables ({@see decodeTables()}).
+	 * @throws TIOException When the bits match no code word.
 	 * @return ?int[] The row's change positions, or null at end of data.
 	 */
-	protected function decodeRow1D(TBitReader $reader): ?array
+	protected function decodeRow1D(string $data, int &$bit, array $tables): ?array
 	{
+		$columns = $this->_columns;
+		$total = strlen($data) << 3;
 		$changes = [];
+		$count = 0;
 		$position = 0;
-		$white = true;
-		$decoded = false;
-		while ($position < $this->_columns) {
-			$run = $this->readRun($reader, $white);
-			if ($run === null || count($changes) > $this->_columns) {
-				return $decoded ? $changes : null;   // the data ended, or runs of no length went on past any row
+		$color = 0;   // white
+		// The bits ahead: $held of them in the low end of $buffer, the next byte at $at.
+		// $over is how many of the bits held lie past the end of the data.
+		$at = $bit >> 3;
+		$buffer = 0;
+		$held = 0;
+		if (($bit & 7) !== 0) {
+			$buffer = ord($data[$at++]);
+			$held = 8 - ($bit & 7);
+		}
+		$over = ($at << 3) - $total;
+		while ($position < $columns) {
+			$table = $tables[$color];
+			$run = 0;
+			do {
+				if ($held < self::RunPeekBits) {
+					$buffer = (($buffer & 0xFFF) << 16) | (ord($data[$at] ?? "\0") << 8) | ord($data[$at + 1] ?? "\0");
+					$at += 2;
+					$held += 16;
+					$over = ($at << 3) - $total;
+				}
+				$entry = $table[($buffer >> ($held - self::RunPeekBits)) & 0x1FFF];
+				$held -= $entry & 15;
+				if ($entry === 0 || $held < $over) {
+					// No run: the end of the data, the zero fill a block ends in, or damage.
+					$bit = $this->endOfCodes($data, ($at << 3) - $held - ($entry & 15), self::RunGiveUpBits, 0);
+					return $changes === [] ? null : $changes;
+				}
+				$run += $entry >> 4;
+			} while ($entry >= 64 << 4);   // a make-up code, which another code follows
+			if ($count > $columns) {
+				$bit = ($at << 3) - $held;
+				return $changes;   // runs of no length went on past any row
 			}
-			$decoded = true;
 			$position += $run;
-			if ($position >= $this->_columns) {
+			if ($position >= $columns) {
 				break;   // the row edge is an implied boundary, not a recorded change
 			}
 			$changes[] = $position;
-			$white = !$white;
+			$count++;
+			$color ^= 1;
 		}
+		$bit = ($at << 3) - $held;
 		return $changes;
 	}
 
 	/**
-	 * Decodes one two-dimensional row against its reference (T.6 / T.4 2D).
-	 * @param TBitReader $reader The bit source.
+	 * Decodes one two-dimensional row against its reference (T.6 / T.4 2D).  The mode
+	 * codes and the two runs of a horizontal mode are read from a few bytes held ahead of
+	 * the place in the data.  The reference changes b1 and b2 are looked for only by the modes that use them, from
+	 * where the last search of the row ended ({@see findB()} is the same search).
+	 * @param string $data The encoded bytes.
+	 * @param int $bit The bit the row is read from, left after what was read of it.
 	 * @param int[] $reference The reference row's change positions.
-	 * @throws TIOException When the bits match no mode code.
+	 * @param array<int, array<int, int>> $tables The decode tables ({@see decodeTables()}).
+	 * @throws TIOException When the bits match no code word.
 	 * @return ?int[] The row's change positions, or null at end of data / EOFB.
 	 */
-	protected function decodeRow2D(TBitReader $reader, array $reference): ?array
+	protected function decodeRow2D(string $data, int &$bit, array $reference, array $tables): ?array
 	{
-		$changes = [];
-		$a0 = -1;
-		$white = true;
+		$modes = $tables[2];
+		$columns = $this->_columns;
+		$total = strlen($data) << 3;
+		$referenceCount = count($reference);
 		$from = 0;
-		while ($a0 < $this->_columns) {
-			[$b1, $b2] = $this->findB($reference, $a0, $white, $from);
-			$mode = $this->readModeCode($reader);
-			// A row has no more changes than it has columns: codes that add one without
-			// moving along the row are damage, and went on for as long as the data did.
-			if ($mode === null || count($changes) > $this->_columns) {
+		$changes = [];
+		$count = 0;
+		$a0 = -1;
+		$color = 0;   // white
+		// The bits ahead: $held of them in the low end of $buffer, the next byte at $at.
+		// $over is how many of the bits held lie past the end of the data.
+		$at = $bit >> 3;
+		$buffer = 0;
+		$held = 0;
+		if (($bit & 7) !== 0) {
+			$buffer = ord($data[$at++]);
+			$held = 8 - ($bit & 7);
+		}
+		$over = ($at << 3) - $total;
+		while ($a0 < $columns) {
+			if ($held < self::ModePeekBits) {
+				$buffer = (($buffer & 0x3F) << 16) | (ord($data[$at] ?? "\0") << 8) | ord($data[$at + 1] ?? "\0");
+				$at += 2;
+				$held += 16;
+				$over = ($at << 3) - $total;
+			}
+			$mode = $modes[($buffer >> ($held - self::ModePeekBits)) & 0x7F];
+			$held -= $mode & 15;
+			if ($mode === 0 || $held < $over) {
+				// No mode: the end of the data, the end-of-line code that ends a block, or damage.
+				$bit = $this->endOfCodes($data, ($at << 3) - $held - ($mode & 15), self::EolBits, 1);
 				return $changes === [] ? null : $changes;
 			}
-			switch ($mode[0]) {
-				case 'EOL':
-					return $changes === [] ? null : $changes;
-				case 'P':
-					$a0 = $b2;
-					break;
-				case 'H':
-					$start = $a0 < 0 ? 0 : $a0;
-					$run1 = $this->readRun($reader, $white);
-					$run2 = $this->readRun($reader, !$white);
-					if ($run1 === null || $run2 === null) {
-						return $changes === [] ? null : $changes;
-					}
-					$a1 = $start + $run1;
-					$a2 = $a1 + $run2;
-					$changes[] = min($a1, $this->_columns);
-					$changes[] = min($a2, $this->_columns);
-					$a0 = $a2;
-					break;
-				case 'V':
-					$a1 = $b1 + $mode[1];
-					if ($a1 <= $a0) {
-						return $changes === [] ? null : $changes;   // a change left of the last one: no row is coded so
-					}
-					$changes[] = min($a1, $this->_columns);
-					$a0 = $a1;
-					$white = !$white;
-					break;
+			// A row has no more changes than it has columns: codes that add one without
+			// moving along the row are damage, and went on for as long as the data did.
+			if ($count > $columns) {
+				$bit = ($at << 3) - $held;
+				return $changes;
 			}
+			if (($mode & 0x30) === self::ModeHorizontal) {
+				// Two runs, of the coding color and then of the other.  The second is
+				// read though the first was none: what it holds can still be no code.
+				$a1 = $a0 < 0 ? 0 : $a0;
+				$a2 = 0;
+				$ended = false;
+				for ($second = 0; $second < 2; $second++) {
+					$table = $tables[$color ^ $second];
+					$run = 0;
+					do {
+						if ($held < self::RunPeekBits) {
+							$buffer = (($buffer & 0xFFF) << 16) | (ord($data[$at] ?? "\0") << 8) | ord($data[$at + 1] ?? "\0");
+							$at += 2;
+							$held += 16;
+							$over = ($at << 3) - $total;
+						}
+						$entry = $table[($buffer >> ($held - self::RunPeekBits)) & 0x1FFF];
+						$held -= $entry & 15;
+						if ($entry === 0 || $held < $over) {
+							$bit = $this->endOfCodes($data, ($at << 3) - $held - ($entry & 15), self::RunGiveUpBits, 0);
+							$at = $bit >> 3;
+							$held = 0;
+							if (($bit & 7) !== 0) {
+								$buffer = ord($data[$at++]);
+								$held = 8 - ($bit & 7);
+							}
+							$over = ($at << 3) - $total;
+							$ended = true;
+							continue 2;
+						}
+						$run += $entry >> 4;
+					} while ($entry >= 64 << 4);   // a make-up code, which another code follows
+					if ($second === 0) {
+						$a1 += $run;
+					} else {
+						$a2 = $a1 + $run;
+					}
+				}
+				if ($ended) {
+					$bit = ($at << 3) - $held;
+					return $changes === [] ? null : $changes;
+				}
+				$changes[] = $a1 < $columns ? $a1 : $columns;
+				$changes[] = $a2 < $columns ? $a2 : $columns;
+				$count += 2;
+				$a0 = $a2;
+				continue;
+			}
+			// b1: the first reference change right of a0 that starts a run of the color
+			// the coding row is not in -- an even-index change starts black, odd white.
+			while ($from < $referenceCount && $reference[$from] <= $a0) {
+				$from++;
+			}
+			$b1 = $from + (($from ^ $color) & 1);
+			if (($mode & 0x30) === self::ModePass) {
+				$a0 = $b1 + 1 < $referenceCount ? $reference[$b1 + 1] : $columns;
+				continue;
+			}
+			$a1 = ($b1 < $referenceCount ? $reference[$b1] : $columns) + ($mode >> 6) - 3;
+			if ($a1 <= $a0) {
+				$bit = ($at << 3) - $held;
+				return $changes === [] ? null : $changes;   // a change left of the last one: no row is coded so
+			}
+			$changes[] = $a1 < $columns ? $a1 : $columns;
+			$count++;
+			$a0 = $a1;
+			$color ^= 1;
 		}
-		while ($changes !== [] && end($changes) >= $this->_columns) {
+		$bit = ($at << 3) - $held;
+		while ($changes !== [] && end($changes) >= $columns) {
 			array_pop($changes);
 		}
 		return $changes;
-	}
-
-	/**
-	 * Reads one 2D mode code (vertical, pass, horizontal, or EOL).
-	 * @param TBitReader $reader The bit source.
-	 * @throws TIOException When the bits match no mode code.
-	 * @return ?array The ['V', delta] | ['P'] | ['H'] | ['EOL'] tuple, or null at end of data.
-	 */
-	protected function readModeCode(TBitReader $reader): ?array
-	{
-		$code = 0;
-		for ($bits = 1; $bits <= 12; $bits++) {
-			$bit = $reader->readBits(1);
-			if ($bit === false) {
-				return null;
-			}
-			$code = ($code << 1) | $bit;
-			switch (true) {
-				case $bits === 1 && $code === 0x1:
-					return ['V', 0];
-				case $bits === 3 && $code === 0x1:
-					return ['H'];
-				case $bits === 3 && $code === 0x3:
-					return ['V', 1];
-				case $bits === 3 && $code === 0x2:
-					return ['V', -1];
-				case $bits === 4 && $code === 0x1:
-					return ['P'];
-				case $bits === 6 && $code === 0x3:
-					return ['V', 2];
-				case $bits === 6 && $code === 0x2:
-					return ['V', -2];
-				case $bits === 7 && $code === 0x3:
-					return ['V', 3];
-				case $bits === 7 && $code === 0x2:
-					return ['V', -3];
-				case $bits === 12 && $code === 0x1:
-					return ['EOL'];
-			}
-		}
-		throw new TIOException('ccittfax_code_invalid', 12, sprintf('0x%X', $code));
 	}
 
 	/**
@@ -807,26 +916,36 @@ class TCCITTFaxCompressor implements ICompressor
 	}
 
 	/**
-	 * Scans forward to just past the next EOL code, tolerating fill bits.
-	 * @param TBitReader $reader The bit source.
+	 * Scans forward to just past the next EOL code, tolerating fill bits: to the bit
+	 * after the first one that eleven zeros or more stand before.  The zeros are passed a
+	 * byte at a time where bytes of them lie.
+	 * @param string $data The encoded bytes.
+	 * @param int $bit The bit the scan begins at, left after the code; at the end of the
+	 *   data where there is none.
 	 * @return bool Whether an EOL was found before the data ended.
 	 */
-	protected function skipToEol(TBitReader $reader): bool
+	protected function skipToEol(string $data, int &$bit): bool
 	{
-		$zeros = 0;
-		while (true) {
-			$bit = $reader->readBits(1);
-			if ($bit === false) {
-				return false;
+		$length = strlen($data);
+		$zerosFrom = $bit;
+		do {
+			$at = $bit >> 3;
+			$rest = $at < $length ? ord($data[$at]) & (0xFF >> ($bit & 7)) : 0;
+			if ($rest === 0) {
+				$at = min($at + 1, $length);
+				$at += strspn($data, "\0", $at);
+				if ($at >= $length) {
+					$bit = $length << 3;
+					return false;
+				}
+				$rest = ord($data[$at]);
 			}
-			if ($bit === 0) {
-				$zeros++;
-			} elseif ($zeros >= 11) {
-				return true;
-			} else {
-				$zeros = 0;
-			}
-		}
+			// The first one of the byte, and the zeros that stand before it.
+			$one = ($at << 3) + 8 - strlen(decbin($rest));
+			$zeros = $one - $zerosFrom;
+			$bit = $zerosFrom = $one + 1;
+		} while ($zeros < self::EolZeros);
+		return true;
 	}
 
 }

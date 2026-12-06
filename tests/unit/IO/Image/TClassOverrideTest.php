@@ -44,7 +44,7 @@ class TClassOverrideTest extends PHPUnit\Framework\TestCase
 {
 	/** The classes that move or transform bytes and are never part of what a caller gets back. */
 	private const Plumbing = [
-		'BinaryReader', 'BitReader', 'BitWriter', 'SourceRange', 'StreamIO',
+		'BinaryReader', 'BitWriter', 'SourceRange', 'StreamIO',
 		'LZWEncoder', 'LZWDecoder', 'PackBitsEncoder', 'PackBitsDecoder',
 		'HorizontalPredictorEncoder', 'HorizontalPredictorDecoder',
 		'LZWCompressor', 'PackBitsCompressor', 'GIFLZWCompressor', 'HorizontalPredictor',

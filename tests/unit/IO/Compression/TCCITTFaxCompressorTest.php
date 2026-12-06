@@ -365,6 +365,63 @@ class TCCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 		self::assertSame($expected, $measured);
 	}
 
+	public function testNoCodeWordBeginsAnother()
+	{
+		// A code is found by the bits ahead in the data in one step, which is one answer
+		// for any bits only because no code word of a table begins another of it: the
+		// runs of a color with the make-up codes both colors share, and the modes with
+		// the end-of-line code.
+		$constant = static fn (string $name): array => (new ReflectionClassConstant(TCCITTFaxCompressor::class, $name))->getValue();
+		$words = static fn (array $codes): array => array_map(static fn (array $code): string => str_pad(decbin($code[1]), $code[0], '0', STR_PAD_LEFT), array_values($codes));
+		$tables = [
+			'white' => $words($constant('WhiteCodes') + $constant('ExtendedCodes')),
+			'black' => $words($constant('BlackCodes') + $constant('ExtendedCodes')),
+			'modes' => [...$words($constant('ModeCodes')), '000000000001'],
+		];
+		$begun = [];
+		foreach ($tables as $name => $table) {
+			sort($table, SORT_STRING);   // a word that begins another is sorted straight before one it begins
+			foreach ($table as $index => $word) {
+				if (isset($table[$index + 1]) && str_starts_with($table[$index + 1], $word)) {
+					$begun[] = "$name: $word begins {$table[$index + 1]}";
+				}
+			}
+		}
+		self::assertSame([], $begun);
+		self::assertSame([104, 104, 10], array_values(array_map('count', $tables)));
+		// And none is longer than the bits it is looked up by.
+		self::assertSame([13, 7], [max(array_map('strlen', [...$tables['white'], ...$tables['black']])), max(array_map('strlen', $words($constant('ModeCodes'))))]);
+	}
+
+	public function testAPassModeUnderARunThatReachesTheRowEdgeEndsTheRow()
+	{
+		// The pass mode moves along the row to the end of the run above.  Where that run
+		// reaches the edge the row is done, white from where it stood: no encoder here
+		// writes that, since the vertical mode says it in a bit, and a decoder reads it.
+		// Row one is white to the fifth pixel and black from there (VL3, V0); row two is
+		// the pass alone; then the two codes that end the block.
+		$bits = '0000010' . '1' . '0001' . '000000000001' . '000000000001';
+		$data = implode('', array_map(static fn (string $byte): string => chr(bindec(str_pad($byte, 8, '0'))), str_split($bits, 8)));
+		self::assertSame('0700', bin2hex(TCCITTFaxCompressor::decompress($data, 8, TCCITTFaxCompressor::Group4)));
+		self::assertSame(strlen($data), TCCITTFaxCompressor::measure($data, 8, TCCITTFaxCompressor::Group4, 2));
+	}
+
+	public function testTheSecondRunOfAHorizontalModeIsReadThoughTheFirstIsNone()
+	{
+		// A horizontal mode is two runs.  Where the first is the zero fill a block ends
+		// in, the second is still read from the bit after it, wherever in a byte that
+		// is: a run there ends the row with nothing decoded, and bits that are no code
+		// are damage, as they are anywhere.
+		$bytes = static fn (string $bits): string => implode('', array_map(static fn (string $byte): string => chr(bindec(str_pad($byte, 8, '0'))), str_split($bits, 8)));
+		$fill = '001' . str_repeat('0', 15);   // the mode, and fifteen zeros where a white run belongs
+		self::assertSame('', TCCITTFaxCompressor::decompress($bytes($fill . '11'), 8, TCCITTFaxCompressor::Group4), 'a black run of two after the fill');
+		// A row before it is kept: black from the fifth pixel, as in the test above.
+		self::assertSame('07', bin2hex(TCCITTFaxCompressor::decompress($bytes('00000101' . $fill . '11'), 8, TCCITTFaxCompressor::Group4)));
+		$this->expectException(TIOException::class);
+		$this->expectExceptionMessage('invalid 15-bit code word 0x8');
+		TCCITTFaxCompressor::decompress($bytes($fill . '000000000001000'), 8, TCCITTFaxCompressor::Group4);
+	}
+
 	public function testARowIsPackedWhereverItsLastRunEnds()
 	{
 		// The last run of a row ends at the row edge, which no change in the list says:
