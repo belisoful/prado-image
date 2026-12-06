@@ -10,6 +10,7 @@
 
 namespace Prado\IO\Image;
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\TCCITTFaxCompressor;
 use Prado\IO\Compression\THorizontalPredictor;
@@ -189,6 +190,22 @@ class TTIFF extends TImageFile
 	/** @var int How many strips and tiles the report in hand found it could not measure. */
 	private int $_unmeasured = 0;
 
+	/** @var int How many of those were fax-coded ones past the work the file is given. */
+	private int $_overFaxWork = 0;
+
+	/** @var ?int The fax-coded bytes and rows one report or scrub measures; null for {@see MaxFaxWork}. */
+	private ?int $_maxFaxWork = null;
+
+	/**
+	 * @var int The fax-coded bytes and rows that are measured in one report or scrub of a
+	 *   file, unless {@see setMaxFaxWork()} says another number.  Fax-coded image data is
+	 *   measured by passing over its rows ({@see TTIFFRaster::measureBlocks()}), at the
+	 *   most 0.7 microseconds for a byte and 0.3 for a row where that was measured: this
+	 *   many is three seconds at the worst there, and some seventy pages of text at 300
+	 *   pixels an inch in under two.
+	 */
+	public const MaxFaxWork = 1 << 22;
+
 	/** The longest run of bytes after the picture data of a block left in its source that is read to see whether it holds anything. */
 	protected const MaxSlackRead = 65536;
 
@@ -316,6 +333,35 @@ class TTIFF extends TImageFile
 	public function setWriteAsRead(bool $value): void
 	{
 		$this->_writeAsRead = $value;
+	}
+
+	/**
+	 * Returns how much fax-coded image data one report or scrub of the file measures: the
+	 * bytes and the rows of its blocks, counted together.
+	 * @return int The bytes and rows.
+	 */
+	public function getMaxFaxWork(): int
+	{
+		return $this->_maxFaxWork ?? static::MaxFaxWork;
+	}
+
+	/**
+	 * Sets how much fax-coded image data one report or scrub of the file measures.  Where
+	 * the picture data of a fax-coded strip or tile ends is told only by passing over its
+	 * rows, which takes longer than any other coding does: a block is counted as its bytes
+	 * and its rows together, and one that would pass this number is not measured.  It is
+	 * reported as `image data not measured` and kept, with whatever follows its picture
+	 * data.  A caller with long documents and the time for them gives more, PHP_INT_MAX
+	 * for any amount; zero measures no fax-coded data.
+	 * @param ?int $value The bytes and rows, or null for {@see MaxFaxWork}.
+	 * @throws TInvalidDataValueException When the number is under zero.
+	 */
+	public function setMaxFaxWork(?int $value): void
+	{
+		if ($value !== null && $value < 0) {
+			throw new TInvalidDataValueException('tiff_fax_work_invalid', $value);
+		}
+		$this->_maxFaxWork = $value;
 	}
 
 	/**
@@ -754,9 +800,12 @@ class TTIFF extends TImageFile
 		$count = 0;
 		$bytes = 0;
 		$this->_unmeasured = 0;
+		$this->_overFaxWork = 0;
+		$faxWork = $this->getMaxFaxWork();   // one for the file: every page draws on it
 		foreach ($this->_exif?->getTiff()->getAllIfds() ?? [] as $ifd) {
-			[$used, $missed] = static::RasterClass::measureBlocks($ifd);
+			[$used, $missed, $over] = static::RasterClass::measureBlocks($ifd, $faxWork);
 			$this->_unmeasured += $missed;
+			$this->_overFaxWork += $over;
 			foreach ($used as $id => $lengths) {
 				$tag = $ifd->getTag($id);
 				$held = $tag->getExternalData();
@@ -805,7 +854,8 @@ class TTIFF extends TImageFile
 	 * ({@see TImageFile::getUnreadData()}), and the image data it could not measure to its
 	 * end: strips and tiles in a coding that tells only a decoder of the picture where
 	 * they end -- the older JPEG, and any this library does not decode -- fax-coded ones
-	 * that do not decode to their rows or whose rows are wider than are decoded, those of
+	 * that do not decode to their rows, whose rows are wider than their changes are held
+	 * for or that are more than the file has measured ({@see setMaxFaxWork()}), those of
 	 * a raster it does not model, and compressed ones a lazy read left in the source,
 	 * which measuring would read whole.  That is reported and not removed, being the
 	 * picture: what such a block holds after its picture data, if anything, stays.
@@ -821,9 +871,10 @@ class TTIFF extends TImageFile
 		} finally {
 			$this->_asked = null;
 		}
-		$unmeasured = $this->takeUnmeasured();
+		[$unmeasured, $over] = $this->takeUnmeasured();
 		if ($unmeasured > 0) {
-			$unread['image data not measured'] = sprintf('%1$d strip%2$s or tile%2$s whose coding, raster or place does not let the end of the picture data be told without decoding the picture: kept, with whatever follows that end', $unmeasured, $unmeasured === 1 ? '' : 's');
+			$unread['image data not measured'] = sprintf('%1$d strip%2$s or tile%2$s whose coding, raster or place does not let the end of the picture data be told without decoding the picture: kept, with whatever follows that end', $unmeasured, $unmeasured === 1 ? '' : 's')
+				. ($over === 0 ? '' : sprintf('; %d of them fax-coded data past the %d bytes and rows of it that are measured in one file, which setMaxFaxWork() raises', $over, $this->getMaxFaxWork()));
 		}
 		return $unread;
 	}
@@ -831,13 +882,15 @@ class TTIFF extends TImageFile
 	/**
 	 * Answers how many strips and tiles the last measuring could not measure, and
 	 * forgets it: the count is of one report.
-	 * @return int The count.
+	 * @return array{0: int, 1: int} The count, and how many of them were fax-coded ones
+	 *   past the work the file is given.
 	 */
-	private function takeUnmeasured(): int
+	private function takeUnmeasured(): array
 	{
-		$count = $this->_unmeasured;
+		$counts = [$this->_unmeasured, $this->_overFaxWork];
 		$this->_unmeasured = 0;
-		return $count;
+		$this->_overFaxWork = 0;
+		return $counts;
 	}
 
 	/**

@@ -112,6 +112,7 @@ ccittfax_code_invalid			= CCITT fax data contains an invalid {0}-bit code word {
 tiff_invalid					= TIFF data is invalid: {0}.
 tiff_datatype_invalid			= ''{0}'' is not a TIFF data type (1-13).
 tiff_stream_unseekable			= Lazily scanning TIFF metadata requires a seekable stream.
+tiff_fax_work_invalid			= The fax-coded data measured, {0}, must be a number of bytes and rows from zero up.
 imagegraphics_mode_invalid		= ''{0}'' is not a supported graphics library; use 'GD' or 'Imagick'.
 imagegraphics_mode_unavailable	= The {0} graphics library extension is not loaded.
 imagegraphics_library_required	= No graphics library is available; enable ext-gd or ext-imagick.

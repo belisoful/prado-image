@@ -205,20 +205,29 @@ class TTIFFRaster
 	 * ends its stream ({@see measureJpeg()}).  The older JPEG says where it ends only
 	 * through fields of its own, and a block in that, or in any other coding, or of a
 	 * raster this class does not model, is not measured; neither is a compressed block a
-	 * lazy read left in its source, which measuring would read whole, nor a fax-coded one
-	 * whose rows are wider than may be decoded ({@see assertFaxColumns()}).  A block the
+	 * lazy read left in its source, which measuring would read whole.  A block the
 	 * picture has no rows for is none of it.
 	 *
-	 * Nothing is decoded and nothing is sized by what the file states: the work is the
-	 * reading of the bytes the blocks hold.
+	 * Nothing is decoded to a picture and nothing is sized by what the file states: the
+	 * work is the reading of the bytes the blocks hold.  A fax-coded block is the one
+	 * that work is counted for.  Its rows are passed over through the lists of their
+	 * changes of color, which is all that is held of it, so it is measured wherever
+	 * those lists fit ({@see faxListPixels()}), whatever the pixels of the picture; and
+	 * it costs the most of any coding, a step for each of its codes, which may be a bit
+	 * long, and for each of its rows.  So the caller may say how much of that it gives:
+	 * a block is counted as its bytes and its rows together ({@see faxWork()}), and one
+	 * that would pass what is left is not measured.
 	 * @param TTIFFIfd $ifd The image IFD, carrying its strip or tile data as the offsets
 	 *   tag's {@see TTIFFTag::getExternalData() external data}.
-	 * @return array{0: array<int, array<int, int>>, 1: int} By the id of the offsets tag
-	 *   and the place of a block among its blocks, how many leading bytes of the block
-	 *   are the picture's, where that is fewer than it holds; and how many blocks were
-	 *   not measured.
+	 * @param ?int $faxWork The bytes and rows of fax-coded data that may still be
+	 *   measured, less on return by what was; null for any number.
+	 * @return array{0: array<int, array<int, int>>, 1: int, 2: int} By the id of the
+	 *   offsets tag and the place of a block among its blocks, how many leading bytes of
+	 *   the block are the picture's, where that is fewer than it holds; how many blocks
+	 *   were not measured; and how many of those were fax-coded ones past the work that
+	 *   was left.
 	 */
-	public static function measureBlocks(TTIFFIfd $ifd): array
+	public static function measureBlocks(TTIFFIfd $ifd, ?int &$faxWork = null): array
 	{
 		$held = [];
 		foreach ([273, 324] as $id) {
@@ -228,9 +237,9 @@ class TTIFFRaster
 			}
 		}
 		if ($held === []) {
-			return [[], 0];
+			return [[], 0, 0];
 		}
-		$unmeasured = [[], array_sum(array_map('count', $held))];
+		$unmeasured = [[], array_sum(array_map('count', $held)), 0];
 		$first = static fn (int $id): int => $ifd->getTag($id)?->getIntegers()[0] ?? 0;
 		$width = $first(256);
 		$height = $first(257);
@@ -246,17 +255,13 @@ class TTIFFRaster
 		$planes = $geometry['planar'] === 2 ? $geometry['samples'] : 1;
 		$perPlane = $geometry['planar'] === 2 ? 1 : $geometry['samples'];
 		$tiled = $geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0;
-		if (in_array($geometry['compression'], self::FaxCompressions, true)) {
-			try {
-				static::assertFaxColumns(
-					$tiled ? $geometry['tileWidth'] : $width,
-					$tiled ? $geometry['tileLength'] : min($height, max(1, $geometry['rowsPerStrip'])),
-					$width,
-					$height,
-				);
-			} catch (TIOException) {
-				return $unmeasured;   // rows wider than are decoded are not decoded to be measured
-			}
+		$fax = in_array($geometry['compression'], self::FaxCompressions, true);
+		$listPixels = !$fax ? 0 : static::faxListPixels(
+			$tiled ? $geometry['tileWidth'] : $width,
+			$tiled ? $geometry['tileLength'] : min($height, max(1, $geometry['rowsPerStrip'])),
+		);
+		if ($listPixels > static::GraphicsClass::getMaxPixels()) {
+			return $unmeasured;   // rows wider than the lists of their changes may be held for
 		}
 		$id = $tiled ? 324 : 273;
 		$placed = static::gatherBlocks($ifd, $geometry, $width, $height, $planes);
@@ -264,12 +269,23 @@ class TTIFFRaster
 			return $unmeasured;
 		}
 		$used = [];
+		$over = 0;
 		$missed = count($held[$id === 273 ? 324 : 273] ?? []);   // blocks of the form the picture is not stored in
 		foreach ($held[$id] as $index => $block) {
 			$rowBytes = isset($placed[$index]) ? intdiv($placed[$index]['width'] * $geometry['bits'] * $perPlane + 7, 8) : 0;
 			$rows = $placed[$index]['rows'] ?? 0;
 			$length = is_string($block) ? strlen($block) : $block->getLength();
 			$needed = $rowBytes > intdiv(PHP_INT_MAX, max(1, $rows)) ? null : $rowBytes * $rows;
+			// What decoding the block costs, where it is decoded: fax-coded rows held whole.
+			$work = $fax && $needed !== null && $needed > 0 && is_string($block) ? static::faxWork($length, $rows) : 0;
+			if ($faxWork !== null && $work > $faxWork) {
+				$missed++;
+				$over++;
+				continue;
+			}
+			if ($faxWork !== null) {
+				$faxWork -= $work;
+			}
 			$picture = $needed === null ? null : static::measureBlock($block, $geometry, $needed, $placed[$index]['width'] ?? 0, $rows);
 			if ($picture === null) {
 				$missed++;
@@ -277,7 +293,24 @@ class TTIFFRaster
 				$used[$id][$index] = $picture;
 			}
 		}
-		return [$used, $missed];
+		return [$used, $missed, $over];
+	}
+
+	/**
+	 * Counts what measuring a fax-coded block costs: its bytes and its rows together.  A
+	 * decoder takes a step for each code and for each row, a code is a bit at its
+	 * shortest and no row is coded in less, so the steps are no more than the bits of
+	 * the block and the rows it is read for.  Measured, a step is cheapest where it is
+	 * one of many in a byte, and the most a block cost was 0.7 microseconds for each of
+	 * its bytes and 0.3 for each of its rows: a page of text at 300 pixels an inch,
+	 * 58 KB and 3,508 rows, took 0.02 seconds.
+	 * @param int $length The bytes of the block.
+	 * @param int $rows The rows it is to decode to.
+	 * @return int The cost: the bytes, and the rows that so many bytes can hold.
+	 */
+	protected static function faxWork(int $length, int $rows): int
+	{
+		return $length + min($rows, $length * 8);
 	}
 
 	/**
@@ -434,14 +467,10 @@ class TTIFFRaster
 
 	/**
 	 * Refuses a fax-coded raster whose rows are too wide to decode within the
-	 * {@see TImageGraphics::getMaxPixels() pixel ceiling}.  The fax codec decodes a row
-	 * through the list of its changes of colour, held beside the list of the row above it
-	 * where the block has one, and where a row changes at every pixel each list is
-	 * {@see TCCITTFaxCompressor::ChangeListBytesPerColumn} bytes a column: more than the
-	 * {@see TImageFile::BudgetBytesPerPixel} the ceiling allows a pixel, and for one row,
-	 * however many the picture has.  So each column of a row is counted as that many pixels
-	 * more than the picture's own, and a picture of two rows a million pixels wide is
-	 * refused where one of a thousand rows of a thousand is not.
+	 * {@see TImageGraphics::getMaxPixels() pixel ceiling}: the pixels of the picture and
+	 * what the lists of a row's changes count as ({@see faxListPixels()}) together.  A
+	 * picture of two rows a million pixels wide is refused where one of a thousand rows
+	 * of a thousand is not.
 	 * @param int $columns The width of a coded row: the picture's, or a tile's.
 	 * @param int $rows The rows of a block: those of a strip, or of a tile.
 	 * @param int $width The image width in pixels.
@@ -451,11 +480,31 @@ class TTIFFRaster
 	protected static function assertFaxColumns(int $columns, int $rows, int $width, int $height): void
 	{
 		$ceiling = static::GraphicsClass::getMaxPixels();
-		$lists = $rows > 1 ? 2 : 1;
-		$perColumn = intdiv($lists * static::FaxCompressorClass::ChangeListBytesPerColumn + TImageFile::BudgetBytesPerPixel - 1, TImageFile::BudgetBytesPerPixel);
-		if ($width * $height + $columns * $perColumn > $ceiling) {
-			throw new TIOException('imagegraphics_faxrows_too_large', $width, $height, $columns, $ceiling, $perColumn);
+		$lists = static::faxListPixels($columns, $rows);
+		if ($width * $height + $lists > $ceiling) {
+			throw new TIOException('imagegraphics_faxrows_too_large', $width, $height, $columns, $ceiling, intdiv($lists, max(1, $columns)));
 		}
+	}
+
+	/**
+	 * Counts the lists of a fax-coded row's changes of color as pixels of the
+	 * {@see TImageGraphics::getMaxPixels() pixel ceiling}.  The fax codec decodes a row
+	 * through the list of its changes, held beside the list of the row above it where the
+	 * block has one, and where a row changes at every pixel each list is
+	 * {@see TCCITTFaxCompressor::ChangeListBytesPerColumn} bytes a column: more than the
+	 * {@see TImageFile::BudgetBytesPerPixel} the ceiling allows a pixel, and for one row,
+	 * however many the picture has.  So each column of a row is counted as that many
+	 * pixels.  They are all that passing over the rows of a block holds, which is why a
+	 * block is measured by them alone ({@see measureBlocks()}); decoding it to a picture
+	 * holds the picture as well ({@see assertFaxColumns()}).
+	 * @param int $columns The width of a coded row: the picture's, or a tile's.
+	 * @param int $rows The rows of a block: those of a strip, or of a tile.
+	 * @return int The pixels the lists count as.
+	 */
+	protected static function faxListPixels(int $columns, int $rows): int
+	{
+		$lists = $rows > 1 ? 2 : 1;
+		return $columns * intdiv($lists * static::FaxCompressorClass::ChangeListBytesPerColumn + TImageFile::BudgetBytesPerPixel - 1, TImageFile::BudgetBytesPerPixel);
 	}
 
 	/**

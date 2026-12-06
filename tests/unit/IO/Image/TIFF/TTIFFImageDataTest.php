@@ -1,5 +1,7 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\TCCITTFaxCompressor;
 use Prado\IO\Compression\TLZWCompressor;
 use Prado\IO\Image\TImageGraphics;
@@ -8,6 +10,7 @@ use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\TSourceRange;
 use Prado\IO\Image\TIFF\TTIFFDataType;
+use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TIFF\TTIFFRaster;
 use Prado\IO\Image\TTIFF;
 
@@ -50,25 +53,31 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 	 * @param string[] $blocks The strips or tiles.
 	 * @param array<int, array{0: int, 1: array}> $tags Fields over the ones every such picture has.
 	 * @param int $offsetsTag The offsets field: 273 for strips, 324 for tiles.
+	 * @param int $pages How many pages the file has, each that picture.
 	 */
-	private function tiffOf(array $blocks, array $tags = [], int $offsetsTag = 273): string
+	private function tiffOf(array $blocks, array $tags = [], int $offsetsTag = 273, int $pages = 1): string
 	{
 		$exif = new TEXIF();
 		$exif->setSignature('');
-		$ifd = $exif->getIfd0();
 		$tags += [
 			256 => [TTIFFDataType::ULong, [4]], 257 => [TTIFFDataType::ULong, [2]], 258 => [TTIFFDataType::UShort, [8]],
 			259 => [TTIFFDataType::UShort, [1]], 262 => [TTIFFDataType::UShort, [1]], 277 => [TTIFFDataType::UShort, [1]],
 			278 => [TTIFFDataType::ULong, [2]],
 		];
-		foreach ($tags as $id => [$type, $values]) {
-			if ($values !== []) {
-				$ifd->setTagValues($id, $type, $values);
+		for ($page = 0; $page < $pages; $page++) {
+			$ifd = $exif->getIfd0();
+			if ($page > 0) {
+				$exif->getTiff()->addIfd($ifd = new TTIFFIfd());
 			}
+			foreach ($tags as $id => [$type, $values]) {
+				if ($values !== []) {
+					$ifd->setTagValues($id, $type, $values);
+				}
+			}
+			$offsets = $ifd->setTagValues($offsetsTag, TTIFFDataType::ULong, array_fill(0, count($blocks), 0));
+			$ifd->setTagValues($offsetsTag === 273 ? 279 : 325, TTIFFDataType::ULong, array_map('strlen', $blocks));
+			$offsets->setExternalData($blocks);
 		}
-		$offsets = $ifd->setTagValues($offsetsTag, TTIFFDataType::ULong, array_fill(0, count($blocks), 0));
-		$ifd->setTagValues($offsetsTag === 273 ? 279 : 325, TTIFFDataType::ULong, array_map('strlen', $blocks));
-		$offsets->setExternalData($blocks);
 		return $exif->toBinary();
 	}
 
@@ -80,10 +89,10 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		return $class::fromStreamLazy($stream);
 	}
 
-	/** Measures the first image of a TIFF. */
+	/** Measures the first image of a TIFF: what its blocks hold of the picture, and how many were not measured. */
 	private function measured(string $bytes): array
 	{
-		return TTIFFRaster::measureBlocks(TTIFF::fromString($bytes)->getEXIF()->getIfd0());
+		return array_slice(TTIFFRaster::measureBlocks(TTIFF::fromString($bytes)->getEXIF()->getIfd0()), 0, 2);
 	}
 
 	public function testBytesAfterThePictureDataOfAStripAreFoundAndTakenAway()
@@ -133,7 +142,7 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame([[], 0], $this->measured($this->tiffOf([substr(self::Rows, 0, 5)])));
 		// And a picture with no image data holds none to measure.
 		$exif = new TEXIF();
-		self::assertSame([[], 0], TTIFFRaster::measureBlocks($exif->getIfd0()));
+		self::assertSame([[], 0, 0], TTIFFRaster::measureBlocks($exif->getIfd0()));
 	}
 
 	public function testABlockThePictureHasNoRowsForIsNoneOfIt()
@@ -204,7 +213,7 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		// A picture stored in tiles that holds strips as well is not stored in those.
 		$exif = TTIFF::fromString($this->tiffOf([self::Rows . 'SECRET'], [322 => [TTIFFDataType::ULong, [4]], 323 => [TTIFFDataType::ULong, [2]]], 324))->getEXIF();
 		$exif->getIfd0()->setTagValues(273, TTIFFDataType::ULong, [0])->setExternalData(['a strip', 'another']);
-		self::assertSame([[324 => [0 => 8]], 2], TTIFFRaster::measureBlocks($exif->getIfd0()));
+		self::assertSame([[324 => [0 => 8]], 2, 0], TTIFFRaster::measureBlocks($exif->getIfd0()));
 	}
 
 	public function testAFaxCodedBlockEndsWithItsLastRowAndTheCodesThatEndIt()
@@ -266,6 +275,90 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 			TImageGraphics::setMaxPixels(null);
 		}
 		self::assertSame([[], 1], $gated);
+	}
+
+	public function testFaxCodedDataIsMeasuredByItsRowsWhateverThePixelsOfThePicture()
+	{
+		// Passing over the rows of a block holds the lists of a row's changes and no
+		// picture.  So a block is measured where those lists fit, though the picture
+		// itself is more pixels than may be decoded: the two lists of a row of sixteen
+		// pixels count as sixty-four, and the picture as forty-eight more.
+		$coded = TCCITTFaxCompressor::compress("\xF0\x0F\x00\xFF\xAA\x55", 16, TCCITTFaxCompressor::Group4);
+		$bytes = $this->tiffOf([$coded . 'SECRET'], [
+			256 => [TTIFFDataType::ULong, [16]], 257 => [TTIFFDataType::ULong, [3]], 258 => [TTIFFDataType::UShort, [1]],
+			259 => [TTIFFDataType::UShort, [4]], 278 => [TTIFFDataType::ULong, [3]],
+		]);
+		TImageGraphics::setMaxPixels(70);
+		try {
+			$found = $this->measured($bytes);
+			try {
+				$found[] = TTIFFRaster::toRgb(TTIFF::fromString($bytes)->getEXIF()->getIfd0(), 16, 3, false);
+			} catch (TIOException $e) {
+				$found[] = 'not decoded';
+			}
+		} finally {
+			TImageGraphics::setMaxPixels(null);
+		}
+		self::assertSame([[273 => [0 => strlen($coded)]], 0, 'not decoded'], $found);
+	}
+
+	public function testTheFaxCodedDataOneFileHasMeasuredIsCountedInItsBytesAndRows()
+	{
+		// Fax-coded data is measured by passing over its rows, which takes longer than
+		// any other coding does, so a file is given so much of it: a block counts as its
+		// bytes and its rows together, and one that would pass what is left is reported
+		// as not measured and kept.
+		$coded = TCCITTFaxCompressor::compress("\xF0\x0F\x00\xFF\xAA\x55", 16, TCCITTFaxCompressor::Group4);
+		$fax = [
+			256 => [TTIFFDataType::ULong, [16]], 257 => [TTIFFDataType::ULong, [3]], 258 => [TTIFFDataType::UShort, [1]],
+			259 => [TTIFFDataType::UShort, [4]], 278 => [TTIFFDataType::ULong, [3]],
+		];
+		$length = strlen($coded);
+		$work = $length + 6 + 3;   // the bytes of the block, what follows the picture with them, and its three rows
+		$strips = $this->tiffOf([$coded . 'SECRET', $coded . 'SECRET'], [257 => [TTIFFDataType::ULong, [6]]] + $fax);
+		$found = [];
+		foreach ([$work, 2 * $work + 5, 0, null] as $given) {
+			$left = $given;
+			$found[] = [TTIFFRaster::measureBlocks(TTIFF::fromString($strips)->getEXIF()->getIfd0(), $left), $left];
+		}
+		self::assertSame([
+			[[[273 => [0 => $length]], 1, 1], 0],
+			[[[273 => [0 => $length, 1 => $length]], 0, 0], 5],
+			[[[], 2, 2], 0],
+			[[[273 => [0 => $length, 1 => $length]], 0, 0], null],
+		], $found);
+		// A block of many rows and few bytes counts the rows its bytes can hold: no row
+		// is coded in less than a bit.
+		$tall = $this->tiffOf(["\x80SECRET"], [257 => [TTIFFDataType::ULong, [1 << 30]], 278 => [TTIFFDataType::ULong, [1 << 30]]] + $fax);
+		$left = 100;
+		TTIFFRaster::measureBlocks(TTIFF::fromString($tall)->getEXIF()->getIfd0(), $left);
+		self::assertSame(100 - 7 - 56, $left);
+
+		// The number is one for the file, which every page of it draws on.
+		$tiff = TTIFF::fromString($this->tiffOf([$coded . 'SECRET'], $fax, 273, 2));
+		$slack = '1 block, 6 bytes: ' . self::Slack;
+		$unmeasured = '1 strip or tile whose coding, raster or place does not let the end of the picture data be told without decoding the picture: kept, with whatever follows that end';
+		$data = static fn (): array => array_map(static fn (TTIFFIfd $ifd): array => $ifd->getTag(273)->getExternalData(), $tiff->getEXIF()->getTiff()->getAllIfds());
+		$found = ['by default' => [$tiff->getMaxFaxWork(), $tiff->getUnreadData()]];
+		$tiff->setMaxFaxWork($work);
+		$found['one block of work'] = [$tiff->getMaxFaxWork(), $tiff->getUnreadData(), $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock), $data()];
+		$tiff->setMaxFaxWork(0);
+		$found['none'] = [$tiff->getMaxFaxWork(), $tiff->getUnreadData()];
+		$tiff->setMaxFaxWork(null);
+		$found['the default again'] = [$tiff->getMaxFaxWork(), $tiff->getUnreadData(), $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock), $data()];
+		self::assertSame([
+			'by default' => [TTIFF::MaxFaxWork, ['bytes after the image data' => '2 blocks, 12 bytes: ' . self::Slack]],
+			'one block of work' => [$work, [
+				'bytes after the image data' => $slack,
+				'image data not measured' => $unmeasured . "; 1 of them fax-coded data past the $work bytes and rows of it that are measured in one file, which setMaxFaxWork() raises",
+			], 1, [[$coded], [$coded . 'SECRET']]],
+			'none' => [0, ['image data not measured' => str_replace('1 strip or tile', '2 strips or tiles', $unmeasured) . '; 2 of them fax-coded data past the 0 bytes and rows of it that are measured in one file, which setMaxFaxWork() raises']],
+			'the default again' => [TTIFF::MaxFaxWork, ['bytes after the image data' => $slack], 1, [[$coded], [$coded]]],
+		], $found);
+		self::assertSame(1 << 22, TTIFF::MaxFaxWork);
+
+		$this->expectException(TInvalidDataValueException::class);
+		$tiff->setMaxFaxWork(-1);
 	}
 
 	public function testAJpegBlockEndsAtTheMarkerThatEndsItsStream()
