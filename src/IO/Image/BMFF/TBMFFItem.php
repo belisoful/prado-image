@@ -120,6 +120,13 @@ class TBMFFItem extends TComponent
 	private bool $_isSingleExtent = false;
 
 	/**
+	 * @var array<int, array{0: int, 1: int, 2: int, 3: int}> The extents after the first,
+	 *   for an item stored in more than one: each its resolved offset, its length, and the
+	 *   byte positions of its offset and its length fields within the `iloc` payload.
+	 */
+	private array $_furtherExtents = [];
+
+	/**
 	 * @param int $id The item id.
 	 * @param string $type The four-character item type.
 	 */
@@ -255,12 +262,50 @@ class TBMFFItem extends TComponent
 	}
 
 	/**
-	 * Returns the extent length in bytes.
+	 * Returns the extent length in bytes: of the first extent, for an item stored in more
+	 * than one ({@see getExtents()}).
 	 * @return int The extent length.
 	 */
 	public function getLength(): int
 	{
 		return $this->_length;
+	}
+
+	/**
+	 * Returns how many bytes the item's extents hold together.
+	 * @return int The length in bytes; that of its one extent for most items.
+	 */
+	public function getDataLength(): int
+	{
+		return array_sum(array_column($this->getExtents(), 1));
+	}
+
+	/**
+	 * Returns where each extent of the item lies, in the order the item's bytes are read
+	 * from them.
+	 * @return array<int, array{0: int, 1: int}> For each extent: its resolved offset and
+	 *   its length; none for an item with no recorded location.
+	 */
+	public function getExtents(): array
+	{
+		if ($this->_offsetField < 0) {
+			return [];
+		}
+		return [[$this->_offset, $this->_length], ...array_map(static fn (array $extent): array => [$extent[0], $extent[1]], $this->_furtherExtents)];
+	}
+
+	/**
+	 * Records the extents of an item stored in more than one, after the first, which
+	 * {@see setLocation()} records: an item is read from all of them in turn, and written
+	 * back to all of them.
+	 * @param array<int, array{0: int, 1: int, 2: int, 3: int}> $extents For each extent
+	 *   after the first: its resolved offset (the base plus the stored offset), its length,
+	 *   and the byte positions of its offset and its length fields within the `iloc`
+	 *   payload.
+	 */
+	public function setFurtherExtents(array $extents): void
+	{
+		$this->_furtherExtents = array_values($extents);
 	}
 
 	/**
@@ -331,13 +376,13 @@ class TBMFFItem extends TComponent
 
 	/**
 	 * Indicates whether the item's bytes can be replaced by patching `iloc` in place: it
-	 * must have one extent, located by an absolute file offset, whose fields are wide enough
-	 * to be worth writing into.
+	 * must have its extents recorded -- one, or each of several -- located by absolute file
+	 * offsets, in fields wide enough to be worth writing into.
 	 * @return bool Whether the item is writable in place.
 	 */
 	public function getIsWritable(): bool
 	{
-		return $this->_isSingleExtent
+		return $this->hasExtents()
 			&& $this->_constructionMethod === self::FileConstruction
 			&& $this->_offsetField >= 0
 			&& $this->_offsetWidth > 0
@@ -345,13 +390,13 @@ class TBMFFItem extends TComponent
 	}
 
 	/**
-	 * Indicates whether the item can be emptied by writing its length as none: it must
-	 * have one extent, wherever that lies, and a field that states its length.
-	 * @return bool Whether the item can be emptied in place.
+	 * Indicates whether every extent of the item is recorded: it has one, or the ones after
+	 * the first were recorded beside it ({@see setFurtherExtents()}).
+	 * @return bool Whether they are.
 	 */
-	public function getCanEmpty(): bool
+	private function hasExtents(): bool
 	{
-		return $this->_isSingleExtent && $this->_lengthWidth > 0;
+		return $this->_isSingleExtent || $this->_furtherExtents !== [];
 	}
 
 	/**
@@ -366,6 +411,55 @@ class TBMFFItem extends TComponent
 		return $offset >= $this->_baseOffset
 			&& $this->fitsField($offset - $this->_baseOffset, $this->_offsetWidth)
 			&& $this->fitsField($length, $this->_lengthWidth);
+	}
+
+	/**
+	 * Indicates whether offsets and lengths for each of the item's extents fit the fields
+	 * `iloc` stored them in ({@see fits()}).
+	 * @param array<int, array{0: int, 1: int}> $extents For each extent, in order: the new
+	 *   absolute offset and the new length.
+	 * @return bool Whether all fit, and there is one for each extent.
+	 */
+	public function fitsExtents(array $extents): bool
+	{
+		if (count($extents) !== count($this->getExtents())) {
+			return false;
+		}
+		foreach ($extents as [$offset, $length]) {
+			if (!$this->fits($offset, $length)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Rewrites the offset and the length of each of the item's extents inside an `iloc`
+	 * payload, changing its bytes where they lie and leaving every other byte -- and so
+	 * the payload's length -- untouched.
+	 * @param string &$iloc The `iloc` payload, patched in place.
+	 * @param array<int, array{0: int, 1: int}> $extents For each extent, in order: the new
+	 *   absolute offset and the new length ({@see fitsExtents()}).
+	 */
+	public function writeExtentsInto(string &$iloc, array $extents): void
+	{
+		$fields = [];
+		foreach (array_keys($this->getExtents()) as $e) {
+			[$offset, $length] = $extents[$e];
+			[$offsetField, $lengthField] = $e === 0 ? [$this->_offsetField, $this->_lengthField] : array_slice($this->_furtherExtents[$e - 1], 2);
+			$fields[] = [$this->packField($offset - $this->_baseOffset, $this->_offsetWidth), $offsetField];
+			$fields[] = [$this->packField($length, $this->_lengthWidth), $lengthField];
+			if ($e === 0) {
+				[$this->_offset, $this->_length] = [$offset, $length];
+			} else {
+				[$this->_furtherExtents[$e - 1][0], $this->_furtherExtents[$e - 1][1]] = [$offset, $length];
+			}
+		}
+		foreach ($fields as [$packed, $field]) {
+			for ($i = 0; $i < strlen($packed); $i++) {
+				$iloc[$field + $i] = $packed[$i];
+			}
+		}
 	}
 
 	/**
@@ -387,24 +481,18 @@ class TBMFFItem extends TComponent
 	/**
 	 * Does what {@see writeLocation()} does to a payload that is the caller's own, changing
 	 * its bytes where they lie.  Many items are then repointed at the cost of their own
-	 * fields, where a copy of the table for each costs the square of their number.
+	 * fields, where a copy of the table for each costs the square of their number.  An item
+	 * stored in more than one extent is then stored in the first, and the others are
+	 * written as holding nothing, which is how {@see TBMFF} empties an item.
 	 * @param string &$iloc The `iloc` payload, patched in place.
 	 * @param int $offset The new absolute extent offset.
 	 * @param int $length The new extent length.
 	 */
 	public function writeLocationInto(string &$iloc, int $offset, int $length): void
 	{
-		$fields = [
-			[$this->packField($offset - $this->_baseOffset, $this->_offsetWidth), $this->_offsetField],
-			[$this->packField($length, $this->_lengthWidth), $this->_lengthField],
-		];
-		foreach ($fields as [$packed, $field]) {
-			for ($i = 0; $i < strlen($packed); $i++) {
-				$iloc[$field + $i] = $packed[$i];
-			}
-		}
-		$this->_offset = $offset;
-		$this->_length = $length;
+		// An item stored in more than one extent is then stored in the first: the others
+		// keep their offsets and are written as holding nothing.
+		$this->writeExtentsInto($iloc, [[$offset, $length], ...array_map(static fn (array $extent): array => [$extent[0], 0], $this->_furtherExtents)]);
 	}
 
 	/**
@@ -419,6 +507,10 @@ class TBMFFItem extends TComponent
 			return false;
 		}
 		[$current, $width] = $this->addressField();
+		foreach ($this->_baseWidth > 0 ? [] : $this->_furtherExtents as [$offset]) {
+			// With no base offset, each extent carries its own address.
+			$current = max($current, $offset - $this->_baseOffset);
+		}
 		return $this->fitsField($current + $delta, $width);
 	}
 
@@ -426,7 +518,7 @@ class TBMFFItem extends TComponent
 	 * Moves the item's recorded location by a delta, adding it to whichever field carries the
 	 * address.  Writers differ over that — libheif puts the whole address in the base offset
 	 * and leaves the extent zero — so the base is adjusted when the table has one and the
-	 * extent offset only when it does not.
+	 * offset of each extent only when it does not.
 	 * @param string $iloc The `iloc` payload.
 	 * @param int $delta The number of bytes the data moves by.
 	 * @return string The patched payload, the same length as the one given.
@@ -451,6 +543,15 @@ class TBMFFItem extends TComponent
 		$packed = $this->packField($current + $delta, $width);
 		for ($i = 0; $i < $width; $i++) {
 			$iloc[$position + $i] = $packed[$i];
+		}
+		foreach ($this->_furtherExtents as $e => [$offset, , $offsetField]) {
+			if ($this->_baseWidth === 0) {
+				$packed = $this->packField($offset - $this->_baseOffset + $delta, $width);
+				for ($i = 0; $i < $width; $i++) {
+					$iloc[$offsetField + $i] = $packed[$i];
+				}
+			}
+			$this->_furtherExtents[$e][0] += $delta;
 		}
 		if ($this->_baseWidth > 0) {
 			$this->_baseOffset += $delta;

@@ -155,7 +155,12 @@ class TJXL extends TImageFile
 	/** The box indexing the keyframes of an animation. */
 	public const FrameIndexBox = 'jxli';
 
-	/** The box holding what is needed to reconstruct an original JPEG bit-for-bit. */
+	/**
+	 * The box holding what is needed to reconstruct an original JPEG bit-for-bit.  It
+	 * describes the JPEG's Exif and XMP segments by their lengths and takes what they hold
+	 * from the `Exif` and `xml ` boxes, so a box written in place of one it describes keeps
+	 * the length that box had ({@see fitReconstructedBox()}).
+	 */
 	public const JpegReconstructionBox = 'jbrd';
 
 	/** The EXIF box: a four-byte offset to the TIFF header, then the TIFF block. */
@@ -216,6 +221,9 @@ class TJXL extends TImageFile
 
 	/** The name a scrub's report gives what compressed boxes hold after the end of their streams. */
 	public const StreamTails = 'bytes after the end of a compressed stream';
+
+	/** @var string What {@see getUnreadData()} calls an ICC profile the codestream carries. */
+	public const CodestreamProfile = 'ICC profile in the codestream';
 
 	/** The JUMBF box. */
 	public const JumbfBox = 'jumb';
@@ -446,9 +454,28 @@ class TJXL extends TImageFile
 	 */
 	public function getSizeHeader(): ?TJXLSizeHeader
 	{
-		// The signature, and the sixteen bytes after it that the header is read from.
-		$codestream = $this->readCodestreamHead(strlen(self::CodestreamSignature) + 16);
+		// The signature, and the bytes after it that the header and the image metadata are read from.
+		$codestream = $this->readCodestreamHead(strlen(self::CodestreamSignature) + static::SizeHeaderClass::MetadataLength);
 		return $codestream === null ? null : static::SizeHeaderClass::fromCodestream($codestream);
+	}
+
+	/**
+	 * Reports what the file holds that the library does not read
+	 * ({@see TImageFile::getUnreadData()}), and the ICC profile the codestream carries, where
+	 * its header says it carries one: the profile is coded with the picture, and a scrub
+	 * keeps it, whatever it is asked -- removed, the colours of the picture would change,
+	 * and only encoding it again takes the profile out.  It is named here for as long as it
+	 * is there, so that a scrub of every category does not seem to have left nothing.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name, with what it is.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$unread = parent::getUnreadData($types);
+		if ($types & TPrivacyCategory::UnreadCarrier && $this->getSizeHeader()?->getHoldsProfile() === true) {
+			$unread[self::CodestreamProfile] = '1 profile: coded with the picture, and kept: it cannot be taken out without encoding the picture again';
+		}
+		return $unread;
 	}
 
 	/**
@@ -801,26 +828,63 @@ class TJXL extends TImageFile
 
 	/**
 	 * Returns the JUMBF boxes the file carries, each parsed from a `jumb` box, compressed
-	 * or not.
+	 * or not.  The boxes a `jumb` box is made of are parts of the file, and one that holds
+	 * more of them than the file has room left for is not among these
+	 * ({@see findReadJumbf()}): it is an unread carrier, which {@see getUnreadData()} names.
 	 * @return array<int, TJUMBFBox> The JUMBF boxes.
 	 */
 	public function getJumbfBoxes(): array
 	{
 		$boxes = [];
 		$judged = $this->judgeBoxes();
+		$read = $this->findReadJumbf($judged);
+		$held = $this->getHeldSize();
+		$deferred = $this->getDeferredSize();
+		$count = count($this->_boxes);
 		foreach ($this->_boxes as $box) {
-			$type = $this->standsFor($box);
-			$payload = $type === self::JumbfBox ? $this->openBox($box, $judged)[1] : null;
-			if ($payload === null) {
+			if (!isset($read[spl_object_id($box)])) {
 				continue;
 			}
-			$plain = $box->getType() === $type ? $box : new (static::BoxClass)($type, $payload);
+			$plain = $box->getType() === self::JumbfBox ? $box : new (static::BoxClass)(self::JumbfBox, (string) $this->openBox($box, $judged)[1]);
 			// A `jumb` box always re-reads as one JUMBF superbox, so this adds exactly one.
-			foreach (static::JumbfBoxClass::parseBoxes($plain->toBinary()) as $jumbf) {
+			[$made] = static::JumbfBoxClass::parseSequence($plain->toBinary(), 0, $count, $held, $deferred > 0 ? $held + $deferred : null);
+			foreach ($made as $jumbf) {
 				$boxes[] = $jumbf;
 			}
 		}
 		return $boxes;
+	}
+
+	/**
+	 * Finds the `jumb` boxes that are read as JUMBF boxes: each that opens, compressed or
+	 * not, for as long as the file has room for the boxes it is made of.  Those are parts
+	 * of the file at every depth, and are counted with its own boxes against the one
+	 * {@see TImageFile::getPartAllowance() part allowance} of the bytes held, before any is
+	 * made ({@see TBMFFBox::countSequence()}).  Read each with a count of its own, the
+	 * `jumb` boxes of a file of half a megabyte were seventy thousand boxes, and a scrub
+	 * of everything ran out of memory counting them.
+	 * @param array<int, array{0: bool, 1: ?string, 2: int}> $judged What {@see judgeBoxes()} found.
+	 * @return array<int, true> The `jumb` boxes that are read, each by its object id.
+	 */
+	protected function findReadJumbf(array $judged): array
+	{
+		$read = [];
+		$held = $this->getHeldSize();
+		$deferred = $this->getDeferredSize();
+		$count = count($this->_boxes);
+		foreach ($this->_boxes as $box) {
+			$payload = $this->standsFor($box) === self::JumbfBox ? $this->openBox($box, $judged)[1] : null;
+			if ($payload === null) {
+				continue;
+			}
+			// The superbox it is read as, and the boxes inside that one.
+			$made = 1 + static::JumbfBoxClass::countSequence($payload, 1);
+			if (self::allowsPartCount($count + $made, $held, $deferred > 0 ? $held + $deferred : null)) {
+				$count += $made;
+				$read[spl_object_id($box)] = true;
+			}
+		}
+		return $read;
 	}
 
 	/**
@@ -884,7 +948,10 @@ class TJXL extends TImageFile
 
 	/**
 	 * Returns no ICC profile: a JXL profile is encoded in the codestream, which this class
-	 * does not decode.
+	 * does not decode.  Whether the codestream carries one is read from its header
+	 * ({@see TJXLSizeHeader::getHoldsProfile()}), and {@see getUnreadData()} reports one
+	 * that it does as a carrier that was not read: a scrub keeps it, whatever it is asked,
+	 * since it cannot be taken out without encoding the picture again.
 	 * @return ?string Always null.
 	 */
 	public function getICCProfile(): ?string
@@ -962,6 +1029,7 @@ class TJXL extends TImageFile
 				}
 			}
 			$file->readDimensions();
+			$file->setSource($stream);
 			return $file;
 		});
 	}
@@ -1003,6 +1071,7 @@ class TJXL extends TImageFile
 		if (!$target instanceof StreamInterface) {
 			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
 		}
+		static::assertNotSource($target, $this->getSource());
 		return static::guardStream(function () use ($target): int {
 			$pieces = [$this->_bare ?? $this->_codestream];
 			foreach ($this->_isBareCodestream ? [] : $this->_boxes as $box) {
@@ -1115,12 +1184,22 @@ class TJXL extends TImageFile
 	 * or the first `brob` box standing for it, is replaced where it is by the plain box, and
 	 * a new one is placed before the codestream.  Every other box of the type goes,
 	 * compressed or not, so the file cannot hold two copies that disagree.
+	 *
+	 * In a file made from a JPEG, an `Exif` or `xml ` box that replaces the one box of its
+	 * type keeps the length that box opened to, padded -- zeros after an Exif block,
+	 * spaces after a packet -- so that the JPEG is still reconstructed, with the new block
+	 * in the place of the old.  Where it cannot -- the new box is longer, the old one was
+	 * not opened, there were two of them, or the box is dropped -- the reconstruction box
+	 * is removed with it: it would no longer reconstruct the JPEG, and the picture is shown
+	 * from the codestream as before ({@see getHasJpegReconstruction()}).
 	 * @param string $type The four-character box type.
 	 * @param ?string $payload The payload, or null to drop the box.
 	 */
 	protected function setMetaBox(string $type, ?string $payload): void
 	{
 		$this->toContainer();
+		$old = array_values(array_filter($this->_boxes, fn (TBMFFBox $box): bool => $this->standsFor($box) === $type));
+		$payload = $payload === null || $old === [] ? $payload : $this->fitReconstructedBox($type, $old, $payload);
 		$boxes = [];
 		$replaced = false;
 		foreach ($this->_boxes as $box) {
@@ -1137,6 +1216,64 @@ class TJXL extends TImageFile
 			array_splice($boxes, $this->metaInsertIndex($boxes), 0, [new (static::BoxClass)($type, $payload)]);
 		}
 		$this->setBoxes($boxes);
+		if ($payload === null && $old !== []) {
+			$this->dropReconstruction($type);
+		}
+	}
+
+	/**
+	 * Indicates whether the file holds the box a JPEG is reconstructed from bit for bit:
+	 * a file made from a JPEG, which a decoder can give back as that JPEG.  Writing a
+	 * metadata box that is longer than the one it replaces, or dropping one, removes it
+	 * ({@see setMetaBox()}).
+	 * @return bool Whether it does, compressed or not.
+	 */
+	public function getHasJpegReconstruction(): bool
+	{
+		foreach ($this->_boxes as $box) {
+			if ($this->standsFor($box) === self::JpegReconstructionBox) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Fits a box written in place of another to the JPEG reconstruction box, which reads
+	 * an `Exif` or `xml ` box as the segment of the JPEG of the length it was made with:
+	 * new bytes no longer than the box they replace opened to are padded to that length,
+	 * zeros after an Exif block and spaces after a packet, which the segment holds as
+	 * readers of either ignore them.  Where they cannot be, the reconstruction box is
+	 * removed.
+	 * @param string $type The type the box is.
+	 * @param array<int, TBMFFBox> $old The boxes of that type, or standing for it, that it replaces.
+	 * @param string $payload What the new box holds.
+	 * @return string What it is written holding.
+	 */
+	protected function fitReconstructedBox(string $type, array $old, string $payload): string
+	{
+		if (!$this->getHasJpegReconstruction() || !in_array($type, self::ReadOnceBoxes, true)) {
+			return $payload;
+		}
+		$was = count($old) === 1 ? $this->openBox($old[0])[1] : null;
+		if ($was === null || strlen($payload) > strlen($was)) {
+			$this->dropReconstruction($type);
+			return $payload;
+		}
+		return str_pad($payload, strlen($was), $type === self::ExifBox ? "\0" : ' ');
+	}
+
+	/**
+	 * Removes the JPEG reconstruction box, compressed or not, once a metadata box it
+	 * describes has changed in a way it cannot follow.
+	 * @param string $type The type of the box that changed: an `Exif` or `xml ` box is
+	 *   one it describes, and any other leaves it.
+	 */
+	private function dropReconstruction(string $type): void
+	{
+		if (in_array($type, self::ReadOnceBoxes, true)) {
+			$this->_boxes = array_values(array_filter($this->_boxes, fn (TBMFFBox $box): bool => $this->standsFor($box) !== self::JpegReconstructionBox));
+		}
 	}
 
 	/**
@@ -1210,12 +1347,17 @@ class TJXL extends TImageFile
 
 	/**
 	 * Takes boxes out of the file: these boxes, whatever the file holds beside them by
-	 * the time it is asked.
+	 * the time it is asked.  An `Exif` or `xml ` box goes with the JPEG reconstruction box,
+	 * which can no longer reconstruct the JPEG without it.
 	 * @param array<int, TBMFFBox> $boxes The boxes to remove, each by its object id.
 	 */
 	private function removeBoxes(array $boxes): void
 	{
 		$this->_boxes = array_values(array_filter($this->_boxes, static fn (TBMFFBox $box): bool => !isset($boxes[spl_object_id($box)])));
+		foreach ($boxes as $box) {
+			// The JPEG the picture was made from had a segment for it, which is gone.
+			$this->dropReconstruction($this->standsFor($box));
+		}
 	}
 
 	/**
@@ -1332,7 +1474,8 @@ class TJXL extends TImageFile
 	/**
 	 * Lists the copies of the Exif block and the XMP packet after the first of each that
 	 * can be read.  A compressed one is given as what it opens to, and is written back as
-	 * the plain box in its place.  No more are listed than a scrub reads
+	 * the plain box in its place, of the length it had where the file was made from a
+	 * JPEG ({@see fitReconstructedBox()}).  No more are listed than a scrub reads
 	 * ({@see TImageFile::MaxFurtherCopies}): every one after those is an unread carrier,
 	 * found as that without a row here ({@see classifyUnreadBoxes()}).
 	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> The copies by the place
@@ -1359,7 +1502,7 @@ class TJXL extends TImageFile
 					return substr($payload, $skip);
 				};
 				$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', $read, function (string $bytes) use ($box, $type): void {
-					$this->replaceBox($box, new (static::BoxClass)($type, ($type === self::ExifBox ? pack('N', 0) : '') . $bytes));
+					$this->replaceBox($box, new (static::BoxClass)($type, $this->fitReconstructedBox($type, [$box], ($type === self::ExifBox ? pack('N', 0) : '') . $bytes)));
 				}];
 			}
 			$seen[$type] = true;
@@ -1372,8 +1515,9 @@ class TJXL extends TImageFile
 	 * opened is a carrier this library did not read, named apart and with why it was not.
 	 * The JPEG reconstruction box holds the segments of the JPEG the picture was made
 	 * from, its Exif, IPTC and comments among them, and is an unread carrier; so is an
-	 * `Exif` or `xml ` box after the first that is not read and cleaned by category, and
-	 * a first `Exif` box that does not read as a block.  A compressed box that was opened
+	 * `Exif` or `xml ` box after the first that is not read and cleaned by category, a
+	 * first `Exif` box that does not read as a block, and a `jumb` box of more boxes than
+	 * the file has room for ({@see findReadJumbf()}).  A compressed box that was opened
 	 * is the box it stands for, padding that holds data included -- unless it stands for
 	 * a box the format never compresses ({@see PlainBoxes}).  That, a box the file has
 	 * once and that is found again ({@see OnceBoxes}), a level box that is not the one
@@ -1396,6 +1540,7 @@ class TJXL extends TImageFile
 		$codestream = array_fill_keys(array_map('spl_object_id', $this->findCodestreamBoxes()), true);
 		$unknown = ['boxes of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a box this library knows, or not one in the form the format gives it'];
 		$carrier = ['metadata boxes not read', TPrivacyCategory::UnreadCarrier, 'a second copy, a block that does not read, or the segments of the JPEG the picture came from'];
+		$jumbf = $this->findReadJumbf($judged);
 		foreach ($this->_boxes as $index => $box) {
 			[$type, $opens, $refused] = $this->judgeBox($box, $judged);
 			$isRepeat = isset($seen[$type]);
@@ -1406,6 +1551,7 @@ class TJXL extends TImageFile
 				$type === self::JpegReconstructionBox,
 				$isCarrier && $isRepeat && !isset($further[$index]),
 				$type === self::ExifBox && !$isRepeat && !$isExifRead => $carrier,
+				$type === self::JumbfBox && !isset($jumbf[spl_object_id($box)]) => [$carrier[0], $carrier[1], 'a JUMBF box of more boxes than the part ceiling leaves the file room for'],
 				in_array($type, ['free', 'skip'], true) => trim((string) $this->openBox($box, $judged)[1], "\0") === ''
 					? null
 					: ['padding that holds data', TPrivacyCategory::UnknownBlock, 'bytes left where free space is declared'],

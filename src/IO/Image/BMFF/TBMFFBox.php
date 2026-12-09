@@ -79,6 +79,16 @@ class TBMFFBox extends TComponent
 	public const BlockLength = 1048576;
 
 	/**
+	 * The type a run of zero bytes reads as.  With a length of none, which says the box
+	 * runs to the end of the data, it is the header of no box: eight zero bytes are
+	 * padding, and read as a box they took in whatever followed them -- an item stored
+	 * there among it, blanked as a box of unknown purpose.  A box of this type that states
+	 * its length is a box: a tag of keyed metadata is typed by its number, and the first
+	 * may be numbered zero.
+	 */
+	public const ZeroType = "\0\0\0\0";
+
+	/**
 	 * The box types whose payload is a child box sequence.  The base grammar declares none —
 	 * a subclass names the containers its format defines.
 	 */
@@ -245,8 +255,8 @@ class TBMFFBox extends TComponent
 	/**
 	 * Walks a sequence of boxes, recursing into the container types this class declares.
 	 * The walk is tolerant: a length that does not fit the data stops it rather than
-	 * throwing, and whatever is left over is returned as the remainder so a caller can
-	 * rewrite the sequence byte-faithfully.
+	 * throwing, as eight zero bytes do ({@see ZeroType}), and whatever is left over is
+	 * returned as the remainder so a caller can rewrite the sequence byte-faithfully.
 	 *
 	 * Every box, at every depth, counts against the {@see TImageFile::getMaxParts() part
 	 * ceiling} of the sequence the walk started on.
@@ -310,10 +320,50 @@ class TBMFFBox extends TComponent
 	}
 
 	/**
+	 * Counts the boxes a walk of a sequence makes, at every depth, and makes none of them:
+	 * what {@see parseSequence()} adds to its count for the same bytes.  A format that
+	 * holds a sequence of boxes inside a part of its own -- the JUMBF boxes of a JPEG's
+	 * segments, or of a `jumb` box of a JPEG XL file -- asks this before it has them made,
+	 * so that they are parts of the file they lie in and counted with its own
+	 * ({@see TImageFile::allowsPartCount()}), and what is over is not read.  Counted by the
+	 * walk that made them, each sequence was a file of its own to the part ceiling, and a
+	 * file held as many of them as it had room for.
+	 * @param string $bytes The bytes holding the sequence.
+	 * @param int $depth The nesting depth of the sequence.
+	 * @return int The boxes the sequence holds, the boxes inside its containers among them.
+	 */
+	public static function countSequence(string $bytes, int $depth = 0): int
+	{
+		return static::countRange($bytes, 0, strlen($bytes), $depth);
+	}
+
+	/**
+	 * Counts the boxes of the sequence held between two offsets of the data, as
+	 * {@see parseRange()} walks it.
+	 * @param string $bytes The data holding the sequence.
+	 * @param int $pos The offset the sequence starts at.
+	 * @param int $end The offset the sequence ends before.
+	 * @param int $depth The nesting depth of the sequence.
+	 * @return int The boxes, at every depth.
+	 */
+	protected static function countRange(string $bytes, int $pos, int $end, int $depth): int
+	{
+		$count = 0;
+		foreach (static::scan($bytes, $pos, $end) as [$type, , $payloadAt, $next]) {
+			$count++;
+			$prefix = static::fullBoxHeaderLengthIn($type, $bytes, $payloadAt, $next);
+			if (static::isContainerType($type) && $depth < static::MaxDepth && $next - $payloadAt >= $prefix) {
+				$count += static::countRange($bytes, $payloadAt + $prefix, $next, $depth + 1);
+			}
+		}
+		return $count;
+	}
+
+	/**
 	 * Walks the box sequence of a source that is not held, leaving in it the payload of
 	 * each box of the types named and reading every other box whole.  The walk is the one
 	 * {@see scan()} makes of data that is held: it stops at the first length that does not
-	 * fit, and what follows is the bytes that are no box -- but for a box of a type named
+	 * fit and at eight zero bytes, and what follows is the bytes that are no box -- but for a box of a type named
 	 * that states more than the source holds, which is the box it is with what there is
 	 * of it ({@see parseCutShort()}), as a lazy reader's format reads it when it is held.
 	 * What the boxes read whole hold counts against the {@see TImageFile::getMaxFileSize() file ceiling},
@@ -340,6 +390,9 @@ class TBMFFBox extends TComponent
 			$stated = unpack('N', $header)[1];
 			$isLarge = $stated === 1 && strlen($header) === 16;
 			$isToEnd = $stated === 0;
+			if ($isToEnd && substr($header, 4, 4) === self::ZeroType) {
+				break;   // zeros, and no box
+			}
 			$stated = $isLarge ? unpack('J', substr($header, 8))[1] : ($isToEnd ? $length - $at : $stated);
 			$headerLength = $isLarge ? 16 : 8;
 			$isWhole = $stated >= $headerLength && $stated <= $length - $at;
@@ -371,8 +424,9 @@ class TBMFFBox extends TComponent
 	 * Steps over the box sequence held between two offsets of the data without making a box
 	 * of any of them: each whole box is described by where it lies.  The walk is the
 	 * grammar's own -- the 64-bit length, the length that runs to the end -- and stops at
-	 * the first length that does not fit, as {@see parseSequence()} does, so a table of
-	 * boxes can be read where it lies and at the cost of nothing but the step.
+	 * the first length that does not fit, and at eight zero bytes ({@see ZeroType}), as
+	 * {@see parseSequence()} does, so a table of boxes can be read where it lies and at
+	 * the cost of nothing but the step.
 	 * @param string $bytes The data holding the sequence.
 	 * @param int $pos The offset the sequence starts at.
 	 * @param ?int $end The offset the sequence ends before; null for the end of the data.
@@ -394,6 +448,9 @@ class TBMFFBox extends TComponent
 				$boxLength = unpack('J', substr($bytes, $pos + 8, 8))[1];
 				$headerSize = 16;
 			} elseif ($boxLength === 0) {
+				if (substr($bytes, $pos + 4, 4) === self::ZeroType) {
+					break;   // zeros, and no box
+				}
 				$boxLength = $end - $pos;   // to the end of the data
 				$isSizeToEnd = true;
 			}
