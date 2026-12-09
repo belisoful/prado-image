@@ -36,9 +36,9 @@ is `Prado\IO\Image\TIFF\TTIFFRaster`, which normalizes any supported form to 8-b
 | 16 | CMYK (Separated) | 📦 | ✅ (naive CMYK→RGB) | ❌ |
 | 17 | Halftone hints | 📦 | — | — |
 | 18 | Alpha / ExtraSamples | 📦 | 🟡 extra samples read and dropped | ❌ |
-| 19 | SampleFormat | 📦 | ✅ unsigned, signed (offset), IEEE float 16/24/32/64 (SMin/SMaxSampleValue range, else 0–1); complex (5, 6) refused | ❌ |
+| 19 | SampleFormat | ✅ SampleFormat, SMinSampleValue and SMaxSampleValue defined; the two set by name in the type of the samples | ✅ unsigned, signed (offset), IEEE float 16/24/32/64 (0–1, or the SMin/SMaxSampleValue range on request: `setStatedFloatRange()`); complex (5, 6) refused | ❌ |
 | 20 | RGB colorimetry | 📦 | 🟡 no white-point/primaries chain | — |
-| 21 | YCbCr | ✅ tags + subsampling interpretation | ✅ incl. YCbCrSubSampling unit layout | ❌ |
+| 21 | YCbCr | ✅ tags + subsampling interpretation | ✅ incl. YCbCrSubSampling unit layout, at the factors 1, 2 and 4 (any other is not read: `getImage()` false) | ❌ |
 | 22 | JPEG-in-TIFF (old-style, 512–521; new-style 7) | 📦 | ❌ | ❌ |
 | 23 | CIE L\*a\*b\* | 📦 | ✅ CIELab and ICCLab (D50 → sRGB) | ❌ |
 
