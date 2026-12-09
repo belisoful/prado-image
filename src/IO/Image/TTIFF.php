@@ -110,6 +110,16 @@ class TTIFF extends TImageFile
 	public const CompressionPackBits = 32773;
 
 	/**
+	 * @var int[] The compressions {@see fromImage()} and {@see setImage()} encode a picture
+	 *   in.  Any other is refused: written as the rows unencoded under its number, the
+	 *   picture was one no reader could decode.
+	 */
+	public const EncodedCompressions = [
+		self::CompressionNone, self::CompressionCcittRle, self::CompressionGroup3, self::CompressionGroup4,
+		self::CompressionLzw, self::CompressionPackBits,
+	];
+
+	/**
 	 * The IFD0 tags a TIFF keeps when its EXIF is replaced: the raster and whatever it is
 	 * read with (dimensions, sampling, compression and its options, photometrics, strips,
 	 * tiles, colour tables, inks, YCbCr and JPEG fields, sub-images; the fields TIFF/EP
@@ -184,6 +194,9 @@ class TTIFF extends TImageFile
 	/** @var bool Whether a file nothing was changed in is written as the bytes it was read from. */
 	private bool $_writeAsRead = false;
 
+	/** @var bool Whether floating-point samples are shown from the range the file states. */
+	private bool $_statedFloatRange = false;
+
 	/** @var ?int The {@see TPrivacyCategory} flags of the scrub or the report in hand; null outside one. */
 	private ?int $_asked = null;
 
@@ -254,18 +267,31 @@ class TTIFF extends TImageFile
 	 * Passing the live document ({@see getEXIF()}) changes nothing, since it was edited in
 	 * place; passing null leaves only the image tags and the resolution.
 	 * @param ?TEXIF $exif The EXIF metadata, or null to remove it.
+	 * @throws TIOException When the merged directory would hold more fields than a
+	 *   directory can ({@see TTIFFIfd::MaxEntries}), before anything is changed.
 	 */
 	public function setEXIF(?TEXIF $exif): void
 	{
 		if ($exif === $this->_exif) {
 			return;
 		}
-		if ($this->_exif === null) {
-			$this->_exif = new (static::ExifClass)();
-			$this->_exif->setSignature('');
+		$target = $this->_exif;
+		if ($target === null) {
+			$target = new (static::ExifClass)();
+			$target->setSignature('');
 		}
-		$ifd0 = $this->_exif->getIfd0();
+		$ifd0 = $target->getIfd0();
 		$kept = [...self::ImageTags, ...self::ResolutionTags];
+		if ($exif !== null) {
+			// The image's fields and the given ones together are what the directory will
+			// hold, and one past what it can is refused before any is taken out.
+			$merged = array_intersect(array_keys($ifd0->getTags()), $kept);
+			$given = array_diff(array_keys($exif->getIfd0()->getTags()), self::ImageTags);
+			if (count(array_unique([...$merged, ...$given])) > $ifd0::MaxEntries) {
+				throw new TIOException('tiff_exif_too_many_fields', $ifd0::MaxEntries);
+			}
+		}
+		$this->_exif = $target;
 		foreach (array_keys($ifd0->getTags()) as $id) {
 			if (!in_array($id, $kept, true)) {
 				$ifd0->removeTag($id);
@@ -333,6 +359,30 @@ class TTIFF extends TImageFile
 	public function setWriteAsRead(bool $value): void
 	{
 		$this->_writeAsRead = $value;
+	}
+
+	/**
+	 * Tells whether {@see getImage()} shows floating-point samples from the range the file
+	 * states in `SMinSampleValue` and `SMaxSampleValue`.
+	 * @return bool Whether it does; false unless {@see setStatedFloatRange()} asked for it.
+	 */
+	public function getStatedFloatRange(): bool
+	{
+		return $this->_statedFloatRange;
+	}
+
+	/**
+	 * Says whether {@see getImage()} shows floating-point samples from the range the file
+	 * states in `SMinSampleValue` and `SMaxSampleValue`, where it otherwise shows 0.0 as
+	 * black and 1.0 as white, as ImageMagick, libtiff's tools and GDAL do.  None of them
+	 * scales by the two fields, and ImageMagick writes in them the least and the greatest
+	 * sample in units of its own, which, read as the range, showed its pictures nearly
+	 * black.  The fields are kept in the file either way.
+	 * @param bool $value Whether to scale from the stated range.
+	 */
+	public function setStatedFloatRange(bool $value): void
+	{
+		$this->_statedFloatRange = $value;
 	}
 
 	/**
@@ -454,7 +504,8 @@ class TTIFF extends TImageFile
 	/**
 	 * Decodes the raster into a graphics-library image through {@see TTIFFRaster}:
 	 * strips or tiles, either planar configuration, either byte order and fill order,
-	 * unsigned, signed, and floating-point samples of 1 to 64 bits, the
+	 * unsigned, signed, and floating-point samples of 1 to 64 bits (the last shown from
+	 * 0.0 to 1.0, or from the range the file states: {@see setStatedFloatRange()}), the
 	 * uncompressed/PackBits/LZW/CCITT codings with either predictor, and the grayscale,
 	 * RGB, palette, CMYK, YCbCr, and L*a*b* photometrics.  A file opened with
 	 * {@see fromStreamLazy()} is decoded like any other, each strip or tile read from the
@@ -471,7 +522,7 @@ class TTIFF extends TImageFile
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
 		$ifd0 = $this->_exif?->getIfd0();
-		$rgb = $ifd0 === null ? null : static::RasterClass::toRgb($ifd0, (int) $this->getWidth(), (int) $this->getHeight(), $this->_exif->getTiff()->getIsBigEndian());
+		$rgb = $ifd0 === null ? null : static::RasterClass::toRgb($ifd0, (int) $this->getWidth(), (int) $this->getHeight(), $this->_exif->getTiff()->getIsBigEndian(), $this->_statedFloatRange);
 		if ($rgb === null) {
 			return false;
 		}
@@ -483,10 +534,13 @@ class TTIFF extends TImageFile
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param int $compression A Compression* constant. The CCITT modes reduce the image
 	 *   to black-and-white; the others store 8-bit RGB. Default {@see CompressionLzw}.
+	 * @throws TInvalidDataValueException When the compression is not one of
+	 *   {@see EncodedCompressions}.
 	 * @return static The composed TIFF.
 	 */
 	public static function fromImage(\GdImage|\Imagick $image, int $compression = self::CompressionLzw): static
 	{
+		static::assertEncodedCompression($compression);
 		$tiff = Prado::createComponent(static::class);
 		$exif = new (static::ExifClass)();
 		$exif->setSignature('');
@@ -503,9 +557,12 @@ class TTIFF extends TImageFile
 	 * reduced copy of the old picture among them is still the old picture.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param int $compression A Compression* constant. Default {@see CompressionLzw}.
+	 * @throws TInvalidDataValueException When the compression is not one of
+	 *   {@see EncodedCompressions}; nothing is changed.
 	 */
 	public function setImage(\GdImage|\Imagick $image, int $compression = self::CompressionLzw): void
 	{
+		static::assertEncodedCompression($compression);
 		if ($this->_exif === null) {
 			$this->_exif = new (static::ExifClass)();
 			$this->_exif->setSignature('');
@@ -514,6 +571,18 @@ class TTIFF extends TImageFile
 		$this->setBytesDirect($this->compose());
 		$this->setWidthDirect($this->_exif->getIfd0()->getTagValue(self::WidthTag));
 		$this->setHeightDirect($this->_exif->getIfd0()->getTagValue(self::HeightTag));
+	}
+
+	/**
+	 * Refuses a compression the writer does not encode a picture in.
+	 * @param int $compression The compression.
+	 * @throws TInvalidDataValueException When it is not one of {@see EncodedCompressions}.
+	 */
+	protected static function assertEncodedCompression(int $compression): void
+	{
+		if (!in_array($compression, static::EncodedCompressions, true)) {
+			throw new TInvalidDataValueException('tiff_compression_not_encoded', $compression, implode(', ', static::EncodedCompressions));
+		}
 	}
 
 	/**
@@ -687,6 +756,118 @@ class TTIFF extends TImageFile
 	}
 
 	/**
+	 * Goes through the ICC profile fields of the pages after the first, each a profile of
+	 * its own page that the accessor, which reads the first page's, does not reach.  The
+	 * profiles are read in the order of the pages, the same bytes once however many pages
+	 * hold them, and no more than {@see MaxFurtherCopies} different ones.
+	 * @return \Generator<int, array{0: TTIFFIfd, 1: TTIFFTag, 2: string, 3: bool}> For each
+	 *   field: its page, the field, its bytes, and whether its profile is among those read.
+	 */
+	protected function pageProfiles(): \Generator
+	{
+		$read = [];
+		foreach ($this->_exif?->getTiff()->getIfds() ?? [] as $index => $page) {
+			$tag = $index === 0 ? null : $page->getTag(self::ICCTag);
+			if ($tag === null) {
+				continue;
+			}
+			$bytes = $tag->getBytes();
+			$key = sha1($bytes, true);
+			if (!isset($read[$key]) && count($read) < static::MaxFurtherCopies) {
+				$read[$key] = true;
+			}
+			yield [$page, $tag, $bytes, isset($read[$key])];
+		}
+	}
+
+	/**
+	 * Writes a page's color profile back to its field, in the type the field had.
+	 * @param TTIFFIfd $page The page.
+	 * @param TTIFFTag $tag The field.
+	 * @param ?string $bytes The profile, as cleaned; null for one left with no tag, which
+	 *   describes no color, and the field goes.
+	 */
+	protected function writePageProfile(TTIFFIfd $page, TTIFFTag $tag, ?string $bytes): void
+	{
+		if ($bytes === null) {
+			$page->removeTag(self::ICCTag);
+			return;
+		}
+		$size = TTIFFDataType::getSize($tag->getType());
+		$bytes .= str_repeat("\0", ($size - strlen($bytes) % $size) % $size);
+		$page->setTagValues(self::ICCTag, $tag->getType(), TTIFFDataType::unpack($tag->getType(), $bytes, $this->_exif->getTiff()->getIsBigEndian()));
+	}
+
+	/**
+	 * Removes the tags a scrub of the given categories takes out of a color profile
+	 * ({@see TImageFile::clearProfilePrivateData()}) from the first page's profile and from
+	 * the profiles of the pages after it that are read ({@see pageProfiles()}), each
+	 * written back to its own field.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @return int The number of tags removed.
+	 */
+	protected function clearProfilePrivateData(int $types): int
+	{
+		$removed = parent::clearProfilePrivateData($types);
+		$cleaned = [];
+		foreach ($this->pageProfiles() as [$page, $tag, $bytes, $read]) {
+			if (!$read) {
+				continue;
+			}
+			// One parse for the bytes, which pages of a scanned document share.
+			$key = sha1($bytes, true);
+			if (!isset($cleaned[$key])) {
+				$profile = static::IccClass::parse($bytes);
+				$count = (int) $profile?->removePrivateTags($types);
+				$cleaned[$key] = [$count, $count === 0 || $profile->getTagSignatures() === [] ? null : $profile->toBinary()];
+			}
+			[$count, $written] = $cleaned[$key];
+			if ($count > 0) {
+				$this->writePageProfile($page, $tag, $written);
+				$removed += $count;
+			}
+		}
+		return $removed;
+	}
+
+	/**
+	 * Finds a color profile the file holds and does not read: the first page's, as any
+	 * container's ({@see TImageFile::findUnreadProfile()}), and those of the pages after it
+	 * past the {@see MaxFurtherCopies} different ones that are read, which are unread
+	 * carriers.  A profile of a later page that does not read, or holds what a profile is
+	 * not defined to, is a field of unknown form to the page's directory, and is reported
+	 * and removed as such by the EXIF it is part of.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> What is found, in the
+	 *   form {@see findUnreadData()} gives.
+	 */
+	protected function findUnreadProfile(): array
+	{
+		$found = parent::findUnreadProfile();
+		$past = [];
+		$bytes = 0;
+		foreach ($this->pageProfiles() as [$page, $tag, $held, $read]) {
+			if (!$read) {
+				$past[] = [$page, $tag];
+				$bytes += strlen($held);
+			}
+		}
+		if ($past !== []) {
+			$found['ICC profiles of other pages past those read'] = [
+				TPrivacyCategory::UnreadCarrier,
+				self::describeUnread(count($past), 'profile', $bytes, sprintf('ICC profile fields of the pages after the first, past the %d different ones that are read', static::MaxFurtherCopies)),
+				static function () use ($past): void {
+					foreach ($past as [$page, $tag]) {
+						if ($page->getTag(self::ICCTag) === $tag) {
+							$page->removeTag(self::ICCTag);
+						}
+					}
+				},
+			];
+		}
+		return $found;
+	}
+
+	/**
 	 * Tells how many bytes of strips and tiles a lazy read left in the source.
 	 * @return int The bytes left in the source: none for a file that was read whole.
 	 */
@@ -761,16 +942,32 @@ class TTIFF extends TImageFile
 			];
 		}
 		if ($this->_asked === null || ($this->_asked & TPrivacyCategory::UnknownBlock)) {
-			[$slack, $blocks, $bytes] = $this->measureImageData();
+			[$slack, $blocks, $bytes, $segments, $count, $length] = $this->measureImageData();
 			if ($slack !== []) {
 				$found['bytes after the image data'] = [
 					TPrivacyCategory::UnknownBlock,
 					self::describeUnread($blocks, 'block', $bytes, 'what a strip or a tile holds after the last byte its rows are decoded from'),
-					static function () use ($slack): void {
-						foreach ($slack as [$tag, $lengths]) {
+					function () use ($slack): void {
+						foreach ($slack as [$tag, $lengths, $ifd]) {
 							$held = $tag->getExternalData();
 							foreach ($lengths as $index => $length) {
-								$held[$index] = is_string($held[$index]) ? substr($held[$index], 0, $length) : $held[$index]->withLength($length);
+								$held[$index] = static::RasterClass::cutBlock($ifd, $held[$index], $length);
+							}
+							$tag->setExternalData($held);
+						}
+					},
+				];
+			}
+			// Cut once the bytes past each stream are, which leaves every segment where it was found.
+			if ($segments !== []) {
+				$found['JPEG segments in image data'] = [
+					TPrivacyCategory::UnknownBlock,
+					self::describeUnread($count, 'segment', $length, 'application segments and comments a JPEG-coded strip or tile holds, which no reader of the picture reads'),
+					static function () use ($segments): void {
+						foreach ($segments as [$tag, $spans]) {
+							$held = $tag->getExternalData();
+							foreach ($spans as $index => $cuts) {
+								$held[$index] = static::RasterClass::cutSegments($held[$index], $cuts);
 							}
 							$tag->setExternalData($held);
 						}
@@ -787,25 +984,39 @@ class TTIFF extends TImageFile
 	 * their picture data.  Zeros there are padding and are left as they are.  What
 	 * follows the rows of an uncompressed block a lazy read left in its source is read
 	 * to see which it is, up to {@see MaxSlackRead} bytes of it, and past that is taken
-	 * to hold something.
-	 * @return array{0: array<int, array{0: TTIFFTag, 1: array<int, int>}>, 1: int, 2: int}
-	 *   For each offsets field with such a block, the field and the length of the picture
-	 *   data of each by its place among the blocks; how many blocks that is; and how many
-	 *   bytes they hold after their picture data.  The blocks that could not be measured
-	 *   are counted for {@see getUnreadData()}.
+	 * to hold something.  The segments of a JPEG stream that are not the picture's are
+	 * found as well, in the strips and tiles of either JPEG and in the stream the older
+	 * one names in JPEGInterchangeFormat (513), the one block of that field.
+	 * @return array{0: array<int, array{0: TTIFFTag, 1: array<int, int>, 2: TTIFFIfd}>, 1: int, 2: int, 3: array<int, array{0: TTIFFTag, 1: array<int, array<int, array{0: int, 1: int}>>}>, 4: int, 5: int}
+	 *   For each offsets field with such a block, the field, the length of the picture
+	 *   data of each by its place among the blocks and the directory; how many blocks that is; how many
+	 *   bytes they hold after their picture data; for each offsets field whose JPEG
+	 *   streams hold segments that are not the picture's, the field and where each lies in
+	 *   each block; how many segments that is; and their bytes.  The blocks that could not
+	 *   be measured are counted for {@see getUnreadData()}.
 	 */
 	protected function measureImageData(): array
 	{
 		$slack = [];
 		$count = 0;
 		$bytes = 0;
+		$segments = [];
+		$segmentCount = 0;
+		$segmentBytes = 0;
 		$this->_unmeasured = 0;
 		$this->_overFaxWork = 0;
 		$faxWork = $this->getMaxFaxWork();   // one for the file: every page draws on it
 		foreach ($this->_exif?->getTiff()->getAllIfds() ?? [] as $ifd) {
-			[$used, $missed, $over] = static::RasterClass::measureBlocks($ifd, $faxWork);
+			[$used, $missed, $over, $unknown] = static::RasterClass::measureBlocks($ifd, $faxWork);
 			$this->_unmeasured += $missed;
 			$this->_overFaxWork += $over;
+			foreach ($unknown as $id => $spans) {
+				$segments[] = [$ifd->getTag($id), $spans];
+				foreach ($spans as $cuts) {
+					$segmentCount += count($cuts);
+					$segmentBytes += array_sum(array_column($cuts, 1));
+				}
+			}
 			foreach ($used as $id => $lengths) {
 				$tag = $ifd->getTag($id);
 				$held = $tag->getExternalData();
@@ -824,12 +1035,12 @@ class TTIFF extends TImageFile
 					}
 				}
 				if ($lengths !== []) {
-					$slack[] = [$tag, $lengths];
+					$slack[] = [$tag, $lengths, $ifd];
 					$count += count($lengths);
 				}
 			}
 		}
-		return [$slack, $count, $bytes];
+		return [$slack, $count, $bytes, $segments, $segmentCount, $segmentBytes];
 	}
 
 	/**
@@ -853,11 +1064,13 @@ class TTIFF extends TImageFile
 	 * Reports what the file holds that the library does not read
 	 * ({@see TImageFile::getUnreadData()}), and the image data it could not measure to its
 	 * end: strips and tiles in a coding that tells only a decoder of the picture where
-	 * they end -- the older JPEG, and any this library does not decode -- fax-coded ones
-	 * that do not decode to their rows, whose rows are wider than their changes are held
-	 * for or that are more than the file has measured ({@see setMaxFaxWork()}), those of
-	 * a raster it does not model, and compressed ones a lazy read left in the source,
-	 * which measuring would read whole.  That is reported and not removed, being the
+	 * they end -- the coded data of the older JPEG outside a whole JPEG stream, and any
+	 * coding this library does not decode -- fax-coded ones that do not decode to their
+	 * rows, whose rows are wider than their changes are held for or that are more than the
+	 * file has measured ({@see setMaxFaxWork()}), those of a raster it does not model, and
+	 * compressed ones a lazy read left in the source, which measuring would read whole,
+	 * but for a JPEG stream no longer than may be read whole
+	 * ({@see TImageFile::getMaxFileSize()}).  That is reported and not removed, being the
 	 * picture: what such a block holds after its picture data, if anything, stays.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name, with what it is and its size.

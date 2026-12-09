@@ -78,7 +78,8 @@ class TEXIFTags
 
 	/**
 	 * @var array The tag definitions: group => tag id => definition.  A definition has
-	 *   'name' and 'type' ('Numeric', 'String', 'CodedString', 'Lookup', 'Special',
+	 *   'name' and 'type' ('Numeric', 'String', 'CodedString', 'Utf16String' -- the
+	 *   UTF-16LE text, ended by a zero, that Windows stores in bytes --, 'Lookup', 'Special',
 	 *   'SubIFD', 'MakerNote', 'PIM', 'IPTC', 'XMP', 'IRB', 'Unknown'), and optionally
 	 *   'units', 'lookup' (value => meaning), 'special' (decoder id), and 'subIfd'.
 	 */
@@ -160,6 +161,24 @@ class TEXIFTags
 					1 => 'Chunky Format',
 					2 => 'Planar Format',
 				],
+			],
+			339 => [
+				'name' => 'SampleFormat',
+				'type' => 'Lookup',
+				'lookup' => [
+					1 => 'Unsigned integer',
+					2 => 'Signed integer',
+					3 => 'IEEE floating point',
+					4 => 'Undefined',
+				],
+			],
+			340 => [
+				'name' => 'SMinSampleValue',
+				'type' => 'Numeric',   // in the type of the samples (TIFF 6.0)
+			],
+			341 => [
+				'name' => 'SMaxSampleValue',
+				'type' => 'Numeric',
 			],
 			530 => [
 				'name' => 'YCbCrSubSampling',
@@ -312,23 +331,23 @@ class TEXIFTags
 			],
 			40091 => [
 				'name' => 'XPTitle',
-				'type' => 'Unknown',   // UCS-2LE text stored as BYTE
+				'type' => 'Utf16String',   // UTF-16LE text stored as BYTE, as Windows writes it
 			],
 			40092 => [
 				'name' => 'XPComment',
-				'type' => 'Unknown',
+				'type' => 'Utf16String',
 			],
 			40093 => [
 				'name' => 'XPAuthor',
-				'type' => 'Unknown',
+				'type' => 'Utf16String',
 			],
 			40094 => [
 				'name' => 'XPKeywords',
-				'type' => 'Unknown',
+				'type' => 'Utf16String',
 			],
 			40095 => [
 				'name' => 'XPSubject',
-				'type' => 'Unknown',
+				'type' => 'Utf16String',
 			],
 		],
 		'EXIF' => [
@@ -1421,12 +1440,17 @@ class TEXIFTags
 					if (is_array(reset($text))) {
 						return self::numericText($tag);   // rationals spell no text
 					}
-					$text = implode('', $text);   // a numeric type: the values join
+					$text = implode('', array_map(self::numberText(...), $text));   // a numeric type: the values join
 				}
 				return trim(rtrim($text, "\0"));
 			case 'CodedString':
 				$coded = $tag->getValues();
-				return is_array($coded) ? self::numericText($tag) : self::decodeCodedString($coded);
+				return is_array($coded) ? self::numericText($tag) : static::decodeCodedString($coded, $bigEndian);
+			case 'Utf16String':
+				if ($tag->getType() === TTIFFDataType::Ascii || $tag->getType() === TTIFFDataType::Utf8) {
+					return trim(rtrim((string) $tag->getValues(), "\0"));   // stored as the text it is
+				}
+				return static::decodeUtf16String($tag->getBytes()) ?? self::numericText($tag);
 			case 'Special':
 				return self::decodeSpecial($tag, $def['special'] ?? '', $bigEndian);
 			case 'SubIFD':
@@ -1481,10 +1505,26 @@ class TEXIFTags
 			} elseif ($tag->getType() === TTIFFDataType::Float) {
 				$parts[] = self::floatText($value);
 			} else {
-				$parts[] = (string) $value;
+				$parts[] = self::numberText($value);
 			}
 		}
 		return implode(', ', $parts);
+	}
+
+	/**
+	 * Renders a number as text.  A value that is not finite is spelled as a single
+	 * precision one is ({@see floatText()}): `NaN`, `INF` or `-INF`.  PHP 8.5 warns when a
+	 * NaN is made a string, and the framework's error handler turns a warning into an
+	 * exception: a field stored as a double holding one then failed the file.
+	 * @param float|int $value The value.
+	 * @return string The text.
+	 */
+	protected static function numberText(int|float $value): string
+	{
+		if (is_int($value) || is_finite($value)) {
+			return (string) $value;
+		}
+		return is_nan($value) ? 'NaN' : ($value > 0 ? 'INF' : '-INF');
 	}
 
 	/**
@@ -1550,13 +1590,16 @@ class TEXIFTags
 	 * @param string $text The text, in UTF-8.
 	 * @param ?string $charset The charset to force ('ASCII', 'UNICODE', 'JIS'; any other
 	 *   name is taken as ASCII), or null to choose ASCII for plain text and UNICODE
-	 *   (UTF-16BE) otherwise.
+	 *   (UTF-16) otherwise.
+	 * @param bool $bigEndian The byte order of the block the text is written into, which
+	 *   is the order Exif gives UNICODE text: big-endian unless the block is little-endian.
+	 *   Default true.
 	 * @throws TInvalidDataValueException When the character code cannot hold the text.
 	 * @throws TIOException When the charset needs a conversion and ext-iconv
 	 *   is not loaded: the text would otherwise be written empty.
 	 * @return string The coded bytes.
 	 */
-	public static function encodeCodedString(string $text, ?string $charset = null): string
+	public static function encodeCodedString(string $text, ?string $charset = null, bool $bigEndian = true): string
 	{
 		$plain = !preg_match('/[\x80-\xFF]/', $text);
 		$charset = strtoupper($charset ?? ($plain ? 'ASCII' : 'UNICODE'));
@@ -1569,7 +1612,7 @@ class TEXIFTags
 		if (!static::hasIconv()) {
 			throw new TIOException('exif_iconv_required', $charset);
 		}
-		[$signature, $stored] = $charset === 'UNICODE' ? ["UNICODE\0", 'UTF-16BE'] : ["JIS\0\0\0\0\0", 'ISO-2022-JP'];
+		[$signature, $stored] = $charset === 'UNICODE' ? ["UNICODE\0", $bigEndian ? 'UTF-16BE' : 'UTF-16LE'] : ["JIS\0\0\0\0\0", 'ISO-2022-JP'];
 		$encoded = static::convertCharset('UTF-8', $stored, $text);
 		if ($encoded === false || static::convertCharset($stored, 'UTF-8', $encoded) !== $text) {
 			throw new TInvalidDataValueException('exif_text_not_encodable', $charset);
@@ -1578,11 +1621,61 @@ class TEXIFTags
 	}
 
 	/**
+	 * Encodes text as the Windows fields of a TIFF or an Exif block store it (XPTitle,
+	 * XPComment, XPAuthor, XPKeywords, XPSubject): UTF-16LE, whatever the byte order of the
+	 * block, ended by a zero, and stored as bytes.  The text is written whole or not at
+	 * all: what does not read back as the text given -- bytes that are not UTF-8, a zero
+	 * at its end -- is refused.
+	 * @param string $text The text, in UTF-8.
+	 * @throws TInvalidDataValueException When the text cannot be written as UTF-16.
+	 * @throws TIOException When ext-iconv is not loaded: the text would otherwise be
+	 *   written empty.
+	 * @return string The bytes.
+	 */
+	public static function encodeUtf16String(string $text): string
+	{
+		if (!static::hasIconv()) {
+			throw new TIOException('exif_iconv_required', 'UTF-16LE');
+		}
+		$encoded = static::convertCharset('UTF-8', 'UTF-16LE', $text);
+		if ($encoded === false || static::decodeUtf16String($encoded . "\0\0") !== $text) {
+			throw new TInvalidDataValueException('exif_text_not_encodable', 'UTF-16LE');
+		}
+		return $encoded . "\0\0";
+	}
+
+	/**
+	 * Decodes the UTF-16LE text of a Windows field ({@see encodeUtf16String()}): the zeros
+	 * that end it are not the text's.
+	 * @param string $bytes The bytes of the field.
+	 * @return ?string The text, or null where the bytes are not UTF-16 text: an odd number
+	 *   of them, a sequence no character is, or no ext-iconv to convert them with.
+	 */
+	public static function decodeUtf16String(string $bytes): ?string
+	{
+		$length = strlen($bytes);
+		if ($length % 2 !== 0) {
+			return null;
+		}
+		while ($length >= 2 && $bytes[$length - 1] === "\0" && $bytes[$length - 2] === "\0") {
+			$length -= 2;
+		}
+		if ($length === 0) {
+			return '';
+		}
+		$decoded = static::convertCharset('UTF-16LE', 'UTF-8', substr($bytes, 0, $length));
+		return $decoded === false ? null : $decoded;
+	}
+
+	/**
 	 * Decodes a character-coded string (an 8-byte charset signature then the text).
 	 * @param string $data The coded bytes.
+	 * @param ?bool $bigEndian The byte order of the block the text was read from, which is
+	 *   the order of UNICODE text that has no byte-order mark; null for text read from no
+	 *   block, which is taken as big-endian. Default null.
 	 * @return string The decoded text.
 	 */
-	public static function decodeCodedString(string $data): string
+	public static function decodeCodedString(string $data, ?bool $bigEndian = null): string
 	{
 		$signature = substr($data, 0, 8);
 		$text = substr($data, 8);
@@ -1594,13 +1687,15 @@ class TEXIFTags
 			// 'UTF-16' conversion guesses the byte order differently per platform
 			// (libiconv reads big-endian, glibc little-endian), so the order is always
 			// named here -- from the byte-order mark when a writer left one, and
-			// otherwise big-endian: the Unicode default for an unmarked UTF-16 stream,
-			// and what {@see encodeCodedString()} writes.
-			$charset = 'UTF-16BE';
+			// otherwise the order of the block, as Exif states it and as
+			// {@see encodeCodedString()} writes: read big-endian, the text of a
+			// little-endian block came out as other characters.
+			$charset = $bigEndian === false ? 'UTF-16LE' : 'UTF-16BE';
 			if (str_starts_with($text, "\xFF\xFE")) {
 				$charset = 'UTF-16LE';
 				$text = substr($text, 2);
 			} elseif (str_starts_with($text, "\xFE\xFF")) {
+				$charset = 'UTF-16BE';
 				$text = substr($text, 2);
 			}
 			// A payload truncated mid-character cannot be decoded at all: iconv answers

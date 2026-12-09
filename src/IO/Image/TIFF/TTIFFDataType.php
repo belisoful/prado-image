@@ -79,9 +79,13 @@ class TTIFFDataType extends TEnumerable
 
 	/**
 	 * @var int The memory one unpacked rational takes — an array of two numbers inside
-	 *   the array of values — measured at 237 bytes.
+	 *   the array of values — measured at 216 bytes for the pair and 16 to 32 for its place
+	 *   in the list, which is as much as it is ever held in: 232 to 266 bytes, on PHP 8.2
+	 *   and 8.6.  Counted at 256, a file of rationals at its part allowance was read,
+	 *   scrubbed and written back in 94 percent of the memory budget, where every other
+	 *   kind of part leaves an eighth of it; counted at 320 it is 80 percent.
 	 */
-	public const UnpackedRationalSize = 256;
+	public const UnpackedRationalSize = 320;
 
 	/**
 	 * @var int The most values of a byte type ({@see UByte}, {@see SByte}) that are held as
@@ -140,13 +144,17 @@ class TTIFFDataType extends TEnumerable
 	/**
 	 * Gives a value set the form it is held in: the string a long field of bytes is
 	 * {@see isHeldAsBytes() held as} where it was given as numbers, and the numbers of a
-	 * short one where it was given as a string.  Any other is returned as it was given.
+	 * short one where it was given as a string, and the empty string of a string type given
+	 * no values.  Any other is returned as it was given.
 	 * @param int $type The data type.
 	 * @param array|string $values The value set.
 	 * @return array|string The value set as it is held.
 	 */
 	public static function normalize(int $type, array|string $values): array|string
 	{
+		if ($values === [] && ($type === self::Ascii || $type === self::Undefined || $type === self::Utf8)) {
+			return '';
+		}
 		if ($type !== self::UByte && $type !== self::SByte) {
 			return $values;
 		}
@@ -155,6 +163,57 @@ class TTIFFDataType extends TEnumerable
 			return $values;
 		}
 		return $held ? self::pack($type, $values, false) : self::unpack($type, $values, false);
+	}
+
+	/**
+	 * Throws unless a value set is one a field of a data type can hold and be written from:
+	 * the bytes of the field for any type, or a list of its values -- whole numbers for the
+	 * types that hold them, pairs of whole numbers for a rational, numbers for a
+	 * floating-point type, and none for a string type, which is given its bytes.  A field
+	 * checks this before it takes a value set, since one of another form was written as
+	 * something else -- a list where text belongs was the word "Array" -- with a warning
+	 * for each value.
+	 * @param int $type The data type.
+	 * @param array|string $values The value set.
+	 * @throws TInvalidDataValueException When the type is not a TIFF data type, or the values are
+	 *   not of a form it holds.
+	 */
+	public static function assertValues(int $type, array|string $values): void
+	{
+		static::getSize($type);
+		if (is_string($values) || $values === []) {
+			return;
+		}
+		$fits = match ($type) {
+			self::Ascii, self::Undefined, self::Utf8 => false,
+			self::URational, self::SRational => self::allMatch($values, static fn ($v): bool => is_array($v) && count($v) === 2 && is_int($v[0] ?? null) && is_int($v[1] ?? null)),
+			self::Float, self::Double => self::allMatch($values, static fn ($v): bool => is_int($v) || is_float($v)),
+			default => self::allMatch($values, static fn ($v): bool => is_int($v)),
+		};
+		if (!$fits) {
+			throw new TInvalidDataValueException('tiff_values_invalid', $type, match ($type) {
+				self::Ascii, self::Undefined, self::Utf8 => 'a string of bytes',
+				self::URational, self::SRational => 'a list of pairs of whole numbers, or their bytes',
+				self::Float, self::Double => 'a list of numbers, or their bytes',
+				default => 'a list of whole numbers, or their bytes',
+			});
+		}
+	}
+
+	/**
+	 * Indicates whether every value of a list passes a test.
+	 * @param array $values The values.
+	 * @param callable $test The test of one value.
+	 * @return bool Whether none fails it.
+	 */
+	private static function allMatch(array $values, callable $test): bool
+	{
+		foreach ($values as $value) {
+			if (!$test($value)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**

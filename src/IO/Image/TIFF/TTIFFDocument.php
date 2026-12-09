@@ -115,6 +115,24 @@ class TTIFFDocument extends TComponent
 	/** @var int The most zeros {@see streamTo()} writes at once to fill a gap between blocks. */
 	protected const GapPiece = 1048576;
 
+	/**
+	 * How many strips or tiles that are held are counted as one part.  A block is a string
+	 * in a list, with a place in the lists it is read, measured and written through, and
+	 * no directory entry: measured at 60 to 230 bytes beside its own, read, scrubbed and
+	 * written back, where a part is paid for at {@see TImageFile::BudgetBytesPerPart}.
+	 */
+	public const BlocksPerPart = 6;
+
+	/**
+	 * How many strips or tiles a lazy read leaves in the source are counted as one part.
+	 * Each is the range of the source it lies in, an object where a held block is a
+	 * string, and here a framework component: measured at up to 660 bytes, read,
+	 * scrubbed and written back, and at 90 to 380 in the sibling library, where the range
+	 * is a plain object.  The most is a block that a scrub then cuts short, which is a
+	 * range made twice.
+	 */
+	public const DeferredBlocksPerPart = 2;
+
 	/** @var bool Whether the document is big-endian (MM) rather than little-endian (II). */
 	private bool $_bigEndian = true;
 
@@ -130,6 +148,9 @@ class TTIFFDocument extends TComponent
 	/** @var bool Whether the document came from a metadata-only {@see scanStream()}. */
 	private bool $_scanned = false;
 
+	/** @var mixed The stream a scan left strip and tile data in, which {@see streamTo()} does not write to; null where it left none. */
+	private mixed $_source = null;
+
 	/** @var int The stream position of the TIFF start, for deferred strip ranges. */
 	private int $_scanBase = 0;
 
@@ -138,6 +159,12 @@ class TTIFFDocument extends TComponent
 
 	/** @var int The directory entries the parse has read, for the part ceiling. */
 	private int $_entryCount = 0;
+
+	/** @var int The strips and tiles the read holds, for the part ceiling. */
+	private int $_blockCount = 0;
+
+	/** @var int The strips and tiles the read has left in the source, for the part ceiling. */
+	private int $_deferredCount = 0;
 
 	/** @var int The length of the data being parsed, for the part ceiling; zero when scanning a stream. */
 	private int $_entryBytes = 0;
@@ -148,11 +175,24 @@ class TTIFFDocument extends TComponent
 	/** @var int The bytes the out-of-line values and blocks of the parse in progress have taken from the data. */
 	private int $_claimedBytes = 0;
 
-	/** @var int The bytes of values a scan has read whole, which its entries are paid for beside. */
+	/**
+	 * @var int The bytes the read holds that its parts are paid for beside: the values a
+	 *   scan has read whole, and for a read {@see countWith() counted with} another what
+	 *   that one was paid for by and the values and blocks this one has copied since.
+	 */
 	private int $_heldBytes = 0;
 
 	/** @var int The memory the unpacked values of the parse in progress take. */
 	private int $_valueBytes = 0;
+
+	/**
+	 * @var bool Whether the parts are paid for beside the bytes held and not beside the
+	 *   length of the data: those of a scan, and of a read {@see countWith() counted with} another.
+	 */
+	private bool $_countsHeld = false;
+
+	/** @var bool Whether the counts of a read go on from those {@see countWith()} took. */
+	private bool $_countsOn = false;
 
 	/** @var ?array<int, int> Where each run of bytes a parse in progress has accounted for begins and ends; null when none is. */
 	private ?array $_owned = null;
@@ -195,14 +235,19 @@ class TTIFFDocument extends TComponent
 	 * @param string $bytes The TIFF bytes (from the byte-order mark on).
 	 * @param ?int[] $subIfdTags The tag ids to parse as sub-IFD pointers; null for the
 	 *   EXIF/GPS/Interoperability defaults.
+	 * @param ?self $counted A document read from the same file, which the bytes are part
+	 *   of, to have this one {@see countWith() counted with}; null for a read of its own.
 	 * @throws TIOException When the bytes are not a TIFF structure.
 	 * @return static The parsed document.
 	 */
-	public static function fromString(string $bytes, ?array $subIfdTags = null): static
+	public static function fromString(string $bytes, ?array $subIfdTags = null, ?self $counted = null): static
 	{
 		$tiff = new static();
 		if ($subIfdTags !== null) {
 			$tiff->_subIfdTags = $subIfdTags;
+		}
+		if ($counted !== null) {
+			$tiff->countWith($counted);
 		}
 		$tiff->parse($bytes);
 		return $tiff;
@@ -284,18 +329,21 @@ class TTIFFDocument extends TComponent
 	 */
 	protected function captureDeferredExternalData(StreamInterface $stream): void
 	{
+		$this->_source = $stream;
 		$second = $this->_ifds[1] ?? null;
 		foreach ($this->getAllIfds() as $ifd) {
 			foreach (self::OffsetPairs as $offsetsId => $countsId) {
 				if ($ifd === $second && $offsetsId === self::ThumbnailOffsetsTag) {
 					continue;
 				}
-				$spans = $this->pairBlocks($ifd, $offsetsId, $countsId, $this->_dataBytes);
-				if ($spans === null) {
+				$placed = $this->pairBlocks($ifd, $offsetsId, $countsId, $this->_dataBytes, true);
+				if ($placed === null) {
 					continue;
 				}
+				[$starts, $sizes] = $placed;
 				$blocks = [];
-				foreach ($spans as [$blockOffset, $size]) {
+				foreach ($starts as $index => $blockOffset) {
+					$size = $sizes[$index];
 					$this->claimBytes($size);   // written out in full, however many name the same bytes
 					$blocks[] = $size === 0 ? '' : new TSourceRange($stream, $this->_scanBase + $blockOffset, $size);
 				}
@@ -318,19 +366,33 @@ class TTIFFDocument extends TComponent
 	 * one block ends.  Such a field is not captured.  It is noted, and remembered
 	 * ({@see getUnplacedBlocks()}), because a write that laid the document out afresh
 	 * would leave it pointing at where its blocks no longer are.
+	 *
+	 * Every block that is paired is counted against the
+	 * {@see TImageFile::getMaxParts() part ceiling} ({@see countBlocks()}) before anything
+	 * is made of it, whatever type the two fields are stored in: a field of bytes is held
+	 * as a string and has cost nothing until here, where each of its bytes names a block.
+	 * The places are two lists of numbers and no record for each block, which a file of
+	 * two bytes a strip would have several hundred bytes of.
 	 * @param TTIFFIfd $ifd The directory.
 	 * @param int $offsetsId The offsets tag.
 	 * @param int $countsId The byte-counts tag.
 	 * @param int $length The length of the data the offsets are measured in.
-	 * @return ?array<int, array{0: int, 1: int}> Where each block begins and how long it is,
-	 *   or null when the directory has no such field or its blocks are not captured.
+	 * @param bool $deferred Whether the blocks are left in the source, each as a range of
+	 *   it, and not held. Default false.
+	 * @throws TIOException When the document holds more blocks, entries and
+	 *   values than its ceiling and length allow.
+	 * @return ?array{0: int[], 1: int[]} Where each block begins, and how long each is, in
+	 *   the order of the field; or null when the directory has no such field or its blocks
+	 *   are not captured.
 	 */
-	protected function pairBlocks(TTIFFIfd $ifd, int $offsetsId, int $countsId, int $length): ?array
+	protected function pairBlocks(TTIFFIfd $ifd, int $offsetsId, int $countsId, int $length, bool $deferred = false): ?array
 	{
 		$offsetsTag = $ifd->getTag($offsetsId);
 		if ($offsetsTag === null) {
 			return null;
 		}
+		// Counted before the numbers are asked for: a field held as bytes is unpacked to be read.
+		$this->countBlocks(max($offsetsTag->getCount(), $ifd->getTag($countsId)?->getCount() ?? 0), $deferred);
 		$offsets = $offsetsTag->getIntegers();
 		$counts = $ifd->getTag($countsId)?->getIntegers();
 		if ($counts === null && $offsets === []) {
@@ -346,25 +408,22 @@ class TTIFFDocument extends TComponent
 			}
 			return null;
 		}
-		$spans = [];
 		$short = 0;
 		foreach ($offsets as $i => $blockOffset) {
 			$size = $counts[$i];
 			if ($blockOffset < 0 || $size < 0 || $blockOffset > $length) {
-				$spans[] = [0, 0];
+				$offsets[$i] = 0;
+				$counts[$i] = 0;
 				$short++;
-				continue;
-			}
-			if ($blockOffset + $size > $length) {
-				$size = $length - $blockOffset;
+			} elseif ($blockOffset + $size > $length) {
+				$counts[$i] = $length - $blockOffset;
 				$short++;
 			}
-			$spans[] = [$blockOffset, $size];
 		}
 		if ($short > 0) {
 			$this->addWarning("tag $offsetsId has $short of its blocks cut short: each runs past the data, or has a negative offset or byte count");
 		}
-		return $spans;
+		return [$offsets, $counts];
 	}
 
 	/**
@@ -462,7 +521,7 @@ class TTIFFDocument extends TComponent
 		$length = TImageFile::sourceEnd($binary) - $base;
 		// The length earns a scan the parts it earns a file read whole, and no more than
 		// the longest such file would: a scan holds the structure of a file of any length.
-		$this->startCounts(min($length, TImageFile::getMaxFileSize() ?? $length), $length);
+		$this->startCounts(min($length, TImageFile::getMaxFileSize() ?? $length), $length, true);
 		while ($offset > 0) {
 			$this->countEntries(1);   // a directory is a part, whatever it holds
 			if (!$this->claimIfd($offset)) {
@@ -654,6 +713,26 @@ class TTIFFDocument extends TComponent
 	}
 
 	/**
+	 * Removes IFDs from the main chain, all in one pass: a chain of thousands of pages
+	 * taken apart one {@see removeIfd()} at a time moves every page after each.
+	 * @param int[] $indexes The chain indexes, in any order; one that names no IFD is passed over.
+	 * @return int How many IFDs were removed.
+	 */
+	public function removeIfds(array $indexes): int
+	{
+		$gone = array_fill_keys($indexes, true);
+		$kept = [];
+		foreach ($this->_ifds as $index => $ifd) {
+			if (!isset($gone[$index])) {
+				$kept[] = $ifd;
+			}
+		}
+		$removed = count($this->_ifds) - count($kept);
+		$this->_ifds = $kept;
+		return $removed;
+	}
+
+	/**
 	 * Returns the anomalies noted while parsing.
 	 * @return string[] The warnings.
 	 */
@@ -735,8 +814,10 @@ class TTIFFDocument extends TComponent
 	 */
 	protected function findUnowned(string $bytes): array
 	{
-		$owned = (array) $this->_owned + [strlen($bytes) => strlen($bytes)];
+		// Taken from the record and not copied out of it: it has a run for every strip.
+		$owned = (array) $this->_owned;
 		$this->_owned = null;
+		$owned[strlen($bytes)] ??= strlen($bytes);
 		ksort($owned);
 		$found = [];
 		$position = 0;
@@ -873,13 +954,21 @@ class TTIFFDocument extends TComponent
 				$this->own($at, $at + $size <= $len ? $size : 0);
 				continue;
 			}
-			$spans = $this->pairBlocks($ifd, $offsetsId, $countsId, $len);
-			if ($spans === null) {
+			$placed = $this->pairBlocks($ifd, $offsetsId, $countsId, $len);
+			if ($placed === null) {
 				continue;
 			}
+			[$starts, $sizes] = $placed;
+			// Each block is a copy of its bytes, claimed and paid for before it is made: one
+			// the bytes of another hold too is a copy all the same, and is held and written
+			// as one ({@see paidBytes()}).
+			$total = array_sum($sizes);
+			$this->claimBytes($total);
+			$this->_heldBytes += $total;
+			$this->assertCounts();
 			$blocks = [];
-			foreach ($spans as [$blockOffset, $size]) {
-				$this->claimBytes($size);
+			foreach ($starts as $index => $blockOffset) {
+				$size = $sizes[$index];
 				$this->own($blockOffset, $size);
 				$blocks[] = substr($bytes, $blockOffset, $size);
 			}
@@ -919,35 +1008,114 @@ class TTIFFDocument extends TComponent
 	}
 
 	/**
-	 * Holds the entries and the unpacked values together to the
+	 * Counts the strips or tiles of a field against the
+	 * {@see TImageFile::getMaxParts() part ceiling}: {@see BlocksPerPart} of them to the
+	 * part where they are held, and {@see DeferredBlocksPerPart} where a lazy read leaves
+	 * them in the source.  A block has no entry of its own -- a field of a hundred thousand of them is
+	 * one entry -- and costs what a record costs all the same: a string or a range for
+	 * each in the list the field holds, and a place in every list it is measured and
+	 * written through.  Counted as the numbers of its two fields alone, or as nothing
+	 * where those were stored as bytes, a file of two bytes a strip ended the process on
+	 * a plain read.
+	 * @param int $count The blocks the field names.
+	 * @param bool $deferred Whether they are left in the source. Default false.
+	 * @throws TIOException When the document holds more than its ceiling and length allow.
+	 */
+	protected function countBlocks(int $count, bool $deferred = false): void
+	{
+		if ($deferred) {
+			$this->_deferredCount += $count;
+		} else {
+			$this->_blockCount += $count;
+		}
+		$this->assertCounts();
+	}
+
+	/**
+	 * Holds the entries, the blocks and the unpacked values together to the
 	 * {@see TImageFile::getPartAllowance() part allowance} of what is held: all of the data
 	 * for a read of the whole, and for a scan the values it has read, the strips and tiles
 	 * it leaves in the source being claimed and not held.  They are counted
-	 * as one, since a document may spend its allowance on either and the memory is the same.
+	 * as one, since a document may spend its allowance on any of them and the memory is the same.
 	 * @throws TIOException When the document holds more than is allowed.
 	 */
 	private function assertCounts(): void
 	{
 		$values = intdiv($this->_valueBytes, TImageFile::BudgetBytesPerPart);
 		TImageFile::assertPartCount($values);   // no length: see countValues()
-		TImageFile::assertPartCount($this->_entryCount + $values, $this->_scanned ? $this->_heldBytes : $this->_dataBytes, $this->_entryBytes);
+		$blocks = intdiv($this->_blockCount, static::BlocksPerPart) + intdiv($this->_deferredCount, static::DeferredBlocksPerPart);
+		$parts = $this->_entryCount + $blocks + $values;
+		TImageFile::assertPartCount($parts, $this->paidBytes(), $this->_entryBytes);
 	}
 
 	/**
-	 * Starts the counts of a read: the entries, the bytes claimed and the memory of the
-	 * unpacked values.
+	 * Returns the bytes the parts of the read are paid for beside: those it holds, for a
+	 * scan and for a read {@see countWith() counted with} another, and for a read of the
+	 * whole the length of the data -- or what it has copied out of the data, where that is
+	 * more.  The values and blocks of an ordinary file lie apart, and their copies are no
+	 * longer than the data they came from.  Those that name the same bytes are each a copy,
+	 * which the {@see claimBytes() claim} lets come to twice the data: held, and each
+	 * written out again, pages naming one strip cost twice what the length of the file was
+	 * paid for, and a file within every ceiling ran a process allowed 16 MB out of memory.
+	 * @return int The bytes.
+	 */
+	private function paidBytes(): int
+	{
+		return $this->_countsHeld ? $this->_heldBytes : max($this->_dataBytes, $this->_heldBytes);
+	}
+
+	/**
+	 * Starts the counts of a read: the entries, the blocks, the bytes claimed and the
+	 * memory of the unpacked values.  A document that is {@see countWith() counted with}
+	 * another keeps what it has of that one's, and starts only the bytes this read may
+	 * claim of the data it is given.
 	 * @param int $entryBytes The length that adds to the part ceiling: that of the data, or
 	 *   for a scan of a longer file the longest a file read whole may be.
 	 * @param int $dataBytes The length of the data being read.
+	 * @param bool $held Whether the parts are paid for beside the bytes the read holds, as
+	 *   those of a scan are, and not beside the length of the data. Default false.
 	 */
-	protected function startCounts(int $entryBytes, int $dataBytes): void
+	protected function startCounts(int $entryBytes, int $dataBytes, bool $held = false): void
 	{
-		$this->_entryCount = 0;
-		$this->_entryBytes = $entryBytes;
 		$this->_dataBytes = $dataBytes;
 		$this->_claimedBytes = 0;
+		if ($this->_countsOn) {
+			return;
+		}
+		$this->_entryCount = 0;
+		$this->_blockCount = 0;
+		$this->_deferredCount = 0;
+		$this->_entryBytes = $entryBytes;
 		$this->_heldBytes = 0;
 		$this->_valueBytes = 0;
+		$this->_countsHeld = $held;
+	}
+
+	/**
+	 * Has every read this document makes counted with what another has read, the two
+	 * being of one file: a maker note's directories with the block they lie in.  Its
+	 * entries, blocks and unpacked values are added to that one's and held to the one
+	 * {@see TImageFile::getPartAllowance() allowance}, and the values it copies out of the
+	 * data are paid for beside the bytes that one was paid for by, as the values a scan
+	 * holds are.  A read of its own would begin another allowance as though nothing had
+	 * been read before it -- and a note of several directories, each read by a document
+	 * of its own, held the allowance several times over.
+	 *
+	 * The counts are taken as they stand and nothing is given back: what this document
+	 * goes on to read is not counted against the other.  What a read may
+	 * {@see claimBytes() claim} of its data is still its own.
+	 * @param self $document The document read before this one, from the same file.
+	 */
+	public function countWith(self $document): void
+	{
+		$this->_entryCount = $document->_entryCount;
+		$this->_blockCount = $document->_blockCount;
+		$this->_deferredCount = $document->_deferredCount;
+		$this->_entryBytes = $document->_entryBytes;
+		$this->_heldBytes = $document->paidBytes();
+		$this->_valueBytes = $document->_valueBytes;
+		$this->_countsHeld = true;
+		$this->_countsOn = true;
 	}
 
 	/**
@@ -1034,6 +1202,7 @@ class TTIFFDocument extends TComponent
 					continue;
 				}
 				$this->claimBytes($byteSize);
+				$this->_heldBytes += $byteSize;   // a copy, which a read counted with another is paid for beside
 				$this->countValues($type, $valueCount);
 				$this->own($valueOffset, $byteSize);
 				$data = substr($bytes, $valueOffset, $byteSize);
@@ -1058,6 +1227,10 @@ class TTIFFDocument extends TComponent
 	 * the building block for the non-standard IFDs makernotes carry.  What it reads is
 	 * metadata inside metadata, so a directory over a ceiling is not a file to refuse: it
 	 * reads as absent, with a warning that says which ceiling.
+	 *
+	 * The read is one of its own, over bytes of its own, unless the document was told
+	 * what was read before it ({@see countWith()}): then its entries and values go on
+	 * from those, as the directories of one maker note do.
 	 * @param string $bytes The bytes containing the IFD.
 	 * @param int $offset The IFD table offset.
 	 * @param int $valueBase The base added to out-of-line value offsets. Default 0.
@@ -1067,7 +1240,7 @@ class TTIFFDocument extends TComponent
 	 */
 	public function readIfdAt(string $bytes, int $offset, int $valueBase = 0, bool $readNext = true): array
 	{
-		$this->startCounts(strlen($bytes), strlen($bytes));   // a read of its own, over bytes of its own
+		$this->startCounts(strlen($bytes), strlen($bytes));
 		try {
 			return $this->readIfd($bytes, $offset, static::MaxIfds, $valueBase, $readNext);
 		} catch (TIOException $e) {
@@ -1088,11 +1261,9 @@ class TTIFFDocument extends TComponent
 		// The blocks in the order of their offsets, with zeros between, joined once -- the
 		// bytes {@see streamTo()} writes.  Placing each into a buffer of the whole length
 		// copied that buffer for every block.
-		[$writes] = $this->layoutWrites();
-		usort($writes, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
 		$parts = [];
 		$position = 0;
-		foreach ($writes as [$offset, $block]) {
+		foreach ($this->orderWrites(...$this->layoutWrites()) as $offset => $block) {
 			$bytes = is_string($block) ? $block : $block->read();
 			$parts[] = str_repeat("\0", max(0, $offset - $position));   // zero-fill the gap
 			$parts[] = $bytes;
@@ -1106,9 +1277,11 @@ class TTIFFDocument extends TComponent
 	 * a deferred {@see TSourceRange} straight from the source in bounded memory rather than
 	 * materializing it, so a scanned TIFF far larger than memory is rewritten around a
 	 * metadata edit.  The writes are emitted in ascending offset order with the gaps between
-	 * them zero-filled, so no whole-file buffer is built.
+	 * them zero-filled, so no whole-file buffer is built.  The target is not the source the
+	 * blocks are copied from ({@see \Prado\IO\Image\TStreamIOTrait::assertNotSource()}).
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
 	 * @throws TInvalidDataTypeException When the target is neither.
+	 * @throws \Prado\Exceptions\TInvalidDataValueException When the target is the source of a scan.
 	 * @throws TIOException When the target stops accepting bytes, or a source or the
 	 *   target fails.
 	 * @throws TIOException When a field names blocks the read could not tell
@@ -1123,12 +1296,12 @@ class TTIFFDocument extends TComponent
 		if (!$target instanceof StreamInterface) {
 			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
 		}
-		[$writes] = $this->layoutWrites();
-		usort($writes, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+		static::assertNotSource($target, $this->_source);
+		$writes = $this->orderWrites(...$this->layoutWrites());
 		return static::guardStream(static function () use ($writes, $target): int {
 			$written = 0;
 			$position = 0;
-			foreach ($writes as [$offset, $block]) {
+			foreach ($writes as $offset => $block) {
 				// Zero-fill the gap, a piece at a time: before a value pinned far into a long
 				// file it is as long as the strip that did not fit ahead of it.
 				for ($gap = $offset - $position; $gap > 0; $gap -= $piece) {
@@ -1156,13 +1329,43 @@ class TTIFFDocument extends TComponent
 	 */
 	public function getComposedLength(): int
 	{
-		[$writes] = $this->layoutWrites();
-		usort($writes, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
 		$position = 0;
-		foreach ($writes as [$offset, $block]) {
+		foreach ($this->orderWrites(...$this->layoutWrites()) as $offset => $block) {
 			$position = max($position, $offset) + $this->blockLength($block);
 		}
 		return $position;
+	}
+
+	/**
+	 * Gives the writes of a layout in the order of their offsets: the tables and values
+	 * sorted, and the strips and tiles, which were placed in that order, taken from the
+	 * lists their fields hold as each one's turn comes.  A record made for every block to
+	 * sort it among the rest was several hundred bytes a block, held while the file was
+	 * written.
+	 * @param array<int, array{0: int, 1: string}> $writes The tables, the values and the
+	 *   runs of a {@see layoutWrites() layout}, in any order.
+	 * @param array<int, array{0: int[], 1: array<int, string|TSourceRange>}> $blocks For
+	 *   each offsets field, where each of its blocks was placed and the blocks, each in
+	 *   ascending order and after the field before.
+	 * @return \Generator<int, string|TSourceRange> What is written, by its offset: one
+	 *   offset may be given twice, where a write is of no bytes.
+	 */
+	protected function orderWrites(array $writes, array $blocks): \Generator
+	{
+		usort($writes, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+		$next = 0;
+		$count = count($writes);
+		foreach ($blocks as [$offsets, $held]) {
+			foreach ($offsets as $index => $offset) {
+				for (; $next < $count && $writes[$next][0] <= $offset; $next++) {
+					yield $writes[$next][0] => $writes[$next][1];
+				}
+				yield $offset => $held[$index];
+			}
+		}
+		for (; $next < $count; $next++) {
+			yield $writes[$next][0] => $writes[$next][1];
+		}
 	}
 
 	/**
@@ -1185,12 +1388,15 @@ class TTIFFDocument extends TComponent
 	}
 
 	/**
-	 * Lays the document out and returns the ordered `[offset, block]` writes and the total
-	 * size, where each block is either a byte string or a deferred {@see TSourceRange}.  Both
-	 * {@see toBinary()} and {@see streamTo()} render from this, so their bytes match.
+	 * Lays the document out and returns what is to be written: the `[offset, bytes]`
+	 * writes of its tables, values and runs, and for each offsets field the places of its
+	 * strips or tiles beside the list of them, each block a byte string or a deferred
+	 * {@see TSourceRange}.  {@see toBinary()} and {@see streamTo()} both render from this,
+	 * through {@see orderWrites()}, so their bytes match.
 	 * @throws TIOException When a field names blocks the read could not tell
-	 *   apart, before anything of the document is changed.
-	 * @return array{0: array<int, array{0: int, 1: string|TSourceRange}>, 1: int}
+	 *   apart, before anything of the document is changed.  A directory never holds more
+	 *   fields than its count can state: {@see TTIFFIfd::setTag()} refuses the one past them.
+	 * @return array{0: array<int, array{0: int, 1: string}>, 1: array<int, array{0: int[], 1: array<int, string|TSourceRange>}>}
 	 */
 	protected function layoutWrites(): array
 	{
@@ -1200,9 +1406,10 @@ class TTIFFDocument extends TComponent
 			throw new TIOException('tiff_invalid', "$why, so the blocks it names cannot be told apart and a write would lose them");
 		}
 
+		$all = $this->getAllIfds();
+
 		// Normalize the offset-pair tags: byte counts from the captured blocks, and
 		// ULong placeholder offsets (patched after allocation).
-		$all = $this->getAllIfds();
 		foreach ($all as $ifd) {
 			$this->normalizeExternalData($ifd);
 		}
@@ -1234,12 +1441,11 @@ class TTIFFDocument extends TComponent
 				}
 				$offsets = [];
 				foreach ($blocks as $block) {
-					$blockOffset = $this->allocate($cursor, $this->blockLength($block), $pins);
-					$offsets[] = $blockOffset;
-					$blockWrites[] = [$blockOffset, $block];
+					$offsets[] = $this->allocate($cursor, $this->blockLength($block), $pins);
 					$this->_claims += $this->blockLength($block);
 				}
 				$tag->setValues($offsets);
+				$blockWrites[] = [$offsets, array_values($blocks)];   // the lists themselves: nothing is made for a block
 			}
 		}
 
@@ -1253,9 +1459,6 @@ class TTIFFDocument extends TComponent
 			$next = $plan[$index + 1]['table'] ?? 0;
 			$this->collectIfdWrites($writes, $layout, $next);
 		}
-		foreach ($blockWrites as $write) {
-			$writes[] = $write;
-		}
 		foreach ($this->_runs as [$bytes, $at]) {
 			$writes[] = [$at, $bytes];   // once, for every field that reads its value from it
 		}
@@ -1267,11 +1470,10 @@ class TTIFFDocument extends TComponent
 		$least = intdiv($this->_claims + static::MaxClaimShare - 1, static::MaxClaimShare);
 		if ($least > $total) {
 			$writes[] = [$least - 1, "\0"];
-			$total = $least;
 		}
 		$this->_shared = [];
 		$this->_runs = [];
-		return [$writes, $total];
+		return [$writes, $blockWrites];
 	}
 
 	/**

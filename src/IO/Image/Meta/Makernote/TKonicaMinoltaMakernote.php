@@ -45,10 +45,13 @@ class TKonicaMinoltaMakernote extends TMakernote
 		$values = $tag->getValues();
 		// Some models store the block as Undefined bytes: 4-byte big-endian words.  Any
 		// other block is read as whole numbers, which one stored as rationals or floats
-		// does not hold.
+		// does not hold.  Only as many as the table names are read: what follows them is
+		// no setting, and a block as long as the file unpacked whole was a number of
+		// eighty bytes and more for each of its words.
+		$count = array_key_last(TMakernoteTables::MinoltaCameraSettings) + 1;
 		$values = is_string($values)
-			? array_values(unpack('N*', substr($values, 0, strlen($values) - (strlen($values) % 4))))
-			: $tag->getIntegers();
+			? array_values(unpack('N*', substr($values, 0, min($count, intdiv(strlen($values), 4)) * 4)))
+			: array_slice($tag->getIntegers(), 0, $count);
 		$settings = [];
 		foreach ($values as $index => $value) {
 			$def = TMakernoteTables::MinoltaCameraSettings[$index] ?? null;

@@ -31,8 +31,9 @@ use Prado\IO\Image\TSourceRange;
  *
  * Every `SampleFormat` with a meaning as a colour converts: unsigned integers at 1, 2, 4,
  * 8, 16, and 32 bits; signed integers at 8, 16, and 32, offset so the most negative value
- * is black; and IEEE floating point at 16 (half), 24, 32, and 64 bits, scaled from
- * `SMinSampleValue`–`SMaxSampleValue` or 0.0–1.0 when those are absent, and clamped.  The
+ * is black; and IEEE floating point at 16 (half), 24, 32, and 64 bits, scaled from 0.0–1.0
+ * as other readers show them, or from `SMinSampleValue`–`SMaxSampleValue` where the caller
+ * asks for the range the file states, and clamped.  The
  * "undefined" format is read as unsigned, as the specification directs.  Wider samples are
  * reduced to their most significant byte.
  *
@@ -117,6 +118,12 @@ class TTIFFRaster
 		self::FormatFloat => [16, 24, 32, 64],
 	];
 
+	/**
+	 * The factors `YCbCrSubSampling` may state, across and down: one chroma sample for
+	 * every one, two or four of luma (TIFF 6.0, section 21).
+	 */
+	public const SubsamplingFactors = [1, 2, 4];
+
 	/** The Compression values of the CCITT fax codings: Modified Huffman, Group 3, Group 4. */
 	public const FaxCompressions = [2, 3, 4];
 
@@ -128,6 +135,13 @@ class TTIFFRaster
 	public const JpegCompressions = [7, 34892];
 
 	/**
+	 * The Compression value of the older JPEG of TIFF 6.0, section 22, laid out by fields
+	 * of its own: its strips or tiles may each be a JPEG stream, or the coded data of one
+	 * whose segments lie in the stream its directory names in JPEGInterchangeFormat (513).
+	 */
+	public const OldJpegCompression = 6;
+
+	/**
 	 * Decodes an IFD's raster to RGB24 pixels, row-major, three bytes per pixel.
 	 * @param TTIFFIfd $ifd The image IFD, carrying its strip or tile data as the
 	 *   offsets tag's {@see TTIFFTag::getExternalData() external data}.
@@ -135,6 +149,9 @@ class TTIFFRaster
 	 * @param int $height The image height in pixels.
 	 * @param bool $bigEndian Whether the document is big-endian (MM), the order its
 	 *   multi-byte samples are stored in.
+	 * @param bool $statedRange Whether floating-point samples are scaled from the range
+	 *   the file states ({@see sampleRange()}) rather than from 0.0 to 1.0, as other
+	 *   readers show them. Default false.
 	 * @throws TIOException When the declared dimensions, samples, tiles or fax rows exceed
 	 *   the {@see TImageGraphics::getMaxPixels() pixel ceiling}, when a block left in the
 	 *   source of a lazily opened file is longer than the
@@ -142,7 +159,7 @@ class TTIFFRaster
 	 *   source ends before the block does or cannot be read.
 	 * @return ?string The RGB pixel bytes, or null when the raster form is unsupported.
 	 */
-	public static function toRgb(TTIFFIfd $ifd, int $width, int $height, bool $bigEndian): ?string
+	public static function toRgb(TTIFFIfd $ifd, int $width, int $height, bool $bigEndian, bool $statedRange = false): ?string
 	{
 		if ($width < 1 || $height < 1) {
 			return null;
@@ -169,7 +186,7 @@ class TTIFFRaster
 			);
 		}
 		if ($geometry['format'] === self::FormatFloat) {
-			$geometry['range'] = static::sampleRange($ifd, $geometry['samples']);
+			$geometry['range'] = $statedRange ? static::sampleRange($ifd, $geometry['samples']) : [[0.0, 1.0]];
 		}
 
 		if ($geometry['photometric'] === self::YCbCr && $geometry['subsampling'] !== [1, 1]) {
@@ -202,11 +219,15 @@ class TTIFFRaster
 	 * its rows, an LZW, a PackBits or a fax-coded one where the decoding of those rows
 	 * stops ({@see TCCITTFaxCompressor::measure()}, which takes the codes that end the data
 	 * with them), a Deflate one where its stream ends and a JPEG one at the marker that
-	 * ends its stream ({@see measureJpeg()}).  The older JPEG says where it ends only
-	 * through fields of its own, and a block in that, or in any other coding, or of a
-	 * raster this class does not model, is not measured; neither is a compressed block a
-	 * lazy read left in its source, which measuring would read whole.  A block the
-	 * picture has no rows for is none of it.
+	 * ends its stream ({@see measureJpeg()}).  A block of the older JPEG is measured
+	 * where it is such a stream, and so is the stream its directory names in
+	 * JPEGInterchangeFormat ({@see OldJpegCompression}); its coded data alone, which only
+	 * its decoder can follow, is not measured, and neither is a block in any other coding
+	 * this class does not know, or of a raster it does not model.  A JPEG block a lazy
+	 * read left in its source is read to be measured where it may be read whole
+	 * ({@see TImageFile::getMaxFileSize()}); a block in another coding is not, since
+	 * measuring it would read it whole.  A block the picture has no rows for is none of
+	 * it.
 	 *
 	 * Nothing is decoded to a picture and nothing is sized by what the file states: the
 	 * work is the reading of the bytes the blocks hold.  A fax-coded block is the one
@@ -217,17 +238,51 @@ class TTIFFRaster
 	 * long, and for each of its rows.  So the caller may say how much of that it gives:
 	 * a block is counted as its bytes and its rows together ({@see faxWork()}), and one
 	 * that would pass what is left is not measured.
+	 *
+	 * A JPEG stream is made of segments, and the ones that are no part of the picture are
+	 * found as it is measured ({@see measureJpeg()}): an application segment or a comment
+	 * holds whatever was put there, an Exif block with a thumbnail of its own among them,
+	 * and no reader of the TIFF file reads it.
 	 * @param TTIFFIfd $ifd The image IFD, carrying its strip or tile data as the offsets
 	 *   tag's {@see TTIFFTag::getExternalData() external data}.
 	 * @param ?int $faxWork The bytes and rows of fax-coded data that may still be
 	 *   measured, less on return by what was; null for any number.
-	 * @return array{0: array<int, array<int, int>>, 1: int, 2: int} By the id of the
-	 *   offsets tag and the place of a block among its blocks, how many leading bytes of
-	 *   the block are the picture's, where that is fewer than it holds; how many blocks
-	 *   were not measured; and how many of those were fax-coded ones past the work that
-	 *   was left.
+	 * @return array{0: array<int, array<int, int>>, 1: int, 2: int, 3: array<int, array<int, array<int, array{0: int, 1: int}>>>}
+	 *   By the id of the offsets tag and the place of a block among its blocks, how many
+	 *   leading bytes of the block are the picture's, where that is fewer than it holds;
+	 *   how many blocks were not measured; how many of those were fax-coded ones past the
+	 *   work that was left; and by the same two, where each segment of a JPEG stream that
+	 *   is not the picture's begins in the block, and its length.  The stream of the older
+	 *   JPEG is the one block of JPEGInterchangeFormat (513).
 	 */
 	public static function measureBlocks(TTIFFIfd $ifd, ?int &$faxWork = null): array
+	{
+		$measured = static::measureRaster($ifd, $faxWork);
+		$stream = ($ifd->getTag(259)?->getIntegers()[0] ?? 1) === self::OldJpegCompression ? ($ifd->getTag(513)?->getExternalData()[0] ?? null) : null;
+		if ($stream !== null) {
+			$unknown = [];
+			$picture = static::measureJpegBlock($stream, $unknown);
+			if ($picture === null) {
+				$measured[1]++;
+			} elseif ($picture < (is_string($stream) ? strlen($stream) : $stream->getLength())) {
+				$measured[0][513][0] = $picture;
+			}
+			if ($unknown !== []) {
+				$measured[3][513][0] = $unknown;
+			}
+		}
+		return $measured;
+	}
+
+	/**
+	 * Measures the strips or the tiles of an image ({@see measureBlocks()}).
+	 * @param TTIFFIfd $ifd The image IFD.
+	 * @param ?int $faxWork The bytes and rows of fax-coded data that may still be
+	 *   measured, less on return by what was; null for any number.
+	 * @return array{0: array<int, array<int, int>>, 1: int, 2: int, 3: array<int, array<int, array<int, array{0: int, 1: int}>>>}
+	 *   What {@see measureBlocks()} gives, of the strips and tiles alone.
+	 */
+	protected static function measureRaster(TTIFFIfd $ifd, ?int &$faxWork): array
 	{
 		$held = [];
 		foreach ([273, 324] as $id) {
@@ -237,9 +292,9 @@ class TTIFFRaster
 			}
 		}
 		if ($held === []) {
-			return [[], 0, 0];
+			return [[], 0, 0, []];
 		}
-		$unmeasured = [[], array_sum(array_map('count', $held)), 0];
+		$unmeasured = [[], array_sum(array_map('count', $held)), 0, []];
 		$first = static fn (int $id): int => $ifd->getTag($id)?->getIntegers()[0] ?? 0;
 		$width = $first(256);
 		$height = $first(257);
@@ -249,7 +304,7 @@ class TTIFFRaster
 		}
 		// Color laid out in units is rows of another length, which only a JPEG stream,
 		// ending where its own marker says, is measured without.
-		if ($geometry['photometric'] === self::YCbCr && $geometry['subsampling'] !== [1, 1] && !in_array($geometry['compression'], self::JpegCompressions, true)) {
+		if ($geometry['photometric'] === self::YCbCr && $geometry['subsampling'] !== [1, 1] && !in_array($geometry['compression'], [...self::JpegCompressions, self::OldJpegCompression], true)) {
 			return $unmeasured;
 		}
 		$planes = $geometry['planar'] === 2 ? $geometry['samples'] : 1;
@@ -269,11 +324,15 @@ class TTIFFRaster
 			return $unmeasured;
 		}
 		$used = [];
+		$segments = [];
 		$over = 0;
 		$missed = count($held[$id === 273 ? 324 : 273] ?? []);   // blocks of the form the picture is not stored in
-		foreach ($held[$id] as $index => $block) {
-			$rowBytes = isset($placed[$index]) ? intdiv($placed[$index]['width'] * $geometry['bits'] * $perPlane + 7, 8) : 0;
-			$rows = $placed[$index]['rows'] ?? 0;
+		foreach ($held[$id] ?? [] as $index => $block) {
+			// The place of each block as its turn comes; past the last the picture has room for, none.
+			$place = $placed->valid() ? $placed->current() : null;
+			$placed->next();
+			$rowBytes = $place !== null ? intdiv($place['width'] * $geometry['bits'] * $perPlane + 7, 8) : 0;
+			$rows = $place['rows'] ?? 0;
 			$length = is_string($block) ? strlen($block) : $block->getLength();
 			$needed = $rowBytes > intdiv(PHP_INT_MAX, max(1, $rows)) ? null : $rowBytes * $rows;
 			// What decoding the block costs, where it is decoded: fax-coded rows held whole.
@@ -286,14 +345,62 @@ class TTIFFRaster
 			if ($faxWork !== null) {
 				$faxWork -= $work;
 			}
-			$picture = $needed === null ? null : static::measureBlock($block, $geometry, $needed, $placed[$index]['width'] ?? 0, $rows);
+			$unknown = [];
+			$picture = $needed === null ? null : static::measureBlock($block, $geometry, $needed, $place['width'] ?? 0, $rows, $unknown);
 			if ($picture === null) {
 				$missed++;
-			} elseif ($picture < $length) {
+				continue;
+			}
+			if ($picture < $length) {
 				$used[$id][$index] = $picture;
 			}
+			if ($unknown !== []) {
+				$segments[$id][$index] = $unknown;
+			}
 		}
-		return [$used, $missed, $over];
+		return [$used, $missed, $over, $segments];
+	}
+
+	/**
+	 * Cuts a strip or a tile to the bytes of its picture that {@see measureBlocks()}
+	 * measured, in the form it is held in.  A PackBits block is cut so that it still reads
+	 * as packets ({@see TPackBitsCompressor::cut()}): the literal packet that ends its rows
+	 * can hold bytes past them, and cut short and left stating its count it was a packet
+	 * that a decoder may give up on.
+	 * @param TTIFFIfd $ifd The image IFD the block is of.
+	 * @param string|TSourceRange $block The block: its bytes, or the range a lazily opened
+	 *   file left them in.
+	 * @param int $length The bytes to keep.
+	 * @return string|TSourceRange The block cut.
+	 */
+	public static function cutBlock(TTIFFIfd $ifd, TSourceRange|string $block, int $length): TSourceRange|string
+	{
+		if (!is_string($block)) {
+			return $block->withLength($length);
+		}
+		return ($ifd->getTag(259)?->getIntegers()[0] ?? 1) === 32773 ? TPackBitsCompressor::cut($block, $length) : substr($block, 0, $length);
+	}
+
+	/**
+	 * Takes out of a JPEG block the segments {@see measureBlocks()} found are not the
+	 * picture's.  A block that is held loses them; one a lazy read left in its source keeps
+	 * its length, each segment its marker and its length and nothing else, the rest made
+	 * zeros where it lies: the block is not read to be written, and a segment of zeros is
+	 * one no measuring finds again.
+	 * @param string|TSourceRange $block The block.
+	 * @param array<int, array{0: int, 1: int}> $spans Where each segment begins, at its
+	 *   marker, and its length, in the order they lie.
+	 * @return string|TSourceRange The block without them.
+	 */
+	public static function cutSegments(TSourceRange|string $block, array $spans): TSourceRange|string
+	{
+		if (!is_string($block)) {
+			return $block->withPatches(array_map(static fn (array $span): array => [$span[0] + 4, $span[1] - 4], $spans));
+		}
+		foreach (array_reverse($spans) as [$at, $size]) {
+			$block = substr($block, 0, $at) . substr($block, $at + $size);
+		}
+		return $block;
 	}
 
 	/**
@@ -322,14 +429,19 @@ class TTIFFRaster
 	 *   picture has no rows for.
 	 * @param int $width The pixels in a row of the block.
 	 * @param int $rows The rows of the block.
+	 * @param array<int, array{0: int, 1: int}> &$unknown Set to where each segment of a
+	 *   JPEG stream that is not the picture's begins, and its length.
 	 * @return ?int The number of leading bytes that are the picture's, or null when the
 	 *   block is not measured.
 	 */
-	protected static function measureBlock(TSourceRange|string $block, array $geometry, int $needed, int $width, int $rows): ?int
+	protected static function measureBlock(TSourceRange|string $block, array $geometry, int $needed, int $width, int $rows, array &$unknown = []): ?int
 	{
 		$compression = $geometry['compression'];
 		if ($compression === 1 || $needed === 0) {
 			return min($needed, is_string($block) ? strlen($block) : $block->getLength());
+		}
+		if ($compression === self::OldJpegCompression || in_array($compression, self::JpegCompressions, true)) {
+			return static::measureJpegBlock($block, $unknown);
 		}
 		if (!is_string($block)) {
 			return null;
@@ -350,9 +462,6 @@ class TTIFFRaster
 				$rows,
 			);
 		}
-		if (in_array($compression, self::JpegCompressions, true)) {
-			return static::measureJpeg($block);
-		}
 		return in_array($compression, self::DeflateCompressions, true) ? static::measureDeflate($block, $needed) : null;
 	}
 
@@ -371,17 +480,50 @@ class TTIFFRaster
 	}
 
 	/**
+	 * Measures a JPEG block where it is held, or where a lazy read left it in its source
+	 * and it may be read whole ({@see TImageFile::getMaxFileSize()}): it is read, measured
+	 * ({@see measureJpeg()}) and let go.  One longer than that is not measured.
+	 * @param string|TSourceRange $block The block.
+	 * @param array<int, array{0: int, 1: int}> &$unknown Set to where each segment that is
+	 *   not the picture's begins, and its length.
+	 * @throws \RuntimeException When the source of a block left in it was closed, or ends
+	 *   before the block does.
+	 * @return ?int The length of the stream, or null when the block is not measured.
+	 */
+	protected static function measureJpegBlock(TSourceRange|string $block, array &$unknown = []): ?int
+	{
+		$unknown = [];
+		if (!is_string($block)) {
+			$ceiling = TImageFile::getMaxFileSize();
+			if ($ceiling !== null && $block->getLength() > $ceiling) {
+				return null;
+			}
+			$block = $block->read();
+		}
+		return static::measureJpeg($block, $unknown);
+	}
+
+	/**
 	 * Measures a JPEG block: a JPEG stream, which ends with its end-of-image marker.  The
 	 * marker is come to and not searched for, since the two bytes of it may stand inside
 	 * a segment as anything: each segment is stepped over by the length it states, and
 	 * the coded data of a scan by its own rule, in which the byte 0xFF is followed by a
 	 * zero where it is data and by a restart marker where the coding starts again.
+	 *
+	 * The segments stepped over that are no part of the picture are noted: a comment, and
+	 * an application segment other than the two a decoder may read for the colors of the
+	 * scan ({@see isPictureSegment()}), unless it holds nothing but zeros, which is what
+	 * a scrub leaves of one in a block it does not hold ({@see cutSegments()}).
 	 * @param string $data The block.
+	 * @param array<int, array{0: int, 1: int}> &$unknown Set to where each such segment
+	 *   begins, at its marker, and its length; none where the block is not measured.
 	 * @return ?int The length of the stream, its end-of-image marker included, or null
 	 *   when the block is no JPEG stream or has no end.
 	 */
-	protected static function measureJpeg(string $data): ?int
+	protected static function measureJpeg(string $data, array &$unknown = []): ?int
 	{
+		$unknown = [];
+		$found = [];
 		$length = strlen($data);
 		if (!str_starts_with($data, "\xFF\xD8")) {
 			return null;
@@ -398,14 +540,18 @@ class TTIFFRaster
 			}
 			$at += 2;
 			if ($marker === 0xD9) {
+				$unknown = $found;
 				return $at;
 			}
 			if ($marker === 0x01 || ($marker >= 0xD0 && $marker <= 0xD8)) {
 				continue;   // a marker that stands alone
 			}
-			$size = $at + 2 <= $length ? unpack('n', $data, $at)[1] : 0;
+			$size = $at + 2 <= $length ? ord($data[$at]) << 8 | ord($data[$at + 1]) : 0;
 			if ($size < 2 || $at + $size > $length) {
 				return null;
+			}
+			if (($marker === 0xFE || ($marker >= 0xE0 && $marker <= 0xEF)) && strspn($data, "\0", $at + 2, $size - 2) < $size - 2 && !static::isPictureSegment($marker, substr($data, $at + 2, $size - 2))) {
+				$found[] = [$at - 2, $size + 2];
 			}
 			$at += $size;
 			while ($marker === 0xDA) {
@@ -423,6 +569,25 @@ class TTIFFRaster
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * Tells whether a segment of a JPEG stream in a strip or a tile is one a decoder may
+	 * read for the picture: Adobe's APP14, which says how the colors of the scan are
+	 * stored, as it does in a JPEG file, and a JFIF header that holds nothing past its
+	 * densities, which a decoder may take the same from.  A JFIF segment with a thumbnail,
+	 * any other application segment and a comment are not.
+	 * @param int $marker The marker byte: an application marker or COM.
+	 * @param string $payload The segment's payload.
+	 * @return bool Whether the segment is the picture's.
+	 */
+	protected static function isPictureSegment(int $marker, string $payload): bool
+	{
+		return match ($marker) {
+			0xEE => strlen($payload) >= 12 && str_starts_with($payload, 'Adobe'),
+			0xE0 => strlen($payload) === 14 && str_starts_with($payload, "JFIF\0") && substr($payload, 12, 2) === "\0\0",
+			default => false,
+		};
 	}
 
 	/**
@@ -592,6 +757,13 @@ class TTIFFRaster
 	 * `SMaxSampleValue`, one value per sample or one for all, else 0.0 to 1.0.  A range
 	 * that is empty or inverted scales nothing, so it too falls back to 0.0 to 1.0.
 	 *
+	 * It is read where the caller asks for it ({@see toRgb()}): no other reader scales by
+	 * it, and ImageMagick writes in it the least and the greatest sample in units of its
+	 * own -- a picture whose brightest sample is 0.6 states 39321 -- which, read as the
+	 * range, made a picture that every other reader shows, shown nearly black.  Each value
+	 * is read as the number it is, whatever type it is stored in: a whole number as itself
+	 * and a rational as its quotient.
+	 *
 	 * There is a pair for each sample the two tags hold a value for and no more, the first
 	 * standing for every sample past them: the tags are as long as the file made them,
 	 * where the samples per pixel are a number it only states, and a pair for each of two
@@ -603,8 +775,17 @@ class TTIFFRaster
 	 */
 	protected static function sampleRange(TTIFFIfd $ifd, int $samples): array
 	{
-		$lows = array_values((array) ($ifd->getTag(340)?->getValues() ?? []));
-		$highs = array_values((array) ($ifd->getTag(341)?->getValues() ?? []));
+		$stated = static function (int $id) use ($ifd): array {
+			$tag = $ifd->getTag($id);
+			return match ($tag?->getType()) {
+				null => [],
+				TTIFFDataType::Float, TTIFFDataType::Double => array_values((array) $tag->getValues()),
+				TTIFFDataType::URational, TTIFFDataType::SRational => array_map(static fn (array $pair): float => $pair[1] === 0 ? 0.0 : $pair[0] / $pair[1], (array) $tag->getValues()),
+				default => $tag->getIntegers(),
+			};
+		};
+		$lows = $stated(340);
+		$highs = $stated(341);
 		$range = [];
 		for ($sample = 0, $named = min($samples, max(1, count($lows), count($highs))); $sample < $named; $sample++) {
 			$low = (float) ($lows[$sample] ?? $lows[0] ?? 0.0);
@@ -678,56 +859,55 @@ class TTIFFRaster
 	 * @param int $width The image width.
 	 * @param int $height The image height.
 	 * @param int $planes The plane count.
-	 * @return ?array The blocks, or null when the raster data is absent.
+	 * @return ?\Generator<int, array{data: mixed, plane: int, x: int, y: int, width: int, rows: int}>
+	 *   The blocks ({@see placeBlocks()}), or null when the raster data is absent.
 	 */
-	protected static function gatherBlocks(TTIFFIfd $ifd, array $geometry, int $width, int $height, int $planes): ?array
+	protected static function gatherBlocks(TTIFFIfd $ifd, array $geometry, int $width, int $height, int $planes): ?\Generator
 	{
-		$blocks = [];
-		$tileWidth = $geometry['tileWidth'];
-		$tileLength = $geometry['tileLength'];
-		if ($tileWidth > 0 && $tileLength > 0) {
-			$tiles = $ifd->getTag(324)?->getExternalData();
-			if ($tiles === null) {
-				return null;
-			}
-			$across = (int) ceil($width / $tileWidth);
-			$down = (int) ceil($height / $tileLength);
-			$perPlaneCount = $across * $down;
-			foreach (array_slice($tiles, 0, $perPlaneCount * $planes) as $index => $data) {   // no more than the picture has room for
-				$plane = $planes > 1 ? intdiv($index, $perPlaneCount) : 0;
-				$within = $planes > 1 ? $index % $perPlaneCount : $index;
-				$blocks[] = [
-					'data' => $data,
-					'plane' => $plane,
-					'x' => ($within % $across) * $tileWidth,
-					'y' => intdiv($within, $across) * $tileLength,
-					'width' => $tileWidth,
-					'rows' => $tileLength,
-				];
-			}
-			return $blocks;
-		}
+		$tiled = $geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0;
+		$held = $ifd->getTag($tiled ? 324 : 273)?->getExternalData();
+		return $held === null ? null : static::placeBlocks($held, $geometry, $width, $height, $planes);
+	}
 
-		$strips = $ifd->getTag(273)?->getExternalData();
-		if ($strips === null) {
-			return null;
-		}
-		$rowsPerStrip = max(1, $geometry['rowsPerStrip']);
-		$perPlaneCount = (int) ceil($height / $rowsPerStrip);
-		foreach (array_slice($strips, 0, $perPlaneCount * $planes) as $index => $data) {   // no more than the picture has room for
+	/**
+	 * Gives the strips or tiles of a raster one at a time, each with its position in it.
+	 * Nothing is made for a block until its turn comes and nothing is kept of it after:
+	 * the blocks are as many as the file holds, and a record held for each of them was
+	 * four hundred bytes a block for a strip the file gave two to.
+	 * @param array<int, mixed> $held The blocks, as the offsets field holds them.
+	 * @param array $geometry The geometry.
+	 * @param int $width The image width.
+	 * @param int $height The image height.
+	 * @param int $planes The plane count.
+	 * @return \Generator<int, array{data: mixed, plane: int, x: int, y: int, width: int, rows: int}>
+	 *   By its place among the blocks, each block the picture has room for: its data, the
+	 *   plane it supplies, where in the raster it begins, how wide it is and how many
+	 *   rows it has.
+	 */
+	protected static function placeBlocks(array $held, array $geometry, int $width, int $height, int $planes): \Generator
+	{
+		$tiled = $geometry['tileWidth'] > 0 && $geometry['tileLength'] > 0;
+		$blockWidth = $tiled ? $geometry['tileWidth'] : $width;
+		$blockRows = $tiled ? $geometry['tileLength'] : max(1, $geometry['rowsPerStrip']);
+		$across = (int) ceil($width / $blockWidth);
+		$perPlaneCount = $across * (int) ceil($height / $blockRows);
+		$index = 0;
+		foreach ($held as $data) {
+			if ($index >= $perPlaneCount * $planes) {
+				break;   // no more than the picture has room for
+			}
 			$plane = $planes > 1 ? intdiv($index, $perPlaneCount) : 0;
 			$within = $planes > 1 ? $index % $perPlaneCount : $index;
-			$y = $within * $rowsPerStrip;
-			$blocks[] = [
+			$y = intdiv($within, $across) * $blockRows;
+			yield $index++ => [
 				'data' => $data,
 				'plane' => $plane,
-				'x' => 0,
+				'x' => ($within % $across) * $blockWidth,
 				'y' => $y,
-				'width' => $width,
-				'rows' => min($rowsPerStrip, $height - $y),
+				'width' => $blockWidth,
+				'rows' => $tiled ? $blockRows : min($blockRows, $height - $y),
 			];
 		}
-		return $blocks;
 	}
 
 	/**
@@ -800,10 +980,10 @@ class TTIFFRaster
 				$geometry['fillOrder'] = 1;
 				break;
 			case 5:
-				$data = TLZWCompressor::decompress($data, $rowBytes * $rows);
+				$data = TLZWCompressor::decompressUpTo($data, $rowBytes * $rows);
 				break;
 			case 32773:
-				$data = TPackBitsCompressor::decompress($data, $rowBytes * $rows);
+				$data = TPackBitsCompressor::decompressUpTo($data, $rowBytes * $rows);
 				break;
 			default:
 				return null;
@@ -1249,10 +1429,18 @@ class TTIFFRaster
 	/**
 	 * Decodes a subsampled YCbCr raster, whose data is stored in units of
 	 * `YCbCrSubSampling` luma samples followed by one shared chroma pair.
+	 *
+	 * A unit is as large as the two factors the file states, so they are held to the
+	 * {@see SubsamplingFactors ones the format has} and the units to the
+	 * {@see TImageGraphics::assertSampleCount() sample ceiling}: a factor read as any
+	 * number made a unit of four thousand million samples out of a picture of one pixel,
+	 * and the strip was decoded to fill it.
 	 * @param TTIFFIfd $ifd The image IFD.
 	 * @param array $geometry The geometry.
 	 * @param int $width The image width.
 	 * @param int $height The image height.
+	 * @throws TIOException When the units the picture is stored in exceed
+	 *   the {@see TImageGraphics::getMaxPixels() pixel ceiling}.
 	 * @return ?string The RGB pixel bytes, or null when unsupported.
 	 */
 	protected static function decodeSubsampledYCbCr(TTIFFIfd $ifd, array $geometry, int $width, int $height): ?string
@@ -1263,8 +1451,8 @@ class TTIFFRaster
 			return null;   // the unit layout is defined for plain unsigned bytes only
 		}
 		[$hSub, $vSub] = $geometry['subsampling'];
-		if ($hSub < 1 || $vSub < 1) {
-			return null;
+		if (!in_array($hSub, self::SubsamplingFactors, true) || !in_array($vSub, self::SubsamplingFactors, true)) {
+			return null;   // a unit of any other size is one the format does not have
 		}
 		$strips = $ifd->getTag(273)?->getExternalData();
 		if ($strips === null) {
@@ -1272,8 +1460,12 @@ class TTIFFRaster
 		}
 		$unitLuma = $hSub * $vSub;
 		$unitSize = $unitLuma + 2;
-		$unitsAcross = (int) ceil($width / $hSub);
-		$unitsDown = (int) ceil($height / $vSub);
+		$unitsAcross = intdiv($width + $hSub - 1, $hSub);
+		$unitsDown = intdiv($height + $vSub - 1, $vSub);
+		// The units are what is decoded, and they reach past the picture where it is not a
+		// whole number of them: held to the ceiling as the samples of a raster are, before
+		// a byte is decoded to fill them.
+		static::GraphicsClass::assertSampleCount($unitsAcross, $unitsDown, $unitSize);
 		$needed = $unitsAcross * $unitsDown * $unitSize;
 		$data = '';
 		foreach ($strips as $strip) {
@@ -1287,8 +1479,8 @@ class TTIFFRaster
 			}
 			$decoded = match ($geometry['compression']) {
 				1 => substr($strip, 0, $room),
-				5 => TLZWCompressor::decompress($strip, $room),
-				32773 => TPackBitsCompressor::decompress($strip, $room),
+				5 => TLZWCompressor::decompressUpTo($strip, $room),
+				32773 => TPackBitsCompressor::decompressUpTo($strip, $room),
 				default => null,
 			};
 			if ($decoded === null) {

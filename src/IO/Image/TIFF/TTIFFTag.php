@@ -62,6 +62,7 @@ class TTIFFTag extends TComponent
 	 */
 	public function __construct(int $id, int $type, array|string $values = [])
 	{
+		TTIFFDataType::assertValues($type, $values);
 		$this->_id = $id;
 		$this->_type = $type;
 		$this->_values = TTIFFDataType::normalize($type, $values);
@@ -92,7 +93,7 @@ class TTIFFTag extends TComponent
 	 */
 	public function setType(int $value): void
 	{
-		TTIFFDataType::getSize($value);
+		TTIFFDataType::assertValues($value, $this->_values);
 		$this->_type = $value;
 		$this->_values = TTIFFDataType::normalize($value, $this->_values);
 	}
@@ -117,6 +118,7 @@ class TTIFFTag extends TComponent
 	 */
 	public function setValues(array|string $values): void
 	{
+		TTIFFDataType::assertValues($this->_type, $values);
 		$this->_values = TTIFFDataType::normalize($this->_type, $values);
 	}
 
@@ -137,7 +139,12 @@ class TTIFFTag extends TComponent
 			if (!TImageFile::allowsPartCount(intdiv(strlen($this->_values) * TTIFFDataType::UnpackedValueSize, TImageFile::BudgetBytesPerPart))) {
 				return [];
 			}
-			$integers = array_values(unpack('C*', $this->_values));
+			// A run at a time, into the one list: all of them at once come back under keys
+			// of their own, which was the numbers held three times over while they were read.
+			$integers = [];
+			for ($at = 0, $length = strlen($this->_values); $at < $length; $at += 4096) {
+				array_push($integers, ...unpack('C*', substr($this->_values, $at, 4096)));
+			}
 			return $this->_type === TTIFFDataType::SByte
 				? array_map(static fn (int $value): int => $value > 0x7F ? $value - 0x100 : $value, $integers)
 				: $integers;
