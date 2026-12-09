@@ -11,6 +11,7 @@
 namespace Prado\IO\Image\GIF;
 
 use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\TComponent;
 
 /**
@@ -72,12 +73,14 @@ class TGIFExtension extends TComponent
 	private bool $_isRaw = false;
 
 	/**
-	 * @param int $label The extension label. Default {@see TGIFBlockType::CommentLabel}.
+	 * @param int $label The extension label (0-255). Default {@see TGIFBlockType::CommentLabel}.
 	 * @param array<int, string> $subBlocks The data sub-blocks. Default none.
+	 * @throws TInvalidDataValueException When the label does not fit its byte.
 	 */
 	final public function __construct(int $label = TGIFBlockType::CommentLabel, array $subBlocks = [])
 	{
-		$this->_label = $label & 0xFF;
+		TGIFFrame::assertFieldRange('extension label', $label, 0xFF);
+		$this->_label = $label;
 		$this->_subBlocks = array_values($subBlocks);
 		parent::__construct();
 	}
@@ -93,11 +96,13 @@ class TGIFExtension extends TComponent
 
 	/**
 	 * Sets the extension label.
-	 * @param int $value The label.
+	 * @param int $value The label (0-255).
+	 * @throws TInvalidDataValueException When the label does not fit its byte.
 	 */
 	public function setLabel(int $value): void
 	{
-		$this->_label = $value & 0xFF;
+		TGIFFrame::assertFieldRange('extension label', $value, 0xFF);
+		$this->_label = $value;
 	}
 
 	/**

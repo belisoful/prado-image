@@ -100,8 +100,9 @@ class TGIFFrame extends TComponent
 	private int $_minCodeSize = 8;
 
 	/**
-	 * @var ?array{0: int, 1: string, 2: int, 3: int} Where the picture ends in the image
-	 *   data ({@see TGIFLZWCompressor::measure()}), once it has been looked for.
+	 * @var ?array{0: int, 1: string, 2: int, 3: int, 4: array<int, int>} Where the picture
+	 *   ends in the image data and the indexes it uses ({@see TGIFLZWCompressor::measure()}),
+	 *   once it has been looked for.
 	 */
 	private ?array $_dataEnd = null;
 
@@ -148,10 +149,14 @@ class TGIFFrame extends TComponent
 		return $this->_left;
 	}
 
-	/** @param int $value The frame's left position. */
+	/**
+	 * @param int $value The frame's left position (0-65535).
+	 * @throws TInvalidDataValueException When the position does not fit its two bytes.
+	 */
 	public function setLeft(int $value): void
 	{
-		$this->_left = $value & 0xFFFF;
+		static::assertFieldRange('frame left position', $value, 0xFFFF);
+		$this->_left = $value;
 	}
 
 	/** @return int The frame's top position on the logical screen. */
@@ -160,10 +165,14 @@ class TGIFFrame extends TComponent
 		return $this->_top;
 	}
 
-	/** @param int $value The frame's top position. */
+	/**
+	 * @param int $value The frame's top position (0-65535).
+	 * @throws TInvalidDataValueException When the position does not fit its two bytes.
+	 */
 	public function setTop(int $value): void
 	{
-		$this->_top = $value & 0xFFFF;
+		static::assertFieldRange('frame top position', $value, 0xFFFF);
+		$this->_top = $value;
 	}
 
 	/** @return int The frame width in pixels. */
@@ -172,10 +181,14 @@ class TGIFFrame extends TComponent
 		return $this->_width;
 	}
 
-	/** @param int $value The frame width in pixels. */
+	/**
+	 * @param int $value The frame width in pixels (0-65535).
+	 * @throws TInvalidDataValueException When the width does not fit its two bytes.
+	 */
 	public function setWidth(int $value): void
 	{
-		$this->_width = $value & 0xFFFF;
+		static::assertFieldRange('frame width', $value, 0xFFFF);
+		$this->_width = $value;
 		$this->_dataEnd = null;
 	}
 
@@ -185,10 +198,14 @@ class TGIFFrame extends TComponent
 		return $this->_height;
 	}
 
-	/** @param int $value The frame height in pixels. */
+	/**
+	 * @param int $value The frame height in pixels (0-65535).
+	 * @throws TInvalidDataValueException When the height does not fit its two bytes.
+	 */
 	public function setHeight(int $value): void
 	{
-		$this->_height = $value & 0xFFFF;
+		static::assertFieldRange('frame height', $value, 0xFFFF);
+		$this->_height = $value;
 		$this->_dataEnd = null;
 	}
 
@@ -240,10 +257,14 @@ class TGIFFrame extends TComponent
 		return $this->_descriptorSpare;
 	}
 
-	/** @param int $value The reserved bits (0x18) and the size bits of a table that is not there (0x07). */
+	/**
+	 * @param int $value The reserved bits (0x18) and the size bits of a table that is not there (0x07).
+	 * @throws TInvalidDataValueException When the value sets a bit outside those five.
+	 */
 	public function setDescriptorSpare(int $value): void
 	{
-		$this->_descriptorSpare = $value & 0x1F;
+		static::assertFieldRange('descriptor spare bits', $value, 0x1F);
+		$this->_descriptorSpare = $value;
 	}
 
 	//
@@ -263,7 +284,8 @@ class TGIFFrame extends TComponent
 	 * Sets (or clears, when null) the local color table.  The table is padded to the
 	 * next power-of-two entry count the format can express.
 	 * @param ?string $value The table as RGB triplets, or null to use the global table.
-	 *   holds more than 256 colors.
+	 * @throws TInvalidDataValueException When the table is not whole RGB triplets, or holds
+	 *   no color or more than 256 colors.
 	 */
 	public function setLocalColorTable(?string $value): void
 	{
@@ -401,11 +423,13 @@ class TGIFFrame extends TComponent
 	/**
 	 * Sets the delay before the next frame; any non-zero delay implies a Graphic
 	 * Control Extension.
-	 * @param int $value The delay in hundredths of a second.
+	 * @param int $value The delay in hundredths of a second (0-65535).
+	 * @throws TInvalidDataValueException When the delay does not fit its two bytes.
 	 */
 	public function setDelayTime(int $value): void
 	{
-		$this->_delayTime = $value & 0xFFFF;
+		static::assertFieldRange('frame delay', $value, 0xFFFF);
+		$this->_delayTime = $value;
 		if ($this->_delayTime !== 0) {
 			$this->_hasGraphicControl = true;
 		}
@@ -481,10 +505,14 @@ class TGIFFrame extends TComponent
 		return $this->_graphicControlReserved;
 	}
 
-	/** @param int $value The reserved bits (0-7). */
+	/**
+	 * @param int $value The reserved bits (0-7).
+	 * @throws TInvalidDataValueException When the value does not fit the three bits.
+	 */
 	public function setGraphicControlReserved(int $value): void
 	{
-		$this->_graphicControlReserved = $value & 0x07;
+		static::assertFieldRange('graphic control reserved bits', $value, 0x07);
+		$this->_graphicControlReserved = $value;
 	}
 
 	//
@@ -637,7 +665,8 @@ class TGIFFrame extends TComponent
 	 * the readers of the other.  Where the reading of GD and ImageMagick does not come to
 	 * an end code with every pixel decoded and the other reading does, the data is taken
 	 * to be written for that one.
-	 * @return array{0: int, 1: string, 2: int, 3: int} What {@see TGIFLZWCompressor::measure()} answers.
+	 * @return array{0: int, 1: string, 2: int, 3: int, 4: array<int, int>} What
+	 *   {@see TGIFLZWCompressor::measure()} answers.
 	 */
 	private function measureData(): array
 	{
@@ -653,6 +682,35 @@ class TGIFFrame extends TComponent
 			}
 		}
 		return $this->_dataEnd = $end;
+	}
+
+	/**
+	 * Tells how many bytes of image data finding where the picture ends passes over: the
+	 * data run with its framing, twice for a minimum code size of 1, which is read both
+	 * ways ({@see measureData()}).  It is what measuring the frame costs, whether or not
+	 * it has been measured, so that a container that bounds the work
+	 * ({@see TGIF::setMaxLzwWork()}) counts the same for the same file.
+	 * @return int The bytes.
+	 */
+	public function getMeasureWork(): int
+	{
+		$length = $this->_dataRange?->getLength() ?? array_sum(array_map('strlen', $this->_dataSubBlocks)) + count($this->_dataSubBlocks) + 1;
+		return $this->_minCodeSize < TGIFLZWCompressor::MinMinCodeSize ? 2 * $length : $length;
+	}
+
+	/**
+	 * Lists the palette indexes the frame's pixels are drawn in, as the data decodes
+	 * them, without decoding a pixel ({@see TGIFLZWCompressor::measure()}).  The
+	 * transparent index is not among them unless a pixel is.  A frame whose data runs
+	 * out before its last pixel has pixels no code gave an index to, which decoders
+	 * fill as they choose: for it the answer is null.
+	 * @return ?array<int, int> The indexes, ascending, or null when the data does not
+	 *   draw every pixel.
+	 */
+	public function getUsedIndexes(): ?array
+	{
+		$end = $this->measureData();
+		return $end[3] >= $this->_width * $this->_height ? $end[4] : null;
 	}
 
 	/**
@@ -723,7 +781,7 @@ class TGIFFrame extends TComponent
 		static::GraphicsClass::assertPixelCount($this->_width, $this->_height);   // short data is padded to them
 		$expected = $this->_width * $this->_height;
 		// Decoding stops at the frame's own size: data that would decode to more is never held.
-		$pixels = str_pad(TGIFLZWCompressor::decompress($this->getLzwData(), $this->_minCodeSize, $expected), $expected, "\0");
+		$pixels = str_pad(TGIFLZWCompressor::decompressUpTo($this->getLzwData(), $expected, $this->_minCodeSize), $expected, "\0");
 		return $this->_interlaced ? static::deinterlace($pixels, $this->_width, $this->_height) : $pixels;
 	}
 
@@ -910,6 +968,22 @@ class TGIFFrame extends TComponent
 	//
 	// ─── Helpers ─────────────────────────────────────────────────────────────
 	//
+
+	/**
+	 * Refuses a number a field of the format cannot hold.  A field is written in the bits
+	 * the format gives it, and a number past them, or under zero, would be written as
+	 * another number: masked, a loop count of 65,536 was written as 0, which loops forever.
+	 * @param string $field What the field is, for the message.
+	 * @param int $value The number.
+	 * @param int $max The largest number the field holds; the smallest is zero.
+	 * @throws TInvalidDataValueException When the number is outside 0 to the largest.
+	 */
+	public static function assertFieldRange(string $field, int $value, int $max): void
+	{
+		if ($value < 0 || $value > $max) {
+			throw new TInvalidDataValueException('gif_field_out_of_range', $field, $value, $max);
+		}
+	}
 
 	/** @var array<int, array{int, int}> The interlace passes as [first row, row step]. */
 	protected const InterlacePasses = [[0, 8], [4, 8], [2, 4], [1, 2]];

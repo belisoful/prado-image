@@ -41,7 +41,7 @@ use Prado\Exceptions\TIOException;
  *
  * ```php
  * $lzw = TGIFLZWCompressor::compress($pixelIndexes, 8);
- * $pixels = TGIFLZWCompressor::decompress($lzw, 8);
+ * $pixels = TGIFLZWCompressor::decompress($lzw, 0, 8);
  * ```
  *
  * @author Brad Anderson <belisoful@icloud.com>
@@ -137,19 +137,40 @@ class TGIFLZWCompressor implements ICompressor
 	/**
 	 * Decompresses GIF LZW bytes produced by {@see compress()} or read from a GIF image.
 	 * The data ending without end-of-information decodes to the codes present, since some
-	 * encoders rely on the block framing alone.
+	 * encoders rely on the block framing alone.  Under the {@see ICompressor} contract, a
+	 * positive $maxLength bounds the result, and data that decodes to more is refused: the
+	 * decoding stops one byte past the bound, so it is never held.
 	 * @param string $data The LZW-encoded bytes.
+	 * @param int $maxLength The largest decoded length in bytes, or 0 or less for no limit.
+	 *   Default 0.
 	 * @param int $minCodeSize The GIF minimum code size (2..8, and the 1 some files state). Default 8.
-	 * @param ?int $maxLength The most bytes to decode — a frame's width times its height —
-	 *   so data that would decode to more is cut off there instead of held.  Null for no
-	 *   limit. Default null.
-	 * @throws TIOException When the minimum code size is out of range or the data contains a
-	 *   code beyond the dictionary (corrupt input).
+	 * @throws TIOException When the minimum code size is out of range, the data contains a
+	 *   code beyond the dictionary (corrupt input), or it decodes to more than $maxLength.
 	 * @return string The decoded pixel-index bytes.
 	 */
-	public static function decompress(string $data, int $minCodeSize = self::MaxMinCodeSize, ?int $maxLength = null): string
+	public static function decompress(string $data, int $maxLength = 0, int $minCodeSize = self::MaxMinCodeSize): string
 	{
-		$limit = $maxLength ?? PHP_INT_MAX;
+		$decoded = self::decompressUpTo($data, $maxLength > 0 ? min($maxLength, PHP_INT_MAX - 1) + 1 : PHP_INT_MAX, $minCodeSize);
+		if ($maxLength > 0 && strlen($decoded) > $maxLength) {
+			throw new TIOException('compressor_output_too_long', 'GIF LZW', $maxLength);
+		}
+		return $decoded;
+	}
+
+	/**
+	 * Decompresses GIF LZW bytes to at most a length -- a frame's width times its height --
+	 * so data that would decode to more is cut off there instead of held, and what lies
+	 * past it is no part of the picture.
+	 * @param string $data The LZW-encoded bytes.
+	 * @param int $length The most bytes to decode; none for a length under one.
+	 * @param int $minCodeSize The GIF minimum code size (2..8, and the 1 some files state). Default 8.
+	 * @throws TIOException When the minimum code size is out of range or the data contains
+	 *   a code beyond the dictionary (corrupt input) before that length.
+	 * @return string The decoded pixel-index bytes, no more than $length.
+	 */
+	public static function decompressUpTo(string $data, int $length, int $minCodeSize = self::MaxMinCodeSize): string
+	{
+		$limit = max(0, $length);
 		self::assertMinCodeSize($minCodeSize, self::MinReadCodeSize);
 		$clear = 1 << $minCodeSize;
 		$eoi = $clear + 1;
@@ -216,8 +237,8 @@ class TGIFLZWCompressor implements ICompressor
 
 	/**
 	 * Finds where GIF LZW data stops being the picture's, without decoding a pixel: only
-	 * the length of each dictionary entry is kept, so the walk costs the data once and
-	 * holds four thousand numbers.  The picture's codes end with the end-of-information
+	 * the length and the first index of each dictionary entry are kept, so the walk costs
+	 * the data once and holds eight thousand numbers.  The picture's codes end with the end-of-information
 	 * code; at a code no dictionary holds, where every decoder stops; or once they have
 	 * decoded every pixel the frame has, after which a decoder reads no more.  What follows
 	 * in the data is read by none of them.
@@ -227,6 +248,11 @@ class TGIFLZWCompressor implements ICompressor
 	 * where the picture ends: it is cut at the bit the last code of the picture ends on,
 	 * and the bytes to put there -- the rest of that byte, and the end-of-information code
 	 * at the width a decoder is reading by then -- are given with the length.
+	 *
+	 * The palette indexes the picture uses are found on the way.  An entry is the entry
+	 * before it with the first index of the code after it, so every index a code decodes
+	 * to is the first index of a code decoded at or before it: the indexes the picture
+	 * uses are the first indexes of its codes, which the walk keeps for each entry.
 	 * @param iterable<string>|string $data The LZW-encoded bytes, whole or as the run of
 	 *   pieces they are held in (a frame's data sub-blocks), which are never joined.
 	 * @param int $minCodeSize The GIF minimum code size (2..8, and the 1 some files state). Default 8.
@@ -238,10 +264,11 @@ class TGIFLZWCompressor implements ICompressor
 	 *   of GD, ImageMagick and {@see decompress()}.
 	 * @throws TIOException When the minimum code size is out of range.
 	 * @throws TInvalidDataTypeException When a piece of the data is not a string.
-	 * @return array{0: int, 1: string, 2: int, 3: int} How many leading bytes of the data
-	 *   are the picture's, the bytes that end the data when written after them ('' where
-	 *   it ends itself there, or simply runs out), the length of all the data, and how
-	 *   many bytes the codes before that end decode to.
+	 * @return array{0: int, 1: string, 2: int, 3: int, 4: array<int, int>} How many
+	 *   leading bytes of the data are the picture's, the bytes that end the data when
+	 *   written after them ('' where it ends itself there, or simply runs out), the length
+	 *   of all the data, how many bytes the codes before that end decode to, and the
+	 *   palette indexes those bytes are, in ascending order.
 	 */
 	public static function measure(iterable|string $data, int $minCodeSize = self::MaxMinCodeSize, ?int $maxLength = null, bool $widensAtFirst = false): array
 	{
@@ -252,7 +279,10 @@ class TGIFLZWCompressor implements ICompressor
 		$width = $minCodeSize + 1;
 		$next = $clear + 2;
 		$lengths = [];     // the length of each entry the dictionary has gained since the last clear
+		$heads = [];       // the first index of each of those entries
 		$prev = 0;         // the length of the entry decoded last; none since the last clear
+		$prevHead = 0;     // the first index of the entry decoded last
+		$used = [];        // the indexes the codes so far decode to
 		$out = 0;          // the pixels decoded
 		$buf = 0;
 		$cnt = 0;
@@ -293,23 +323,37 @@ class TGIFLZWCompressor implements ICompressor
 						$keep = $cut ?? self::endAt($at, $width, $eoi, $piece, $base, $tail);
 						break;
 					}
-					// The one code not yet defined is the encoder's just-added entry.
-					$length = $code < $clear ? 1 : ($code < $next ? $lengths[$code] : $prev + 1);
+					// The one code not yet defined is the encoder's just-added entry, which begins
+					// as the entry before it does.
+					if ($code < $clear) {
+						$length = 1;
+						$head = $code;
+					} elseif ($code < $next) {
+						$length = $lengths[$code];
+						$head = $heads[$code];
+					} else {
+						$length = $prev + 1;
+						$head = $prevHead;
+					}
 					$out += $length;
+					$used[$head] = true;
 					if ($prev > 0 && $next < (1 << self::MaxCodeSize)) {   // a full dictionary defers to the next clear
-						$lengths[$next++] = $prev + 1;
+						$lengths[$next] = $prev + 1;
+						$heads[$next++] = $prevHead;
 					}
 					if (($prev > 0 || $widensAtFirst) && $next >= (1 << $width) && $width < self::MaxCodeSize) {
 						$width++;
 					}
 					$prev = $length;
+					$prevHead = $head;
 					$past = $out >= $limit;
 				}
 			}
 			$base += $n;
 			$tail = substr($tail . $piece, -2);
 		}
-		return [...($keep ?? [$base, '']), $base, $out];
+		ksort($used);
+		return [...($keep ?? [$base, '']), $base, $out, array_keys($used)];
 	}
 
 	/**

@@ -182,6 +182,26 @@ class TGIF extends TImageFile
 	protected const ReadPiece = 0x10000;
 
 	/**
+	 * @var int The bytes of image data that are measured in one report or scrub of a file,
+	 *   unless {@see setMaxLzwWork()} says another number.  Where the picture of a frame
+	 *   ends in its data is found by passing over its codes
+	 *   ({@see TGIFLZWCompressor::measure()}), at the most 0.17 microseconds a byte where
+	 *   that was measured, for data of nothing but clear codes, and 0.1 for a picture:
+	 *   this many is three seconds at the worst, and a hundred frames of 480 by 360 in
+	 *   under two.
+	 */
+	public const MaxLzwWork = 1 << 24;
+
+	/** @var ?int The {@see TPrivacyCategory} flags of the scrub or the report in hand; null outside one. */
+	private ?int $_asked = null;
+
+	/** @var ?int The bytes of image data one report or scrub measures; null for {@see MaxLzwWork}. */
+	private ?int $_maxLzwWork = null;
+
+	/** @var int How many frames the report in hand did not measure, being past the work the file is given. */
+	private int $_overLzwWork = 0;
+
+	/**
 	 * Returns the format name.
 	 * @return string Always 'GIF'.
 	 */
@@ -306,10 +326,14 @@ class TGIF extends TImageFile
 		return $this->_colorResolution;
 	}
 
-	/** @param int $value The color resolution bits (0-7). */
+	/**
+	 * @param int $value The color resolution bits (0-7).
+	 * @throws TInvalidDataValueException When the value does not fit the three bits.
+	 */
 	public function setColorResolution(int $value): void
 	{
-		$this->_colorResolution = $value & 0x07;
+		static::FrameClass::assertFieldRange('color resolution', $value, 0x07);
+		$this->_colorResolution = $value;
 	}
 
 	/** @return bool Whether the global color table is sorted by importance. */
@@ -337,11 +361,41 @@ class TGIF extends TImageFile
 	 * Sets (or clears, when null) the global color table, padded to the next
 	 * power-of-two entry count.
 	 * @param ?string $value The table as RGB triplets, or null to drop it.
-	 * @throws TInvalidDataValueException When the table is not whole RGB triplets or is oversized.
+	 * @throws TInvalidDataValueException When the table is not whole RGB triplets, or holds
+	 *   no color or more than 256 colors.
 	 */
 	public function setGlobalColorTable(?string $value): void
 	{
 		$this->_globalColorTable = $value === null ? null : TGIFFrame::normalizeColorTable($value);
+	}
+
+	/**
+	 * Returns how much image data one report or scrub of the file measures: the bytes of
+	 * the frames' data, counted as {@see TGIFFrame::getMeasureWork()} counts them.
+	 * @return int The bytes.
+	 */
+	public function getMaxLzwWork(): int
+	{
+		return $this->_maxLzwWork ?? static::MaxLzwWork;
+	}
+
+	/**
+	 * Sets how much image data one report or scrub of the file measures.  Where the
+	 * picture of a frame ends, and which colors it is drawn in, is told only by passing
+	 * over the codes of its data: the frames are measured in the order they stand, and
+	 * one that would pass this number is not.  It is reported as `image data not
+	 * measured` and kept, with whatever follows the end of its picture, and the colors
+	 * of its table are taken to be all in use.  A caller with long animations and the
+	 * time for them gives more, PHP_INT_MAX for any amount; zero measures no frame.
+	 * @param ?int $value The bytes, or null for {@see MaxLzwWork}.
+	 * @throws TInvalidDataValueException When the number is under zero.
+	 */
+	public function setMaxLzwWork(?int $value): void
+	{
+		if ($value !== null && $value < 0) {
+			throw new TInvalidDataValueException('gif_lzw_work_invalid', $value);
+		}
+		$this->_maxLzwWork = $value;
 	}
 
 	/** @return int The background color index. */
@@ -350,10 +404,14 @@ class TGIF extends TImageFile
 		return $this->_backgroundIndex;
 	}
 
-	/** @param int $value The background color index (0-255). */
+	/**
+	 * @param int $value The background color index (0-255).
+	 * @throws TInvalidDataValueException When the index does not fit its byte.
+	 */
 	public function setBackgroundIndex(int $value): void
 	{
-		$this->_backgroundIndex = $value & 0xFF;
+		static::FrameClass::assertFieldRange('background color index', $value, 0xFF);
+		$this->_backgroundIndex = $value;
 	}
 
 	/** @return int The pixel aspect ratio field. */
@@ -362,21 +420,29 @@ class TGIF extends TImageFile
 		return $this->_aspectRatio;
 	}
 
-	/** @param int $value The pixel aspect ratio field (0-255). */
+	/**
+	 * @param int $value The pixel aspect ratio field (0-255).
+	 * @throws TInvalidDataValueException When the value does not fit its byte.
+	 */
 	public function setAspectRatio(int $value): void
 	{
-		$this->_aspectRatio = $value & 0xFF;
+		static::FrameClass::assertFieldRange('pixel aspect ratio', $value, 0xFF);
+		$this->_aspectRatio = $value;
 	}
 
 	/**
 	 * Sets the logical screen size, the canvas every frame is placed on.
-	 * @param int $width The screen width in pixels.
-	 * @param int $height The screen height in pixels.
+	 * @param int $width The screen width in pixels (0-65535).
+	 * @param int $height The screen height in pixels (0-65535).
+	 * @throws TInvalidDataValueException When either does not fit its two bytes; the size
+	 *   is left as it was.
 	 */
 	public function setScreenSize(int $width, int $height): void
 	{
-		$this->setWidthDirect($width & 0xFFFF);
-		$this->setHeightDirect($height & 0xFFFF);
+		static::FrameClass::assertFieldRange('screen width', $width, 0xFFFF);
+		static::FrameClass::assertFieldRange('screen height', $height, 0xFFFF);
+		$this->setWidthDirect($width);
+		$this->setHeightDirect($height);
 	}
 
 	//
@@ -590,9 +656,65 @@ class TGIF extends TImageFile
 	}
 
 	/**
+	 * Removes identifying information from the whole file ({@see TImageFile::clearPrivateData()}).
+	 * The flags are noted for as long as the scrub lasts, so that it does only the work
+	 * they ask for: the image data is measured only for {@see TPrivacyCategory::UnknownBlock}.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
+	 * @return int The number of carriers, records and blocks removed.
+	 */
+	public function clearPrivateData(int $types = TPrivacyCategory::All): int
+	{
+		$this->_asked = $types;
+		try {
+			return parent::clearPrivateData($types);
+		} finally {
+			$this->_asked = null;
+		}
+	}
+
+	/**
+	 * Reports what the file holds that the library does not read
+	 * ({@see TImageFile::getUnreadData()}), and the frames it did not measure: those past
+	 * the image data that one report measures ({@see setMaxLzwWork()}).  That is reported
+	 * and not removed, being the picture: what such a frame holds after its picture, if
+	 * anything, stays, and so do the colors of the table it uses.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name, with what it is and its size.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$this->_asked = $types;
+		$this->takeOverLzwWork();
+		try {
+			$unread = parent::getUnreadData($types);
+		} finally {
+			$this->_asked = null;
+		}
+		$over = $this->takeOverLzwWork();
+		if ($over > 0) {
+			$unread['image data not measured'] = sprintf('%1$d frame%2$s past the %3$d bytes of image data that are measured in one file, which setMaxLzwWork() raises: kept, with whatever follows the end of %4$s picture and every color of %4$s table', $over, $over === 1 ? '' : 's', $this->getMaxLzwWork(), $over === 1 ? 'its' : 'their');
+		}
+		return $unread;
+	}
+
+	/**
+	 * Answers how many frames the last measuring passed over for the work they would
+	 * have cost, and forgets it: the count is of one report.
+	 * @return int The count.
+	 */
+	private function takeOverLzwWork(): int
+	{
+		$over = $this->_overLzwWork;
+		$this->_overLzwWork = 0;
+		return $over;
+	}
+
+	/**
 	 * Finds what a GIF holds that this class does not read: the bytes after the trailer,
-	 * the extensions that are, or may be, metadata ({@see classifyUnreadBlocks()}), and
-	 * what the blocks that stay hold past their definitions ({@see findExcess()}).
+	 * the extensions that are, or may be, metadata ({@see classifyUnreadBlocks()}), what
+	 * the blocks that stay hold past their definitions ({@see findExcess()}), and the
+	 * colors of a table no pixel is drawn in ({@see findUnusedColors()}), which are zeroed
+	 * where they lie: the table keeps its length, and every index its place.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
 	 *   it is and how much, and a function that removes it.
 	 */
@@ -624,22 +746,125 @@ class TGIF extends TImageFile
 				$this->setBlocks(array_filter($this->_blocks, static fn ($block): bool => !isset($blocks[spl_object_id($block)])));
 			}];
 		}
+		// The frames are measured only for a report or a scrub of what lies past the
+		// picture, and only as far as the work the file is given reaches.
+		$measured = $this->_asked === null || ($this->_asked & TPrivacyCategory::UnknownBlock) ? $this->findMeasuredFrames() : [];
 		$kinds = [];
-		foreach ($this->findExcess($whole) as [$name, $noun, $what, $bytes]) {
+		foreach ($this->findExcess($whole, $measured) as [$name, $noun, $what, $bytes]) {
 			$kinds[$name] ??= [$noun, $what, 0, 0];
 			$kinds[$name][2]++;
 			$kinds[$name][3] += $bytes;
 		}
 		foreach ($kinds as $name => [$noun, $what, $count, $bytes]) {
-			$found[$name] = [TPrivacyCategory::UnknownBlock, self::describeUnread($count, $noun, $bytes, $what), function () use ($name): void {
-				foreach ($this->findExcess($this->classifyUnreadBlocks()) as [$kind, , , , $remove]) {
+			$found[$name] = [TPrivacyCategory::UnknownBlock, self::describeUnread($count, $noun, $bytes, $what), function () use ($name, $measured): void {
+				foreach ($this->findExcess($this->classifyUnreadBlocks(), $measured) as [$kind, , , , $remove]) {
 					if ($kind === $name) {
 						$remove();
 					}
 				}
 			}];
 		}
+		$unused = $this->findUnusedColors($measured);
+		if ($unused !== []) {
+			$entries = array_sum(array_map(static fn (array $table): int => count($table[1]), $unused));
+			$found['colors no pixel uses'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($unused), 'color table', 3 * $entries, sprintf('%d entr%s that no pixel of the picture is drawn in, nor the background or a transparent color named', $entries, $entries === 1 ? 'y' : 'ies')),
+				function () use ($unused): void {
+					foreach ($unused as [$frame, $indexes]) {
+						$table = $frame === null ? (string) $this->_globalColorTable : (string) $frame->getLocalColorTable();
+						foreach ($indexes as $index) {
+							$table = substr_replace($table, "\0\0\0", 3 * $index, 3);
+						}
+						if ($frame === null) {
+							$this->_globalColorTable = $table;
+						} else {
+							$frame->setLocalColorTable($table);
+						}
+					}
+				},
+			];
+		}
 		return $found;
+	}
+
+	/**
+	 * Says which frames are measured: in the order they stand, each whose data the work
+	 * left to the file still covers ({@see getMaxLzwWork()}).  The ones past it are
+	 * counted for {@see getUnreadData()}.
+	 * @return array<int, TGIFFrame> The frames, by their object ids.
+	 */
+	protected function findMeasuredFrames(): array
+	{
+		$measured = [];
+		$this->_overLzwWork = 0;
+		$work = $this->getMaxLzwWork();   // one for the file: every frame draws on it
+		foreach ($this->getFrames() as $frame) {
+			$cost = $frame->getMeasureWork();
+			if ($cost > $work) {
+				$this->_overLzwWork++;
+				continue;
+			}
+			$work -= $cost;
+			$measured[spl_object_id($frame)] = $frame;
+		}
+		return $measured;
+	}
+
+	/**
+	 * Finds the entries of the color tables that no pixel is drawn in.  A table is the
+	 * colors a picture may use, and an entry none of its pixels is drawn in is shown by
+	 * no decoder: it can hold any three bytes at all.  The global table is judged by
+	 * every frame that has no table of its own, with the background color, and each
+	 * local table by its frame, and a transparent index counts as used in the table it
+	 * names a color of.  A table is judged only where each frame that uses it was
+	 * measured and draws every one of its pixels; and entries already zero hold nothing.
+	 * @param array<int, TGIFFrame> $measured The frames that are measured, by their object ids.
+	 * @return array<int, array{0: ?TGIFFrame, 1: array<int, int>}> For each table with such
+	 *   entries, the frame it is the local table of, or null for the global table, and the
+	 *   indexes of those entries.
+	 */
+	private function findUnusedColors(array $measured): array
+	{
+		$unused = [];
+		$global = $this->_globalColorTable === null ? null : [$this->_backgroundIndex => true];
+		foreach ($this->getFrames() as $frame) {
+			$local = $frame->getLocalColorTable();
+			if ($local === null && $global === null) {
+				continue;
+			}
+			$indexes = isset($measured[spl_object_id($frame)]) ? $frame->getUsedIndexes() : null;
+			$used = $indexes === null ? null : array_fill_keys($indexes, true);
+			if ($used !== null && ($transparent = $frame->getTransparentIndex()) !== null) {
+				$used[$transparent] = true;
+			}
+			if ($local === null) {
+				$global = $used === null ? null : $global + $used;
+			} elseif ($used !== null && ($entries = self::unusedEntries($local, $used)) !== []) {
+				$unused[] = [$frame, $entries];
+			}
+		}
+		if ($global !== null && ($entries = self::unusedEntries((string) $this->_globalColorTable, $global)) !== []) {
+			array_unshift($unused, [null, $entries]);
+		}
+		return $unused;
+	}
+
+	/**
+	 * Lists the entries of a color table that are not used and hold a color other than black.
+	 * @param string $table The table as RGB triplets.
+	 * @param array<int, bool> $used The indexes that are used, as keys.
+	 * @return array<int, int> The indexes of the entries that are not, ascending.
+	 */
+	private static function unusedEntries(string $table, array $used): array
+	{
+		$entries = [];
+		for ($index = 0, $count = intdiv(strlen($table), 3); $index < $count; $index++) {
+			if (!isset($used[$index]) && substr($table, 3 * $index, 3) !== "\0\0\0") {
+				$entries[] = $index;
+			}
+		}
+		return $entries;
 	}
 
 	/**
@@ -742,11 +967,14 @@ class TGIF extends TImageFile
 	 * each is an unknown block, and removing it writes the block as its definition has it.
 	 * @param array<int, mixed> $whole The blocks a scrub removes whole
 	 *   ({@see classifyUnreadBlocks()}), which are not looked into.
+	 * @param array<int, TGIFFrame> $measured The frames whose image data is measured, by
+	 *   their object ids ({@see findMeasuredFrames()}); what follows the picture of any
+	 *   other is not looked for.
 	 * @return array<int, array{0: string, 1: string, 2: string, 3: int, 4: \Closure}> For
 	 *   each: the name of its kind, what one block of that kind is called, what the bytes
 	 *   are, how many there are, and a function that removes them.
 	 */
-	protected function findExcess(array $whole): array
+	protected function findExcess(array $whole, array $measured): array
 	{
 		$excess = [];
 		$profile = $this->getApplicationExtension(self::ICCIdentity);
@@ -755,7 +983,7 @@ class TGIF extends TImageFile
 				if (($bytes = $block->getGraphicControlExcess()) > 0) {
 					$excess[] = ['graphic control extensions longer than the format defines', 'extension', 'past the four bytes that say how a frame is shown', $bytes, static fn () => $block->setGraphicControlSubBlocks(null)];
 				}
-				if (($bytes = $block->getDataExcess()) > 0) {
+				if (isset($measured[spl_object_id($block)]) && ($bytes = $block->getDataExcess()) > 0) {
 					$excess[] = ['bytes after the image data', 'frame', 'in the sub-blocks of the picture, past where it ends', $bytes, static fn () => $block->trimData()];
 				}
 				continue;
@@ -825,10 +1053,15 @@ class TGIF extends TImageFile
 	/**
 	 * Sets (or removes, when null) the animation loop count, written as the
 	 * NETSCAPE2.0 application extension ahead of the first frame.
-	 * @param ?int $value The loop count (0 meaning forever), or null to play once.
+	 * @param ?int $value The loop count (0 meaning forever, up to 65535), or null to play once.
+	 * @throws TInvalidDataValueException When the count does not fit its two bytes: written
+	 *   masked, 65,536 loops were none, which loops forever.
 	 */
 	public function setLoopCount(?int $value): void
 	{
+		if ($value !== null) {
+			static::FrameClass::assertFieldRange('loop count', $value, 0xFFFF);
+		}
 		$existing = $this->getApplicationExtension(self::NetscapeIdentity);
 		if ($value === null) {
 			if ($existing !== null) {
@@ -838,7 +1071,7 @@ class TGIF extends TImageFile
 			}
 			return;
 		}
-		$data = "\x01" . pack('v', $value & 0xFFFF);
+		$data = "\x01" . pack('v', $value);
 		if ($existing !== null) {
 			$existing->setSubBlocks([self::NetscapeIdentity, $data]);
 			return;
@@ -1509,6 +1742,7 @@ class TGIF extends TImageFile
 			}
 			$image = Prado::createComponent(static::class);
 			$image->parseStream($stream);
+			$image->setSource($stream);
 			return $image;
 		});
 	}
@@ -1560,7 +1794,12 @@ class TGIF extends TImageFile
 				// The label and the chain of sub-blocks after it, which is all any extension
 				// is: the reader of the whole file then tells a raw packet from one in
 				// sub-blocks, so the two readers cannot tell them differently.
+				// Each sub-block is counted as it is read, so that a chain of one-byte sub-blocks
+				// is refused by the part ceiling before it is all read; the count is given back
+				// for the extension to take as its own, which counts them again.
+				$counted = $this->_subBlockCount;
 				$body = $this->readOrRefuse($stream, 1, 'an extension block is truncated') . $this->readSubBlockChain($stream);
+				$this->_subBlockCount = $counted;
 				$this->parseExtension(chr(TGIFBlockType::ExtensionIntroducer) . $body, 0, $pending);
 				continue;
 			}
@@ -1593,15 +1832,27 @@ class TGIF extends TImageFile
 		}
 		$this->parseCodeSize($frame, ord($this->readOrRefuse($stream, 1, 'the image data is missing its minimum code size')));
 		$runStart = $stream->tell();
-		// Each data sub-block is stepped over without being read.
-		for ($at = $runStart; ($size = ord($this->readOrRefuse($stream, 1, 'a data sub-block chain is unterminated'))) !== 0; $stream->seek($at)) {
-			$at += 1 + $size;
+		// Each data sub-block is stepped over without being kept: the run is read a piece
+		// at a time and only its length bytes looked at.  Read a sub-block at a time, a
+		// run of one-byte sub-blocks cost two reads for every two bytes of the file.
+		$at = $runStart;   // where the next length byte lies
+		do {
+			$stream->seek($at);
+			$piece = TStreamHelper::copyToString($stream, static::ReadPiece);
+			if ($piece === '') {
+				throw new TIOException('gif_invalid', 'a data sub-block chain is unterminated');
+			}
+			$base = $at;
+			$end = strlen($piece);
+			for ($i = 0; $i < $end && ($size = ord($piece[$i])) !== 0; $i += 1 + $size);
+			$at = $base + $i;
 			if ($at > $length) {
 				throw new TIOException('gif_invalid', 'a data sub-block runs past the end of the data');
 			}
-		}
+		} while ($i >= $end);
+		$stream->seek($at + 1);   // past the terminator
 		$this->countPart();
-		$frame->setDeferredData(new TSourceRange($stream, $runStart, $stream->tell() - $runStart));
+		$frame->setDeferredData(new TSourceRange($stream, $runStart, $at + 1 - $runStart));
 		$this->addParsedFrame($frame, $pending);
 	}
 
@@ -1639,23 +1890,38 @@ class TGIF extends TImageFile
 	}
 
 	/**
-	 * Reads a sub-block chain (length-prefixed blocks ended by a zero block) verbatim.
+	 * Reads a sub-block chain (length-prefixed blocks ended by a zero block) verbatim, a
+	 * piece of the source at a time.  The sub-blocks of each piece are counted as parts,
+	 * as the reader of the whole file counts them, and held, before the next piece is
+	 * read: counted only once the chain was read, and read a sub-block at a time, fourteen
+	 * megabytes of one-byte sub-blocks took twenty seconds before the ceiling refused them.
 	 * @param StreamInterface $stream The source.
+	 * @throws TIOException When the source ends inside the chain, or the GIF holds more
+	 *   parts than its ceiling and what is held allow.
 	 * @return string The chain bytes, including the terminating zero.
 	 */
 	private function readSubBlockChain(StreamInterface $stream): string
 	{
-		$out = '';
+		$start = $stream->tell();
+		$chain = '';
+		$at = 0;   // where the next length byte lies in what has been read
+		$end = 0;
 		do {
-			$sizeByte = $this->readOrRefuse($stream, 1, 'a data sub-block chain is unterminated');
-			$out .= $sizeByte;
-			$size = ord($sizeByte);
-			if ($size !== 0) {
-				$this->hold($size + 1);
-				$out .= $this->readOrRefuse($stream, $size, 'a data sub-block runs past the end of the data');
+			$piece = TStreamHelper::copyToString($stream, static::ReadPiece);
+			if ($piece === '') {
+				throw new TIOException('gif_invalid', $at < $end ? 'a data sub-block runs past the end of the data' : 'a data sub-block chain is unterminated');
 			}
-		} while ($size !== 0);
-		return $out;
+			$chain .= $piece;
+			// The whole sub-blocks read so far are counted, and held, before more is read.
+			$end = strlen($chain);
+			$from = $at;
+			for (; $at < $end && ($size = ord($chain[$at])) !== 0 && $at + $size < $end; $at += 1 + $size) {
+				$this->_subBlockCount++;
+			}
+			$this->hold($at - $from);
+		} while ($at >= $end || $chain[$at] !== "\x00");
+		$stream->seek($start + $at + 1);   // the bytes read past the terminator are the next block's
+		return substr($chain, 0, $at + 1);
 	}
 
 	/**
@@ -1707,6 +1973,7 @@ class TGIF extends TImageFile
 			if (!$target instanceof StreamInterface) {
 				throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
 			}
+			static::assertNotSource($target, $this->getSource());
 			$written = static::writeBytes($target, $this->headerBytes());
 			$controls = $this->placeGraphicControls();
 			foreach ($this->_blocks as $index => $block) {
