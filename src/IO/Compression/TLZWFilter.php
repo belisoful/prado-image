@@ -11,7 +11,9 @@
 namespace Prado\IO\Compression;
 
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Filter\TStreamCodecFilter;
+use Prado\IO\Image\TPNG;
 
 /**
  * TLZWFilter class.
@@ -37,8 +39,15 @@ use Prado\IO\Filter\TStreamCodecFilter;
  * The decoding direction takes one attach-time parameter, `maxLength`: the most bytes it
  * decodes, after which the data counts as ended.  A few bytes of compressed data can
  * stand for megabytes, and a caller that reads a stream to its end has no other limit to
- * set.  Parameters the filter cannot use are refused when it is attached, with an
- * exception, and the stream is then read and written as if the filter had never been.
+ * set.  Attached without one, it decodes no more than the
+ * {@see TPNG::getMaxInflatedSize() inflation ceiling} the memory budget gives, and data
+ * that goes on past that is refused with a {@see TIOException} rather than cut short:
+ * PHP hands a read filter what its source gives a read at a time, and what a few
+ * kilobytes of it decode to is held whole, as one bucket, before the caller reads a byte
+ * of it -- 5 KB decoded to 28 MB, past a memory limit of 32 MB, however little the caller
+ * read at a time.  Bounded so, no bucket holds more than the ceiling.  Parameters the
+ * filter cannot use are refused when it is attached, with an exception, and the stream
+ * is then read and written as if the filter had never been.
  *
  * ```php
  * $s->appendFilter(TLZWFilter::DecodeName, STREAM_FILTER_READ, ['maxLength' => $rowBytes * $rows]);
@@ -59,11 +68,22 @@ class TLZWFilter extends TStreamCodecFilter
 	public const DecodeName = 'prado.lzw.decode';
 
 	/**
-	 * @var ?IStreamCodec The engine for this instance's direction (set from the filter name).  Null in a filter that
-	 *   refused its parameters: PHP attaches a filter whose {@see onCreate()} throws, and
-	 *   hands back no handle to remove it with.
+	 * @var string The class whose {@see TPNG::getMaxInflatedSize() inflation ceiling}
+	 *   bounds a decode attached without a `maxLength`.
 	 */
-	private ?IStreamCodec $_codec = null;
+	public const PngClass = TPNG::class;
+
+	/**
+	 * @var IStreamCodec The engine for this instance's direction (set from the filter name).
+	 *   A filter that refuses its parameters is not attached, and has none.
+	 */
+	private IStreamCodec $_codec;
+
+	/** @var ?int The most bytes a decode attached without a `maxLength` gives, or null. */
+	private ?int $_ceiling = null;
+
+	/** @var int The bytes the decode has given so far. */
+	private int $_decoded = 0;
 
 	/**
 	 * Returns the default (encode) filter name.
@@ -90,14 +110,21 @@ class TLZWFilter extends TStreamCodecFilter
 
 	/**
 	 * Picks the engine from the filter name when PHP creates the filter, and gives the
-	 * decoder the ceiling the attach-time parameters state.
+	 * decoder the length the attach-time parameters state, or else the inflation ceiling
+	 * and one byte more, which is how it is known that the data goes on past it.  A
+	 * refusal thrown from here is held by the framework and rethrown by the attach, and
+	 * the filter is not attached.
 	 * @throws TInvalidDataValueException When the parameters are not ones the filter takes.
 	 * @return bool Always true.
 	 */
-	public function onCreate(): bool
+	protected function create(): bool
 	{
 		$limit = $this->readLimit();
 		if ($this->filtername === static::DecodeName) {
+			if ($limit === null) {
+				$this->_ceiling = static::PngClass::getMaxInflatedSize();
+				$limit = min($this->_ceiling, PHP_INT_MAX - 1) + 1;
+			}
 			$this->_codec = TLZWCompressor::decoder($limit);
 			return true;
 		}
@@ -134,21 +161,38 @@ class TLZWFilter extends TStreamCodecFilter
 	/**
 	 * Feeds a chunk to the engine.
 	 * @param string $data The input chunk.
+	 * @throws TIOException When a decode attached without a `maxLength` passes the
+	 *   inflation ceiling.
 	 * @return string The transformed bytes produced from this chunk.
 	 */
 	protected function process(string $data): string
 	{
-		// A filter that refused its parameters is still on the stream, and passes the
-		// bytes on as they are: the caller was told it is not there.
-		return $this->_codec === null ? $data : $this->_codec->add($data);
+		return $this->bounded($this->_codec->add($data));
 	}
 
 	/**
 	 * Flushes the engine's trailing state when the stream closes.
+	 * @throws TIOException When a decode attached without a `maxLength` passes the
+	 *   inflation ceiling.
 	 * @return string The final bytes.
 	 */
 	protected function finish(): string
 	{
-		return $this->_codec === null ? '' : $this->_codec->finish();
+		return $this->bounded($this->_codec->finish());
+	}
+
+	/**
+	 * Counts what the decode has given against the inflation ceiling it was attached
+	 * under, if any.
+	 * @param string $bytes What the engine gave.
+	 * @throws TIOException When the decode has given more than the ceiling.
+	 * @return string The bytes.
+	 */
+	private function bounded(string $bytes): string
+	{
+		if ($this->_ceiling !== null && ($this->_decoded += strlen($bytes)) > $this->_ceiling) {
+			throw new TIOException('compressionfilter_output_too_long', $this->filtername, $this->_ceiling);
+		}
+		return $bytes;
 	}
 }

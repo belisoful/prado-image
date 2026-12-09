@@ -100,11 +100,13 @@ class TImageGraphics
 	/**
 	 * Sets the pixel ceiling.  Raise it, with the memory limit, to decode a larger scan.
 	 * @param ?int $pixels The ceiling in pixels, or null to leave it to the
-	 *   {@see TImageFile::getMemoryBudget() memory budget} again.  Zero or less refuses
-	 *   every raster.
+	 *   {@see TImageFile::getMemoryBudget() memory budget} again.  Zero refuses every
+	 *   raster.
+	 * @throws TInvalidDataValueException When the ceiling is negative.
 	 */
 	public static function setMaxPixels(?int $pixels): void
 	{
+		TImageFile::assertCeiling($pixels, 'pixel');
 		self::$_maxPixels = $pixels;
 	}
 
@@ -140,11 +142,13 @@ class TImageGraphics
 	 * Sets the ceiling on a picture a graphics library decodes.  Raise it, with the memory
 	 * the machine has, to decode a larger photograph.
 	 * @param ?int $pixels The ceiling in pixels, or null to leave it to the
-	 *   {@see TImageFile::getMemoryBudget() memory budget} again.  Zero or less refuses
-	 *   every picture.
+	 *   {@see TImageFile::getMemoryBudget() memory budget} again.  Zero refuses every
+	 *   picture.
+	 * @throws TInvalidDataValueException When the ceiling is negative.
 	 */
 	public static function setMaxDecodedPixels(?int $pixels): void
 	{
+		TImageFile::assertCeiling($pixels, 'decoded pixel');
 		self::$_maxDecodedPixels = $pixels;
 	}
 

@@ -39,6 +39,24 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	public const BandValues = 16384;
 
 	/**
+	 * @var array<string, string> The formats encoded bytes are handed to ImageMagick in,
+	 *   by the name of the ImageMagick coder that reads each, with the pattern that tells
+	 *   the bytes of that format by their start: JPEG, PNG and WebP, the pictures the
+	 *   containers of this library hold, and GIF, which GD decodes as well.  Bytes of any
+	 *   other format are not given to ImageMagick, and those of these are read by the
+	 *   coder named and no other: left to choose, ImageMagick reads whatever its build has
+	 *   a coder or a delegate for -- SVG and MVG among them, which can name other files
+	 *   and addresses to read -- by what the bytes say they are.  A subclass names more
+	 *   here to have them read.
+	 */
+	public const DecodedFormats = [
+		'JPEG' => '/^\xFF\xD8\xFF/',
+		'PNG' => '/^\x89PNG\r\n\x1A\n/',
+		'GIF' => '/^GIF8[79]a/',
+		'WEBP' => '/^RIFF.{4}WEBP/s',
+	];
+
+	/**
 	 * Returns the library's {@see TImageGraphicsMode} name.
 	 * @return string The mode name.
 	 */
@@ -140,7 +158,36 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 */
 	public function rgbPixels(\GdImage|\Imagick $image): string
 	{
-		return $this->exportBytes($this->imagickImage($image), 'RGB');
+		$image = $this->pictureOf($image);
+		$rgb = $this->inRgb($image, false);
+		try {
+			return $this->exportBytes($rgb, 'RGB');
+		} finally {
+			if ($rgb !== $image) {
+				$rgb->clear();
+			}
+		}
+	}
+
+	/**
+	 * Returns an image whose pixels are red, green and blue: the image itself, or a copy
+	 * where one is asked for, where it is in sRGB or gray already, and otherwise a copy
+	 * converted to sRGB.  ImageMagick hands out the channels an image holds under the
+	 * names they are asked by, and quantizes a picture back into the colorspace it was
+	 * in, so the cyan, magenta and yellow of a separated picture came out as its red,
+	 * green and blue.
+	 * @param \Imagick $image The image, left as it is.
+	 * @param bool $copy Whether a copy is wanted even where the image is in RGB already.
+	 * @return \Imagick The image, or a copy the caller clears.
+	 */
+	protected function inRgb(\Imagick $image, bool $copy): \Imagick
+	{
+		if (in_array($image->getImageColorspace(), [\Imagick::COLORSPACE_SRGB, \Imagick::COLORSPACE_GRAY], true)) {
+			return $copy ? clone $image : $image;
+		}
+		$rgb = clone $image;
+		$rgb->transformImageColorspace(\Imagick::COLORSPACE_SRGB);
+		return $rgb;
 	}
 
 	/**
@@ -223,14 +270,20 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 * and by the reader that will decode.  ImageMagick decodes every frame the bytes hold,
 	 * so a picture of several is answered as one as wide as the widest and as high as all
 	 * of them one above another, which is no fewer pixels than they are.
+	 * Bytes that are none of the {@see DecodedFormats} are not given to ImageMagick.
 	 * @param string $bytes The encoded image bytes.
 	 * @return ?array The [width, height] in pixels, or null when ImageMagick reads no
-	 *   picture in the bytes; a picture of no size is none to it.
+	 *   picture in the bytes, or is not given them; a picture of no size is none to it.
 	 */
 	public function getEncodedSize(string $bytes): ?array
 	{
+		$format = static::formatOf($bytes);
+		if ($format === null) {
+			return null;
+		}
 		$image = new \Imagick();
 		try {
+			$image->setFormat($format);
 			$image->pingImageBlob($bytes);
 			$width = 0;
 			$height = 0;
@@ -247,19 +300,44 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	}
 
 	/**
-	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.
+	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image, by the coder of the
+	 * format the bytes are in.  Bytes that are none of the {@see DecodedFormats} are not
+	 * given to ImageMagick.
 	 * @param string $bytes The encoded image bytes.
-	 * @return false|\Imagick The decoded image, or false when undecodable.
+	 * @return false|\Imagick The decoded image, or false when undecodable or of a format
+	 *   that is not decoded.
 	 */
 	public function decode(string $bytes): false|\Imagick
 	{
+		$format = static::formatOf($bytes);
+		if ($format === null) {
+			return false;
+		}
 		$image = new \Imagick();
 		try {
+			$image->setFormat($format);
 			$image->readImageBlob($bytes);
 		} catch (\ImagickException $e) {
+			$image->clear();
 			return false;
 		}
 		return $image;
+	}
+
+	/**
+	 * Tells which of the {@see DecodedFormats} encoded bytes are in, by how they start.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?string The name of the ImageMagick coder that reads them, or null for bytes
+	 *   of none of those formats.
+	 */
+	protected static function formatOf(string $bytes): ?string
+	{
+		foreach (static::DecodedFormats as $format => $pattern) {
+			if (preg_match($pattern, $bytes) === 1) {
+				return $format;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -429,7 +507,7 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 */
 	public function monoPixels(\GdImage|\Imagick $image, bool $dither = true): false|string
 	{
-		$mono = clone $this->pictureOf($image);
+		$mono = $this->inRgb($this->pictureOf($image), true);
 		$mono->quantizeImage(2, \Imagick::COLORSPACE_GRAY, 0, $dither, false);
 		$values = $this->exportBytes($mono, 'R');
 		$mono->clear();
@@ -437,13 +515,37 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 		$levels = count_chars($values, 3);
 		$min = ord($levels[0]);
 		$max = ord($levels[strlen($levels) - 1]);
-		// A flat image quantizes to one level; classify it by brightness alone.
-		$threshold = $min === $max ? 128 : ($min + $max) / 2;
+		if ($min === $max) {
+			// A picture of one color quantizes to one level, and that level is not its
+			// color's: a gray of 81 was white.  It is white where the picture is at least
+			// half bright, as GD's one color is ({@see TImageGraphicsGD::monoPixels()}).
+			return str_repeat($this->brightness($this->pictureOf($image)) >= 128 ? "\x01" : "\x00", strlen($values));
+		}
+		$threshold = ($min + $max) / 2;
 		$bits = [];
 		for ($level = 0; $level < 256; $level++) {
 			$bits[chr($level)] = $level >= $threshold ? "\x01" : "\x00";
 		}
 		return strtr($values, $bits);
+	}
+
+	/**
+	 * Measures how bright a picture is: the luma of its mean color, by the weights of
+	 * ITU-R BT.601 that GD's gray takes, on the scale of a byte.
+	 * @param \Imagick $image The picture, left as it is.
+	 * @return float The brightness, 0 for black to 255 for white.
+	 */
+	protected function brightness(\Imagick $image): float
+	{
+		$rgb = clone $image;
+		$rgb->transformImageColorspace(\Imagick::COLORSPACE_SRGB);   // a gray picture holds its level in the first channel alone
+		$level = 0.0;
+		foreach ([\Imagick::CHANNEL_RED => 299, \Imagick::CHANNEL_GREEN => 587, \Imagick::CHANNEL_BLUE => 114] as $channel => $weight) {
+			$level += $weight * $rgb->getImageChannelMean($channel)['mean'];
+		}
+		$rgb->clear();
+		// In thousandths, which sum to one exactly: a gray of 128 is 128 and not a little under.
+		return $level * 255 / (1000 * \Imagick::getQuantumRange()['quantumRangeLong']);
 	}
 
 	/**
@@ -455,7 +557,7 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 */
 	public function paletteQuantize(\GdImage|\Imagick $image): array
 	{
-		$quantized = clone $this->pictureOf($image);
+		$quantized = $this->inRgb($this->pictureOf($image), true);
 		$quantized->quantizeImage(256, \Imagick::COLORSPACE_SRGB, 0, false, false);
 		$values = $this->exportBytes($quantized, 'RGB');
 		$quantized->clear();

@@ -445,7 +445,11 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 
 	/**
 	 * Reduces an image to black and white, one byte per pixel row-major: "\x00" for a
-	 * black pixel and "\x01" for a white pixel.
+	 * black pixel and "\x01" for a white pixel.  The two colors GD reduces the picture to
+	 * are told apart by their brightness, as {@see TImageGraphicsImagick} tells its levels
+	 * apart: the brighter is white, and a picture reduced to one color is white where that
+	 * color is at least half bright.  Taken as whichever color lay closest to black, the
+	 * one color of a white page was black.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param bool $dither Whether to dither the reduction. Default true.
 	 * @return false|string The per-pixel bit bytes, or false on failure.
@@ -461,14 +465,48 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 		}
 		imagefilter($mono, IMG_FILTER_GRAYSCALE);
 		imagetruecolortopalette($mono, $dither, 2);
-		$blackIndex = imagecolorclosest($mono, 0, 0, 0);
-		$data = '';
+		$indexes = '';
 		for ($y = 0; $y < $height; $y++) {
 			for ($x = 0; $x < $width; $x++) {
-				$data .= imagecolorat($mono, $x, $y) === $blackIndex ? "\x00" : "\x01";
+				$indexes .= chr(imagecolorat($mono, $x, $y) & 0xFF);
 			}
 		}
-		return $data;
+		// The levels of the colors the picture holds: an image has a pixel, so one at least.
+		$levels = [];
+		$used = count_chars($indexes, 1);
+		if (count($used) === 1) {
+			// GD shifts the one color of a flat picture by a few levels either way, so a
+			// gray of 128 was black; its color is put back as the mean of the picture's.
+			imagecolormatch($this->truecolorOf($image), $mono);
+		}
+		foreach ($used as $index => $pixels) {
+			$color = imagecolorsforindex($mono, $index);
+			$levels[$index] = (299 * $color['red'] + 587 * $color['green'] + 114 * $color['blue']) / 1000;   // in thousandths, which sum to one exactly
+		}
+		$min = min($levels);
+		$max = max($levels);
+		$threshold = $min === $max ? 128 : ($min + $max) / 2;
+		$bits = [];
+		foreach ($levels as $index => $level) {
+			$bits[chr($index)] = $level >= $threshold ? "\x01" : "\x00";
+		}
+		return strtr($indexes, $bits);
+	}
+
+	/**
+	 * Returns a picture as a truecolor image of the same size, which is what GD matches a
+	 * palette against: the image itself where it is one, else a copy.
+	 * @param \GdImage $image The picture, left as it is.
+	 * @return \GdImage The image, or a truecolor copy of it.
+	 */
+	protected function truecolorOf(\GdImage $image): \GdImage
+	{
+		if (imageistruecolor($image)) {
+			return $image;
+		}
+		$copy = imagecreatetruecolor(imagesx($image), imagesy($image));
+		imagecopy($copy, $image, 0, 0, 0, 0, imagesx($image), imagesy($image));
+		return $copy;
 	}
 
 	/**
@@ -485,6 +523,10 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 		$quantized = imagecreatetruecolor($width, $height);
 		imagecopy($quantized, $image, 0, 0, 0, 0, $width, $height);
 		imagetruecolortopalette($quantized, true, 256);
+		// GD shifts the colors it reduces a picture to by a few levels, even where the
+		// picture has no more colors than the palette has room for: a white page was
+		// (252, 254, 252).  Each is put back as the mean of the pixels it stands for.
+		imagecolormatch($this->truecolorOf($image), $quantized);
 
 		$palette = '';
 		$total = imagecolorstotal($quantized);

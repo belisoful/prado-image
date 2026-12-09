@@ -200,12 +200,19 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * What a share of the memory limit is taken of: the limit less this much, which is
-	 * what PHP, the autoloader and the classes of this library hold before a file is read
-	 * (measured at 5 to 6 MiB with every container and carrier loaded).  The ratios have
-	 * no term for it, so under a limit of 16 MiB a file at its ceiling otherwise ran out
-	 * of memory for want of the room the library itself stands in.
+	 * what PHP, the autoloader, the framework and the classes of this library hold before
+	 * a file is read and while one is.  Measured on PHP 8.2 without opcache, the classes
+	 * loaded: 1.4 MiB once the autoloader is in, 6.3 MiB through the read, scrub and
+	 * write of a JPEG and 7.3 MiB of a TIFF, 11.1 MiB with every source file loaded --
+	 * each some 1.2 to 1.3 MiB over the sibling library, whose reserve is 8 MiB, for the
+	 * framework the classes stand on.  The ratios have no term for it, so under a limit
+	 * of 16 MiB a TIFF of 1 MB, within every ceiling an 8 MiB reserve gave, was a fatal
+	 * error for want of the room the framework stands in; with this reserve the same
+	 * file is past the file ceiling and refused.  Opcache keeps the classes in shared
+	 * memory, where they cost some 0.7 to 0.9 MiB of the limit, so there this leaves room
+	 * to spare.
 	 */
-	public const BudgetReserve = 0x800000;
+	public const BudgetReserve = 0xA00000;
 
 	/** @var ?int The part ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxParts = null;
@@ -227,6 +234,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/** @var string The raw image bytes. */
 	private string $_bytes = '';
+
+	/** @var mixed The stream a lazy read left parts of the file in, or null. */
+	private mixed $_source = null;
 
 	/** @var ?int The pixel width, or null when not yet parsed. */
 	private ?int $_width = null;
@@ -262,11 +272,14 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	/**
 	 * Sets the part ceiling.  Raise it, with the memory limit, to open a file that really
 	 * does hold that many small parts.
-	 * @param ?int $parts The ceiling in parts, or null to leave it to the
-	 *   {@see getMemoryBudget() memory budget} again.
+	 * @param ?int $parts The ceiling in parts, from zero up, or null to leave it to the
+	 *   {@see getMemoryBudget() memory budget} again.  `PHP_INT_MAX` is no ceiling.
+	 * @throws TInvalidDataValueException When the ceiling is negative: taken as it was, it
+	 *   refused every file, and no file can hold fewer parts than none.
 	 */
 	public static function setMaxParts(?int $parts): void
 	{
+		self::assertCeiling($parts, 'part');
 		self::$_maxParts = $parts;
 	}
 
@@ -293,12 +306,29 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * Sets the file ceiling.  Raise it, with the memory limit, to read a longer file whole.
-	 * @param ?int $bytes The ceiling in bytes, or null to leave it to the
+	 * @param ?int $bytes The ceiling in bytes, from zero up, or null to leave it to the
 	 *   {@see getMemoryBudget() memory budget} again.
+	 * @throws TInvalidDataValueException When the ceiling is negative.
 	 */
 	public static function setMaxFileSize(?int $bytes): void
 	{
+		self::assertCeiling($bytes, 'file');
 		self::$_maxFileSize = $bytes;
+	}
+
+	/**
+	 * Refuses a ceiling under zero, given to the setter of one.  A ceiling counts what a
+	 * file may hold, which is never fewer than none: taken as it was, a negative ceiling
+	 * refused every file, even one of no bytes, with a message that named the number.
+	 * @param ?int $value The ceiling, or null for the default.
+	 * @param string $what What the ceiling counts, for the message.
+	 * @throws TInvalidDataValueException When it is negative.
+	 */
+	public static function assertCeiling(?int $value, string $what): void
+	{
+		if ($value !== null && $value < 0) {
+			throw new TInvalidDataValueException('imagefile_ceiling_invalid', $what, $value);
+		}
 	}
 
 	/**
@@ -332,29 +362,78 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
-	 * Answers where a seekable source ends.  The source is left at its end or where it
-	 * stood, whichever its answer came from: the caller seeks to where it reads next.
+	 * Answers where a seekable source ends.  The source is left at its end: the caller
+	 * seeks to where it reads next.
 	 *
 	 * A lazy reader needs the length of its source before it reads by offsets, so that
 	 * a part said to run past the end is refused and never looked for.  The source is
 	 * sought to its end and asked where it is: a stream need not know its own length,
-	 * and one that reads ahead of itself says only how far it has read.  One that
-	 * refuses that seek and still seeks from its start -- a window over part of a longer
-	 * stream is one, the framework's {@see \Prado\IO\Stream\TLimitStream} among them,
-	 * and PSR-7 lets any stream refuse -- is asked its size instead.  A size that is more
-	 * than the source goes on to give is found out by the reads that follow, as a source
-	 * that ends early is.
+	 * and one that reads ahead of itself says only how far it has read.  The framework's
+	 * {@see \Prado\IO\Stream\TLimitStream}, a window over part of a longer stream, seeks
+	 * to the end of its own window.  One that refuses that seek and still seeks from its
+	 * start -- another window may, and PSR-7 lets any stream refuse -- is asked its size
+	 * instead.
+	 *
+	 * Neither answer is taken on trust ({@see endsAt()}): the last byte before the place
+	 * must be there and no byte at it, which is two reads of one byte for a source of any
+	 * length.  Laid out by a size that is more than the source holds, a file has bytes
+	 * after its end that no read gives, which a scrub then counts as removed and a write
+	 * fails on; by one that is less, the read stops short and the write leaves out the
+	 * end of the file, with nothing to say so.  Where the position at the end does not
+	 * hold and the stated size does, the size is the answer.  A source of which neither
+	 * holds is refused: where it does end could only be found by reading through it,
+	 * which is what the reader of a whole file does and is there for.
 	 * @param StreamInterface $stream The source.
-	 * @throws \RuntimeException When the source neither seeks to its end nor states a size.
+	 * @throws TIOException When the source neither seeks to its end nor states a size, or
+	 *   does not end at either place.
 	 * @return int The position at which the source ends.
 	 */
 	public static function sourceEnd(StreamInterface $stream): int
 	{
+		$refusal = null;
 		try {
 			$stream->seek(0, SEEK_END);
-			return $stream->tell();
+			$places = [$stream->tell(), null];   // and its size, asked only where the position does not hold
 		} catch (\RuntimeException $e) {
-			return $stream->getSize() ?? throw $e;
+			$refusal = $e;
+			// It cannot be measured, and has itself said why.
+			$places = [$stream->getSize() ?? throw new TIOException('imagefile_stream_failed', $e->getMessage(), $e)];
+		}
+		$stated = [];
+		foreach ($places as $place) {
+			$place ??= $stream->getSize();
+			if ($place === null || in_array($place, $stated, true)) {
+				continue;
+			}
+			if (self::endsAt($stream, $place, $refusal)) {
+				return $place;
+			}
+			$stated[] = $place;
+		}
+		throw new TIOException('imagefile_source_end_unconfirmed', implode(', and at ', $stated), ...array_filter([$refusal]));
+	}
+
+	/**
+	 * Tells whether a source ends at a place: its last byte before the place is there,
+	 * and it gives no byte at it.  A source of no bytes ends at zero.  The source is left
+	 * at the place where that is its end.
+	 * @param StreamInterface $stream The source.
+	 * @param int $end The place.
+	 * @param ?\RuntimeException $refusal Set to what the source threw, where it refused the
+	 *   seek to the place or a read there.
+	 * @return bool Whether the bytes of the source stop there.
+	 */
+	private static function endsAt(StreamInterface $stream, int $end, ?\RuntimeException &$refusal): bool
+	{
+		if ($end < 0) {
+			return false;
+		}
+		try {
+			$stream->seek(max(0, $end - 1));
+			return ($end === 0 || strlen(self::sourceBytes($stream, 1)) === 1) && self::sourceBytes($stream, 1) === '';
+		} catch (\RuntimeException $e) {
+			$refusal = $e;   // a seek or a read the source refuses: the place is not in it
+			return false;
 		}
 	}
 
@@ -676,10 +755,15 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
-	 * Creates a reader from a file path.
+	 * Creates a reader from a file path.  The path names a file of this machine: a plain
+	 * path or a `file://` URL.  One that names a stream wrapper -- `php://`, `data:`,
+	 * `phar://`, `http://` and the rest -- is refused, so a name that comes from elsewhere
+	 * reads no more than a file; a caller who means a stream opens it and hands it to
+	 * {@see fromStream()}.
 	 * @param string $path The file path.
-	 * @throws TIOException When the file cannot be read, is longer than the
-	 *   {@see getMaxFileSize() file ceiling}, or is in no format this library reads.
+	 * @throws TIOException When the file cannot be read, the path names a stream wrapper,
+	 *   the file is longer than the {@see getMaxFileSize() file ceiling}, or it is in no
+	 *   format this library reads.
 	 * @return static The parsed image reader.
 	 */
 	public static function fromFile(string $path): self
@@ -812,6 +896,25 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
+	 * Notes the stream a lazy read left parts of the file in, which {@see streamTo()} then
+	 * refuses as its target ({@see TStreamIOTrait::assertNotSource()}).
+	 * @param mixed $source The stream the file was read from.
+	 */
+	protected function setSource(mixed $source): void
+	{
+		$this->_source = $source;
+	}
+
+	/**
+	 * Returns the stream a lazy read left parts of the file in.
+	 * @return mixed The stream, or null for a file that was read whole.
+	 */
+	protected function getSource(): mixed
+	{
+		return $this->_source;
+	}
+
+	/**
 	 * Tells how many bytes of the file are held: all of it for a file that was read
 	 * whole, which is what a carrier is opened beside and so what the
 	 * {@see allowsCost() cost} of opening one is reckoned with.  A file that was opened
@@ -859,8 +962,16 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * where the container parsed lazily (its payloads kept as deferred ranges, via
 	 * `fromStreamLazy()`), so a file too large to hold can still be rewritten around a
 	 * metadata edit; a fully loaded container writes the same bytes {@see toBinary()} would.
+	 *
+	 * The target of a file opened lazily is not the stream it was opened from, nor another
+	 * handle on the same file: the picture data is copied from there as the file is
+	 * written, and is refused before a byte is written
+	 * ({@see TStreamIOTrait::assertNotSource()}).  {@see save()} over the same file writes
+	 * beside it and renames.
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
 	 * @throws TInvalidDataTypeException When the target is neither.
+	 * @throws TInvalidDataValueException When the target is the source a lazy read left
+	 *   parts of the file in.
 	 * @throws TIOException When the target stops accepting bytes, or what a lazy read
 	 *   left in its source can no longer be read from it.
 	 * @return int The number of bytes written.
@@ -1076,6 +1187,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 				$removed++;
 			}
 		}
+
+		// The text a color profile holds beside its description and its copyright.
+		$removed += $this->clearProfilePrivateData($types);
 
 		// A carrier beside the ones the accessors read is cleaned like them, and written
 		// back in the place it was found.
@@ -1316,21 +1430,49 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	protected function findUnknownProfileData(TICCProfile $profile): array
 	{
-		$tags = $profile->getUnknownTags();
-		$loose = $profile->getLooseLength();
-		if ($tags === [] && $loose === 0) {
+		$what = $profile->describeUnknownData();
+		if ($what === null) {
 			return [];
 		}
-		$bytes = $loose + array_sum(array_map(static fn (string $signature): int => strlen((string) $profile->getTag($signature)), $tags));
 		return ['ICC profile data of unknown purpose' => [
 			TPrivacyCategory::UnknownBlock,
-			sprintf('%d tag%s of no registered purpose or form (%s) and %d bytes no tag holds, %d bytes in all', count($tags), count($tags) === 1 ? '' : 's', implode(', ', $tags) ?: 'none', $loose, $bytes),
+			$what,
 			function () use ($profile): void {
 				$profile->removeUnknownData();
-				// A profile left with no tag describes no color, and is no profile to keep.
-				$this->setICCProfile($profile->getTagSignatures() === [] ? null : $profile->toBinary());
+				$this->writeCleanedProfile($profile);
 			},
 		]];
+	}
+
+	/**
+	 * Removes from the color profile the tags a scrub of the given categories takes out
+	 * ({@see TICCProfile::PrivacyTags}): the device it was made for, the text a profiling
+	 * tool was given, when and on what it was calibrated.  The profile stays, written in
+	 * the place it was read from ({@see writeCleanedProfile()}), with its description and
+	 * copyright and every tag that says how colors are shown.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @return int The number of tags removed.
+	 */
+	protected function clearProfilePrivateData(int $types): int
+	{
+		$bytes = $this->getICCProfile();
+		$profile = $bytes === null ? null : static::IccClass::parse($bytes);
+		$removed = $profile === null ? 0 : $profile->removePrivateTags($types);
+		if ($removed > 0) {
+			$this->writeCleanedProfile($profile);
+		}
+		return $removed;
+	}
+
+	/**
+	 * Writes back a color profile a scrub has taken tags out of.  One left with no tag
+	 * describes no color, and is no profile to keep.  A container that keeps its profile
+	 * in a place a setter would not write it back to as it was writes it there itself.
+	 * @param TICCProfile $profile The profile, as cleaned.
+	 */
+	protected function writeCleanedProfile(TICCProfile $profile): void
+	{
+		$this->setICCProfile($profile->getTagSignatures() === [] ? null : $profile->toBinary());
 	}
 
 	/**

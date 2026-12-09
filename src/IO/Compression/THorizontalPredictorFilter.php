@@ -50,11 +50,10 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	public const DecodeName = 'prado.tiffpredictor.decode';
 
 	/**
-	 * @var ?IStreamCodec The engine for this instance's direction and geometry.  Null in a
-	 *   filter that refused its parameters: PHP attaches a filter whose {@see onCreate()}
-	 *   throws, and hands back no handle to remove it with.
+	 * @var IStreamCodec The engine for this instance's direction and geometry.  A filter
+	 *   that refuses its parameters is not attached, and has none.
 	 */
-	private ?IStreamCodec $_codec = null;
+	private IStreamCodec $_codec;
 
 	/**
 	 * Returns the default (encode) filter name.
@@ -82,14 +81,15 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	/**
 	 * Picks the engine from the filter name and the row geometry from the attach-time
 	 * parameters when PHP creates the filter.  A geometry that cannot be used is thrown
-	 * from here: answered with false, PHP reports it with a warning of its own.
+	 * from here, held by the framework and rethrown by the attach, and the filter is not
+	 * attached: answered with false alone, PHP reports it with a warning of its own.
 	 * @throws TInvalidDataValueException When the parameters are not an array with a
 	 *   whole-number `columns` and, if it has one, a whole-number `samples`.
 	 * @throws TIOException When the columns or the samples are not positive, or a row of
 	 *   them is longer than a length can be.
 	 * @return bool Always true.
 	 */
-	public function onCreate(): bool
+	protected function create(): bool
 	{
 		$params = $this->params;
 		$columns = is_array($params) ? ($params['columns'] ?? null) : null;
@@ -110,9 +110,7 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 */
 	protected function process(string $data): string
 	{
-		// A filter that refused its parameters is still on the stream, and passes the
-		// bytes on as they are: the caller was told it is not there.
-		return $this->_codec === null ? $data : $this->_codec->add($data);
+		return $this->_codec->add($data);
 	}
 
 	/**
@@ -121,6 +119,6 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 */
 	protected function finish(): string
 	{
-		return $this->_codec === null ? '' : $this->_codec->finish();
+		return $this->_codec->finish();
 	}
 }

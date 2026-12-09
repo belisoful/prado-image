@@ -11,7 +11,11 @@
 namespace Prado\IO\Image;
 
 use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
+use Prado\IO\IResource;
+use Prado\IO\Stream\TCachingStream;
+use Prado\IO\Stream\TStreamDecorator;
 use Prado\IO\TResourceType;
 use Prado\IO\TStream;
 use Psr\Http\Message\StreamInterface;
@@ -43,6 +47,15 @@ use Psr\Http\Message\StreamInterface;
  */
 trait TStreamIOTrait
 {
+	/**
+	 * @var int How many reads running may give nothing from a source that says it has not
+	 *   ended before it is refused.  A read that gives nothing is the end only where the
+	 *   source says so: a pipe, a socket or a stream of another make can have no bytes yet,
+	 *   and taken for the end, the file was read short with nothing to say so.  Nothing is
+	 *   waited on between the reads.
+	 */
+	public const MaxEmptyReads = 16;
+
 	/**
 	 * Composes the object and writes the bytes to a stream or stream resource,
 	 * honoring partial writes.
@@ -138,7 +151,9 @@ trait TStreamIOTrait
 	 * Writes bytes to a file so that it holds the old content or the new and never part of
 	 * one: they go to a temporary file beside the target, which is then renamed over it.
 	 * The replacement keeps the target's permission bits and its group, and a symbolic link
-	 * is followed to the file it names rather than replaced.
+	 * is followed to the file it names rather than replaced.  The temporary file is made
+	 * with no permission for anyone but its owner, and given the target's bits -- or, for a
+	 * new file, what the process's mask allows -- before the first byte goes into it.
 	 *
 	 * Whatever stops that leaves the original as it was and throws: a write that fails
 	 * part-way (a full disk), a directory that will not take the temporary file (read-only),
@@ -150,7 +165,8 @@ trait TStreamIOTrait
 	 * Only where there is no file to replace are the bytes written directly: a path that
 	 * begins with the scheme of a stream wrapper PHP has registered, other than `file://`,
 	 * and a target that is not a regular file -- a device, a pipe.  A `://` anywhere else
-	 * in a path is part of a file's name, and so is a scheme PHP does not know.
+	 * in a path is part of a file's name, and so is a scheme PHP does not know, which is
+	 * opened as the file it names and without the warning PHP gives for it.
 	 *
 	 * What this does not do: the new file is not flushed to the disk before the rename, so
 	 * a power failure just after can still lose it; and since it is a new file, the owner,
@@ -190,17 +206,9 @@ trait TStreamIOTrait
 		if (!static::isFilePath($path)) {
 			throw new TIOException('imagefile_unwritable', $path);
 		}
-		$name = $path;
-		if (stripos($name, 'file://') === 0) {
-			$name = substr($name, 7);   // a file by its long name is replaced like any other
-			if (stripos($name, 'localhost/') === 0) {
-				$name = substr($name, 9);   // and so is one whose long name says which host: this one
-			}
-			if (!str_starts_with($name, '/')) {
-				// What follows the scheme is a host, and PHP opens no file on another one.
-				// Taken for a path, it named a file under the working directory.
-				throw new TIOException('imagefile_other_host', $path);
-			}
+		$name = self::localName($path);
+		if ($name === null) {
+			throw new TIOException('imagefile_other_host', $path);
 		}
 		$target = self::isWrapperPath($name) ? null : self::replaceableFile($name);
 		if ($target !== null && is_file($target) && !is_writable($target)) {
@@ -208,20 +216,19 @@ trait TStreamIOTrait
 			// replace a file that says it is not to be written to.
 			throw new TIOException('imagefile_read_only', $path);
 		}
-		// Named for nothing but chance, so a target whose own name is as long as a name may
-		// be still has room for one beside it.
-		$temp = $target === null ? null : dirname($target) . DIRECTORY_SEPARATOR . '.' . bin2hex(random_bytes(8)) . '.tmp';
-		$handle = $temp === null ? @fopen($name, 'wb') : @fopen($temp, 'xb');
+		[$temp, $handle] = $target === null ? [null, @fopen($name, 'wb')] : self::openTemporaryFile($target);
 		if ($handle === false) {
-			throw new TIOException($temp === null ? 'imagefile_unwritable' : 'imagefile_no_temporary_file', $path);
+			throw new TIOException($target === null ? 'imagefile_unwritable' : 'imagefile_no_temporary_file', $path);
 		}
-		// The permission bits go on before the bytes do.  Made with the process's defaults
+		// The permission bits go on before the bytes do: the temporary file is made with no
+		// permission for anyone but its owner, and given the target's -- or, for a new file,
+		// what the process's mask allows -- before the first byte.  Made with the mask's bits
 		// and corrected afterwards, the new content of a private file stood readable to
-		// others for as long as the write took.
-		$old = $temp === null ? false : @stat($target);
-		if ($old !== false) {
-			$mode = $old['mode'] & 0o777;
-			if (!$this->changeGroup($temp, $old['gid'])) {
+		// others for as long as the write took, and to whatever opened it in that time.
+		if ($temp !== null) {
+			$old = @stat($target);
+			$mode = $old === false ? 0o666 & ~umask() : $old['mode'] & 0o777;
+			if ($old !== false && !$this->changeGroup($temp, $old['gid'])) {
 				// The group the new file was made with is not the one those bits were
 				// given to: it gets what everyone has and no more.
 				$mode = ($mode & ~0o070) | ($mode & ($mode << 3) & 0o070);
@@ -248,6 +255,70 @@ trait TStreamIOTrait
 	}
 
 	/**
+	 * Makes the empty file the new bytes go to first, beside the file they replace, and
+	 * opens it.  It is made with no permission for anyone but its owner, which a file made
+	 * by opening a new name is not: that has what the process's mask allows from the
+	 * moment it exists.  It is named for nothing but chance, so a target whose own name is
+	 * as long as a name may be still has room for one beside it.
+	 * @param string $target The file to be replaced.
+	 * @return array{0: ?string, 1: false|resource} The temporary file and its open handle,
+	 *   or null and false where the directory takes none.
+	 */
+	private static function openTemporaryFile(string $target): array
+	{
+		$directory = dirname($target);
+		// Silenced: given a directory it cannot make a file in, PHP makes one in the
+		// system's temporary directory and says so with a notice, which is no use here.
+		$temp = is_dir($directory) ? (string) @tempnam($directory, '.') : '';
+		$handle = dirname($temp) === realpath($directory) ? @fopen($temp, 'wb') : false;
+		if ($handle === false) {
+			@unlink($temp);   // made elsewhere, or made and not to be opened; or not made at all
+			return [null, false];
+		}
+		return [$temp, $handle];
+	}
+
+	/**
+	 * Answers the name a path is opened by as a file of this machine.  A file by its long
+	 * name, `file://` with no host or with `localhost`, is the path that follows; a path
+	 * that begins with a scheme PHP has no stream wrapper for is a file's name, as PHP
+	 * opens it, and is made to read as one -- asked of it as it stands, every function
+	 * that touches a file warns that the wrapper is missing.  A path a registered wrapper
+	 * opens is that wrapper's, and is answered as it is.
+	 * @param string $path The path.
+	 * @return ?string The name, or null where a `file://` path names another host, on
+	 *   which PHP opens no file: taken for a path, it named a file under the working
+	 *   directory.
+	 */
+	private static function localName(string $path): ?string
+	{
+		if (stripos($path, 'file://') === 0) {
+			$name = substr($path, 7);
+			if (stripos($name, 'localhost/') === 0) {
+				$name = substr($name, 9);
+			}
+			return str_starts_with($name, '/') ? $name : null;
+		}
+		$scheme = self::schemeOf($path);
+		return $scheme === null || in_array($scheme, stream_get_wrappers(), true) ? $path : '.' . DIRECTORY_SEPARATOR . $path;
+	}
+
+	/**
+	 * Answers the scheme of a stream wrapper a path begins with, as PHP reads one: two or
+	 * more letters, digits, `+`, `-` or `.` before `://`, or the `data:` of a data URL.
+	 * A path that merely holds `://` -- a directory named `x:` -- has none.
+	 * @param string $path The path.
+	 * @return ?string The scheme in lower case, or null.
+	 */
+	private static function schemeOf(string $path): ?string
+	{
+		if (preg_match('/^([a-z0-9+.\-]{2,}):\/\//i', $path, $match) === 1) {
+			return strtolower($match[1]);
+		}
+		return str_starts_with($path, 'data:') ? 'data' : null;
+	}
+
+	/**
 	 * Tells whether a path is one a stream wrapper opens and not a file's: it begins with
 	 * a scheme, and PHP has a wrapper registered under it.  A path that merely holds `://`
 	 * -- a directory named `x:` -- is a file's, and PHP opens it as one.
@@ -256,8 +327,8 @@ trait TStreamIOTrait
 	 */
 	private static function isWrapperPath(string $path): bool
 	{
-		return preg_match('/^([a-z][a-z0-9+.\-]*):\/\//i', $path, $match) === 1
-			&& in_array(strtolower($match[1]), stream_get_wrappers(), true);
+		$scheme = self::schemeOf($path);
+		return $scheme !== null && in_array($scheme, stream_get_wrappers(), true);
 	}
 
 	/**
@@ -332,20 +403,112 @@ trait TStreamIOTrait
 		if (!$source instanceof StreamInterface) {
 			throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($source));
 		}
-		if ($limit === null) {
-			return $source->getContents();
-		}
 		// Gathered a piece at a time: asked for a length, PHP's own whole-stream read
-		// allocates all of it before it reads any, however short the stream is.
+		// allocates all of it before it reads any, however short the stream is; and it
+		// takes the first read that gives nothing for the end, which a socket or a pipe
+		// gives before its next bytes have come.
+		$limit ??= PHP_INT_MAX;
 		$data = '';
-		while (strlen($data) < $limit) {
-			$piece = $source->read(min($limit - strlen($data), 0x100000));
-			if ($piece === '') {
-				break;   // the end, or a stream that yields nothing: it is not waited on
-			}
+		while (strlen($data) < $limit && ($piece = static::readSome($source, min($limit - strlen($data), 0x100000))) !== '') {
 			$data .= $piece;
 		}
 		return $data;
+	}
+
+	/**
+	 * Reads what a stream gives of a length.  A read that gives nothing is the end only
+	 * where the stream says so ({@see StreamInterface::eof()}); one that gives nothing and
+	 * does not is asked again, up to {@see MaxEmptyReads} times running, and then refused:
+	 * nothing is waited on between the reads, so a source that has stalled does not hold
+	 * the caller.
+	 * @param StreamInterface $source The stream.
+	 * @param int $length The most bytes to read.
+	 * @throws TIOException When the stream gives nothing {@see MaxEmptyReads} times
+	 *   running and does not say it has ended.
+	 * @return string What it gave: nothing only at its end.
+	 */
+	protected static function readSome(StreamInterface $source, int $length): string
+	{
+		for ($empty = 0; $empty < self::MaxEmptyReads; $empty++) {
+			$piece = $source->read($length);
+			if ($piece !== '' || $source->eof()) {
+				return $piece;
+			}
+		}
+		throw new TIOException('streamio_source_stalled', self::MaxEmptyReads);
+	}
+
+	/**
+	 * Refuses a write target that is a source still to be read from: the same stream or
+	 * resource, a framework stream over the same resource, a handle on the same file, or
+	 * a framework decorator over any of those, on either side.  A file opened lazily
+	 * leaves its picture data in its source and copies it from there as it is written, so
+	 * written over that source it copies bytes it has already overwritten -- and said
+	 * nothing, the file it left being neither the old one nor the new.  A framework
+	 * decorator says which stream it reads and writes ({@see streamIdentities()}); a
+	 * decorator of another make that hides the stream it wraps, over a stream that is not
+	 * a file's, cannot be told from another stream and is not refused.
+	 * @param mixed $target The write target.
+	 * @param mixed $source The source, or null where there is none.
+	 * @throws TInvalidDataValueException When the target is the source.
+	 */
+	protected static function assertNotSource(mixed $target, mixed $source): void
+	{
+		if ($source !== null && array_intersect(self::streamIdentities($target), self::streamIdentities($source)) !== []) {
+			throw new TInvalidDataValueException('streamio_target_is_source');
+		}
+	}
+
+	/**
+	 * Names what a stream is, for {@see assertNotSource()}: the object, the resource it
+	 * holds and, for a file on this machine, the device and the file it is -- and the same
+	 * of every stream a framework decorator under it reads or writes: the stream it
+	 * decorates ({@see TStreamDecorator::getStream()}, which opens a lazily opened
+	 * {@see \Prado\IO\Stream\TLazyOpenStream} as the write it guards would) and the stream a
+	 * {@see TCachingStream} fills its cache from.  Each object is named once, so a chain
+	 * of decorators that comes back on itself ends.
+	 * @param mixed $stream A {@see StreamInterface} or PHP stream resource.
+	 * @return string[] Its identities; two streams that share one are one.
+	 */
+	private static function streamIdentities(mixed $stream): array
+	{
+		$ids = [];
+		$pending = [$stream];
+		while ($pending !== []) {
+			$stream = array_pop($pending);
+			if (is_object($stream)) {
+				$object = 'object ' . spl_object_id($stream);
+				if (isset($ids[$object])) {
+					continue;
+				}
+				$ids[$object] = true;
+				if ($stream instanceof TCachingStream) {
+					$pending[] = $stream->getRemote();
+				}
+				if ($stream instanceof TStreamDecorator) {
+					$pending[] = $stream->getStream();
+				}
+			}
+			if ($stream instanceof IResource) {
+				$stream = $stream->getResource();
+			}
+			if (static::isStreamResource($stream)) {
+				// A socket states no wrapper at all.
+				$meta = stream_get_meta_data($stream) + ['wrapper_type' => ''];
+				$stat = $meta['wrapper_type'] === 'plainfile' ? fstat($stream) : false;
+				$ids['resource ' . get_resource_id($stream)] = true;
+			} elseif ($stream instanceof StreamInterface) {
+				$uri = $stream->getMetadata('uri');
+				// Silenced: a file that is gone says so with a warning as well as with false.
+				$stat = $stream->getMetadata('wrapper_type') === 'plainfile' && is_string($uri) ? @stat($uri) : false;
+			} else {
+				continue;
+			}
+			if ($stat !== false) {
+				$ids['file ' . $stat['dev'] . ':' . $stat['ino']] = true;
+			}
+		}
+		return array_keys($ids);
 	}
 
 	/**
@@ -398,21 +561,47 @@ trait TStreamIOTrait
 
 	/**
 	 * Reads a file whole, within the {@see TImageFile::getMaxFileSize() file ceiling}.
-	 * @param string $path The file path.
-	 * @throws TIOException When the file cannot be read, or is longer than the ceiling.
+	 * @param string $path The file path ({@see openFile()}).
+	 * @throws TIOException When the file cannot be read, the path names a stream wrapper,
+	 *   or the file is longer than the ceiling.
 	 * @return string The bytes.
 	 */
 	protected static function readFile(string $path): string
 	{
-		// Asked of a scheme PHP does not know, even whether it is a directory is a warning.
-		$handle = static::isFilePath($path) && !@is_dir($path) ? @fopen($path, 'rb') : false;
-		if ($handle === false) {
-			throw new TIOException('imagefile_unreadable', $path);
-		}
+		$handle = static::openFile($path);
 		try {
 			return static::fileBytes($handle);
 		} finally {
 			fclose($handle);
 		}
+	}
+
+	/**
+	 * Opens a file of this machine for reading.  A path is a file's: a plain path, a file by
+	 * its long name (`file://`, with no host or with `localhost`), and a path that begins
+	 * with a scheme PHP has no stream wrapper for, which is part of the file's name.  A path
+	 * that names a stream wrapper -- `php://`, `data:`, `phar://`, `http://`,
+	 * `compress.zlib://`, any other registered -- is refused: taken as given, a name that
+	 * comes from elsewhere read the process's input, decompressed or filtered another file,
+	 * unpacked an archive, or fetched a URL.  A caller who means a stream opens it and
+	 * hands it to `fromStream()`.
+	 * @param string $path The path.
+	 * @throws TIOException When the path names no file of this machine, or the file cannot
+	 *   be opened.
+	 * @return resource The file, open for reading at its start.
+	 */
+	protected static function openFile(string $path)
+	{
+		$name = static::isFilePath($path) ? self::localName($path) : null;
+		if ($name !== null && self::isWrapperPath($name)) {
+			throw new TIOException('imagefile_wrapper_unread', $path);
+		}
+		// Silenced: a file that is not there, or that open_basedir keeps from the process,
+		// says so with a warning as well as with false.
+		$handle = $name !== null && !@is_dir($name) ? @fopen($name, 'rb') : false;
+		if ($handle === false) {
+			throw new TIOException('imagefile_unreadable', $path);
+		}
+		return $handle;
 	}
 }
