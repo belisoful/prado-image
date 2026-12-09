@@ -130,6 +130,23 @@ class TBMFFBoxTest extends PHPUnit\Framework\TestCase
 		self::assertSame('', TestContainerBox::parse($this->box('mdat', 'x'))->getRemainder());
 	}
 
+	public function testEightZeroBytesAreNoBox(): void
+	{
+		// A length of none says the box runs to the end, and zeros where its type would be
+		// say it is none: a run of zeros read as a box swallowed whatever followed it.  A
+		// box of that type that states its length -- a tag of keyed metadata numbered zero
+		// -- is a box of that type still.
+		$zeros = str_repeat("\0", 8) . 'after';
+		$found = [];
+		foreach (['top' => $this->box('mvhd', 'header') . $zeros, 'nested' => $this->box('moov', $this->box('mvhd', 'header') . $zeros)] as $where => $bytes) {
+			[$boxes, $remainder] = TestContainerBox::parseSequence($bytes);
+			$held = $where === 'top' ? $boxes : $boxes[0]->getChildren();
+			$found[$where] = [count($held), $where === 'top' ? $remainder : $boxes[0]->getRemainder(), TestContainerBox::countSequence($bytes), implode('', array_map(static fn (TBMFFBox $box): string => $box->toBinary(), $boxes)) . $remainder === $bytes];
+		}
+		self::assertSame(['top' => [1, $zeros, 1, true], 'nested' => [1, $zeros, 2, true]], $found);
+		self::assertSame(["\0\0\0\0", "\0\0\0\0"], array_map(static fn (TBMFFBox $box): string => $box->getType(), TBMFFBox::parseBoxes($this->box("\0\0\0\0", 'zero') . $this->box("\0\0\0\0"))));
+	}
+
 	public function testUuidBoxesSplitTheirUserType(): void
 	{
 		$userType = "\xBE\x7A\xCF\xCB\x97\xA9\x42\xE8\x9C\x71\x99\x94\x91\xE3\xAF\xAC";
@@ -296,6 +313,44 @@ class TBMFFBoxTest extends PHPUnit\Framework\TestCase
 		self::assertFalse($meta?->getIsContainer());
 		self::assertSame("\x01\x02", $meta?->getPayload());
 		self::assertSame($bytes, $moov->toBinary());
+	}
+
+	public function testBoxesAreCountedAsAWalkMakesThemWithoutBeingMade(): void
+	{
+		// What a walk would make is counted before it is made, so that the boxes inside a
+		// part of a file can be held to the ceiling of that file: every box, in the
+		// containers a subclass names, down to the depth the walk stops at.
+		$made = static function (array $boxes) use (&$made): int {
+			$count = count($boxes);
+			foreach ($boxes as $box) {
+				$count += $made($box->getChildren());
+			}
+			return $count;
+		};
+		$deep = $this->box('tkhd', 'deep');
+		for ($i = 0; $i <= TBMFFBox::MaxDepth; $i++) {
+			$deep = $this->box('moov', $deep);
+		}
+		$sequences = [
+			'nested' => $this->box('moov', $this->box('trak', $this->box('tkhd', 'a') . $this->largeBox('mdia', 'b')) . $this->box('free')) . $this->box('free') . 'tail',
+			'a full box' => $this->box('meta', "\0\0\0\0" . $this->box('hdlr', 'h') . $this->box('free')),
+			'a full box too short to hold a box' => $this->box('moov', $this->box('meta', "\x01\x02") . $this->box('trak')),
+			'deeper than is walked' => $deep,
+			'nothing' => '',
+		];
+		$counted = [];
+		$expected = [];
+		foreach ($sequences as $what => $bytes) {
+			$counted[$what] = TestContainerBox::countSequence($bytes);
+			$expected[$what] = $made(TestContainerBox::parseBoxes($bytes));
+		}
+		self::assertSame($expected, $counted);
+		self::assertSame(['nested' => 6, 'a full box' => 3, 'a full box too short to hold a box' => 3, 'deeper than is walked' => TBMFFBox::MaxDepth + 1, 'nothing' => 0], $counted);
+
+		// The base grammar names no containers, and a sequence that starts at a depth is
+		// walked no deeper for it.
+		self::assertSame(2, TBMFFBox::countSequence($sequences['nested']));
+		self::assertSame(1, TestContainerBox::countSequence($this->box('moov', $this->box('trak')), TBMFFBox::MaxDepth));
 	}
 
 	public function testBoxesAreSteppedOverWhereTheyLie(): void

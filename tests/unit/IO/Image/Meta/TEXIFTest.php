@@ -166,6 +166,32 @@ class TEXIFTest extends PHPUnit\Framework\TestCase
 		self::assertSame('edited!', TEXIF::fromSegment($exif->toBinary())->getIPTC()[TIPTCTags::CaptionAbstract]);
 	}
 
+	public function testTheXmpAndPhotoshopFieldsAreWrittenInTheTypeTheyHave()
+	{
+		// TIFF and Exif define both fields as BYTE.  A Photoshop block was written back as
+		// UNDEFINED after any edit, and a validator reported every such file.
+		$irb = "8BIM\x04\x04\x00\x00\x00\x00\x00\x00";
+		$xml = '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>';
+		$types = [];
+		foreach (['new' => null, 'byte' => TTIFFDataType::UByte, 'undefined' => TTIFFDataType::Undefined, 'long' => TTIFFDataType::ULong] as $name => $type) {
+			$exif = $this->sampleExif();
+			if ($type !== null) {
+				$exif->getIfd0()->setTagValues(TEXIF::IrbTag, $type, $type === TTIFFDataType::ULong ? [0] : 'old!');
+				$exif->getIfd0()->setTagValues(TEXIF::XmpTag, $type, $type === TTIFFDataType::ULong ? [0] : 'old!');
+			}
+			$exif->setIrbData($irb);
+			$exif->setXmpText($xml);
+			$round = TEXIF::fromSegment($exif->toBinary());
+			$types[$name] = [$round->getIfd0()->getTag(TEXIF::IrbTag)->getType(), $round->getIfd0()->getTag(TEXIF::XmpTag)->getType(), $round->getIrbData() === $irb && $round->getXmpText() === $xml];
+		}
+		self::assertSame([
+			'new' => [TTIFFDataType::UByte, TTIFFDataType::UByte, true],
+			'byte' => [TTIFFDataType::UByte, TTIFFDataType::UByte, true],
+			'undefined' => [TTIFFDataType::Undefined, TTIFFDataType::Undefined, true],
+			'long' => [TTIFFDataType::UByte, TTIFFDataType::UByte, true],
+		], $types);
+	}
+
 	public function testEmbeddedXmpRoundTrip()
 	{
 		$xml = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>';
@@ -466,7 +492,8 @@ class TEXIFTest extends PHPUnit\Framework\TestCase
 	public function testSetValueByNameArrayForms()
 	{
 		$exif = new TEXIF();
-		// An array of pairs writes rationals; an array of integers writes longs.
+		// An array of pairs writes rationals; an array of integers writes the whole numbers
+		// the field takes, shorts where they fit.
 		self::assertTrue($exif->setValueByName('GPSLatitude', [[34, 1], [3, 1], [3000, 100]]));
 		self::assertTrue($exif->setValueByName('BitsPerSample', [8, 8, 8]));
 
@@ -474,7 +501,7 @@ class TEXIFTest extends PHPUnit\Framework\TestCase
 		self::assertSame(TTIFFDataType::URational, $reparsed->getTagByName('GPSLatitude')->getType());
 		self::assertSame([[34, 1], [3, 1], [3000, 100]], $reparsed->getTagByName('GPSLatitude')->getValues());
 		self::assertSame('34° 3\' 30"', $reparsed->getTextByName('GPSLatitude'));
-		self::assertSame(TTIFFDataType::ULong, $reparsed->getTagByName('BitsPerSample')->getType());
+		self::assertSame(TTIFFDataType::UShort, $reparsed->getTagByName('BitsPerSample')->getType());
 		self::assertSame([8, 8, 8], $reparsed->getTagByName('BitsPerSample')->getValues());
 	}
 

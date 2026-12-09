@@ -1,12 +1,16 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\TEXIF;
+use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\Meta\TJFIF;
 use Prado\IO\Image\Meta\TJFXX;
 use Prado\IO\Image\Meta\TPictureInfo;
 use Prado\IO\Image\Meta\TXMP;
+use Prado\IO\Image\TConformanceCategory;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TJPEG;
@@ -345,10 +349,150 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$jpeg = TShortIccJpeg::fromString($this->jpegBytes());
 		$jpeg->setICCProfile(str_repeat('p', 255 * 16));
 		self::assertSame(str_repeat('p', 255 * 16), TJPEG::fromString($jpeg->toBinary())->getICCProfile());
-		$jpeg->setICCProfile(str_repeat('p', 255 * 16 + 1));
-		$this->expectException(\Prado\Exceptions\TIOException::class);
-		$this->expectExceptionMessage('in 255 segments');
-		$jpeg->toBinary();
+		$written = $jpeg->toBinary();
+		try {
+			$jpeg->setICCProfile(str_repeat('p', 255 * 16 + 1));
+			self::fail('A profile of 256 segments was taken.');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('in 255 segments', $e->getMessage());
+		}
+		self::assertSame(bin2hex($written), bin2hex($jpeg->toBinary()), 'the refusal changed nothing');
+	}
+
+	public function testASetterRefusesWhatNoSegmentCanHold()
+	{
+		// Each was taken and the next write failed on it: what a setter accepts, the write
+		// has to take.  Refused, the file is as it was.
+		$jpeg = TJPEG::fromString($this->minimalJpeg());
+		$before = $jpeg->toBinary();
+		$jfif = TJFIF::parse("JFIF\0\x01\x02\x00\x00\x01\x00\x01\x96\x96" . str_repeat("\x01", 3 * 150 * 150));
+		$jfxx = new TJFXX();
+		$jfxx->setFormat(TJFXX::JPEG_THUMB);
+		$jfxx->setThumbnail(str_repeat('j', 65534));
+		$form = new TJFXX();
+		$form->setFormat(0x7F);
+		$info = new TPictureInfo();
+		$info->setText(str_repeat('i', 65534));
+		$exif = new TEXIF();
+		$exif->getExifIfd(true)->setTagValues(0x927C, TTIFFDataType::Undefined, str_repeat('m', 65534));
+		$refused = [
+			'a comment' => [fn () => $jpeg->setComment(str_repeat('c', 65534)), TIOException::class],
+			'a JFIF thumbnail' => [fn () => $jpeg->setJFIF($jfif), TIOException::class],
+			'a JFXX thumbnail' => [fn () => $jpeg->setJFXX($jfxx), TIOException::class],
+			'a JFXX thumbnail in no form' => [fn () => $jpeg->setJFXX($form), TInvalidDataValueException::class],
+			'picture information' => [fn () => $jpeg->setPictureInfo($info), TIOException::class],
+			'an Exif block' => [fn () => $jpeg->setEXIF($exif), TIOException::class],
+			'a Meta block' => [fn () => $jpeg->setMeta($exif), TIOException::class],
+			'boxes past their numbers' => [fn () => $jpeg->setJumbfBoxes(array_fill(0, TJPEG::MaxJumbfBoxes + 1, new TJUMBFBox('jumb'))), TIOException::class],
+		];
+		foreach ($refused as $what => [$set, $class]) {
+			try {
+				$set();
+				self::fail("$what was taken");
+			} catch (TIOException|TInvalidDataValueException $e) {
+				self::assertInstanceOf($class, $e, $what);
+			}
+			self::assertSame(bin2hex($before), bin2hex($jpeg->toBinary()), "$what: the refusal changed nothing");
+		}
+
+		// What a segment does hold is taken and written.
+		$jpeg->setComment(str_repeat('c', TJPEG::MaxSegmentPayload));
+		self::assertSame(TJPEG::MaxSegmentPayload, strlen((string) TJPEG::fromString($jpeg->toBinary())->getComment()));
+	}
+
+	/**
+	 * Builds the TIFF of an Exif block a few bytes under what a segment holds, whose odd
+	 * values lie without the pad byte a fresh layout gives each: laid out again, it is
+	 * longer than a segment holds.
+	 * @return string The TIFF bytes.
+	 */
+	private function tightExif(): string
+	{
+		$entries = [];
+		for ($i = 0; $i < 150; $i++) {
+			$entries[] = [0xC100 + $i, 2, 5, sprintf('V%03d', $i) . "\0"];
+		}
+		$entries[] = [0x0132, 2, 20, "2026:01:02 03:04:05\0"];
+		$entries[] = [0xCF00, 7, 0, ''];
+		$fill = 65520 - (8 + 2 + 12 * count($entries) + 4 + 5 * 150 + 20);
+		$entries[count($entries) - 1] = [0xCF00, 7, $fill, str_repeat('Z', $fill)];
+		$at = 8 + 2 + 12 * count($entries) + 4;
+		$directory = pack('v', count($entries));
+		$values = '';
+		foreach ($entries as [$tag, $type, $count, $bytes]) {
+			$directory .= pack('vvVV', $tag, $type, $count, $at + strlen($values));
+			$values .= $bytes;
+		}
+		return 'II' . pack('vV', 42, 8) . $directory . pack('V', 0) . $values;
+	}
+
+	public function testAnExifBlockACleaningWouldLeaveTooLongIsRefusedAndTheFileLeftAsItWas()
+	{
+		// A scrub or a correction counted its change, and then no write of the file could
+		// be made.  The block as it was read is still taken back, being written as the
+		// segment it came in; changed, it is refused, and the file holds what it held.
+		$file = $this->minimalJpeg($this->segment(TJPEG::APP1, TEXIF::ExifSignature . $this->tightExif()));
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$jpeg->setEXIF($jpeg->getEXIF());
+			self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), "$how: the block as it was read is taken back");
+			foreach (['a scrub' => fn () => $jpeg->clearPrivateData(TPrivacyCategory::Timestamp), 'a correction' => fn () => $jpeg->conform(TConformanceCategory::Required)] as $what => $change) {
+				try {
+					$change();
+					self::fail("$what of a block it leaves too long was counted, $how");
+				} catch (TIOException $e) {
+					self::assertStringContainsString('at most 65533 bytes', $e->getMessage(), "$what, $how");
+				}
+				self::assertSame('2026:01:02 03:04:05', $jpeg->getEXIF()->getValueByName('DateTime'), "$what, $how");
+				self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), "$what, $how: the file is as it was");
+			}
+		}
+
+		// So is a second copy, cleaned where it lies.
+		$first = new TEXIF();
+		$first->setValueByName('Artist', 'first');
+		$file = $this->minimalJpeg($this->segment(TJPEG::APP1, $first->toSegment()) . $this->segment(TJPEG::APP1, TEXIF::ExifSignature . $this->tightExif()));
+		$jpeg = TJPEG::fromString($file);
+		try {
+			$jpeg->clearPrivateData(TPrivacyCategory::Timestamp);
+			self::fail('the cleaning of a copy it leaves too long was counted');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('at most 65533 bytes', $e->getMessage());
+		}
+		self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()));
+
+		// And a Kodak Meta block, read again from its own segment.
+		$file = $this->minimalJpeg($this->segment(TJPEG::APP3, TEXIF::MetaSignature . $this->tightExif()));
+		$jpeg = TJPEG::fromString($file);
+		try {
+			$jpeg->clearPrivateData(TPrivacyCategory::Timestamp);
+			self::fail('the cleaning of a Meta block it leaves too long was counted');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('at most 65533 bytes', $e->getMessage());
+		}
+		self::assertSame('2026:01:02 03:04:05', $jpeg->getMeta()->getValueByName('DateTime'));
+		self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()));
+	}
+
+	public function testARecordSetLongerThanASegmentIsWrittenOverSeveral()
+	{
+		// A set with no Photoshop block to carry it was written as one segment, and one of
+		// more text than a segment holds could be set and never written.  It is written as
+		// the block a JPEG keeps one in, spread over the segments it needs.
+		$datasets = '';
+		for ($i = 0; $i < 1000; $i++) {
+			$datasets .= $this->iimRecord(0x19, str_pad("k$i-", 64, 'x'));
+		}
+		$iptc = TIPTC::parse($datasets);
+		$jpeg = TJPEG::fromString($this->minimalJpeg());
+		$jpeg->setIPTC($iptc);
+		$out = $jpeg->toBinary();
+		foreach ($this->readers() as $how => $read) {
+			$round = $read($out);
+			self::assertGreaterThan(1, count(array_keys(array_column($round->getSegments(), 'kind'), 'irb')), $how);
+			self::assertCount(1000, $round->getIPTC()[TIPTCTags::Keywords], $how);
+			self::assertSame(bin2hex($out), bin2hex($this->written($round)), $how);
+		}
 	}
 
 	public function testDroppedIccProfileEmitsNoSegment()
@@ -621,6 +765,83 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertCount(2, $round->getPhotoshopIRB()->getResources());
 		self::assertSame([], $round->getUnreadData());
 		self::assertSame(bin2hex($out), bin2hex($round->toBinary()));
+	}
+
+	public function testAnOlderFormBlockThatHoldsMoreThanTheRecordSetIsThePhotoshopBlock()
+	{
+		// A Photoshop 2.5 block was read as its record set alone: the resources beside it
+		// went with the first write of the set, and no scrub by category reached them.
+		$resource = static fn (int $id, string $data): string => '8BIM' . pack('n', $id) . "\0\0" . pack('N', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+		$block = "Photoshop 2.5\x00"
+			. $resource(0x0404, $this->iimRecord(0x50, 'SECRET-byline') . $this->iimRecord(0x5A, 'SECRET-city'))
+			. $resource(0x03ED, pack('nnnnnnnn', 300, 0, 1, 1, 300, 0, 1, 1))
+			. $resource(0x040B, 'http://example.com/SECRET-url');
+		$file = $this->minimalJpeg($this->segment(TJPEG::APP13, $block));
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			self::assertSame([0x0404, 0x03ED, 0x040B], array_map(static fn ($each): int => $each->getId(), $jpeg->getPhotoshopIRB()->getResources()), $how);
+			self::assertSame('SECRET-city', $jpeg->getIPTC()[TIPTCTags::City], $how);
+			self::assertSame([], $jpeg->getUnreadData(), $how);
+			self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), "$how: only read, it is written as it was");
+
+			// A scrub of the place keeps the address and the resolution.
+			self::assertGreaterThan(0, $jpeg->clearPrivateData(TPrivacyCategory::Location), $how);
+			$round = TJPEG::fromString($this->written($jpeg));
+			self::assertSame([0x0404, 0x03ED, 0x040B], array_map(static fn ($each): int => $each->getId(), $round->getPhotoshopIRB()->getResources()), $how);
+			self::assertNull($round->getIPTC()[TIPTCTags::City], $how);
+			self::assertSame(['SECRET-byline'], $round->getIPTC()[TIPTCTags::ByLine], $how);
+
+			// And a scrub of the author reaches the address.
+			$jpeg = $read($file);
+			self::assertGreaterThan(0, $jpeg->clearPrivateData(TPrivacyCategory::Author), $how);
+			$out = $this->written($jpeg);
+			self::assertStringNotContainsString('SECRET-url', $out, $how);
+			self::assertStringNotContainsString('SECRET-byline', $out, $how);
+			self::assertStringContainsString('SECRET-city', $out, $how);
+		}
+
+		// A set given in its place keeps the other resources.
+		$jpeg = TJPEG::fromString($file);
+		$iptc = new TIPTC();
+		$iptc[TIPTCTags::City] = 'Oslo';
+		$jpeg->setIPTC($iptc);
+		$round = TJPEG::fromString($jpeg->toBinary());
+		self::assertSame('Oslo', $round->getIPTC()[TIPTCTags::City]);
+		self::assertCount(3, $round->getPhotoshopIRB()->getResources());
+	}
+
+	public function testAPhotoshop25SegmentUnderAdobesNameIsTheOlderForm()
+	{
+		// Photoshop 2.5 named its segment `Adobe_Photoshop2.5:`, and ExifTool reads it as the
+		// Photoshop block, the resources a few bytes after the name.  It was a segment of
+		// no known purpose here: kept by a scrub of the place it held, and its record set
+		// never read.
+		$resource = static fn (int $id, string $data): string => '8BIM' . pack('n', $id) . "\0\0" . pack('N', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+		$set = $resource(0x0404, $this->iimRecord(0x50, 'SECRET-byline') . $this->iimRecord(0x5A, 'SECRET-city'));
+		$url = $resource(0x040B, 'http://example.com/SECRET-url');
+		foreach (['the set alone' => ['Adobe_Photoshop2.5:' . $set, []], 'with more, after a header' => ['Adobe_Photoshop2.5:' . str_repeat("\0", 8) . $set . $url, [0x0404, 0x040B]]] as $case => [$payload, $ids]) {
+			$file = $this->minimalJpeg($this->segment(TJPEG::APP13, $payload));
+			foreach ($this->readers() as $how => $read) {
+				$jpeg = $read($file);
+				self::assertSame(['SECRET-city', []], [$jpeg->getIPTC()[TIPTCTags::City], $jpeg->getUnreadData()], "$case, $how");
+				self::assertSame($ids, array_map(static fn ($each): int => $each->getId(), $jpeg->getPhotoshopIRB()?->getResources() ?? []), "$case, $how");
+				self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), "$case, $how: only read, it is written as it was");
+				self::assertGreaterThan(0, $jpeg->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::Author), "$case, $how");
+				$out = $this->written($jpeg);
+				self::assertSame([0, 0, 0], [substr_count($out, 'SECRET-city'), substr_count($out, 'SECRET-byline'), substr_count($out, 'SECRET-url')], "$case, $how");
+				self::assertSame([], TJPEG::fromString($out)->getUnreadData(), "$case, $how");
+			}
+		}
+
+		// One that does not read is a carrier nothing reads, and so is one with no record
+		// set, which is read only as a part of the file's block.
+		$cut = $this->minimalJpeg($this->segment(TJPEG::APP13, 'Adobe_Photoshop2.5:8BIM' . pack('n', 0x0404) . "\0\0" . pack('N', 999) . 'SECRET-cut')
+			. $this->segment(TJPEG::APP13, 'Adobe_Photoshop2.5:' . $url));
+		$jpeg = TJPEG::fromString($cut);
+		self::assertSame(['IPTC segments not read', 'Photoshop segments not read'], array_keys($jpeg->getUnreadData()));
+		self::assertSame(0, $jpeg->clearPrivateData(TPrivacyCategory::Author | TPrivacyCategory::UnknownBlock));
+		self::assertSame(2, $jpeg->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($jpeg->toBinary()));
 	}
 
 	public function testKodakMetaSegmentIsRewrittenAndDroppable()
@@ -1316,9 +1537,14 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			'an image that does not end' => "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->scan() . 'ab' . $between,
 			// A scan header that does not read says nothing of which tables it leaves unused.
 			'a scan of no component' => "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->segment(TJPEG::SOS, "\x00") . 'ab' . $between . $this->segment(TJPEG::SOS, "\x05\x01\x00") . 'cd' . "\xFF\xD9",
-			// A second frame is a picture of its own, with scans of its own.
+			// A second frame is a picture of its own, with scans of its own: not even a table
+			// defined again before the first scan is judged, since which frame it was for is
+			// not for one frame header to say.
 			'two frames' => "\xFF\xD8" . $quantization . $unselected . self::SOF . self::SOF . $this->scan() . 'ab' . "\xFF\xD9",
+			'two frames, a table defined twice' => "\xFF\xD8" . $quantization . $this->segment(TJPEG::DHT, self::codes(0x00, 'KEEP-first')) . $this->segment(TJPEG::DHT, self::codes(0x00, 'a')) . self::SOF . self::SOF . $this->scan() . 'ab' . "\xFF\xD9",
 			'a frame after the first scan' => "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->scan() . 'ab' . self::SOF . $between . $this->scan() . 'cd' . "\xFF\xD9",
+			// No frame before the scan: which tables the scan is decoded with is not said.
+			'no frame before the scan' => "\xFF\xD8" . $this->segment(TJPEG::DHT, self::codes(0x00, 'KEEP-first')) . $this->segment(TJPEG::DHT, self::codes(0x00, 'a')) . $this->scan() . 'ab' . "\xFF\xD9",
 			// Tables with no frame are tables for another file's picture.
 			'tables alone' => "\xFF\xD8" . $quantization . $unselected . "\xFF\xD9",
 		];
@@ -1334,6 +1560,90 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		// The same tables in a whole picture of one frame, where every scan has been asked.
 		$whole = "\xFF\xD8" . $quantization . $unselected . self::SOF . $this->scan() . 'ab' . $between . $this->scan() . 'cd' . "\xFF\xD9";
 		$this->assertTablesAreRemoved($whole, "\xFF\xD8" . $quantization . self::SOF . $this->scan() . 'ab' . $this->scan() . 'cd' . "\xFF\xD9", '2 segments, ');
+	}
+
+	public function testAQuantizationTableIsUsedByTheScansOfTheComponentsThatNameIt()
+	{
+		// A decoder takes a quantization table up at a scan of a component that names its
+		// number, and one defined again after the last of those scans was used by nothing:
+		// every quantization table the frame named was kept wherever it stood, and sixty-four
+		// bytes a table could be carried past every scrub.
+		$table = fn (int $name, string $fill): string => $this->segment(TJPEG::DQT, chr($name) . str_pad($fill, 64, "\x01"));
+		$end = "\xFF\xD9";
+
+		// After the only scan of a sequential picture.
+		$picture = "\xFF\xD8" . $table(0, '') . self::SOF . $this->scan() . 'ab';
+		$this->assertTablesAreRemoved($picture . $table(0, 'SECRET-after') . $end, $picture . $end, '1 segment, 65 bytes: ');
+
+		// Defined again after the scan of the component that names it, before the scan of
+		// another component that names another number: the second is used, the first not.
+		$frame = $this->segment(TJPEG::SOF0, "\x08\x00\x10\x00\x18\x03" . "\x01\x11\x00" . "\x02\x11\x01" . "\x03\x11\x01");
+		$first = $this->segment(TJPEG::SOS, "\x01\x01\x00" . "\x00\x3F\x00");
+		$rest = $this->segment(TJPEG::SOS, "\x02\x02\x00\x03\x00" . "\x00\x3F\x00");
+		$head = "\xFF\xD8" . $table(0, '') . $frame . $first . 'ab';
+		$this->assertTablesAreRemoved(
+			$head . $table(0, 'SECRET-latched') . $table(1, 'KEEP-later') . $rest . 'cd' . $end,
+			$head . $table(1, 'KEEP-later') . $rest . 'cd' . $end,
+			'1 segment, 65 bytes: ',
+		);
+
+		// A scan of a component the frame does not have says nothing of which it uses.
+		$stray = $this->segment(TJPEG::SOS, "\x01\x07\x00" . "\x00\x3F\x00");
+		$file = $head . $table(0, 'KEEP-stray') . $stray . 'cd' . $end;
+		foreach ($this->readers() as $how => $read) {
+			self::assertSame([], $read($file)->getUnreadData(), $how);
+		}
+
+		// In a progressive picture the tables the end of the image finds are used as well: a
+		// decoder that dequantizes once every scan is in takes them up there.
+		$progressive = "\xFF\xD8" . $table(0, '') . $this->segment(TJPEG::SOF2, substr(self::SOF, 4))
+			. $this->scan(0, 0) . 'ab' . $this->scan(1, 63) . 'cd' . $table(0, 'KEEP-end') . $end;
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($progressive);
+			self::assertSame([], $jpeg->getUnreadData(), $how);
+			self::assertSame(0, $jpeg->clearPrivateData(), $how);
+			self::assertSame(bin2hex($progressive), bin2hex($this->written($jpeg)), $how);
+		}
+	}
+
+	public function testTheTablesThatStayAreWrittenInTheOrderTheyHadAndTheOthersCountedOnce()
+	{
+		// Which tables go was kept as a record of every table, and what was left of a
+		// segment made by cutting each out of it in turn.  It is kept now as the runs of
+		// the segment that stay: quantization tables a later scan takes up stay wherever
+		// they are defined between the scans, beside one that goes, and with them what the
+		// segment holds after its tables.
+		$table = static fn (int $name, string $fill): string => chr($name) . str_pad($fill, 64, "\x01");
+		// Three components, each naming its own quantization table: 0, 1 and 3.
+		$frame = $this->segment(TJPEG::SOF0, "\x08\x00\x10\x00\x18\x03" . "\x01\x11\x00" . "\x02\x11\x01" . "\x03\x11\x03");
+		$all = $this->segment(TJPEG::SOS, "\x03\x01\x00\x02\x00\x03\x00" . "\x00\x3F\x00");
+		$head = "\xFF\xD8" . $this->segment(TJPEG::DQT, $table(0, ''))
+			. $this->segment(TJPEG::DHT, self::codes(0x00, 'a') . self::codes(0x10, 'b')) . $frame;
+		$file = $head
+			. $this->segment(TJPEG::DAC, "\x00\x10\x00\x11\x00\x12" . 'T')   // one table three times and a byte: seven bytes, and counted as seven
+			. $this->scan() . 'ab'
+			. $this->segment(TJPEG::DQT, $table(0, 'one') . $table(1, 'two') . $table(2, 'SECRET-unnamed') . $table(3, 'three') . 'SECRET-tail')
+			. $this->segment(TJPEG::DAC, '')   // the conditioning of a coder the picture has none of, holding nothing
+			. $all . 'cd' . "\xFF\xD9";
+		$kept = $this->segment(TJPEG::DQT, $table(0, 'one') . $table(1, 'two') . $table(3, 'three'));
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$report = $jpeg->getUnreadData();
+			self::assertSame(['tables the picture does not use', 'bytes past the end of a segment'], array_keys($report), $how);
+			self::assertStringStartsWith('3 segments, ' . (7 + 65 + 0) . ' bytes: ', $report['tables the picture does not use'], $how);
+			self::assertStringStartsWith('1 segment, 11 bytes: ', $report['bytes past the end of a segment'], $how);
+			self::assertSame(2, $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock), $how);
+			$out = $this->written($jpeg);
+			self::assertSame(bin2hex($head . $this->scan() . 'ab' . $kept . $all . 'cd' . "\xFF\xD9"), bin2hex($out), $how);
+			self::assertSame([], TJPEG::fromString($out)->getUnreadData(), $how);
+		}
+
+		// A file of two frames is not judged at all: which tables its scans take up is not
+		// for one frame header to say.
+		$twice = "\xFF\xD8" . $this->segment(TJPEG::DHT, self::codes(0x00, 'SECRET-first')) . $this->segment(TJPEG::DHT, self::codes(0x00, 'a') . self::codes(0x03, 'unselected'));
+		$jpeg = TJPEG::fromString($twice . self::SOF . self::SOF . $this->scan() . 'ab' . "\xFF\xD9");
+		self::assertArrayNotHasKey('tables the picture does not use', $jpeg->getUnreadData());
+		self::assertSame(0, $jpeg->clearPrivateData());
 	}
 
 	public function testTheSegmentsBetweenTheScansAreCountedAsParts()

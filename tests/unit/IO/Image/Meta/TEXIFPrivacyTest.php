@@ -350,10 +350,13 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 			self::assertSame(0, TOpenEXIF::category(TOpenEXIF::MainSpace, $id), "field $id");
 		}
 		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category(TOpenEXIF::MainSpace, 0x7777));
-		// The GPS and Interoperability directories number their fields for themselves.
+		// The GPS and Interoperability directories number their fields for themselves; a
+		// field their tables do not define goes with the category its number has, as it
+		// would from any other directory, and is otherwise of unknown purpose.
 		self::assertSame(0, TOpenEXIF::category(TEXIFTags::GPS, 2));
-		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category(TEXIFTags::GPS, 315));
+		self::assertSame(TPrivacyCategory::Author, TOpenEXIF::category(TEXIFTags::GPS, 315));
 		self::assertSame(0, TOpenEXIF::category(TEXIFTags::Interoperability, 4096));
+		self::assertSame(TPrivacyCategory::Location, TOpenEXIF::category(TEXIFTags::Interoperability, TTIFFDocument::GpsIfdTag));
 		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category(TEXIFTags::Interoperability, 3));
 		// A directory behind any other pointer holds ids there is no table for: none of its
 		// fields is known, whatever its id would be in a directory that has one.
@@ -389,6 +392,28 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		$exif = $build(true);
 		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::Location));
 		self::assertNull(TEXIF::fromSegment($exif->toBinary())->getGpsIfd());
+	}
+
+	public function testAPrivateFieldInTheGpsOrInteroperabilityDirectoryGoesWithItsCategory()
+	{
+		// Fields are removed by their category from whichever directory holds them.  Put
+		// under the Interoperability or the GPS directory, an artist stayed through a scrub
+		// of authors, and was said to be only of unknown purpose.
+		$exif = new TEXIF();
+		$exif->setValueByName('InteroperabilityIndex', 'R98');
+		$exif->getInteropIfd()->setTagValues(315, TTIFFDataType::Ascii, "SECRET-artist\0");
+		$exif->getInteropIfd()->setTagValues(270, TTIFFDataType::Ascii, "SECRET-caption\0");
+		$exif->setValueByName('GPSAltitude', 12.5);
+		$exif->getGpsIfd()->setTagValues(33432, TTIFFDataType::Ascii, "SECRET-copyright\0");
+		$exif->getGpsIfd()->setTagValues(0x7777, TTIFFDataType::Ascii, "unknown\0");
+		$exif = TEXIF::fromSegment($exif->toBinary());
+		self::assertSame(['fields of unknown purpose' => '1 field, 8 bytes: not a field this library knows'], $exif->getUnreadData());
+		$counts = [$exif->clearPrivateData(TPrivacyCategory::Author), $exif->clearPrivateData(TPrivacyCategory::Author)];
+		$round = TEXIF::fromSegment($exif->toBinary());
+		self::assertSame([2, 0], $counts, 'removed once');
+		self::assertSame([[1, 270], [6, 0x7777]], [array_keys($round->getInteropIfd()->getTags()), array_keys($round->getGpsIfd()->getTags())]);
+		self::assertSame(1, $round->clearPrivateData(TPrivacyCategory::Description));
+		self::assertStringNotContainsString('SECRET', $round->toBinary());
 	}
 
 	public function testADirectoryTheFileAlreadyHadEmptyIsLeftWithItsPointer()

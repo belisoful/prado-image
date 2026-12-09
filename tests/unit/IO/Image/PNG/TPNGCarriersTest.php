@@ -368,6 +368,105 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('17 chunks, ', $file->getUnreadData()['metadata chunks not read']);
 	}
 
+	public function testTheChunksThatDoNotDecodeAreTriedUpToOneInflationCeilingForTheFile()
+	{
+		TestExtensions::requireZlib();
+		// Chunks of several keywords that inflate to text that is no profile: tried each
+		// to its own ceiling, every keyword sixteen times over, they held the first read
+		// for seconds.  Together they are tried up to one ceiling, and no further.
+		TPNG::setMaxInflatedSize(4096);
+		$bad = '';
+		foreach ([TPNG::IrbKeyword, TPNG::IptcKeyword, 'Raw profile type exif', 'Raw profile type xmp'] as $keyword) {
+			$bad .= str_repeat(self::ztxt($keyword, str_repeat('z', 3000)), 3);
+		}
+		$png = self::png($bad . self::text(TPNG::IrbKeyword, self::profile('8bim', self::block('SECRET-byline'))));
+		$seen = [];
+		foreach (['getPhotoshopIRB', 'getEXIF', 'getXmpText', 'getIPTC'] as $first) {
+			$counting = TPngCounting::fromString($png);
+			$counting->$first();
+			$seen[] = [$counting->getPhotoshopIRB(), $counting->getEXIF(), $counting->getXmpText(), $counting->getIPTC(), $counting->inflated];
+		}
+		// Two inflate past the ceiling between them, and the block after them is not looked
+		// for, whichever carrier is asked for first.
+		self::assertSame([[null, null, null, null, 2]], array_values(array_unique($seen, SORT_REGULAR)));
+		self::assertSame(['metadata chunks not read'], array_keys($counting->getUnreadData()));
+		self::assertSame(2, $counting->inflated);
+		self::assertSame(1, $counting->clearPrivateData());
+		self::assertSame(['IHDR', 'IDAT', 'IEND'], self::types($counting));
+
+		// Under the ceiling, the block is found past every one that does not decode.
+		TPNG::setMaxInflatedSize(null);
+		self::assertNotNull(TPngCounting::fromString($png)->getPhotoshopIRB());
+	}
+
+	public function testAChunkAnotherToolNamedIsReadAsTheCarrierItHolds()
+	{
+		TestExtensions::requireZlib();
+		// ExifTool reads an Exif block in a chunk of the names of the drafts before the
+		// standard's, whatever the case of their letters, compressed where its data opens
+		// with a zero byte -- the zero, the length of the block, a zlib stream -- and a
+		// packet in the `tXMP` chunk of a draft of XMP.  With nothing of the standard's,
+		// each is the file's carrier, written back as the standard's chunk.
+		$zxif = static fn (string $block, string $tail = '', ?int $stated = null, string $type = 'zxIf'): string => self::chunk($type, "\0" . pack('N', $stated ?? strlen($block)) . gzcompress($block) . $tail);
+		$forms = [
+			'exIf' => self::chunk('exIf', self::exif('SECRET-exif', TEXIF::ExifSignature)),
+			'zxIf' => $zxif(self::exif('SECRET-exif')),
+			'zXIf, uncompressed' => self::chunk('zXIf', self::exif('SECRET-exif')),
+		];
+		$seen = [];
+		foreach ($forms as $form => $chunk) {
+			$file = TPNG::fromString(self::png($chunk));
+			$read = $file->getEXIF()?->getValueByName('Artist');
+			$unread = $file->getUnreadData();
+			$file->clearPrivateData(TPrivacyCategory::Author);
+			$seen[$form] = [$read, $unread, self::types($file), self::markers($file->toBinary())];
+		}
+		self::assertSame(['SECRET-exif', [], ['IHDR', 'eXIf', 'IDAT', 'IEND'], []], array_values(array_unique($seen, SORT_REGULAR))[0]);
+		self::assertCount(1, array_unique($seen, SORT_REGULAR));
+		$file = TPNG::fromString(self::png(self::chunk('tXMP', self::packet('SECRET-creator'))));
+		self::assertStringContainsString('SECRET-creator', (string) $file->getXmpText());
+		self::assertGreaterThan(0, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame(['IHDR', 'iTXt', 'IDAT', 'IEND'], self::types($file));
+		self::assertSame([], self::markers($file->toBinary()));
+
+		// Beside the standard's chunks each is a copy, cleaned where it lies and in its form;
+		// as for a raw profile, a packet written leaves the file with that one alone.
+		$png = self::png(self::chunk('eXIf', self::exif('SECRET-a')) . $zxif(self::exif('SECRET-b')) . self::chunk('tXMP', self::packet('SECRET-c')) . self::itxt(TPNG::XmpKeyword, self::packet('SECRET-d')));
+		$file = TPNG::fromString($png);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame($png, $file->toBinary());
+		self::assertGreaterThan(3, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame(['IHDR', 'eXIf', 'zxIf', 'iTXt', 'IDAT', 'IEND'], self::types($file));
+		$copy = $file->getChunks()[2]->getData();
+		$block = (string) gzuncompress(substr($copy, 5));
+		self::assertSame(["\0", strlen($block)], [$copy[0], unpack('N', $copy, 1)[1]]);
+		self::assertSame([], self::markers($file->toBinary() . $block));
+		$round = TPNG::fromString($file->toBinary());
+		self::assertSame([[], 0], [$round->getUnreadData(), $round->clearPrivateData()]);
+
+		// One that does not decode is a carrier nothing reads: a zero with no length after
+		// it, which is not ExifTool's form, and one that is no Exif block at all.
+		$this->assertHidden(self::png(self::chunk('zxIf', "\0" . gzcompress(self::exif('SECRET-nolength')))), ['metadata chunks not read' => TPrivacyCategory::UnreadCarrier]);
+		$this->assertHidden(self::png(self::chunk('exIf', 'SECRET-no block')), ['metadata chunks not read' => TPrivacyCategory::UnreadCarrier]);
+		// Nor does one that holds nothing: empty, the signature alone, a zero too short to
+		// state a length, and a stream that inflates to nothing.
+		foreach (['tXMP' => '', 'exIf' => TEXIF::ExifSignature, 'zxIf' => "\0\0\0", 'zXIf' => "\0\0\0\0\0" . gzcompress('')] as $type => $data) {
+			$this->assertHidden(self::png(self::chunk($type, $data)), ['metadata chunks not read' => TPrivacyCategory::UnreadCarrier]);
+		}
+
+		// What a compressed one holds past its stream, and a length that is not its block's,
+		// are bytes it has no place for: it is written in its form without them.
+		$file = TPNG::fromString(self::png($zxif(self::exif('KEEP-z'), 'SECRET-tail', 3)));
+		self::assertSame(['bytes a chunk has no place for'], array_keys($file->getUnreadData()));
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(self::png($zxif(self::exif('KEEP-z'))), $file->toBinary());
+		self::assertSame('KEEP-z', TPNG::fromString($file->toBinary())->getEXIF()?->getValueByName('Artist'));
+
+		// A chunk of any other type this class does not know is of unknown purpose.
+		self::assertSame(['chunks of unknown purpose'], array_keys(TPNG::fromString(self::png(self::chunk('xmPf', self::packet('SECRET-x'))))->getUnreadData()));
+	}
+
 	public function testAProfileThatDecodesAndIsNotItsCarrierIsNotRead()
 	{
 		// A resource block's chunk that holds something else, and another tool's Exif
@@ -392,7 +491,8 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 	public function testTheRecordSetIsReadFromTheProfileAnotherToolLeavesItIn()
 	{
 		// ImageMagick keeps the resource block it takes from a JPEG under the keyword of
-		// the record set: with no chunk of the block's own keyword, that is the file's.
+		// the record set, and ExifTool writes one there: with no chunk of the block's own
+		// keyword, that is the file's, and it is written back where it lies, in its form.
 		$moved = self::text(TPNG::IptcKeyword, self::profile('iptc', self::block('SECRET-byline')));
 		$file = TPNG::fromString(self::png($moved));
 		self::assertNotNull($file->getPhotoshopIRB());
@@ -400,7 +500,9 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $file->getUnreadData());
 		self::assertGreaterThan(0, $file->clearPrivateData(TPrivacyCategory::Author));
 		self::assertSame([], self::markers($file->toBinary()));
-		self::assertStringStartsWith(TPNG::IrbKeyword . "\0", $file->getChunks()[1]->getData(), 'written under the keyword of what it is');
+		self::assertSame(['IHDR', 'tEXt', 'IDAT', 'IEND'], self::types($file));
+		self::assertStringStartsWith(TPNG::IptcKeyword . "\0\niptc\n", $file->getChunks()[1]->getData(), 'written under the keyword it was read from');
+		self::assertNotNull(TPNG::fromString($file->toBinary())->getPhotoshopIRB());
 		// Beside a chunk of the block's own keyword it is a second copy, cleaned where it lies.
 		$own = self::text(TPNG::IrbKeyword, self::profile('8bim', self::block()));
 		$file = TPNG::fromString(self::png($own . $moved));
@@ -434,13 +536,17 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		$file = TPNG::fromString(self::png());
 		$file->setPhotoshopIRB($block);
 		self::assertSame(['IHDR', 'zTXt', 'IDAT', 'IEND'], self::types($file));
-		// Over one another tool left under the keyword of the record set: plain, as that was,
-		// and under its own keyword.
+		// Over one another tool left under the keyword of the record set: where that was, and
+		// plain, as that was.
 		$file = TPNG::fromString(self::png(self::text('Comment', 'first') . self::text(TPNG::IptcKeyword, self::profile('iptc', self::block('SECRET-byline')))));
 		$file->setPhotoshopIRB($block);
 		self::assertSame(['IHDR', 'tEXt', 'tEXt', 'IDAT', 'IEND'], self::types($file));
-		self::assertStringStartsWith(TPNG::IrbKeyword . "\0", $file->getChunks()[2]->getData());
+		self::assertStringStartsWith(TPNG::IptcKeyword . "\0", $file->getChunks()[2]->getData());
 		self::assertSame(['KEEP-byline'], self::markers($file->toBinary()));
+		// Emptied, it goes, and is not written as a profile that holds nothing.
+		$file->setPhotoshopIRB(new TPhotoshopIRB());
+		self::assertSame(['IHDR', 'tEXt', 'IDAT', 'IEND'], self::types($file));
+		self::assertNull($file->getPhotoshopIRB());
 		// A bare record set beside it is not the block's to remove.
 		$bare = self::text(TPNG::IptcKeyword, self::profile('iptc', self::records('KEEP-bare')));
 		$file = TPNG::fromString(self::png($bare));
@@ -453,6 +559,10 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		self::assertNull($file->getIPTC());
 		$file->setPhotoshopIRB(null);
 		self::assertSame(['IHDR', 'IDAT', 'IEND'], self::types($file));
+		// And a subclass that writes one from its own scrub, into a file that has none.
+		$file = TPngWritesBlock::fromString(self::png());
+		self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame(['IHDR', 'zTXt', 'IDAT', 'IEND'], self::types($file));
 	}
 
 	public function testWhatAPngSaysOfItself()
@@ -638,6 +748,39 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('1 chunk, ', $file->getUnreadData()['metadata chunks not read']);
 		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier));
 		self::assertSame([], self::markers($file->toBinary()));
+	}
+
+	public function testASecondResourceBlockIsACopyCleanedWhereItLies()
+	{
+		// A second chunk of the block's keyword was a carrier nothing read, and the block
+		// written back by a scrub of one category took every chunk of its keyword with it:
+		// the copy that reads, and the one that does not, which only a scrub of unread
+		// carriers is to remove.  Read from the profile another tool keeps it in, the
+		// block took the other chunks of that keyword the same way.
+		$chunks = static fn (string $keyword, string $name, string $last): string => self::text($keyword, self::profile($name, self::block('SECRET-first')))
+			. self::text($keyword, self::profile($name, self::block('SECRET-second')))
+			. self::text($keyword, self::profile($name, $last));
+		foreach ([
+			// The second block is a copy, read and cleaned; the third is no block.
+			TPNG::IrbKeyword => [$chunks(TPNG::IrbKeyword, '8bim', 'SECRET-notablock'), 2, ['SECRET-notablock']],
+			// Another tool's profile is read once: what follows it is not read, and stays.
+			TPNG::IptcKeyword => [$chunks(TPNG::IptcKeyword, 'iptc', 'SECRET-notarecord'), 1, ['SECRET-notarecord', 'SECRET-second']],
+			// A record set the scrub empties goes, and only that one.
+			'a record set' => [self::text(TPNG::IptcKeyword, self::profile('iptc', "\x1C\x02\x50\x00\x0DSECRET-byline")) . self::text(TPNG::IptcKeyword, self::profile('iptc', 'SECRET-notarecord')), 1, ['SECRET-notarecord']],
+		] as $keyword => [$text, $cleaned, $left]) {
+			$file = TPNG::fromString(self::png($text));
+			$types = $keyword === 'a record set' ? ['IHDR', 'tEXt', 'IDAT', 'IEND'] : self::types($file);
+			self::assertArrayHasKey('metadata chunks not read', $file->getUnreadData(), $keyword);
+			self::assertSame($cleaned, $file->clearPrivateData(TPrivacyCategory::Author), $keyword);
+			self::assertSame([$types, $left], [self::types($file), self::markers($file->toBinary())], $keyword);
+			self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::Author), $keyword);
+			self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier), $keyword);
+			self::assertSame([[], []], [self::markers($file->toBinary()), $file->getUnreadData()], $keyword);
+		}
+		// Outside a scrub a block that is set is the only one the file is left with.
+		$file = TPNG::fromString(self::png($chunks(TPNG::IrbKeyword, '8bim', 'SECRET-notablock')));
+		$file->setPhotoshopIRB($file->getPhotoshopIRB());
+		self::assertSame([['IHDR', 'tEXt', 'IDAT', 'IEND'], ['SECRET-first']], [self::types($file), self::markers($file->toBinary())]);
 	}
 
 	// ─── What a chunk holds beside what it is defined to ─────────────────────
@@ -942,6 +1085,38 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		$frames = TPNG::fromString(self::png($animation . $control(0), $data(1, 'SECRET-orphan') . $control(2) . $data(3, self::Idat)))->getApngFrames();
 		self::assertSame([self::Idat, self::Idat], [$frames[0]->getData(), $frames[1]->getData()], 'frame data no frame control introduces is no frame\'s');
 	}
+
+	public function testTheFramesOfAnAnimationAreMeasuredInOnePassOverTheChunks()
+	{
+		TestExtensions::requireZlib();
+		// Whether a file is one of Apple's optimized pictures says how every stream of it
+		// is wrapped.  It was looked up for each frame, each time by a search of every
+		// chunk: an animation of fourteen thousand frames, 896 kilobytes, held a scrub and
+		// a report for a quarter of a minute.  It is found in the one pass that finds the
+		// frames, so the chunks are searched no more often for many frames than for few.
+		$control = static fn (int $sequence): string => self::chunk('fcTL', pack('NNNNNnnCC', $sequence, 1, 1, 0, 0, 1, 10, 0, 0));
+		$data = static fn (int $sequence, string $bytes): string => self::chunk('fdAT', pack('N', $sequence) . $bytes);
+		$animation = static function (int $frames, string $stream, string $tail = 'SECRET-tail') use ($control, $data): string {
+			$chunks = '';
+			for ($i = 1; $i <= $frames; $i++) {
+				$chunks .= $control(2 * $i - 1) . $data(2 * $i, $stream . ($i === $frames ? $tail : ''));
+			}
+			return self::png(self::chunk('acTL', pack('NN', $frames + 1, 0)) . $control(0), $chunks, self::chunk('IDAT', $stream));
+		};
+		$lookups = [];
+		foreach ([2, 80] as $frames) {
+			$file = TPngCountingLookups::fromString($animation($frames, self::Idat));
+			self::assertStringStartsWith('1 chunk, 11 bytes', $file->getUnreadData()['image data after the end of the picture']);
+			self::assertSame(1, $file->clearPrivateData());
+			$lookups[] = $file->lookups;
+			self::assertSame($animation($frames, self::Idat, ''), $file->toBinary(), 'the last frame ends where its stream does');
+		}
+		self::assertSame($lookups[0], $lookups[1], 'no chunk is looked up once for each frame');
+
+		// Every frame of one of Apple's is a stream with no zlib header about it, as its picture is.
+		$apple = "\x89PNG\r\n\x1A\n" . self::chunk('CgBI', "\x50\0\x20\x02") . substr($animation(3, substr(self::Idat, 2, -4)), 8);
+		$this->assertHidden($apple, ['image data after the end of the picture' => TPrivacyCategory::UnknownBlock]);
+	}
 }
 
 /** A PNG that counts how often a compressed chunk is inflated, and lists its further copies. */
@@ -962,6 +1137,19 @@ class TPngCounting extends TPNG
 	}
 }
 
+/** A PNG that counts how often its chunks are searched for one of a type. */
+class TPngCountingLookups extends TPNG
+{
+	/** @var int How many times a chunk was looked up by its type. */
+	public int $lookups = 0;
+
+	public function getChunk(string $type): ?TImageChunk
+	{
+		$this->lookups++;
+		return parent::getChunk($type);
+	}
+}
+
 /** A PNG on an installation without ext-zlib. */
 class TPngNoZlib extends TPNG
 {
@@ -979,6 +1167,16 @@ class TPngWritesExif extends TPNG
 		$exif = new TEXIF();
 		$exif->setValueByName('Orientation', 1);
 		$this->setEXIF($exif);
+		return parent::clearFormatPrivateData($types);
+	}
+}
+
+/** A PNG whose scrub writes a resource block of its own. */
+class TPngWritesBlock extends TPNG
+{
+	protected function clearFormatPrivateData(int $types): int
+	{
+		$this->setPhotoshopIRB(TPhotoshopIRB::parse('8BIM' . pack('n', 0x03ED) . "\0\0" . pack('N', 16) . str_repeat("\0", 16)));
 		return parent::clearFormatPrivateData($types);
 	}
 }

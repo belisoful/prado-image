@@ -1,5 +1,6 @@
 <?php
 
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\TImageFile;
@@ -160,6 +161,59 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		foreach ([0x03FA, 0x03FD, 0x0413] as $id) {
 			self::assertFalse(TOpenIRB::known($id));
 		}
+	}
+
+	public function testTheCopyOfTheColorProfileLosesItsTextByCategory()
+	{
+		// The block's copy of the color profile kept the maker, the model and the date of
+		// calibration a profiling tool wrote, through a scrub of everything.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setTag('dmnd', ICCProfileBuilder::descTag('SECRET-maker'));
+		$profile->setTag('dmdd', ICCProfileBuilder::descTag('SECRET-model'));
+		$profile->setTag('calt', 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, 2, 3, 4, 5));
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, $profile->toBinary()));
+		$irb = TPhotoshopIRB::parse($irb->toBinary());
+		self::assertSame([], $irb->getUnreadData());
+		self::assertSame(0, $irb->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::Unread));
+		self::assertSame(2, $irb->clearPrivateData(TPrivacyCategory::CameraModel));
+		self::assertSame(1, $irb->clearPrivateData());
+		$kept = TICCProfile::parse((string) TPhotoshopIRB::parse($irb->toBinary())->getICCProfile());
+		self::assertSame([TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures(), false], [$kept->getTagSignatures(), str_contains($irb->toBinary(), 'SECRET')]);
+		self::assertSame(0, $irb->clearPrivateData());
+
+		// A profile that held nothing else describes no color, and goes.
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')])));
+		self::assertSame([1, null], [$irb->clearPrivateData(TPrivacyCategory::CameraModel), $irb->getICCProfile()]);
+	}
+
+	public function testTheCopyOfTheColorProfileIsHeldToWhatAProfileIs()
+	{
+		// The file's own profile is held to what a profile is: a tag of no registered
+		// purpose and bytes no tag holds are reported and removed.  The block's copy was
+		// not, and kept both through a scrub of everything.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setTag('zzzz', 'data' . "\0\0\0\0" . 'SECRET-private');
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, $profile->toBinary()));
+		$irb = TPhotoshopIRB::parse($irb->toBinary());
+		$name = 'copy of ICC profile: ICC profile data of unknown purpose';
+		self::assertSame([$name => '1 tag of no registered purpose or form (zzzz) and 0 bytes no tag holds, 22 bytes in all'], $irb->getUnreadData());
+		self::assertSame([[], 0], [$irb->getUnreadData(TPrivacyCategory::UnreadCarrier), $irb->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnreadCarrier)]);
+		self::assertSame(1, $irb->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$kept = TICCProfile::parse((string) TPhotoshopIRB::parse($irb->toBinary())->getICCProfile());
+		self::assertSame([TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures(), false, []], [$kept->getTagSignatures(), str_contains($irb->toBinary(), 'SECRET'), $irb->getUnreadData()]);
+		self::assertSame(0, $irb->clearPrivateData());
+
+		// Bytes no tag holds go the same way; a profile left with no tag describes no
+		// color, and goes; and one of a length its header does not state is reported whole.
+		$loose = ICCProfileBuilder::build(['zzzz' => 'data' . "\0\0\0\0" . 'SECRET-private']);
+		$loose = substr_replace($loose, pack('N', strlen($loose) + 8), 0, 4) . 'SECRET-x';
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, $loose));
+		self::assertSame('1 tag of no registered purpose or form (zzzz) and 10 bytes no tag holds, 32 bytes in all', $irb->getUnreadData()[$name]);
+		self::assertSame([1, null], [$irb->clearPrivateData(TPrivacyCategory::UnknownBlock), $irb->getICCProfile()]);
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, $profile->toBinary() . 'SECRET-tail'));
+		self::assertSame(['resources holding more than they are defined to'], array_keys($irb->getUnreadData()));
 	}
 
 	public function testBytesNoResourceOwnsAreWrittenBackUntilAScrubDropsThem()

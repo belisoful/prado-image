@@ -18,7 +18,7 @@ class TExtensionUseTest extends PHPUnit\Framework\TestCase
 
 	/**
 	 * The files that may call into each suggested extension, each behind a check of its own:
-	 * `hasIconv()`, `hasZlib()`, `hasDom()`, `function_exists()`, the graphics library that
+	 * `hasIconv()`, `hasZlib()`, `hasDom()`, `hasSimpleXml()`, `function_exists()`, the graphics library that
 	 * was asked for.
 	 */
 	private const Guarded = [
@@ -26,6 +26,7 @@ class TExtensionUseTest extends PHPUnit\Framework\TestCase
 		'zlib' => ['IO/Image/TPNG.php', 'IO/Image/TIFF/TTIFFRaster.php'],
 		'libxml' => ['IO/Image/Meta/TXMP.php'],
 		'dom' => ['IO/Image/Meta/TXMP.php'],
+		'simplexml' => ['IO/Image/Meta/TXMP.php'],
 		'gd' => ['IO/Image/TImageGraphicsGD.php'],
 		'imagick' => ['IO/Image/TImageGraphicsImagick.php'],
 	];
@@ -38,6 +39,7 @@ class TExtensionUseTest extends PHPUnit\Framework\TestCase
 		'mbstring' => '/^mb_/',
 		'intl' => '/^(transliterator_|grapheme_|normalizer_|intl)/',
 		'libxml' => '/^libxml_/',
+		'simplexml' => '/^simplexml_/',
 		'ctype' => '/^ctype_/',
 	];
 

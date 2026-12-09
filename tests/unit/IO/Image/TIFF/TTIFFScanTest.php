@@ -124,12 +124,7 @@ class TTIFFScanTest extends PHPUnit\Framework\TestCase
 	{
 		// Asked whether such a path is a directory, PHP answers with a warning, which an
 		// application that turns warnings into exceptions raised in place of the refusal.
-		set_error_handler(static function (int $level, string $message): bool {
-			if (!(error_reporting() & $level)) {
-				return false;   // silenced where it was raised, as PHP documents
-			}
-			throw new \ErrorException($message, 0, $level);
-		});
+		TestErrors::throwOnWarnings();
 		try {
 			foreach (['unknown://x', '/no-such-directory-for-php-image/missing.tif', sys_get_temp_dir()] as $path) {
 				try {
@@ -140,7 +135,7 @@ class TTIFFScanTest extends PHPUnit\Framework\TestCase
 				}
 			}
 		} finally {
-			restore_error_handler();
+			TestErrors::restore();
 		}
 	}
 
@@ -440,19 +435,25 @@ class TTIFFScanTest extends PHPUnit\Framework\TestCase
 	{
 		// A scan left out every value over 16 MiB, which a whole read of the same file
 		// holds: the cap is the caller's to set, and the file ceiling is what bounds a scan.
+		// The megabytes are let go before the limit the suite was started with is put back,
+		// since a process that still held them -- a coverage run holds hundreds of
+		// megabytes more -- was over that limit, and PHP warned that it could not be set.
 		$limit = (string) ini_set('memory_limit', '-1');
 		try {
-			$long = str_repeat('P', 17 * 1024 * 1024);
-			$bytes = "II*\0" . pack('V', 8) . pack('v', 1) . pack('vvVV', 34675, TTIFFDataType::Undefined, strlen($long), 26) . pack('V', 0) . $long;
-			$source = TestIOHelper::dataResource($bytes);
-			$scanned = TTIFFDocument::scanStream($source);
-			self::assertSame([], $scanned->getWarnings());
-			self::assertSame(strlen($long), $scanned->getIfd(0)->getTag(34675)->getCount());
-			rewind($source);
-			$capped = TTIFFDocument::scanStream($source, null, 16777216);
-			self::assertNull($capped->getIfd(0)->getTag(34675));
-			self::assertSame(['tag 34675 value of 17825792 bytes exceeds the 16777216-byte scan cap'], $capped->getWarnings());
-			fclose($source);
+			(function (): void {
+				$long = str_repeat('P', 17 * 1024 * 1024);
+				$bytes = "II*\0" . pack('V', 8) . pack('v', 1) . pack('vvVV', 34675, TTIFFDataType::Undefined, strlen($long), 26) . pack('V', 0) . $long;
+				$source = TestIOHelper::dataResource($bytes);
+				$scanned = TTIFFDocument::scanStream($source);
+				self::assertSame([], $scanned->getWarnings());
+				self::assertSame(strlen($long), $scanned->getIfd(0)->getTag(34675)->getCount());
+				rewind($source);
+				$capped = TTIFFDocument::scanStream($source, null, 16777216);
+				self::assertNull($capped->getIfd(0)->getTag(34675));
+				self::assertSame(['tag 34675 value of 17825792 bytes exceeds the 16777216-byte scan cap'], $capped->getWarnings());
+				fclose($source);
+			})();
+			gc_collect_cycles();
 		} finally {
 			TImageFile::setMaxFileSize(null);
 			ini_set('memory_limit', $limit);

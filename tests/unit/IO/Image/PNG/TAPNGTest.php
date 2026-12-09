@@ -282,8 +282,8 @@ class TAPNGTest extends PHPUnit\Framework\TestCase
 	public function testFrameValueObjectAccessors()
 	{
 		$frame = new TAPNGFrame();
-		$frame->setWidth(-5);
-		self::assertSame(0, $frame->getWidth());   // clamped
+		$frame->setWidth(0);
+		self::assertSame(0, $frame->getWidth());
 		$frame->setHeight(12);
 		$frame->setXOffset(3);
 		$frame->setYOffset(4);

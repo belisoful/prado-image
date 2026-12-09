@@ -31,6 +31,13 @@
  * its instruction.  Loaded in one order the parts agree on every branch, which is what
  * lets the gate add them together.
  *
+ * A part that leaves no report, or runs no test, died rather than failed: a machine short
+ * of memory or of time ends a process without a word in its log.  It is run once more,
+ * and one that dies again is named as missing: the run fails, and so does the gate, which
+ * reads the list of parts the run leaves beside the reports (`parts.json`) and says which
+ * are missing instead of counting their branches as untaken.  A part whose tests failed
+ * did not die, and is not run again.
+ *
  * Usage: php tests/test_tools/branch-run.php [--jobs=N] [--tests=N] [--config=FILE]
  *            [--out=DIR] [--memory=SIZE] [--only=REGEX]
  *
@@ -124,16 +131,40 @@ foreach (array_unique($stale) as $pattern) {
 		unlink($old);
 	}
 }
+// The parts of this run, by name, and what each came to, beside those of the classes an
+// --only run left alone.
+$manifest = $out . '/parts.json';
+$outcomes = [];
+if ($options['only'] !== null && is_file($manifest)) {
+	$rerun = array_flip(array_map(static fn (array $part): string => $part[0], $parts));
+	foreach ((array) json_decode((string) file_get_contents($manifest), true) as $name => $outcome) {
+		if (!isset($rerun[explode('.', (string) $name)[0]])) {
+			$outcomes[$name] = $outcome;
+		}
+	}
+}
+// Written before the first part starts and again as each ends, so that a run stopped part
+// way leaves the parts it did not finish named as such, and the gate does not take what it
+// found for the whole.
+foreach ($parts as [$class, $number]) {
+	$outcomes[sprintf('%s.%02d', $class, $number)] = 'pending';
+}
+ksort($outcomes);
+file_put_contents($manifest, json_encode($outcomes, JSON_PRETTY_PRINT) . "\n");
 
 $started = microtime(true);
 $running = [];
 $done = [];
 $failed = [];
+$missing = [];
 $tests = 0;
 $next = 0;
-while ($next < count($parts) || $running !== []) {
-	while ($next < count($parts) && count($running) < $jobs) {
-		[$class, $number, $filter] = $parts[$next++];
+$again = [];
+while ($next < count($parts) || $again !== [] || $running !== []) {
+	while (($next < count($parts) || $again !== []) && count($running) < $jobs) {
+		// A part that died is started again before the next one is.
+		[$part, $attempt] = $again !== [] ? array_shift($again) : [$parts[$next++], 1];
+		[$class, $number, $filter] = $part;
 		$name = sprintf('%s.%02d', $class, $number);
 		$command = [PHP_BINARY, '-d', 'memory_limit=' . $options['memory'], '-d', 'auto_prepend_file=' . __DIR__ . '/preload-sources.php', 'vendor/bin/phpunit'];
 		if ($config !== null) {
@@ -146,9 +177,9 @@ while ($next < count($parts) || $running !== []) {
 			fwrite(STDERR, "branch run: cannot start {$name}\n");
 			exit(2);
 		}
-		$running[$name] = [$process, microtime(true), $log, null];
+		$running[$name] = [$process, microtime(true), $log, null, $part, $attempt];
 	}
-	foreach ($running as $name => [$process, $since, $log, $exit]) {
+	foreach ($running as $name => [$process, $since, $log, $exit, $part, $attempt]) {
 		$status = proc_get_status($process);
 		if ($status['running']) {
 			continue;
@@ -159,7 +190,7 @@ while ($next < count($parts) || $running !== []) {
 			// The part is done: its report is cut down to its branches before the slot is given up.
 			$slim = proc_open([PHP_BINARY, '-d', 'memory_limit=' . $options['memory'], __FILE__, '--slim', $report], [['file', '/dev/null', 'r'], ['file', $log, 'a'], ['file', $log, 'a']], $pipes, $root);
 			if (is_resource($slim)) {
-				$running[$name] = [$slim, $since, $log, $status['exitcode']];
+				$running[$name] = [$slim, $since, $log, $status['exitcode'], $part, $attempt];
 				continue;
 			}
 		}
@@ -169,13 +200,33 @@ while ($next < count($parts) || $running !== []) {
 		$text = (string) file_get_contents($log);
 		$ran = preg_match('/^OK \((\d+) tests?,/m', $text, $match) || preg_match('/^Tests: (\d+),/m', $text, $match) ? (int) $match[1] : 0;
 		$empty = str_contains($text, 'No tests executed');
-		$ok = $empty || ($status['exitcode'] === 0 && $ran > 0 && $slimmed && is_file($report));
+		// Tests that ran and failed leave a report; a part that left none, or ran nothing, died.
+		$died = !$empty && ($ran === 0 || !$slimmed || !is_file($report));
+		if ($died && $attempt === 1) {
+			// Its log is kept beside the one the second attempt writes.
+			rename($log, $out . '/' . $name . '.died.log');
+			if (is_file($report)) {
+				unlink($report);
+			}
+			$again[] = [$part, 2];
+			printf("%-44s %4d tests %7.1fs  died; running it again\n", $name, $ran, microtime(true) - $since);
+			continue;
+		}
+		$ok = $empty || ($status['exitcode'] === 0 && !$died);
 		$tests += $ran;
 		$done[$name] = microtime(true) - $since;
+		$outcomes[$name] = $empty ? 'empty' : ($died ? 'missing' : ($ok ? 'ok' : 'failed'));
+		file_put_contents($manifest, json_encode($outcomes, JSON_PRETTY_PRINT) . "\n");
+		if ($died) {
+			$missing[] = $name;
+			if (is_file($report)) {
+				unlink($report);
+			}
+		}
 		if (!$ok) {
 			$failed[$name] = $text;
 		}
-		printf("%-44s %4d tests %7.1fs%s  [%d of %d]\n", $name, $ran, $done[$name], $ok ? '' : '  FAILED', count($done), count($parts));
+		printf("%-44s %4d tests %7.1fs%s  [%d of %d]\n", $name, $ran, $done[$name], $died ? '  MISSING' : ($ok ? '' : '  FAILED'), count($done), count($parts));
 	}
 	usleep(100000);
 }
@@ -187,6 +238,9 @@ printf("\n%d tests in %d parts, %.0f seconds; the longest: %s\n", $tests, count(
 	array_slice($done, 0, 5, true),
 )));
 foreach ($failed as $name => $text) {
-	printf("\n--- %s failed:\n%s\n", $name, implode("\n", array_slice(explode("\n", trim($text)), -30)));
+	printf("\n--- %s %s:\n%s\n", $name, in_array($name, $missing, true) ? 'died twice and left no report' : 'failed', implode("\n", array_slice(explode("\n", trim($text)), -30)));
+}
+if ($missing !== []) {
+	printf("\n%d part(s) died twice and left no report, so the gate will refuse this run: %s\n", count($missing), implode(', ', $missing));
 }
 exit($failed === [] ? 0 : 1);

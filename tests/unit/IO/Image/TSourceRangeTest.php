@@ -79,7 +79,10 @@ class TSourceRangeTest extends PHPUnit\Framework\TestCase
 		$target = TStream::fromMemory();
 		self::assertSame($length, $range->writeTo($target));
 		$target->rewind();
-		self::assertSame('aaaaa' . str_repeat("\0", $length - 10) . 'aaaaa', $target->getContents());
+		// Compared whole and asserted as one answer: PHPUnit writes out every value an
+		// assertion is given, a passing one too, and two megabytes of zeros are eight
+		// written out, which took a coverage run past its memory limit.
+		self::assertTrue($target->getContents() === 'aaaaa' . str_repeat("\0", $length - 10) . 'aaaaa', 'the run of zeros is written whole');
 	}
 
 	public function testARangeIsReadFromItsOffsetWhereverTheSourceStands()

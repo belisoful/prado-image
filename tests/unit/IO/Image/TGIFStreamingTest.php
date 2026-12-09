@@ -379,6 +379,65 @@ class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame($read['whole'], $read['lazily, from a file']);
 	}
 
+	public function testALazyReadCountsTheSubBlocksOfAnExtensionAsItReadsThem()
+	{
+		// A comment of 16K one-byte sub-blocks.  Counted only once the whole chain was read,
+		// it was read a sub-block at a time, two reads each, before the ceiling refused it:
+		// it is refused well before its end, from a few reads of the source.  The pieces
+		// are made smaller, for the file to be several of them and the test light.
+		$reader = new class () extends TGIF {
+			protected const ReadPiece = 0x1000;
+		};
+		TImageFile::setMaxParts(64);
+		$bytes = $this->craftedHeader() . "\x21\xFE" . str_repeat("\x01c", 0x4000) . "\x00" . $this->craftedImage() . "\x3B";
+		$counting = new class ($bytes) extends TestPsr7Stream {
+			public int $reads = 0;
+
+			public function read(int $length): string
+			{
+				$this->reads++;
+				return parent::read($length);
+			}
+		};
+		try {
+			$reader::fromStreamLazy($counting);
+			self::fail('the comment was taken whole');
+		} catch (TIOException $e) {
+			self::assertSame('imagefile_too_many_parts', $e->getErrorCode());
+		}
+		self::assertLessThan(strlen($bytes) / 2, $counting->tell());
+		self::assertLessThan(strlen($bytes) / 1024, $counting->reads, 'read a piece at a time, not a sub-block at a time');
+		$read = $this->readBothWays($bytes);
+		self::assertSame($read['whole'], $read['lazily, from memory']);
+
+		// A frame's data of one-byte sub-blocks is stepped over a piece at a time, and
+		// written back as it was.
+		TImageFile::setMaxParts(null);
+		$frame = "\x2C" . pack('vvvv', 0, 0, 4, 4) . "\x00\x02" . str_repeat("\x01\x00", 0x4000) . "\x00";
+		$bytes = $this->craftedHeader() . $frame . "\x21\xFE\x01c\x00" . $frame . "\x3B";
+		$counting->reads = 0;
+		$source = new (get_class($counting))($bytes);
+		$gif = $reader::fromStreamLazy($source);
+		self::assertLessThan(strlen($bytes) / 1024, $source->reads, 'read a piece at a time, not a sub-block at a time');
+		self::assertSame([2, ['c']], [$gif->getFrameCount(), $gif->getComments()]);
+		$target = TestIOHelper::memoryResource();
+		$gif->streamTo($target);
+		self::assertSame($bytes, TestIOHelper::contents($target));
+
+		// A source that ends after a whole sub-block ends the chain unterminated, and one that
+		// ends inside a sub-block ends it inside that sub-block.
+		TImageFile::setMaxParts(null);
+		$seen = [];
+		foreach (["\x03abc", "\x05ab"] as $chain) {
+			try {
+				TGIF::fromStreamLazy(new TestPsr7Stream($this->craftedHeader() . "\x21\xFE" . $chain));
+			} catch (\Exception $e) {
+				$seen[] = $e->getMessage();
+			}
+		}
+		self::assertSame(['GIF data is invalid: a data sub-block chain is unterminated.', 'GIF data is invalid: a data sub-block runs past the end of the data.'], $seen);
+	}
+
 	public function testALazyReadBeginsWhereItsReaderIsGivenTheSource()
 	{
 		// The public reader rewinds its source; a subclass that hands the walk a source

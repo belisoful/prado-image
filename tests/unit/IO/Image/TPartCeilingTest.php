@@ -13,6 +13,7 @@ use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TEXIFAudio;
 use Prado\IO\Image\TJXL;
 use Prado\IO\Image\TPNG;
+use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\TRIFF;
 use Prado\IO\Image\TRIFFChunkType;
 use Prado\IO\Image\TRIFFList;
@@ -110,16 +111,16 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		// Half of what the limit leaves after the room PHP and the library's own classes
 		// stand in, which no ratio has a term for: the limits set here are that much over
 		// a round number.
-		self::assertSame(8 << 20, TImageFile::BudgetReserve);
+		self::assertSame(10 << 20, TImageFile::BudgetReserve);
 
-		ini_set('memory_limit', '16392M');
+		ini_set('memory_limit', '16394M');
 		self::assertSame(8 * $gib, TImageFile::getMemoryBudget());
 		self::assertSame(intdiv(8 * $gib, TImageFile::BudgetBytesPerPart), TImageFile::getMaxParts());
 		self::assertSame($gib, TPNG::getMaxInflatedSize());
 		self::assertSame(intdiv($gib, 2), TImageGraphics::getMaxPixels());
 
 		// The limit is read each time, in whichever way PHP was given it.
-		ini_set('memory_limit', '32776m');
+		ini_set('memory_limit', '32778m');
 		self::assertSame(16 * $gib, TImageFile::getMemoryBudget());
 		ini_set('memory_limit', (string) (64 * $gib + TImageFile::BudgetReserve));
 		self::assertSame(32 * $gib, TImageFile::getMemoryBudget());
@@ -140,10 +141,10 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 	public function testTheMemoryLimitIsReadAsPhpReadsIt()
 	{
 		$gib = 1 << 30;
-		// Every one of these is 16,392 MiB to PHP, the last three with a warning as it is
+		// Every one of these is 16,394 MiB to PHP, the last three with a warning as it is
 		// set.  Read by a pattern of the library's own, each but the first was no limit:
 		// no file ceiling at all, in a process that had a limit to run out of.
-		foreach (['16392M', '+16392M', '0x400800000', '0b10000000000100000000000000000000000', '040010M', '16392.5M', ' 16392M'] as $text) {
+		foreach (['16394M', '+16394M', '0x400a00000', '0b10000000000101000000000000000000000', '040012M', '16394.5M', ' 16394M'] as $text) {
 			@ini_set('memory_limit', $text);
 			self::assertSame($text, ini_get('memory_limit'));
 			self::assertSame(8 * $gib, TImageFile::getMemoryBudget(), "'$text'");
@@ -181,14 +182,14 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		})());
 
 		// A share is of the limit the process runs under, read when it is asked for.
-		ini_set('memory_limit', '16392M');
+		ini_set('memory_limit', '16394M');
 		$gib = 1 << 30;
 		foreach (['25%' => 4 * $gib, '12.5%' => 2 * $gib, ' 100 % ' => 16 * $gib, '0%' => 0] as $text => $bytes) {
 			TImageFile::setMemoryBudget($text);
 			self::assertSame($bytes, TImageFile::getMemoryBudget(), "'$text'");
 		}
 		TImageFile::setMemoryBudget('25%');
-		ini_set('memory_limit', '32776M');
+		ini_set('memory_limit', '32778M');
 		self::assertSame(8 * $gib, TImageFile::getMemoryBudget());
 		self::assertSame($gib, TPNG::getMaxInflatedSize());
 
@@ -328,12 +329,12 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		// Reading and saving a file peaks at up to 3.8 times its length, so a budget allows
 		// a quarter of itself.  (The limit set here is one the suite's own memory fits under
 		// however it is run: PHP refuses a limit below what is already in use.)
-		ini_set('memory_limit', '16392M');
+		ini_set('memory_limit', '16394M');
 		self::assertSame(4, TImageFile::BudgetBytesPerFileByte);
 		self::assertSame(2 << 30, TImageFile::getMaxFileSize());
 		TImageFile::setMemoryBudget('100M');
 		self::assertSame(25 << 20, TImageFile::getMaxFileSize());
-		// Half of what PHP's stock 128M leaves is a budget of 60 MiB, and so a file of 15.
+		// A budget of 60 MiB, about half of what PHP's stock 128M leaves, is a file of 15.
 		TImageFile::setMemoryBudget(60 << 20);
 		self::assertSame(15 << 20, TImageFile::getMaxFileSize());
 
@@ -584,23 +585,26 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 
 	/**
 	 * Each container as two files of the same 150 small parts: one of them alone, and one
-	 * with 200,000 bytes of picture data beside them.
+	 * with 200,000 bytes of picture data beside them.  A test of something else than the
+	 * ceilings asks for fewer of both.
+	 * @param int $parts The number of small parts, three or more.
+	 * @param int $picture The bytes of picture data.
 	 * @return array<string, array{0: class-string<TImageFile>, 1: string, 2: string, 3: bool}> The
 	 *   class, the short file, the long one, and whether the class has a lazy reader.
 	 */
-	private function filesOfPartsAndPicture(): array
+	private function filesOfPartsAndPicture(int $parts = 150, int $picture = 200000): array
 	{
-		$fill = str_repeat("\0", 200000);
-		$jpeg = "\xFF\xD8" . str_repeat("\xFF\xE5\x00\x02", 150);
-		$png = str_repeat($this->pngChunk('tEXt'), 150);
-		$gif = str_repeat("\x21\xFE\x00", 150);
-		$frame = "\x2C" . pack('vvvv', 0, 0, 1, 1) . "\x00\x02" . str_repeat("\xFF" . str_repeat("\0", 255), 782) . "\x00";
-		$junk = str_repeat($this->chunk('JUNK'), 150);
-		$heif = ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), 150);
-		$boxes = array_fill(0, 150, ContainerFixtures::box('free'));
+		$fill = str_repeat("\0", $picture);
+		$jpeg = "\xFF\xD8" . str_repeat("\xFF\xE5\x00\x02", $parts);
+		$png = str_repeat($this->pngChunk('tEXt'), $parts);
+		$gif = str_repeat("\x21\xFE\x00", $parts);
+		$frame = "\x2C" . pack('vvvv', 0, 0, 1, 1) . "\x00\x02" . str_repeat("\xFF" . str_repeat("\0", 255), max(1, intdiv($picture, 255) - 2)) . "\x00";
+		$junk = str_repeat($this->chunk('JUNK'), $parts);
+		$heif = ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), $parts);
+		$boxes = array_fill(0, $parts, ContainerFixtures::box('free'));
 		// The TIFF's picture is a strip, which a lazy read claims and leaves in the source.
-		$tiff = "MM\x00\x2A\x00\x00\x00\x08" . pack('n', 150) . str_repeat(pack('nnNN', 0x0100, 4, 1, 1), 148);
-		$strip = $tiff . pack('nnNN', 0x0111, 4, 1, 8 + 2 + 150 * 12 + 4) . pack('nnNN', 0x0117, 4, 1, strlen($fill)) . pack('N', 0) . $fill;
+		$tiff = "MM\x00\x2A\x00\x00\x00\x08" . pack('n', $parts) . str_repeat(pack('nnNN', 0x0100, 4, 1, 1), $parts - 2);
+		$strip = $tiff . pack('nnNN', 0x0111, 4, 1, 8 + 2 + $parts * 12 + 4) . pack('nnNN', 0x0117, 4, 1, strlen($fill)) . pack('N', 0) . $fill;
 		$tiff .= str_repeat(pack('nnNN', 0x0100, 4, 1, 1), 2) . pack('N', 0);
 		return [
 			'JPEG' => [TJPEG::class, $jpeg . "\xFF\xD9", $jpeg . "\xFF\xDA\x00\x02" . $fill . "\xFF\xD9", true],
@@ -612,6 +616,46 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 			'JPEG XL' => [TJXL::class, ContainerFixtures::jxl(...$boxes), ContainerFixtures::jxl(...$boxes, ...[ContainerFixtures::box('jxlp', $fill)]), true],
 			'TIFF' => [TTIFF::class, $tiff, $strip, true],
 		];
+	}
+
+	public function testACeilingUnderZeroIsRefusedAndTheOneSetIsKept(): void
+	{
+		// Taken as it was, a ceiling under zero refused every file, an empty one too, with
+		// a message naming the number; zero is a ceiling, and null the budget's.
+		$ceilings = [
+			'part' => [TImageFile::setMaxParts(...), TImageFile::getMaxParts(...)],
+			'file' => [TImageFile::setMaxFileSize(...), TImageFile::getMaxFileSize(...)],
+			'pixel' => [TImageGraphics::setMaxPixels(...), TImageGraphics::getMaxPixels(...)],
+			'decoded pixel' => [TImageGraphics::setMaxDecodedPixels(...), TImageGraphics::getMaxDecodedPixels(...)],
+			'inflation' => [TPNG::setMaxInflatedSize(...), TPNG::getMaxInflatedSize(...)],
+		];
+		$faults = [];
+		try {
+			foreach ($ceilings as $what => [$set, $get]) {
+				$set(7);
+				foreach ([-1, PHP_INT_MIN] as $value) {
+					try {
+						$set($value);
+						$faults[] = "the $what ceiling took $value";
+					} catch (TInvalidDataValueException $e) {
+						if ($e->getErrorCode() !== 'imagefile_ceiling_invalid' || $e->getMessage() !== "The $what ceiling, $value, must be a number from zero up, or null for the memory budget's.") {
+							$faults[] = "$what: " . $e->getMessage();
+						}
+					}
+				}
+				$set(0);
+				if ($get() !== 0) {
+					$faults[] = "the $what ceiling did not take zero";
+				}
+				$set(7);
+				if ($get() !== 7) {
+					$faults[] = "the $what ceiling was not kept";
+				}
+			}
+		} finally {
+			TImageGraphics::setMaxDecodedPixels(null);
+		}
+		self::assertSame([], $faults);
 	}
 
 	public function testAPartCeilingOfTheLargestIntegerIsNoCeiling(): void
@@ -678,14 +722,196 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 			}
 		}
 
-		// The framework's own window is such a stream: one block of a longer stream.
+		// One block of a longer stream is read the same, by a window that refuses the seek
+		// and by the framework's own, which seeks to the end of itself.
 		$png = $this->filesOfPartsAndPicture()['PNG'][2];
-		$window = new TLimitStream(TStream::fromString('before' . $png . 'after'), strlen($png), 6);
-		self::assertSame(TPNG::fromString($png)->toBinary(), TPNG::fromStreamLazy($window)->toBinary());
+		$outer = 'before' . $png . 'after';
+		foreach ([new TestInnerWindowStream(new TestPsr7Stream($outer), 6, strlen($png)), new TLimitStream(TStream::fromString($outer), strlen($png), 6)] as $window) {
+			self::assertSame(TPNG::fromString($png)->toBinary(), TPNG::fromStreamLazy($window)->toBinary());
+		}
 
 		// The scan of a TIFF's metadata measures its source the same way, for the thumbnail.
 		$tiff = $this->filesOfPartsAndPicture()['TIFF'][2];
 		self::assertSame(1, TEXIF::scanStream(new TestWindowStream($tiff))->getTiff()->getIfd(0)->getTagValue(0x0100));
+	}
+
+	public function testALazyReadConfirmsWhereItsSourceEnds(): void
+	{
+		// Where a source says it ends is not taken on trust.  Laid out by a size that was
+		// more than the source held, a file had bytes after its end that a scrub counted
+		// as removed and a write failed on; by one that was less, the read stopped short
+		// and the write left out the end of the file, with nothing to say so.
+		$outer = static fn (string $bytes): TestPsr7Stream => new TestPsr7Stream('before' . $bytes . str_repeat('after', 60));
+		$refused = [
+			'a size that is 270 bytes over' => static fn (string $bytes) => new TestMisstatedStream($bytes, [270]),
+			'a size that is 40 bytes under' => static fn (string $bytes) => new TestMisstatedStream($bytes, [-40]),
+			'a position at its end that is 270 bytes over, and no size' => static fn (string $bytes) => new TestMisstatedStream($bytes, [null], 270),
+			'a position at its end that is 270 bytes over, and a size 40 under' => static fn (string $bytes) => new TestMisstatedStream($bytes, [-40], 270),
+			'a window that states the size of the stream it is part of' => static fn (string $bytes) => new TestInnerWindowStream($outer($bytes), 6, strlen($bytes), true),
+		];
+		$faults = [];
+		$files = $this->filesOfPartsAndPicture(3, 600);
+		foreach ($files as $what => [$class, , $long]) {
+			foreach ($refused as $how => $source) {
+				try {
+					$class::fromStreamLazy($source($long));
+					$faults[] = "$what was read from a source with $how";
+				} catch (TIOException $e) {
+					if (!str_contains($e->getMessage(), 'does not end where it says it does')) {
+						$faults[] = "$what, $how: " . $e->getMessage();
+					}
+				}
+			}
+			// Where one of the two answers holds, that one is the end: a position at the
+			// end that is 270 bytes over, beside a true size.
+			if ($class::fromStreamLazy(new TestMisstatedStream($long, [0], 270))->toBinary() !== $class::fromString($long)->toBinary()) {
+				$faults[] = "$what was not written whole from a source whose size alone holds";
+			}
+		}
+		self::assertSame([], $faults);
+
+		// A window of a longer stream that states its own length is read as the file it holds.
+		$png = $files['PNG'][2];
+		$whole = TPNG::fromString($png);
+		self::assertSame($whole->toBinary(), TPNG::fromStreamLazy(new TestInnerWindowStream($outer($png), 6, strlen($png)))->toBinary());
+
+		// The framework's own window seeks to the end of itself, whatever size it is told
+		// to state: its position there is the answer, and holds.
+		foreach ([false, true] as $reportsInnerSize) {
+			$window = new TLimitStream(TStream::fromString('before' . $png . str_repeat('after', 60)), strlen($png), 6, $reportsInnerSize);
+			self::assertSame(strlen($png), TImageFile::sourceEnd($window));
+			$lazy = TPNG::fromStreamLazy($window);
+			self::assertSame($whole->getUnreadData(), $lazy->getUnreadData(), 'nothing after the end of the picture');
+			self::assertSame($whole->toBinary(), $lazy->toBinary());
+		}
+
+		// The scan of a TIFF's metadata measures its source twice, the second time for the
+		// thumbnail: a size that holds once and not again is refused the second time.
+		$thumbnail = "\xFF\xD8\xFF\xD9";
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 0) . pack('V', 14)
+			. pack('v', 2) . pack('vvVV', 0x0201, 4, 1, 44) . pack('vvVV', 0x0202, 4, 1, 4) . pack('V', 0) . $thumbnail;
+		self::assertSame($thumbnail, TEXIF::scanStream(new TestMisstatedStream($tiff))->getThumbnail());
+		try {
+			TEXIF::scanStream(new TestMisstatedStream($tiff, [0, -2]));
+			self::fail('a size that changed was taken for where the source ends');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('does not end where it says it does (at 46)', $e->getMessage());
+		}
+	}
+
+	public function testALazyFileIsNotWrittenOverTheSourceItIsStillReadFrom(): void
+	{
+		// What a lazy read left in its source is copied from there as the file is
+		// written: written over that source, it copied bytes it had already overwritten,
+		// and reported a success over a file that was neither the old one nor the new.
+		$faults = [];
+		foreach ($this->filesOfPartsAndPicture(3, 600) as $what => [$class, , $long]) {
+			$source = new TestPsr7Stream($long);
+			$lazy = $class::fromStreamLazy($source);
+			try {
+				$lazy->streamTo($source);
+				$faults[] = "$what was written over its source";
+			} catch (TInvalidDataValueException $e) {
+				if ($e->getErrorCode() !== 'streamio_target_is_source') {
+					$faults[] = "$what: " . $e->getMessage();
+				}
+			}
+			$source->rewind();
+			if ($source->getContents() !== $long) {
+				$faults[] = "$what: the source was changed by the refusal";
+			}
+			// Another stream is written to as before.
+			$other = new TestPsr7Stream();
+			$lazy->streamTo($other);
+			if ((string) $other !== $class::fromString($long)->toBinary()) {
+				$faults[] = "$what was not written whole to another stream";
+			}
+		}
+		self::assertSame([], $faults);
+	}
+
+	public function testASourceIsMeasuredByTwoReadsOfAByte(): void
+	{
+		// The last byte before the end must be there and none at it: two reads, whatever
+		// the length, and the source is left at its end.
+		$source = new TestMisstatedStream('abcdef');
+		self::assertSame(6, TImageFile::sourceEnd($source));
+		self::assertSame([2, 6], [$source->reads, $source->tell()]);
+		$resource = TStream::fromResource(TestIOHelper::dataResource('abcdef'), false);
+		self::assertSame(6, TImageFile::sourceEnd($resource));
+		self::assertSame(6, $resource->tell());
+		// A source of no bytes ends at zero, however it is asked.
+		self::assertSame(0, TImageFile::sourceEnd(new TestMisstatedStream('')));
+		self::assertSame(0, TImageFile::sourceEnd(TStream::fromResource(TestIOHelper::dataResource(''), false)));
+		// The size is the answer where the position at the end is not, at four reads.
+		$source = new TestMisstatedStream('abcdef', [0], 3);
+		self::assertSame(6, TImageFile::sourceEnd($source));
+		self::assertSame(3, $source->reads);
+
+		// What is refused says where the source said it ended: each place once.
+		$bounded = new class ('abcdef', [3]) extends TestMisstatedStream {
+			public function seek(int $offset, int $whence = SEEK_SET): void
+			{
+				if ($offset > strlen($this->_data)) {
+					throw new \RuntimeException('This stream does not seek past its end');
+				}
+				parent::seek($offset, $whence);
+			}
+		};
+		$said = [];
+		$why = [];
+		foreach ([
+			'a size under zero' => new TestMisstatedStream('abcdef', [-7]),
+			'a size of zero for a source that holds bytes' => new TestMisstatedStream('abcdef', [-6]),
+			'a size for a source that holds none' => new TestMisstatedStream('', [1]),
+			'a size it does not seek to' => $bounded,
+			'the same place twice' => new TestMisstatedStream('abcdef', [3], 3),
+			'two places' => new TestMisstatedStream('abcdef', [-2], 3),
+			'a position alone' => new TestMisstatedStream('abcdef', [null], 3),
+		] as $what => $source) {
+			try {
+				$said[$what] = TImageFile::sourceEnd($source);
+			} catch (TIOException $e) {
+				$said[$what] = preg_replace('/^.*\\((.*)\\).*$/', '$1', $e->getMessage());
+				$why[$what] = $e->getPrevious()?->getMessage();
+			}
+		}
+		// What the source itself refused with is kept, the last of it.
+		self::assertSame('This stream does not seek past its end', $why['a size it does not seek to']);
+		self::assertSame('This stream does not seek from its end', $why['a size under zero']);
+		self::assertNull($why['two places']);
+		self::assertSame([
+			'a size under zero' => 'at -1',
+			'a size of zero for a source that holds bytes' => 'at 0',
+			'a size for a source that holds none' => 'at 1',
+			'a size it does not seek to' => 'at 9',
+			'the same place twice' => 'at 9',
+			'two places' => 'at 9, and at 4',
+			'a position alone' => 'at 9',
+		], $said);
+	}
+
+	public function testAFileIsScrubbedAndWrittenAsItIsFromASourceThatMisstatesItsEnd(): void
+	{
+		// A scrub counts what it removed and a write is the file: the same from a source
+		// whose position at its end is wrong and whose size holds as from one that says
+		// truly where it ends.
+		$differs = [];
+		foreach ($this->filesOfPartsAndPicture(3, 600) as $what => [$class, , $long]) {
+			$found = [];
+			foreach ([new TestPsr7Stream($long), new TestMisstatedStream($long, [0], 270)] as $source) {
+				$lazy = $class::fromStreamLazy($source);
+				$unread = $lazy->getUnreadData();
+				$removed = $lazy->clearPrivateData();
+				$target = TestIOHelper::memoryResource();
+				$written = $lazy->streamTo($target);
+				$found[] = [array_keys($unread), $removed, $written, md5(TestIOHelper::contents($target))];
+			}
+			if ($found[0] !== $found[1]) {
+				$differs[] = $what;
+			}
+		}
+		self::assertSame([], $differs);
 	}
 
 	public function testUnderABudgetALongFileHasFewerPartsThanAShortOne(): void
@@ -755,12 +981,145 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		$this->assertRefused(fn () => TGIF::fromStreamLazy(TestIOHelper::dataResource($gif)), 'a comment of 1600 sub-blocks, read lazily');
 	}
 
+	public function testTheStripsOfATiffAreCountedSixToAPartHeldAndTwoLeftInTheSource(): void
+	{
+		self::assertSame([6, 2], [TTIFFDocument::BlocksPerPart, TTIFFDocument::DeferredBlocksPerPart]);
+		TImageFile::setMaxParts(8);
+		$tiff = static function (int $strips): string {
+			$at = 8 + 2 + 12 * 2 + 4;
+			return "II*\0" . pack('V', 8) . pack('v', 2)
+				. pack('vvVV', 273, 4, $strips, $at) . pack('vvVV', 279, 4, $strips, $at + 4 * $strips) . pack('V', 0)
+				. str_repeat("\0", 8 * $strips);
+		};
+		$lazily = static fn (string $bytes): TTIFFDocument => TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes), null, null, true);
+		// Eight strips are one part where they are held and four where they are left in
+		// the source, beside the directory and its two fields.
+		self::assertCount(8, TTIFFDocument::fromString($tiff(8))->getIfd(0)->getTag(273)->getExternalData());
+		self::assertCount(8, $lazily($tiff(8))->getIfd(0)->getTag(273)->getExternalData());
+		// Sixteen are two parts held, and eight left in the source, which is over.
+		self::assertCount(16, TTIFFDocument::fromString($tiff(16))->getIfd(0)->getTag(273)->getExternalData());
+		$this->assertRefused(fn () => $lazily($tiff(16)), 'sixteen strips, left in the source');
+		// Forty-eight are eight parts held.
+		$this->assertRefused(fn () => TTIFFDocument::fromString($tiff(48)), 'forty-eight strips');
+		// A scan of the fields alone makes nothing of a strip, and counts none.
+		self::assertNull(TTIFFDocument::scanStream(TestIOHelper::dataResource($tiff(48)))->getIfd(0)->getTag(273)->getExternalData());
+	}
+
+	public function testPagesThatNameOneStripPayForEachCopyOfIt(): void
+	{
+		// Every page that names a strip holds a copy of it, and writes it out again.  The
+		// copies were paid for as the length of the file, once, and pages naming one
+		// strip of the file held and wrote it as many times over: a file within every
+		// ceiling ran a process allowed 16 MB out of memory.
+		$pages = static function (int $count): string {
+			$fields = [256 => 256, 257 => 256, 258 => 8, 259 => 1, 262 => 1, 273 => 0, 277 => 1, 278 => 256, 279 => 65536];
+			$size = 2 + 12 * count($fields) + 4;
+			$strip = 8 + $count * $size;
+			$bytes = "II*\0" . pack('V', 8);
+			for ($page = 0; $page < $count; $page++) {
+				$bytes .= pack('v', count($fields));
+				foreach ($fields as $id => $value) {
+					$bytes .= pack('vvVV', $id, 4, 1, $id === 273 ? $strip : $value);
+				}
+				$bytes .= pack('V', $page + 1 < $count ? 8 + ($page + 1) * $size : 0);
+			}
+			return $bytes . str_repeat("\x80", 65536);
+		};
+		// A budget of 384 KB pays for one copy of 64 KB and the parts beside it, and not
+		// for two.
+		TImageFile::setMemoryBudget(384 << 10);
+		self::assertCount(1, TTIFFDocument::fromString($pages(1))->getIfds());
+		try {
+			TTIFFDocument::fromString($pages(2));
+			self::fail('two pages naming one strip are paid for as one');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('leaves none of the memory budget for its parts', $e->getMessage());
+		}
+		// With the bytes answered for by the caller, both pages are read, each with its copy.
+		TImageFile::setMaxFileSize(1 << 20);
+		$document = TTIFFDocument::fromString($pages(2));
+		self::assertSame([[str_repeat("\x80", 65536)], [str_repeat("\x80", 65536)]], array_map(static fn ($ifd): ?array => $ifd->getTag(273)->getExternalData(), $document->getIfds()));
+	}
+
+	public function testAnOrdinaryTiffIsNotRefusedForItsStripsItsTilesOrItsMakerNote(): void
+	{
+		// The budget a memory limit of 32 MB gives.  A megabyte of picture in strips of
+		// eight rows is 128 blocks and in tiles of 128 pixels 64: twenty-one parts and ten
+		// where they are held, sixty-four and thirty-two where they are left in the
+		// source, of the four thousand the file leaves room for; and three hundred strips
+		// of one row are fifty parts held and a hundred and fifty left in the source.
+		TImageFile::setMemoryBudget(12 << 20);
+		$long = static fn (int $id, int $value): string => pack('vvVV', $id, 4, 1, $value);
+		$picture = static function (array $fields, int $offsetsId, array $blocks) use ($long): string {
+			$count = count($blocks);
+			$at = 8 + 2 + 12 * (count($fields) + 2) + 4;
+			$fields[$offsetsId] = pack('vvVV', $offsetsId, 4, $count, $at);
+			$fields[$offsetsId === 273 ? 279 : 325] = pack('vvVV', $offsetsId === 273 ? 279 : 325, 4, $count, $at + 4 * $count);
+			ksort($fields);
+			$offsets = '';
+			$lengths = '';
+			$position = $at + 8 * $count;
+			foreach ($blocks as $block) {
+				$offsets .= pack('V', $position);
+				$lengths .= pack('V', strlen($block));
+				$position += strlen($block);
+			}
+			return "II*\0" . pack('V', 8) . pack('v', count($fields)) . implode('', $fields) . pack('V', 0) . $offsets . $lengths . implode('', $blocks);
+		};
+		$gray = [256 => $long(256, 1024), 257 => $long(257, 1024), 258 => $long(258, 8), 259 => $long(259, 1), 262 => $long(262, 1), 277 => $long(277, 1)];
+		$files = [
+			'strips' => [273, $picture($gray + [278 => $long(278, 8)], 273, array_map(static fn (int $i): string => str_repeat(chr($i), 8192), range(0, 127)))],
+			'tiles' => [324, $picture($gray + [322 => $long(322, 128), 323 => $long(323, 128)], 324, array_map(static fn (int $i): string => str_repeat(chr($i), 16384), range(0, 63)))],
+			'rows' => [273, $picture([256 => $long(256, 200), 257 => $long(257, 300), 278 => $long(278, 1)] + $gray, 273, array_fill(0, 300, str_repeat('r', 200)))],
+		];
+		$written = [];
+		foreach ($files as $form => [$id, $bytes]) {
+			$whole = TTIFF::fromString($bytes);
+			$written["$form, whole"] = [$whole->toBinary() === $bytes, $whole->getUnreadData()];
+			$lazy = TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes));
+			$target = TestIOHelper::memoryResource();
+			$lazy->streamTo($target);
+			rewind($target);
+			$written["$form, lazily"] = [stream_get_contents($target) === $bytes, $lazy->getUnreadData()];
+			fclose($target);
+		}
+		self::assertSame(array_fill_keys(array_keys($written), [true, []]), $written);
+
+		// A maker note of three hundred fields, forty of them lists of numbers, is counted
+		// with the block it lies in and is three hundred parts of six thousand.
+		$count = 300;
+		$noteAt = 8 + (2 + 12 * 2 + 4) + 6 + (2 + 12 + 4);
+		$entries = '';
+		$values = '';
+		for ($i = 0; $i < $count; $i++) {
+			if ($i % 8 === 0 && $i < 320) {
+				$entries .= pack('nnNN', 0x100 + $i, 3, 20, $noteAt + 2 + 12 * $count + 4 + strlen($values));
+				$values .= pack('n*', ...range($i, $i + 19));
+			} else {
+				$entries .= pack('nnNn', 0x100 + $i, 3, 1, $i) . "\0\0";
+			}
+		}
+		$note = pack('n', $count) . $entries . pack('N', 0) . $values;
+		$tiff = "MM\0*" . pack('N', 8) . pack('n', 2) . pack('nnNN', 271, 2, 6, 8 + 2 + 12 * 2 + 4) . pack('nnNN', 34665, 4, 1, 8 + 2 + 12 * 2 + 4 + 6) . pack('N', 0)
+			. "Canon\0" . pack('n', 1) . pack('nnNN', TEXIF::MakerNoteTag, 7, strlen($note), $noteAt) . pack('N', 0) . $note;
+		$exif = TEXIF::fromTiffString($tiff);
+		$decoded = $exif->getMakernote();
+		self::assertSame([], $decoded->getWarnings());
+		self::assertCount($count, $decoded->getValues());
+		self::assertSame(range(8, 27), $decoded->getIfd()->getTag(0x108)->getValues());
+		// And the block is written back with the note where it lay.
+		$again = TEXIF::fromTiffString($exif->toBinary());
+		self::assertSame($note, $again->getMakernoteData());
+		self::assertSame($noteAt, $again->getExifIfd()->getTag(TEXIF::MakerNoteTag)->getOffset());
+		self::assertCount($count, $again->getMakernote()->getValues());
+	}
+
 	public function testTheEntriesOfATiffAndItsUnpackedValuesAreCountedTogether(): void
 	{
-		// A megabyte pays for 512 parts.  Three hundred fields are 301 of them, and 2,400
+		// A megabyte pays for 512 parts.  Three hundred fields are 301 of them, and 1,920
 		// rationals unpack into the memory of 300 more: either opens, and both do not.
 		TImageFile::setMemoryBudget(1 << 20);
-		$count = 2400;
+		$count = 1920;
 		self::assertSame(300, intdiv($count * \Prado\IO\Image\TIFF\TTIFFDataType::getUnpackedSize(5, $count), TImageFile::BudgetBytesPerPart));
 		$tiff = function (int $fields, int $values): string {
 			$entries = str_repeat(pack('vvVV', 0x0100, 4, 1, 1), $fields);
@@ -800,6 +1159,70 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		// A walk started on its own is counted on its own.
 		self::assertCount(5, TBMFFBox::parseBoxes(str_repeat($free, 5)));
 		$this->assertRefused(fn () => TBMFFBox::parseBoxes(str_repeat($free, 9)), 'nine boxes');
+	}
+
+	public function testTheBoxesOfAJumbfBoxCountTowardTheCeilingOfTheFileItLiesIn(): void
+	{
+		// A JUMBF box is read out of a part of the file -- the APP11 segments of a JPEG, a
+		// `jumb` box of a JPEG XL file -- and each was a walk of its own, counted from
+		// nothing against its own bytes.  A file then held as many boxes as it had room for
+		// such parts, each under its ceiling: seventy thousand in half a megabyte, which ran
+		// a read of the one and a scrub of the other out of memory.  They are parts of the
+		// file, and one whose boxes the file has no room left for is not read.
+		$box = ContainerFixtures::box('jumb', ContainerFixtures::box('jumd', str_repeat("\x11", 16) . "\0") . str_repeat(ContainerFixtures::box('free'), 30));
+		$fragment = static fn (int $instance): string => "\xFF\xEB" . pack('n', 2 + 8 + strlen($box)) . 'JP' . pack('nN', $instance, 1) . $box;
+		$frame = "\xFF\xC0\x00\x0B\x08\x00\x10\x00\x18\x01\x01\x11\x00";
+		$scan = "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00" . 'ab';
+		$readers = [
+			'read whole' => static fn (string $bytes): TJPEG => TJPEG::fromString($bytes),
+			'read lazily' => static fn (string $bytes): TJPEG => TJPEG::fromStreamLazy(TestIOHelper::dataResource($bytes)),
+		];
+
+		// Four segments before the scan and thirty-two boxes to a JUMBF box: room for one.
+		$file = "\xFF\xD8" . $fragment(1) . $fragment(2) . $fragment(3) . $frame . $scan . "\xFF\xD9";
+		foreach ($readers as $how => $read) {
+			TImageFile::setMaxParts(4 + 32 + 10 - intdiv(strlen($file), TImageFile::BytesPerExtraPart));
+			$jpeg = $read($file);
+			self::assertCount(1, $jpeg->getJumbfBoxes(), $how);
+			self::assertSame(['JUMBF segments not read', 'JUMBF boxes'], array_keys($jpeg->getUnreadData()), $how);
+			self::assertStringStartsWith('2 segments, ', $jpeg->getUnreadData()['JUMBF segments not read'], $how);
+			self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()), "$how: what is not read is written as it was");
+			self::assertSame(2, $jpeg->clearPrivateData(), $how);
+			self::assertSame(bin2hex("\xFF\xD8" . $frame . $scan . "\xFF\xD9"), bin2hex($jpeg->toBinary()), $how);
+			TImageFile::setMaxParts(null);
+			self::assertCount(3, $read($file)->getJumbfBoxes(), "$how: with room for all of them");
+		}
+
+		// The segments between the scans are counted with the boxes that were read, and
+		// without them once the boxes are the caller's.
+		$between = "\xFF\xD8" . $fragment(1) . $frame . $scan . str_repeat("\xFF\xDD\x00\x04\x00\x04", 12) . $scan . "\xFF\xD9";
+		foreach ($readers as $how => $read) {
+			TImageFile::setMaxParts(2 + 32 + 10 - intdiv(strlen($between), TImageFile::BytesPerExtraPart));
+			$jpeg = $read($between);
+			self::assertCount(1, $jpeg->getJumbfBoxes(), $how);
+			$this->assertRefused(fn () => $jpeg->getUnreadData(), "$how: two segments, thirty-two boxes and fourteen segments of the scan");
+			$jpeg->setJumbfBoxes([]);
+			self::assertSame([], $jpeg->getUnreadData(), $how);
+		}
+
+		// Five boxes of the file's own, and thirty-two more to each of its `jumb` boxes.
+		$bytes = ContainerFixtures::jxl($box, $box);
+		$opened = [
+			'read whole' => static fn (): TJXL => TJXL::fromString($bytes),
+			'read lazily' => static fn (): TJXL => TJXL::fromStreamLazy(TestIOHelper::dataResource($bytes)),
+		];
+		foreach ($opened as $how => $open) {
+			TImageFile::setMaxParts(5 + 32 + 10 - intdiv(strlen($bytes), TImageFile::BytesPerExtraPart));
+			$jxl = $open();
+			self::assertCount(1, $jxl->getJumbfBoxes(), $how);
+			self::assertSame(['metadata boxes not read' => sprintf('1 box, %d bytes: a JUMBF box of more boxes than the part ceiling leaves the file room for', strlen($box) - 8)], $jxl->getUnreadData(), $how);
+			self::assertSame(0, $jxl->clearPrivateData(TPrivacyCategory::Location), $how);
+			self::assertSame(2, $jxl->clearPrivateData(), $how);
+			self::assertSame([], $jxl->getJumbfBoxes(), $how);
+			self::assertNull($jxl->getBox(TJXL::JumbfBox), $how);
+			TImageFile::setMaxParts(null);
+			self::assertCount(2, $open()->getJumbfBoxes(), "$how: with room for both");
+		}
 	}
 
 	public function testAListsChunksCountTowardItsContainersCeiling(): void

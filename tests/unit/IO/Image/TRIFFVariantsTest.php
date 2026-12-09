@@ -209,11 +209,14 @@ class TRIFFVariantsTest extends PHPUnit\Framework\TestCase
 
 	public function testWithoutAUsableDs64TheRealSizeIsWrittenInstead(): void
 	{
-		// A 64-bit signature whose first chunk is not ds64: nothing can resolve a sentinel, so
-		// the rewrite states the size it actually wrote rather than keeping an unreadable one.
+		// A 64-bit signature whose first chunk is not ds64: nothing can resolve a sentinel.  A
+		// file that was only read is written as it was read; a write that changes its length
+		// states the size it actually wrote rather than keeping an unreadable one.
 		$bytes = $this->container(TRIFFChunkType::Rf64, 'WAVE', $this->chunk('fmt ', 'abcd'));
 		$riff = TRIFF::fromString($bytes);
 		self::assertSame('abcd', $riff->getChunk('fmt ')?->getData());
+		self::assertSame($bytes, $riff->toBinary());
+		$riff->addChunk(new TImageChunk('data', 2, 0, 'ef'));
 		$out = $riff->toBinary();
 		self::assertSame(strlen($out) - 8, (int) unpack('V', substr($out, 4, 4))[1]);
 		self::assertSame(TRIFFChunkType::Rf64, $riff->getSignature(), 'the signature is still kept');
@@ -222,6 +225,7 @@ class TRIFFVariantsTest extends PHPUnit\Framework\TestCase
 		$short = $this->container(TRIFFChunkType::Rf64, 'WAVE', $this->chunk(TRIFFChunkType::DataSize64, 'tiny'));
 		$riff = TRIFF::fromString($short);
 		self::assertSame('tiny', $riff->getChunk(TRIFFChunkType::DataSize64)?->getData());
+		$riff->addChunk(new TImageChunk('data', 2, 0, 'ef'));
 		self::assertSame(strlen($riff->toBinary()) - 8, (int) unpack('V', substr($riff->toBinary(), 4, 4))[1]);
 	}
 
@@ -360,6 +364,74 @@ class TRIFFVariantsTest extends PHPUnit\Framework\TestCase
 
 		// A file with no chunk at all has no last chunk.
 		self::assertNull(TRIFF::findUnpadded([], 12));
+	}
+
+	public function testALastChunkCutShortStatesWhatItStated(): void
+	{
+		// A file cut off inside its last chunk: the chunk is read with what the file has of
+		// it, and a file that was only read is written back stating the length it stated,
+		// by either reader -- written with the length it held, a tool that only read the
+		// file changed it.  Once something follows it, or it holds other bytes, it states
+		// what it holds.
+		$fmt = $this->chunk('fmt ', str_repeat("\x01", 16));
+		$cut = 'WAVE' . $fmt . 'data' . pack('V', 100) . str_repeat("\x80", 10);
+		$bytes = 'RIFF' . pack('V', strlen($cut)) . $cut;
+		$riff = TRIFF::fromString($bytes);
+		self::assertSame(str_repeat("\x80", 10), $riff->getChunk('data')->getData());
+		self::assertSame([$bytes, $bytes, $bytes], [$riff->toBinary(), $this->streamed($bytes), $this->streamed($bytes, [])]);
+		$riff->getChunk('data')->setData(str_repeat("\x81", 12));
+		self::assertSame('RIFF' . pack('V', strlen($cut) + 2) . 'WAVE' . $fmt . 'data' . pack('V', 12) . str_repeat("\x81", 12), $riff->toBinary());
+		$riff = TRIFF::fromString($bytes);
+		$riff->addChunk(new TImageChunk('note', 2, 0, 'hi'));
+		self::assertStringContainsString('data' . pack('V', 10) . str_repeat("\x80", 10) . 'note', $riff->toBinary());
+
+		// The same for the last child of a list that ends the file, at any depth, read
+		// whole or into its children.
+		$inner = 'INFO' . $this->chunk('INAM', 'even') . 'IART' . pack('V', 50) . 'cut';
+		$listed = 'RIFF' . pack('V', 4 + 8 + strlen($inner)) . 'WAVE' . 'LIST' . pack('V', strlen($inner)) . $inner;
+		$riff = TRIFF::fromString($listed);
+		self::assertSame($listed, $riff->toBinary());
+		self::assertSame('cut', $riff->getList('INFO')->getChunk('IART')->getData());
+		self::assertSame($listed, $riff->toBinary());
+		self::assertSame($listed, $this->streamed($listed, []));
+		$riff->getList('INFO')->addChunk(new TImageChunk('ICMT', 2, 0, 'hi'));
+		self::assertStringContainsString('IART' . pack('V', 3) . "cut\0ICMT", $riff->toBinary());
+
+		// A 64-bit file cut off in its sound keeps the size its table states for the sound.
+		$rest = $fmt . 'data' . pack('V', TRIFFChunkType::Size64Sentinel) . str_repeat("\x80", 10);
+		$wide = $this->rf64(TRIFFChunkType::Rf64, 'WAVE', pack('PPPV', 0, 5000, 5000, 0), $rest);
+		$riff = TRIFF::fromString($wide);
+		self::assertSame(str_repeat("\x80", 10), $riff->getChunk('data')->getData());
+		self::assertSame([$wide, $wide], [$riff->toBinary(), $this->streamed($wide)]);
+	}
+
+	public function testAContainerSizeThatSaysNothingIsWrittenAsItWasRead(): void
+	{
+		// A size under four, or one that reaches past the file, says nothing of where the
+		// container ends, which is then the end of the file.  A file that was only read is
+		// written with the size it stated; one whose chunks changed in length states the
+		// length it has.  So is the container size in the table of a 64-bit file.
+		$chunks = $this->chunk('fmt ', str_repeat("\x01", 16)) . $this->chunk('data', str_repeat("\x80", 10));
+		$written = [];
+		foreach ([0, 3, 5000] as $stated) {
+			$bytes = 'RIFF' . pack('V', $stated) . 'WAVE' . $chunks;
+			$riff = TRIFF::fromString($bytes);
+			$written[] = [$riff->toBinary() === $bytes, $this->streamed($bytes) === $bytes, $this->streamed($bytes, []) === $bytes];
+			$riff->getChunk('data')->setData(str_repeat("\x80", 12));
+			$written[] = substr($riff->toBinary(), 4, 4) === pack('V', 4 + strlen($chunks) + 2);
+		}
+		self::assertSame(array_merge(...array_fill(0, 3, [[true, true, true], true])), $written);
+
+		// The table's own size of the container says nothing where it cannot hold the table:
+		// read as the end, the two readers disagreed on whether the file had a table.
+		foreach ([7, 5000] as $stated) {
+			$wide = TRIFFChunkType::Rf64 . pack('V', TRIFFChunkType::Size64Sentinel) . 'WAVE' . $this->chunk(TRIFFChunkType::DataSize64, pack('PPPV', $stated, 10, 10, 0)) . $chunks;
+			$riff = TRIFF::fromString($wide);
+			self::assertCount(3, $riff->getChunks());
+			self::assertSame([$wide, $wide], [$riff->toBinary(), $this->streamed($wide)]);
+			$riff->getChunk('data')->setData(str_repeat("\x80", 12));
+			self::assertSame(pack('P', 4 + 36 + strlen($chunks) + 2), substr($riff->toBinary(), 20, 8));
+		}
 	}
 
 	public function testASixtyFourBitFileThatStatesItsSizesItselfIsWrittenSo(): void

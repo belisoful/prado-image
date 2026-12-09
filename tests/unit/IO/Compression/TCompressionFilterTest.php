@@ -7,6 +7,7 @@ use Prado\IO\Compression\TLZWCompressor;
 use Prado\IO\Compression\TLZWFilter;
 use Prado\IO\Compression\TPackBitsCompressor;
 use Prado\IO\Compression\TPackBitsFilter;
+use Prado\IO\Image\TPNG;
 use Prado\IO\TStream;
 
 class TCompressionFilterTest extends PHPUnit\Framework\TestCase
@@ -102,13 +103,57 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testADecodeFilterWithNoLengthStopsAtTheInflationCeiling()
+	{
+		// PHP hands a read filter what its source gives a read at a time, and what that
+		// decodes to is held whole, as one bucket, before the caller reads a byte of it:
+		// 5 KB of LZW decoded to 28 MB however little was read at a time.  Attached with
+		// no length, a decode gives no more than the inflation ceiling, and refuses the
+		// data that goes on past it.
+		$raw = str_repeat("\0", 600000);
+		TPNG::setMaxInflatedSize(100000);
+		try {
+			foreach ([TLZWFilter::DecodeName => TLZWCompressor::compress($raw), TPackBitsFilter::DecodeName => TPackBitsCompressor::compress($raw)] as $name => $encoded) {
+				$stream = TStream::fromString($encoded);
+				$stream->appendFilter($name, STREAM_FILTER_READ);
+				$read = 0;
+				try {
+					while (!$stream->eof()) {
+						$read += strlen($stream->read(8192));
+					}
+					self::fail("$name decoded past the ceiling");
+				} catch (TIOException $e) {
+					self::assertSame('compressionfilter_output_too_long', $e->getErrorCode(), $name);
+					self::assertStringContainsString('100000 bytes of the inflation ceiling', $e->getMessage());
+				}
+				self::assertLessThanOrEqual(100000, $read, $name);
+				$stream->close();
+
+				// Within it, the data is decoded whole; and a length the caller gives is
+				// the caller's, whatever the ceiling.
+				$whole = TStream::fromString($encoded);
+				$whole->appendFilter($name, STREAM_FILTER_READ, ['maxLength' => 600000]);
+				self::assertSame(600000, strlen($whole->getContents()), $name);
+				$whole->close();
+			}
+			TPNG::setMaxInflatedSize(600000);
+			$within = TStream::fromString(TLZWCompressor::compress($raw));
+			$within->appendFilter(TLZWFilter::DecodeName, STREAM_FILTER_READ);
+			self::assertSame(600000, strlen($within->getContents()));
+			$within->close();
+		} finally {
+			TPNG::setMaxInflatedSize(null);
+		}
+	}
+
 	public function testAStreamIsItsOwnBytesAfterAFilterIsRefused()
 	{
-		// PHP attaches a user filter unless its onCreate() answers false, so the filter
-		// that threw to refuse its parameters is on the stream, never set up, and no
-		// handle was given to remove it with.  It passes the bytes on as they are: read
-		// through an engine that was never made, the stream ended in an Error at the
-		// next read, or at the flush of a write, outside any catch of the caller's.
+		// A filter that refuses its parameters throws from create(): the framework holds
+		// the refusal, tells PHP not to attach the filter, and rethrows it from the attach.
+		// Attached from onCreate() as it was, the filter that threw was on the stream,
+		// never set up, and no handle was given to remove it with: read through an engine
+		// that was never made, the stream ended in an Error at the next read, or at the
+		// flush of a write, outside any catch of the caller's.
 		THorizontalPredictorFilter::registerOnce();
 		$refused = [
 			[TLZWFilter::DecodeName, ['maxLength' => -1], TInvalidDataValueException::class],

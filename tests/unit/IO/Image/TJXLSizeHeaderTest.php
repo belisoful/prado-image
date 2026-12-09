@@ -157,6 +157,85 @@ class TJXLSizeHeaderTest extends PHPUnit\Framework\TestCase
 		self::assertNull(TJXLSizeHeader::fromCodestream(TJXLSizeHeader::Signature . "\x30\x00"));
 	}
 
+	/** The image metadata of a picture that states every field there is to step over. */
+	private function everyField(bool $previewInEighths = true): array
+	{
+		$bitDepth = [[0, 1], [0, 2]];   // integer samples of eight bits
+		return [
+			[1, 1], [5, 5], [3, 3],                       // the size header
+			[0, 1], [1, 1], [0, 3],                       // not all default, extra fields, an orientation
+			[1, 1], [1, 1], [5, 5], [0, 3], [5, 5],       // an intrinsic size whose width is stated
+			...($previewInEighths
+				? [[1, 1], [1, 1], [2, 2], [3, 5], [0, 3], [0, 2]]   // a preview in eighths, its width stated
+				: [[1, 1], [0, 1], [0, 2], [7, 6], [1, 3]]),         // a preview in pixels, its width derived
+			[1, 1], [2, 2], [99, 10], [0, 2], [1, 2], [5, 3], [0, 1],   // an animation
+			[1, 1], [3, 2], [31, 6], [7, 4],              // floating point samples
+			[1, 1], [2, 2], [3, 4],                       // sixteen bits suffice; five extra channels
+			[1, 1],                                       // one all default
+			[0, 1], [0, 2], ...$bitDepth, [0, 2], [1, 2], [2, 4], [0x41, 8], [0x42, 8], [1, 1],   // alpha, named, premultiplied
+			[0, 1], [2, 2], [0, 4], ...$bitDepth, [3, 2], [2, 3], [0, 2], [0x3C00, 32], [0x3C00, 32],   // a spot colour
+			[0, 1], [2, 2], [3, 4], ...$bitDepth, [0, 2], [0, 2], [3, 2], [7, 8],   // a channel of a colour filter array
+			[0, 1], [3, 2], [0, 6], ...$bitDepth, [0, 2], [0, 2],   // a channel of a type to come
+			[0, 1], [0, 1], [1, 1],                       // not XYB; a colour encoding of its own, which wants a profile
+		];
+	}
+
+	public function testWhetherTheCodestreamCarriesAProfileIsReadPastEveryFieldBeforeIt(): void
+	{
+		$cases = [
+			'all default' => [$this->codestream([[1, 1], [5, 5], [3, 3], [1, 1]]), false],
+			'a colour encoding all default' => [$this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [0, 1], [0, 1], [0, 2], [0, 1], [0, 2], [0, 1], [1, 1]]), false],
+			'a colour encoding that wants a profile' => [$this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [0, 1], [0, 1], [0, 2], [0, 1], [0, 2], [0, 1], [0, 1], [1, 1]]), true],
+			'a colour encoding that does not' => [$this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [0, 1], [0, 1], [0, 2], [0, 1], [0, 2], [0, 1], [0, 1], [0, 1]]), false],
+			'extra fields that state none of what they may' => [$this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [1, 1], [6, 3], [0, 1], [0, 1], [0, 1],
+				[0, 1], [0, 2], [0, 1], [0, 2], [0, 1], [0, 1], [1, 1]]), true],
+			'every field' => [$this->codestream($this->everyField()), true],
+			'every field, a preview in pixels' => [$this->codestream($this->everyField(false)), true],
+			// The leading bytes of files written by cjxl, with a profile and without.
+			'cjxl, sRGB' => [(string) hex2bin('ff0ac5f00309'), false],
+			'cjxl, Adobe RGB, lossless' => [(string) hex2bin('ff0ac5f003c2'), true],
+			'cjxl, alpha' => [(string) hex2bin('ff0ac5f023f80113'), false],
+			'cjxl, alpha and Adobe RGB, lossless' => [(string) hex2bin('ff0ac5f023f80184'), true],
+			'cjxl, an animation' => [(string) hex2bin('ff0a4304010828'), false],
+			'cjxl, grey' => [(string) hex2bin('ff0ac5f09314'), false],
+		];
+		$wrong = [];
+		foreach ($cases as $name => [$bytes, $holds]) {
+			if (TJXLSizeHeader::fromCodestream($bytes)?->getHoldsProfile() !== $holds) {
+				$wrong[] = $name;
+			}
+		}
+		self::assertSame([], $wrong);
+	}
+
+	public function testMetadataCutShortSaysNothingOfAProfileAndKeepsTheSize(): void
+	{
+		// Cut at every byte, the size is read where it is whole and the rest says nothing.
+		foreach ([$this->codestream($this->everyField()), $this->codestream($this->everyField(false))] as $whole) {
+			$said = [];
+			for ($length = 4; $length < strlen($whole); $length++) {
+				$header = TJXLSizeHeader::fromCodestream(substr($whole, 0, $length));
+				$said[] = [$header?->getWidth(), $header?->getHoldsProfile()];
+			}
+			self::assertSame(array_fill(0, strlen($whole) - 4, [64, null]), $said);
+		}
+		// Metadata that ends on a whole byte just before the colour encoding says whether it
+		// is all default, and just before it says whether it wants a profile.
+		$ends = [
+			$this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [1, 1], [0, 3], [0, 1], [0, 1], [0, 1], [0, 1], [0, 2], [0, 1], [0, 2], [0, 1]]),
+			$this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [0, 1], [1, 1], [0, 2], [0, 4], [0, 1], [1, 2], [1, 1], [0, 1], [0, 1]]),
+		];
+		self::assertSame([[64, null], [64, null]], array_map(static fn (string $bytes): array => [TJXLSizeHeader::fromCodestream($bytes)?->getWidth(), TJXLSizeHeader::fromCodestream($bytes)?->getHoldsProfile()], $ends));
+		// A colour encoding that ends before it says whether it wants a profile, and a
+		// name longer than the bytes that are read.
+		self::assertNull(TJXLSizeHeader::fromCodestream(substr($this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [0, 1], [0, 1], [0, 2], [0, 1], [0, 2], [0, 1], [0, 1], [0, 4]]), 0, 4))?->getHoldsProfile());
+		$long = $this->codestream([[1, 1], [5, 5], [3, 3], [0, 1], [0, 1], [0, 1], [0, 2], [0, 1], [1, 2],
+			[0, 1], [1, 2], [0, 1], [0, 2], [0, 2], [3, 2], [1023, 10]]) . str_repeat("\0", 1080);
+		self::assertSame(64, TJXLSizeHeader::fromCodestream($long)?->getWidth());
+		self::assertNull(TJXLSizeHeader::fromCodestream(substr($long, 0, 1000))?->getHoldsProfile());
+		self::assertFalse(TJXLSizeHeader::fromCodestream($long)?->getHoldsProfile());
+	}
+
 	public function testTheRatioTableIsTheSpecTable(): void
 	{
 		self::assertSame(

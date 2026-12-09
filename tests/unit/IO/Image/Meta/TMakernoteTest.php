@@ -104,6 +104,127 @@ class TMakernoteTest extends PHPUnit\Framework\TestCase
 		self::assertTrue($exif->getMakernote()->getIsDecoded());
 	}
 
+	/**
+	 * Builds a big-endian TIFF with a Ricoh maker note of two directories -- the note's
+	 * own, and the camera information it points at -- where the first directory of the
+	 * file, the note's and the camera information's hold one, one and two fields of forty
+	 * rationals, all of them the same forty.
+	 * @param bool $relative Whether the note holds everything its directories name, with
+	 *   its offsets measured from its own start: how a note is read where the bytes
+	 *   around it are not held.  Otherwise they are measured from the start of the file.
+	 * @return array{0: string, 1: string} The file, and the note with everything it names.
+	 */
+	private function ricohFile(bool $relative): array
+	{
+		$count = 32;
+		$makeAt = 8 + 2 + 12 * 3 + 4;
+		$exifAt = $makeAt + 6;
+		$noteAt = $exifAt + 2 + 12 + 4;
+		$headLength = 8 + 2 + 12 * 2 + 4;
+		$blockHead = 20 + 2 + 12 * 2;
+		$blockLength = $blockHead + 8 * $count;
+		$base = $relative ? 0 : $noteAt;
+		$first = pack('n', 3) . pack('nnNN', 271, TTIFFDataType::Ascii, 6, $makeAt) . pack('nnNN', 34665, TTIFFDataType::ULong, 1, $exifAt)
+			. pack('nnNN', 50000, TTIFFDataType::URational, $count, $noteAt + $headLength + $blockHead) . pack('N', 0);
+		$exif = pack('n', 1) . pack('nnNN', TEXIF::MakerNoteTag, TTIFFDataType::Undefined, $relative ? $headLength + $blockLength : $headLength, $noteAt) . pack('N', 0);
+		$note = "RICOH\0\0\0" . pack('n', 2) . pack('nnNN', 1, TTIFFDataType::URational, $count, $base + $headLength + $blockHead)
+			. pack('nnNN', 0x2001, TTIFFDataType::Undefined, $blockLength, $base + $headLength) . pack('N', 0);
+		$block = "[Ricoh Camera Info]\0" . pack('n', 2) . str_repeat(pack('nnNN', 1, TTIFFDataType::URational, $count, $blockHead), 2);
+		$block = substr_replace($block, pack('n', 2), 20 + 2 + 12, 2);   // the second field is tag 2
+		$values = implode('', array_map(static fn (int $i): string => pack('NN', $i, 3), range(1, $count)));
+		return ["MM\0*" . pack('N', 8) . $first . "RICOH\0" . $exif . $note . $block . $values, $note . $block . $values];
+	}
+
+	public function testTheDirectoriesOfANoteAreCountedWithTheBlockTheNoteLiesIn()
+	{
+		// Each directory of a note was read by a document of its own, which began its own
+		// counts: three directories of rationals, in the file, in the note and under the
+		// note, each held to the whole of the allowance, and a file of 144 KB ended a
+		// process allowed 32 MB.  They are counted as one now, in the order they are read:
+		// the file's eleven parts, then the note's seven, then the twelve under it.
+		$blocks = [
+			'read whole' => TEXIF::fromTiffString($this->ricohFile(false)[0]),
+			'scanned' => TEXIF::scanStream(TestIOHelper::dataResource($this->ricohFile(true)[0])),
+		];
+		$found = [];
+		$warnings = [];
+		$all = [];
+		try {
+			foreach ($blocks as $how => $exif) {
+				foreach ([12, 20, 30] as $ceiling) {
+					TImageFile::setMaxParts($ceiling);
+					$note = $exif->getMakernote();
+					$found["$how, $ceiling"] = [$note->getMaker(), $note->getIsDecoded(), count($note->getSubIfds()), count($note->getWarnings())];
+					$warnings["$how, $ceiling"] = implode("\n", $note->getWarnings());
+				}
+			}
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		$expected = [12 => ['Ricoh', false, 0, 1], 20 => ['Ricoh', true, 0, 1], 30 => ['Ricoh', true, 1, 0]];
+		foreach (array_keys($blocks) as $how) {
+			foreach ($expected as $ceiling => $state) {
+				$all["$how, $ceiling"] = $state;
+			}
+		}
+		self::assertSame($all, $found);
+		self::assertStringContainsString('was not read: The data holds more than', $warnings['read whole, 12']);
+		self::assertStringContainsString('was not read: The data holds more than', $warnings['scanned, 20']);
+
+		// With no ceiling to speak of the note reads as it did, the camera information with it.
+		$note = $blocks['read whole']->getMakernote();
+		self::assertSame([[1, 3], [2, 3]], array_slice($note->getIfd()->getTag(1)->getValues(), 0, 2));
+		self::assertSame([[32, 3]], array_slice($note->getSubIfds()['RicohSubIFD']->getTag(2)->getValues(), 31));
+		self::assertSame([], $note->getWarnings());
+	}
+
+	public function testANoteReadOnItsOwnHasOneAllowanceForItsDirectories()
+	{
+		// Handed over with no document it was read with, the note's directories are still
+		// counted with one another: seven parts, and twelve more under them.
+		$bytes = $this->ricohFile(true)[1];
+		$found = [];
+		try {
+			foreach ([12, 20] as $ceiling) {
+				TImageFile::setMaxParts($ceiling);
+				$note = TMakernote::fromNote($bytes, 'RICOH');
+				$found[$ceiling] = [$note->getIsDecoded(), count($note->getSubIfds()), count($note->getWarnings())];
+			}
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		self::assertSame([12 => [true, 0, 1], 20 => [true, 1, 0]], $found);
+	}
+
+	public function testAnEmbeddedTiffIsCountedWithTheBlockItsNoteLiesIn()
+	{
+		// Nikon's third form is a TIFF structure of its own, parsed whole: twelve fields
+		// and their directory, beside the five parts of the block the note lies in.
+		$exif = $this->exifWithNote('NIKON CORPORATION', function (int $base) {
+			$inner = new TTIFFDocument();
+			$inner->setIsBigEndian(false);
+			$ifd = new TTIFFIfd();
+			foreach (range(1, 12) as $id) {
+				$ifd->setTagValues($id, TTIFFDataType::UShort, [$id]);
+			}
+			$inner->addIfd($ifd);
+			return "Nikon\x00\x02\x10\x00\x00" . $inner->toBinary();
+		});
+		$found = [];
+		try {
+			foreach ([14, 20] as $ceiling) {
+				TImageFile::setMaxParts($ceiling);
+				$note = $exif->getMakernote();
+				$found[$ceiling] = [$note->getVariant(), $note->getIsDecoded(), implode("\n", $note->getWarnings())];
+			}
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		self::assertSame(['Nikon Type 3', true, ''], $found[20]);
+		self::assertSame(['Nikon Type 3', false], array_slice($found[14], 0, 2));
+		self::assertStringContainsString('embedded TIFF header did not parse: The data holds more than', $found[14][2]);
+	}
+
 	public function testSonyInlineNote()
 	{
 		$exif = $this->exifWithNote('Sony', function (int $base) {
@@ -155,6 +276,32 @@ class TMakernoteTest extends PHPUnit\Framework\TestCase
 		self::assertArrayHasKey('ISO Speed Used', $note->getValues());
 	}
 
+	public function testANoteIsReadInTheByteOrderOfItsOwnDirectory()
+	{
+		// The values of a note are numbers in the order its directory was read in, and so
+		// is the text of a field: a note's text was decoded with no order at all, where
+		// a field of a block is decoded in the block's.
+		$sony = fn (bool $bigEndian): string => "SONY DSC \x00\x00\x00" . $this->packIfd([[0x9001, TTIFFDataType::UShort, 1, pack($bigEndian ? 'n' : 'v', 7)]], $bigEndian, false);
+		$orders = [];
+		foreach ([true, false] as $bigEndian) {
+			$note = TMakernote::fromNote($sony($bigEndian), 'Sony', '', 0, $bigEndian);
+			$orders[] = [$note->getIsBigEndian(), $note->getIfd()->getTagValue(0x9001)];
+		}
+		// A Nikon note embeds a TIFF structure of its own order, and Fujifilm's is always little-endian.
+		$inner = new TTIFFDocument();
+		$inner->setIsBigEndian(false);
+		$ifd = new TTIFFIfd();
+		$ifd->setTagValues(0x0002, TTIFFDataType::UShort, [0, 400]);
+		$inner->addIfd($ifd);
+		$orders[] = TMakernote::fromNote("Nikon\x00\x02\x10\x00\x00" . $inner->toBinary(), 'NIKON CORPORATION', '', 0, true)->getIsBigEndian();
+		$orders[] = TMakernote::fromNote('FUJIFILM' . pack('V', 12) . $this->packIfd([[0x0000, TTIFFDataType::Undefined, 4, '0130']], false), 'FUJIFILM', '', 0, true)->getIsBigEndian();
+		// A note that is no directory has no order, and neither has a Nikon structure
+		// that holds none.
+		$orders[] = TMakernote::fromNote('Rv1.00;Rg1.0;', 'RICOH DC-3Z')->getIsBigEndian();
+		$orders[] = TMakernote::fromNote("Nikon\x00\x02\x10\x00\x00MM\x00\x2A\x00\x00\x00\x00", 'NIKON CORPORATION', '', 0, false)->getIsBigEndian();
+		self::assertSame([[true, 7], [false, 7], false, false, null, null], $orders);
+	}
+
 	public function testRicohTextNote()
 	{
 		$note = TMakernote::fromNote('Rv1.00;Rg1.0;', 'RICOH DC-3Z');
@@ -192,6 +339,29 @@ class TMakernoteTest extends PHPUnit\Framework\TestCase
 		$settings = $note->getCameraSettings();
 		self::assertSame('A', $settings['Exposure Mode']);
 		self::assertSame('Tungsten', $settings['White Balance']);
+	}
+
+	public function testMinoltaCameraSettingsAreReadNoFurtherThanTheirTable()
+	{
+		// A block of settings stored as bytes was unpacked whole, a number of eighty bytes
+		// and more for each of its words: a TIFF of 2.4 MB ended a process allowed 32 MB.
+		// Only the words the table names are read.
+		$words = array_fill(0, 52, 0);
+		$words[2] = 1;   // Exposure Mode: A
+		$words[4] = 3;   // White Balance: Tungsten
+		$block = pack('N*', ...$words) . str_repeat("\xFF", 1 << 20);
+		$noteAt = 8 + (2 + 12 * 2 + 4) + 8 + (2 + 12 + 4);
+		$note = pack('n', 1) . pack('nnNN', TKonicaMinoltaMakernote::CameraSettingsTag, TTIFFDataType::Undefined, strlen($block), $noteAt + 2 + 12 + 4) . pack('N', 0) . $block;
+		$tiff = "MM\0*" . pack('N', 8) . pack('n', 2) . pack('nnNN', 271, 2, 8, 8 + 2 + 12 * 2 + 4) . pack('nnNN', 34665, 4, 1, 8 + 2 + 12 * 2 + 4 + 8) . pack('N', 0)
+			. "MINOLTA\0" . pack('n', 1) . pack('nnNN', TEXIF::MakerNoteTag, TTIFFDataType::Undefined, strlen($note), $noteAt) . pack('N', 0) . $note;
+		$note = TEXIF::fromTiffString($tiff)->getMakernote();
+		self::assertInstanceOf(TKonicaMinoltaMakernote::class, $note);
+		$before = memory_get_usage();
+		memory_reset_peak_usage();
+		$settings = $note->getCameraSettings();
+		$grew = memory_get_peak_usage() - $before;
+		self::assertSame(['A', 'Tungsten', 47], [$settings['Exposure Mode'], $settings['White Balance'], count($settings)]);
+		self::assertLessThan(1 << 18, $grew, 'the block was unpacked past its table');
 	}
 
 	public function testCasioThumbnailExtraction()

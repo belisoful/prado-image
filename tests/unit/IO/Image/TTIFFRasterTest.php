@@ -85,11 +85,12 @@ class TTIFFRasterTest extends PHPUnit\Framework\TestCase
 	/**
 	 * Decodes a TIFF's raster with the decoder itself, which needs no graphics library.
 	 * @param TTIFF $tiff The TIFF.
+	 * @param bool $statedRange Whether floating-point samples are shown from the range the file states. Default false.
 	 * @return ?string The RGB pixel bytes in hex, or null when the raster form is unsupported.
 	 */
-	private function rgbOf(TTIFF $tiff): ?string
+	private function rgbOf(TTIFF $tiff, bool $statedRange = false): ?string
 	{
-		$rgb = TTIFFRaster::toRgb($tiff->getEXIF()->getIfd0(), (int) $tiff->getWidth(), (int) $tiff->getHeight(), $tiff->getEXIF()->getTiff()->getIsBigEndian());
+		$rgb = TTIFFRaster::toRgb($tiff->getEXIF()->getIfd0(), (int) $tiff->getWidth(), (int) $tiff->getHeight(), $tiff->getEXIF()->getTiff()->getIsBigEndian(), $statedRange);
 		return $rgb === null ? null : bin2hex($rgb);
 	}
 
@@ -338,7 +339,7 @@ class TTIFFRasterTest extends PHPUnit\Framework\TestCase
 		];
 		$tiff = TTIFF::fromString($this->tiffOf($tags, [pack('G*', 15.0, 1.0, 20.0)]));
 		self::assertSame([[10.0, 20.0], [0.0, 4.0]], TTIFFRasterRangeProbe::rangeOf($tiff->getEXIF()->getIfd0(), 3));
-		self::assertSame('8040ff', $this->rgbOf($tiff));
+		self::assertSame('8040ff', $this->rgbOf($tiff, true));
 
 		// And tags that name more samples than the pixel has are read no further than it.
 		self::assertSame([[10.0, 20.0]], TTIFFRasterRangeProbe::rangeOf($tiff->getEXIF()->getIfd0(), 1));

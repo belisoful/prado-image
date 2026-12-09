@@ -104,7 +104,7 @@ class TCarrierCopiesTest extends PHPUnit\Framework\TestCase
 
 	private static function gif(string $extensions): string
 	{
-		return 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF" . $extensions
+		return 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 1, 0) . "\0\0\0\xFF\xFF\xFF" . $extensions
 			. ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x02\x44\x01\x00" . ';';
 	}
 
@@ -373,6 +373,62 @@ class TCarrierCopiesTest extends PHPUnit\Framework\TestCase
 		// had there and deflated as it was.
 		$png = TImageFile::fromString($formats['PNG'][0]($tagged));
 		$png->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		self::assertStringContainsString("iCCPA writer's name\0\0\x78", $png->toBinary());
+	}
+
+	public function testTheTextOfAProfileGoesByItsCategoryWhereItLiesInEveryFormat()
+	{
+		TestExtensions::requireZlib();
+		// Beside its description and its copyright a profile holds text a profiling tool
+		// fills with whatever it is given -- the maker and the model of the device, the
+		// characterization target -- and when and on what it was made.  Each went through
+		// every scrub, and nothing reported it.
+		$private = [
+			'dmnd' => ICCProfileBuilder::descTag('SECRET-maker'),
+			'dmdd' => ICCProfileBuilder::mlucTag('SECRET-model'),
+			'targ' => ICCProfileBuilder::textTag('SECRET-target, ORIGINATOR "A. Person"'),
+			'calt' => 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, 2, 3, 4, 5),
+			'mmod' => 'mmod' . "\0\0\0\0" . 'SECRET-serial',
+		];
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		foreach ($private as $signature => $content) {
+			$profile->setTag($signature, $content);
+		}
+		$profile = $profile->toBinary();
+		$colour = TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures();
+		$formats = [
+			'PNG' => static fn (string $bytes): string => self::png(self::pngChunk('iCCP', "A writer's name\0\0" . gzcompress($bytes))),
+			'WebP' => static fn (string $bytes): string => self::webp(self::part('WebP icc', $bytes), 0x20),
+			'JPEG' => static fn (string $bytes): string => self::jpeg(self::part('JPEG icc', $bytes)),
+			'GIF' => static fn (string $bytes): string => self::gif(self::part('GIF icc', $bytes)),
+		];
+		foreach ($formats as $format => $file) {
+			$image = TImageFile::fromString($file($profile));
+			self::assertSame([], $image->getUnreadData(), $format);
+			self::assertSame(0, $image->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::Unread), $format);
+			self::assertSame(2, $image->clearPrivateData(TPrivacyCategory::CameraModel), $format);
+			$kept = TICCProfile::parse((string) TImageFile::fromString($image->toBinary())->getICCProfile());
+			self::assertSame([...$colour, 'targ', 'calt', 'mmod'], $kept->getTagSignatures(), $format);
+
+			// The rest go with the categories they are of, and the description and the
+			// copyright stay; so does a PNG's chunk, without the name it was given.
+			self::assertSame($format === 'PNG' ? 4 : 3, $image->clearPrivateData(), $format);
+			$out = $image->toBinary();
+			$again = TImageFile::fromString($out);
+			$kept = TICCProfile::parse((string) $again->getICCProfile());
+			self::assertSame([$colour, 'sRGB built for tests', 'Public Domain', [], []], [$kept->getTagSignatures(), $kept->getDescription(), $kept->getCopyright(), self::markers($out), $again->getUnreadData()], $format);
+			self::assertSame([0, bin2hex($out)], [$again->clearPrivateData(), bin2hex($again->toBinary())], $format);
+
+			// A profile that is nothing but such tags describes no color, and goes whole.
+			$image = TImageFile::fromString($file(ICCProfileBuilder::build($private)));
+			self::assertSame(5, $image->clearPrivateData(), $format);
+			self::assertSame([null, []], [TImageFile::fromString($image->toBinary())->getICCProfile(), self::markers($image->toBinary())], $format);
+		}
+
+		// A PNG's profile is written into the chunk it was read from, under the name it
+		// had there and deflated as it was.
+		$png = TImageFile::fromString($formats['PNG']($profile));
+		$png->clearPrivateData(TPrivacyCategory::Timestamp);
 		self::assertStringContainsString("iCCPA writer's name\0\0\x78", $png->toBinary());
 	}
 }

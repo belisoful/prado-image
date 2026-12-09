@@ -5,6 +5,7 @@ use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\THorizontalPredictor;
 use Prado\IO\Compression\THorizontalPredictorFilter;
 use Prado\IO\Compression\TLZWCompressor;
+use Prado\IO\Filter\TStreamFilter;
 
 class THorizontalPredictorTest extends PHPUnit\Framework\TestCase
 {
@@ -138,14 +139,15 @@ class THorizontalPredictorTest extends PHPUnit\Framework\TestCase
 			throw new \ErrorException($message, 0, $level);
 		});
 		try {
-			// The geometry arrives as an array of named whole numbers.  Refused with an
-			// exception of the library's: a filter that answers false is PHP's warning, and
-			// so whatever an application's handler makes of one.
+			// The geometry arrives as an array of named whole numbers.  Attached through the
+			// framework, a refusal is an exception of the library's, and the filter is not
+			// attached; a filter that answers false alone is PHP's warning, and so whatever
+			// an application's handler makes of one.
 			$unusable = [null, [], 64, 'columns', ['samples' => 3], ['columns' => '64'], ['columns' => 64.0], ['columns' => 64, 'samples' => '3']];
 			foreach ($unusable as $index => $params) {
 				$h = fopen('php://temp', 'r+b');
 				try {
-					stream_filter_append($h, THorizontalPredictorFilter::EncodeName, STREAM_FILTER_READ, $params);
+					TStreamFilter::attach($h, THorizontalPredictorFilter::EncodeName, STREAM_FILTER_READ, $params);
 					self::fail("case $index was attached");
 				} catch (TInvalidDataValueException $e) {
 					self::assertSame('compressionfilter_parameters_invalid', $e->getErrorCode(), "case $index");
@@ -158,7 +160,7 @@ class THorizontalPredictorTest extends PHPUnit\Framework\TestCase
 				foreach ([THorizontalPredictorFilter::EncodeName, THorizontalPredictorFilter::DecodeName] as $name) {
 					$h = fopen('php://temp', 'r+b');
 					try {
-						stream_filter_append($h, $name, STREAM_FILTER_READ, $params);
+						TStreamFilter::attach($h, $name, STREAM_FILTER_READ, $params);
 						self::fail("geometry $index was attached");
 					} catch (TIOException $e) {
 						self::assertSame('horizontalpredictor_geometry_invalid', $e->getErrorCode(), "geometry $index");

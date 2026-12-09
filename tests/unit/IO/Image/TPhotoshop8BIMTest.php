@@ -155,8 +155,12 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 	{
 		$mem = fopen('php://memory', 'w+b');
 
+		// No Photoshop block, as the same bytes as a string are none.
 		self::putDataInStream($mem, "Photo");
-		self::assertFalse(TPhotoshop8BIM::iptcDecode($mem));
+		self::assertNull(TPhotoshop8BIM::iptcDecode($mem));
+		self::assertEquals(0, ftell($mem));
+		self::putDataInStream($mem, "XXXXXXXXXXXXX\08BIM\x04\x04\0\0\0\0\0\0");
+		self::assertNull(TPhotoshop8BIM::iptcDecode($mem));
 		self::assertEquals(0, ftell($mem));
 
 		self::putDataInStream($mem, "Photoshop 3.0abcdefghijklmnopqrstuvwxyz\08BIM\x04\x04\0\0\0\0\0\0");
@@ -164,6 +168,10 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		self::assertEquals(0, ftell($mem));
 
 		self::putDataInStream($mem, "Photoshop 3.0\07BIM");
+		self::assertFalse(TPhotoshop8BIM::iptcDecode($mem));
+		self::assertEquals(0, ftell($mem));
+		// "\07" above is one byte, the bell: no zero ends the header there.  Here one does.
+		self::putDataInStream($mem, "Photoshop 3.0\0" . "7BIM\x04\x04\0\0\0\0\0\0");
 		self::assertFalse(TPhotoshop8BIM::iptcDecode($mem));
 		self::assertEquals(0, ftell($mem));
 
@@ -203,6 +211,24 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		fclose($mem);
 	}
 
+	public function testAStreamThatHandsBackOneByteAtATimeIsReadAsTheSameBytesAreAsAString()
+	{
+		// PHP's read of a stream another wrapper serves returns after one read of that
+		// wrapper: a header read in one call was a byte of it, and no header.
+		stream_wrapper_register('onebyte', TOneByteWrapper::class);
+		try {
+			TOneByteWrapper::$data = "Photoshop 3.0\08BIM\x04\x04AB\0\0\0\0\0\2XY";
+			$handle = fopen('onebyte://block', 'rb');
+			self::assertTrue(TPhotoshop8BIM::isPhotoshop($handle));
+			self::assertSame(0, ftell($handle));
+			self::assertSame(2, TPhotoshop8BIM::iptcDecode($handle));
+			self::assertSame(28, ftell($handle));
+			fclose($handle);
+		} finally {
+			stream_wrapper_unregister('onebyte');
+		}
+	}
+
 	public function testIPTCDecode_StreamMalformedName()
 	{
 		$mem = fopen('php://memory', 'w+b');
@@ -218,5 +244,46 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		self::assertEquals(0, ftell($mem));
 
 		fclose($mem);
+	}
+}
+
+/** A stream wrapper that hands back one byte for each read, as a slow source may. */
+class TOneByteWrapper
+{
+	/** @var string The bytes every stream it opens holds. */
+	public static string $data = '';
+
+	/** @var mixed The context PHP sets on a wrapper. */
+	public $context;
+
+	private int $_position = 0;
+
+	public function stream_open(string $path, string $mode): bool
+	{
+		$this->_position = 0;
+		return true;
+	}
+
+	public function stream_read(int $count): string
+	{
+		$byte = substr(self::$data, $this->_position, 1);
+		$this->_position += strlen($byte);
+		return $byte;
+	}
+
+	public function stream_eof(): bool
+	{
+		return $this->_position >= strlen(self::$data);
+	}
+
+	public function stream_tell(): int
+	{
+		return $this->_position;
+	}
+
+	public function stream_seek(int $offset, int $whence): bool
+	{
+		$this->_position = $whence === SEEK_SET ? $offset : ($whence === SEEK_CUR ? $this->_position + $offset : strlen(self::$data) + $offset);
+		return true;
 	}
 }

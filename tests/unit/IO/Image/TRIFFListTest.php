@@ -268,6 +268,55 @@ class TRIFFListTest extends PHPUnit\Framework\TestCase
 		self::assertSame('ok', $riff->getChunk('data')?->getData());
 	}
 
+	public function testTheCountAListSharesIsBoundToNoTypedProperty(): void
+	{
+		// Every list of a walk shares the count of its chunks by reference, and PHP checks
+		// a value assigned through a reference against every typed property the reference
+		// is bound to.  With a type on the property, each chunk counted cost a check for
+		// every list the walk had found: the square of the lists a file holds, and 28,000
+		// lists in a header held the reading of an AVI for a quarter of a second.
+		foreach (['_partCount', '_partBytes'] as $name) {
+			self::assertFalse((new \ReflectionProperty(TRIFFList::class, $name))->hasType(), $name);
+		}
+		// The count is shared all the same: what a list holds is counted in the walk that found it.
+		$count = 5;
+		$bytes = 64;
+		$list = new TRIFFList(TRIFFChunkType::RiffList, 28, 0, 'INFO' . $this->chunk('INAM', 'name') . $this->chunk('IART', 'who.'));
+		$list->sharePartCount($count, $bytes);
+		self::assertCount(2, $list->getChunks());
+		self::assertSame([7, 64], [$count, $bytes]);
+		// A list that is a walk of its own counts from nothing, by the length of what it holds.
+		$alone = new TRIFFList(TRIFFChunkType::RiffList, 28, 0, 'INFO' . $this->chunk('INAM', 'name') . $this->chunk('IART', 'who.'));
+		self::assertCount(2, $alone->getChunks());
+	}
+
+	public function testAListLetsGoOfItsPayloadOnceItsChildrenAreRead(): void
+	{
+		// Held beside its children, every list read was held twice: a file whose header
+		// lists were large stood at six times its length.  Once read into its children the
+		// payload is composed from them, and only as it is asked for.
+		$riff = TRIFF::fromString($this->wave());
+		$list = $riff->getList('INFO');
+		self::assertFalse($list->getIsMaterialized());
+		$whole = $list->getData();
+		self::assertSame([$whole], $list->toParts(), 'one part, the payload as read');
+		$list->getChunks();
+		self::assertTrue($list->getIsMaterialized());
+		self::assertSame($whole, $list->getData());
+		self::assertSame($whole, implode('', $list->toParts()));
+		self::assertSame(strlen($whole), $list->getHeldSize());
+		self::assertSame(strlen($whole), $list->getSize());
+		self::assertSame($this->wave(), $riff->toBinary());
+
+		// A list in a list is a part of its own, and gathered with it.
+		$nested = $this->riff('AVI ', $this->riffList('hdrl', $this->chunk('avih', str_repeat("\0", 56)), $this->riffList('strl', $this->chunk('strh', 'odd'))));
+		$riff = TRIFF::fromString($nested);
+		$header = $riff->getList('hdrl');
+		$header->getList('strl')->getChunks();
+		self::assertSame($nested, $riff->toBinary());
+		self::assertSame(strlen($nested) - 20, $header->getHeldSize());
+	}
+
 	public function testTheBytesAListEndsWithCanBeReadAndSet(): void
 	{
 		$inner = 'INFO' . 'INAM' . pack('V', 4) . 'name' . "\x01\x02\x03";

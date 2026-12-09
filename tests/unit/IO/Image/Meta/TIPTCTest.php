@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\IImageGraphicsLibrary;
@@ -645,7 +646,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		self::assertEquals('UTF-8', $this->obj['CodedCharacterSet']);
 
 		$data = $this->obj->toBinary(false);
-		self::assertEquals(9160, strlen($data));
+		self::assertEquals(9168, strlen($data));
 		$iptc = TIPTC::iptcparse($data);
 		self::assertNotEquals(false, $iptc);
 		self::assertEquals(115, $iptc->count()); //ColorCalibrationMatrix is obsolete, not set
@@ -1740,6 +1741,56 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testANumericDatasetHoldingTextIsWrittenBackAsItWasRead()
+	{
+		// A file format, a preview format and a colour representation are two-byte
+		// numbers; a writer that put text there had it cut to two bytes by the first edit
+		// of anything else, and by a scrub of another category.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(1, 20, 'format-as-text') . $dataset(2, 80, 'byline') . $dataset(2, 200, 'preview-as-text') . $dataset(3, 60, "\x00\x01\x02");
+		$iptc = TIPTC::parse($block);
+		self::assertSame(0x666F, $iptc[TIPTCTags::FileFormat], 'the number its first bytes spell');
+		self::assertSame(1, $iptc->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame($dataset(1, 20, 'format-as-text') . $dataset(2, 200, 'preview-as-text') . $dataset(3, 60, "\x00\x01\x02"), $iptc->toBinary(null, false));
+		// Copied into another set, they are still the bytes they were read as.
+		$copy = new TIPTC('');
+		self::assertTrue($copy->setIPTC($iptc));
+		self::assertStringContainsString($dataset(1, 20, 'format-as-text'), $copy->toBinary(null, false));
+		self::assertStringContainsString($dataset(2, 200, 'preview-as-text'), $copy->toBinary(null, false));
+
+		// A kept one is what a scrub of unknown blocks takes, and a value set is a number.
+		self::assertSame(['datasets holding more than they are defined to' => '2 of them (1#020, 3#060): kept for the picture, and holding text past their length or their characters, or bytes that are not what the dataset is'], $iptc->getUnreadData());
+		$iptc[TIPTCTags::ObjectPreviewFileFormat] = 1;
+		self::assertSame(2, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame($dataset(2, 200, "\x00\x01"), $iptc->toBinary(null, false));
+		self::assertSame(0, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+	}
+
+	public function testTheSizesOfTheObjectDataAreNumbersOfUpToFourOctets()
+	{
+		// IIM gives the sizes of records 7 and 9 up to four octets, and ExifTool writes
+		// four: read as two-byte numbers, an edit cut 70000 to 1, and a scrub of unknown
+		// blocks took them as numbers stored in the wrong size.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$sizes = $dataset(7, 20, pack('N', 70000)) . $dataset(7, 90, "\x01\x86\xA0") . $dataset(7, 95, "\x10") . $dataset(9, 10, pack('N', 123456));
+		$block = $dataset(2, 80, 'byline') . $sizes;
+		$iptc = TIPTC::parse($block);
+		self::assertSame([70000, 100000, 16, 123456], [$iptc[TIPTCTags::MaxSubfileSize], $iptc[TIPTCTags::ObjectSizeAnnounced], $iptc[TIPTCTags::MaximumObjectSize], $iptc[TIPTCTags::ConfirmedObjectSize]]);
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertSame(0, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$iptc[TIPTCTags::Keywords] = ['kw'];
+		$block = $iptc->toBinary(null, false);
+		$written = TIPTC::parse($block);
+		self::assertSame([70000, 100000, 16, 123456], [$written[TIPTCTags::MaxSubfileSize], $written[TIPTCTags::ObjectSizeAnnounced], $written[TIPTCTags::MaximumObjectSize], $written[TIPTCTags::ConfirmedObjectSize]]);
+		self::assertStringContainsString($dataset(7, 95, "\x00\x00\x00\x10"), $iptc->toBinary(null, false), 'written in four');
+
+		// Nothing, or more than four, is no size.
+		$block = $dataset(7, 20, '') . $dataset(9, 10, 'SECRET-text');
+		$iptc = TIPTC::parse($block);
+		self::assertSame(2, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(0, $iptc->getCount());
+	}
+
 	public function testADatasetRepeatedThousandsOfTimesIsReadInOnePass()
 	{
 		// Adding each keyword as it was met used to filter and copy every earlier one again:
@@ -1829,7 +1880,8 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$block = $this->blockAsAnotherWriterLeftIt();
 		// The name is longer than its dataset allows: an edit of something else leaves it so.
 		$name = "\x1C\x02\x05\x00\x46" . str_repeat('n', 70);
-		$version = "\x1C\x01\x00\x00\x02\x00\x04";
+		// The version is a number stored in fewer bytes than its type has: written as read.
+		$version = "\x1C\x01\x00\x00\x01\x04";
 
 		// A changed value is written where the old one stood; what was read is now written
 		// from its values, a repeated dataset's together where the first of them was.
@@ -1923,12 +1975,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		// The block names UTF-8 and holds bytes that are not UTF-8; writing asks ASCII for a
 		// character it does not have.  Neither conversion can succeed, and neither may
 		// raise: the text is left unconverted, as the converter documents.
-		set_error_handler(static function (int $no, string $message): bool {
-			if (!(error_reporting() & $no)) {
-				return true;   // silenced at the call site
-			}
-			throw new \ErrorException($message, 0, $no);
-		});
+		TestErrors::throwOnWarnings();
 		try {
 			$block = "\x1C\x01\x5A\x00\x03\x1B\x25\x47" . "\x1C\x02\x78\x00\x03" . "a\xFFb";
 			self::assertInstanceOf(TIPTC::class, TIPTC::parse($block));
@@ -1937,7 +1984,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 			$iptc[TIPTCTags::CaptionAbstract] = 'Café';
 			self::assertStringContainsString('Caf', $iptc->toBinary('ASCII', false));
 		} finally {
-			restore_error_handler();
+			TestErrors::restore();
 		}
 	}
 
@@ -1995,6 +2042,37 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$iptc = TUnconvertingLatin2IPTC::parse($block);
 		$iptc[TIPTCTags::City] = 'Oslo';
 		self::assertSame($block . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
+	}
+
+	public function testTextOfASetTheIconvCannotConvertFromIsWrittenAsTheBytesItWasReadIn()
+	{
+		// An iconv that converts Latin-1 need not know every set: the one of macOS has no
+		// CSN 369103 and no JIS X 0201.  Text declared in such a set was read by the
+		// reading of last resort, and an edit wrote that misreading as UTF-8 under a
+		// declaration that said so.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$declared = $dataset(1, 90, "\x1B.B") . $dataset(2, 120, "\xC3\x88es\xC3\xA1") . $dataset(2, 80, "\xA9koda");
+		$iptc = TLatin1OnlyIPTC::parse($declared);
+		$iptc[TIPTCTags::Keywords] = ['kw'];
+		self::assertSame($declared . $dataset(2, 25, 'kw'), $iptc->toBinary(null, false));
+
+		// Text put beside it that the set cannot be shown to hold is refused, and the
+		// refusal changes nothing.
+		$iptc[TIPTCTags::City] = 'Łódź';
+		try {
+			$iptc->toBinary(null, false);
+			self::fail('a misreading was written as the text');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('read unconverted', $e->getMessage());
+		}
+		unset($iptc[TIPTCTags::City]);
+		self::assertSame($declared . $dataset(2, 25, 'kw'), $iptc->toBinary(null, false));
+
+		// Latin-1, which it converts, is converted.
+		$latin = $dataset(1, 90, "\x1B-A") . $dataset(2, 120, "caf\xE9");
+		$iptc = TLatin1OnlyIPTC::parse($latin);
+		$iptc[TIPTCTags::ByLine] = ['中村'];
+		self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 120, 'café') . $dataset(2, 80, '中村'), $iptc->toBinary(null, false));
 	}
 
 	public function testTextTheSetCannotBeShownToHoldIsRefusedBesideTextThatWasNotConverted()
@@ -2095,6 +2173,46 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		$iptc = $this->parsed($dataset(2, 3, 'SECRET-objtype') . $dataset(2, 120, 'caption'));
 		self::assertSame(1, $iptc->clearPrivateData(TPrivacyCategory::UnknownBlock));
 		self::assertFalse(isset($iptc[TIPTCTags::ObjectTypeReference]));
+	}
+
+	public function testACopyRefusedForOneKeyLeavesTheSetAsItWas()
+	{
+		// The set was cleared before the first pair was added: a key that is no dataset
+		// left it holding the pairs before that one, or nothing.
+		$block = "\x1C\x02\x78\x00\x07caption" . "\x1C\x02\x19\x00\x03one";
+		$iptc = TIPTC::parse($block);
+		try {
+			$iptc->copyFrom([TIPTCTags::City => 'Paris', 'not-a-tag' => 'x']);
+			self::fail('a key that is no dataset was taken');
+		} catch (TInvalidDataValueException $e) {
+			self::assertSame($block, $iptc->toBinary(null, false), 'as it was read, and written as read');
+		}
+
+		// Text another set read unconverted is the bytes it read in the copy as well.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$declared = $dataset(1, 90, "\x1B.B") . $dataset(2, 120, "\xA3\xF3d\xBC");
+		$copy = new TUnconvertingIPTC('');
+		$copy->copyFrom(TUnconvertingIPTC::parse($declared));
+		self::assertStringContainsString($dataset(2, 120, "\xA3\xF3d\xBC"), $copy->toBinary(null, false));
+	}
+
+	public function testACopyOrAMergeOfNullLeavesTheSetAndOfANonIterableIsRefused()
+	{
+		// The two libraries' sets answer alike: null is nothing to copy or merge, as a map
+		// takes it, and anything else that is not iterable is refused with the set kept.
+		$block = "\x1C\x02\x78\x00\x07caption" . "\x1C\x02\x19\x00\x03one";
+		$iptc = TIPTC::parse($block);
+		$iptc->copyFrom(null);
+		$iptc->mergeWith(null);
+		$refused = 0;
+		foreach (['copyFrom', 'mergeWith'] as $method) {
+			try {
+				$iptc->$method('not iterable');
+			} catch (TInvalidDataTypeException $e) {
+				$refused++;
+			}
+		}
+		self::assertSame([2, $block], [$refused, $iptc->toBinary(null, false)]);
 	}
 
 	public function testAReplacementThatIsRefusedLeavesTheSetAsItWas()
@@ -2284,6 +2402,20 @@ class TUnconvertingLatin2IPTC extends TUnconvertingIPTC
 	protected static function defaultCharset(): string
 	{
 		return 'ISO-8859-2';
+	}
+}
+
+/** A record set whose iconv converts Latin-1 and knows no other set, as an iconv may. */
+class TLatin1OnlyIPTC extends TIPTC
+{
+	protected static function convertText(string $text, string $charset, bool $toUtf8): string
+	{
+		if (strcasecmp($charset, 'ISO-8859-1') !== 0) {
+			return $text;
+		}
+		return $toUtf8
+			? (string) preg_replace_callback('/[\x80-\xFF]/', static fn (array $b): string => chr(0xC0 | (ord($b[0]) >> 6)) . chr(0x80 | (ord($b[0]) & 0x3F)), $text)
+			: (string) preg_replace_callback('/[\xC2\xC3][\x80-\xBF]/', static fn (array $c): string => chr(((ord($c[0][0]) & 0x03) << 6) | (ord($c[0][1]) & 0x3F)), $text);
 	}
 }
 

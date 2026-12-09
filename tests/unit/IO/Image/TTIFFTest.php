@@ -1,9 +1,13 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\TIFF\TTIFFDataType;
+use Prado\IO\Image\TIFF\TTIFFDocument;
 use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TIFF\TTIFFTag;
 use Prado\IO\Image\TImageGraphics;
@@ -112,6 +116,36 @@ class TTIFFTest extends PHPUnit\Framework\TestCase
 		$tiff->setEXIF($this->artistExif());
 		self::assertSame('Jane Doe', $tiff->getEXIF()->getValueByName('Artist'));
 		self::assertNull($tiff->getEXIF()->getIfd0()->getTag(TTIFF::WidthTag), 'no raster tag is taken');
+	}
+
+	public function testSetExifRefusesWhatTheDirectoryHasNoRoomForBeforeAnythingChanges()
+	{
+		// A directory holds no more fields than its count can state.  The merge took the
+		// fields one at a time, and the one past that was refused with the image's
+		// metadata already taken out and part of the given in.
+		$tiff = new TNarrowTIFF();
+		$tiff->setEXIF($this->artistExif());
+		$ifd0 = $tiff->getEXIF()->getIfd0();
+		self::assertInstanceOf(TNarrowIfd::class, $ifd0);
+		$ifd0->removeTag(TTIFFDocument::GpsIfdTag);
+		$ifd0->removeTag(TTIFFDocument::ExifIfdTag);
+		$ifd0->setTagValues(TTIFF::WidthTag, TTIFFDataType::ULong, [6]);
+		$ifd0->setTagValues(TTIFF::HeightTag, TTIFFDataType::ULong, [4]);
+		$more = new TEXIF();
+		foreach (['Artist' => 'Someone Else', 'Copyright' => 'Theirs', 'Make' => 'Camera'] as $name => $value) {
+			$more->setValueByName($name, $value);
+		}
+		$before = array_keys($ifd0->getTags());
+		try {
+			$tiff->setEXIF($more);
+			self::fail('five fields were taken into a directory of four');
+		} catch (TIOException $e) {
+			self::assertSame('A TIFF directory holds no more than 4 fields, and the image\'s and the given ones together are more.', $e->getMessage());
+		}
+		self::assertSame([$before, 'Jane Doe'], [array_keys($ifd0->getTags()), $tiff->getEXIF()->getValueByName('Artist')], 'nothing changed');
+		$more->setValueByName('Make', null);
+		$tiff->setEXIF($more);
+		self::assertSame('Someone Else', $tiff->getEXIF()->getValueByName('Artist'));
 	}
 
 	// ---- resolution: baseline TIFF requires XResolution (282) and YResolution (283) ----
@@ -256,6 +290,35 @@ class TTIFFTest extends PHPUnit\Framework\TestCase
 			bin2hex(Prado\IO\Image\TImageGraphics::rgbPixels($image)),
 			bin2hex(Prado\IO\Image\TImageGraphics::rgbPixels($reparsed->getImage())),
 		);
+	}
+
+	public function testAPictureIsNotEncodedInACompressionTheWriterHasNoEncoderFor()
+	{
+		// Asked for JPEG or Deflate, the writer stored the strips uncompressed and stated
+		// the compression it was asked for: a file no reader could decode.
+		self::assertSame([1, 2, 3, 4, 5, 32773], TTIFF::EncodedCompressions);
+		$tiff = $this->gdTiff();
+		$before = $tiff->toBinary();
+		$image = imagecreatetruecolor(2, 2);
+		$refused = [];
+		foreach ([6, 7, 8, 0] as $compression) {
+			foreach (['fromImage' => fn () => TTIFF::fromImage($image, $compression), 'setImage' => fn () => $tiff->setImage($image, $compression)] as $how => $write) {
+				try {
+					$write();
+					$refused["$how $compression"] = 'encoded';
+				} catch (TInvalidDataValueException $e) {
+					$refused["$how $compression"] = str_starts_with($e->getMessage(), "A picture is not encoded in TIFF compression $compression: use one of 1, 2, 3, 4, 5, 32773.");
+				}
+			}
+		}
+		self::assertSame(['fromImage 6' => true, 'setImage 6' => true, 'fromImage 7' => true, 'setImage 7' => true, 'fromImage 8' => true, 'setImage 8' => true, 'fromImage 0' => true, 'setImage 0' => true], $refused);
+		self::assertSame($before, $tiff->toBinary(), 'and the file is as it was');
+		$empty = new TTIFF();
+		try {
+			$empty->setImage($image, 7);
+		} catch (TInvalidDataValueException) {
+		}
+		self::assertNull($empty->getEXIF(), 'nor is an empty one given a directory');
 	}
 
 	public function testStripDataSurvivesMetadataRewrite()
@@ -503,6 +566,62 @@ class TTIFFTest extends PHPUnit\Framework\TestCase
 		self::assertSame(4, $all->clearPrivateData(TPrivacyCategory::Author));
 	}
 
+	public function testTheColorProfilesOfThePagesAfterTheFirstLoseTheirTextByCategory()
+	{
+		// Each page of a TIFF may hold a color profile of its own.  A scrub cleaned the
+		// first page's of the device and the dates it names, and left every other page's.
+		$profile = static function (string $page): string {
+			$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->setTag('dmnd', ICCProfileBuilder::descTag("SECRET-maker-$page"));
+			$profile->setTag('calt', 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, strlen($page), 3, 4, 5));
+			return $profile->toBinary();
+		};
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$exif->getIfd0()->setTagValues(TTIFF::WidthTag, TTIFFDataType::ULong, [1]);
+		$exif->getIfd0()->setTagValues(TTIFF::ICCTag, TTIFFDataType::Undefined, $profile('first'));
+		// Two pages hold the same profile, and the last one more than are read.
+		foreach (['shared', 'shared', 'third', 'past'] as $name) {
+			$page = new TTIFFIfd();
+			$exif->getTiff()->addIfd($page);
+			$page->setTagValues(TTIFF::WidthTag, TTIFFDataType::ULong, [1]);
+			$page->setTagValues(TTIFF::ICCTag, $name === 'third' ? TTIFFDataType::UByte : TTIFFDataType::Undefined, $profile($name));
+		}
+		$bytes = $exif->toBinary();
+		$tags = static fn (string $tiff): array => array_map(
+			static fn (TTIFFIfd $page): ?array => TICCProfile::parse((string) $page->getTag(TTIFF::ICCTag)?->getBytes())?->getTagSignatures(),
+			TTIFF::fromString($tiff)->getTiff()->getIfds(),
+		);
+		$colour = TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures();
+
+		$few = TFewCopiesTIFF::fromString($bytes);
+		$past = 'ICC profiles of other pages past those read';
+		self::assertSame([$past => '1 profile, ' . strlen($profile('past')) . ' bytes: ICC profile fields of the pages after the first, past the 2 different ones that are read'], $few->getUnreadData());
+		// A scrub of one category takes its tags out of every profile that is read, each
+		// written to its own field in the type it had, and leaves and reports the rest.
+		self::assertSame(4, $few->clearPrivateData(TPrivacyCategory::CameraModel));
+		$out = $few->toBinary();
+		self::assertSame(array_fill(0, 4, [...$colour, 'calt']) + [4 => [...$colour, 'dmnd', 'calt']], $tags($out));
+		self::assertSame(TTIFFDataType::UByte, TTIFF::fromString($out)->getTiff()->getIfd(3)->getTag(TTIFF::ICCTag)->getType());
+		self::assertSame([$past], array_keys(TFewCopiesTIFF::fromString($out)->getUnreadData()));
+
+		// Everything leaves no text and no profile unread, and a second scrub finds nothing.
+		$few = TFewCopiesTIFF::fromString($bytes);
+		self::assertSame(9, $few->clearPrivateData());
+		$out = $few->toBinary();
+		self::assertSame(array_fill(0, 4, $colour) + [4 => null], $tags($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		$round = TFewCopiesTIFF::fromString($out);
+		self::assertSame([[], 0], [$round->getUnreadData(), $round->clearPrivateData()]);
+
+		// A profile that is nothing but such tags describes no color, and goes whole.
+		$exif = TTIFF::fromString($bytes)->getEXIF();
+		$exif->getTiff()->getIfd(1)->setTagValues(TTIFF::ICCTag, TTIFFDataType::Undefined, ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')]));
+		$tiff = TTIFF::fromString($exif->toBinary());
+		self::assertSame(1 + 2 * 4, $tiff->clearPrivateData(TPrivacyCategory::CameraModel | TPrivacyCategory::Timestamp));
+		self::assertSame(null, $tags($tiff->toBinary())[1]);
+	}
+
 	public function testAFileThatNamesStripsItCannotTellApartIsNotWrittenWithoutThem()
 	{
 		// The second page has two strip offsets and one byte count.  Its strips are not
@@ -555,6 +674,24 @@ class TTIFFTest extends PHPUnit\Framework\TestCase
 		fclose($source);
 		fclose($target);
 	}
+}
+
+/** A directory with room for four fields. */
+class TNarrowIfd extends TTIFFIfd
+{
+	public const MaxEntries = 4;
+}
+
+/** An EXIF whose directories have room for four fields. */
+class TNarrowExif extends TEXIF
+{
+	public const IfdClass = TNarrowIfd::class;
+}
+
+/** A TIFF whose first directory has room for four fields. */
+class TNarrowTIFF extends TTIFF
+{
+	public const ExifClass = TNarrowExif::class;
 }
 
 /** A TIFF that reads the carrier fields of fewer of its pages than most. */

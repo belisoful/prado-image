@@ -386,6 +386,92 @@ class TJXLTest extends PHPUnit\Framework\TestCase
 		self::assertCount(1, $jxl->getBoxes());
 	}
 
+	public function testAMetadataBoxOfAFileMadeFromAJpegKeepsItsLengthOrTakesTheReconstructionWithIt(): void
+	{
+		// The reconstruction box rebuilds the JPEG's Exif and XMP segments from these boxes
+		// at the lengths they had: a box written no longer is padded to that length, and
+		// one that cannot be takes the reconstruction with it.  A box added where the JPEG
+		// had none leaves it.
+		$block = pack('N', 0) . $this->exif('SECRET-artist, who took the picture')->toBinary();
+		$packet = $this->xmp('A title')->toPacketText();
+		$jbrd = $this->box(TJXL::JpegReconstructionBox, 'reconstruction data');
+		$bytes = $this->container($this->box(TJXL::ExifBox, $block), $this->box(TJXL::XmlBox, $packet), $jbrd);
+
+		$jxl = TJXL::fromString($bytes);
+		self::assertTrue($jxl->getHasJpegReconstruction());
+		self::assertSame(1, $jxl->clearPrivateData(TPrivacyCategory::Author));
+		$out = $jxl->toBinary();
+		self::assertSame(strlen($bytes), strlen($out), 'each box keeps its length');
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringContainsString($jbrd, $out);
+		$jxl = TJXL::fromString($out);
+		self::assertNull($jxl->getEXIF()?->getValueByName('Artist'));
+		$jxl->setXMP($this->xmp('Short'));
+		self::assertSame(strlen($bytes), strlen($jxl->toBinary()), 'a packet padded with spaces');
+		self::assertStringContainsString('>Short<', (string) TJXL::fromString($jxl->toBinary())->getXmpText());
+
+		$longer = TJXL::fromString($bytes);
+		$longer->setXMP($this->xmp(str_repeat('a much longer title ', 40)));
+		self::assertFalse($longer->getHasJpegReconstruction());
+		self::assertStringNotContainsString('reconstruction data', $longer->toBinary());
+
+		$dropped = TJXL::fromString($bytes);
+		$dropped->setEXIF(null);
+		self::assertFalse($dropped->getHasJpegReconstruction(), 'a segment the JPEG had is gone');
+		$kept = TJXL::fromString($bytes);
+		$kept->setJumbfBoxes([]);
+		self::assertTrue($kept->getHasJpegReconstruction(), 'a box the reconstruction does not read changes nothing of it');
+
+		$added = TJXL::fromString($this->container($this->box(TJXL::XmlBox, $packet), $jbrd));
+		$added->setEXIF($this->exif());
+		self::assertTrue($added->getHasJpegReconstruction(), 'the JPEG had no Exif segment for it to describe');
+
+		// Two copies leave no one length to keep, and a scrub of unknown blocks removes the second.
+		$twice = TJXL::fromString($this->container($this->box(TJXL::ExifBox, $block), $this->box(TJXL::ExifBox, $block), $jbrd));
+		$twice->setEXIF($this->exif());
+		self::assertFalse($twice->getHasJpegReconstruction());
+		$second = TJXL::fromString($this->container($this->box(TJXL::XmlBox, $packet), $this->box(TJXL::XmlBox, $packet), $jbrd));
+		self::assertSame(1, $second->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertFalse($second->getHasJpegReconstruction());
+
+		// A copy after the first is cleaned where it lies, at the length it had.
+		$copies = TJXL::fromString($this->container($this->box(TJXL::ExifBox, $block), $jbrd, $this->box(TJXL::ExifBox, $block)));
+		self::assertSame(2, $copies->clearPrivateData(TPrivacyCategory::Author));
+		self::assertStringNotContainsString('SECRET', $copies->toBinary());
+		self::assertFalse($copies->getHasJpegReconstruction(), 'the first is written over two');
+	}
+
+	public function testACompressedReconstructionBoxGoesWithTheBoxItCannotFollow(): void
+	{
+		// Compressed, the reconstruction box is the box it stands for, and it goes the
+		// same way; a compressed carrier that does not open leaves no length to keep.
+		$block = pack('N', 0) . $this->exif('SECRET-artist')->toBinary();
+		$jxl = TJXLWithStandInBrotli::fromString($this->container($this->box(TJXL::ExifBox, $block), $this->compressed(TJXL::JpegReconstructionBox, 'reconstruction data')));
+		self::assertTrue($jxl->getHasJpegReconstruction());
+		$jxl->setEXIF($this->exif(str_repeat('a much longer name ', 20)));
+		self::assertFalse($jxl->getHasJpegReconstruction());
+		self::assertStringNotContainsString(TJXL::BrotliBox, $jxl->toBinary());
+
+		$unopened = TJXLWithoutBrotli::fromString($this->container($this->compressed(TJXL::ExifBox, $block), $this->box(TJXL::JpegReconstructionBox, 'reconstruction data')));
+		$unopened->setEXIF($this->exif());
+		self::assertFalse($unopened->getHasJpegReconstruction());
+	}
+
+	public function testAProfileTheCodestreamCarriesIsReportedAndKept(): void
+	{
+		// The profile is coded with the picture: no box holds it, and taking it out means
+		// encoding the picture again, so it stays, and is named for as long as it does.
+		$profiled = $this->prologue() . $this->box(TJXL::CodestreamBox, (string) hex2bin('ff0ac5f003c2') . 'coded picture');
+		$jxl = TJXL::fromString($profiled);
+		self::assertNull($jxl->getICCProfile());
+		self::assertSame([TJXL::CodestreamProfile], array_keys($jxl->getUnreadData()));
+		self::assertSame([], $jxl->getUnreadData(TPrivacyCategory::TrailingData | TPrivacyCategory::UnknownBlock));
+		self::assertSame(0, $jxl->clearPrivateData());
+		self::assertSame($profiled, $jxl->toBinary());
+		self::assertSame([TJXL::CodestreamProfile], array_keys($jxl->getUnreadData()), 'still there, and still said to be');
+		self::assertSame([], TJXL::fromString($this->prologue() . $this->box(TJXL::CodestreamBox, (string) hex2bin('ff0ac5f00309') . 'coded picture'))->getUnreadData());
+	}
+
 	//
 	// ─── Brotli-compressed carriers ──────────────────────────────────────────
 	//
@@ -1036,6 +1122,21 @@ class TJXLTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $padded->getTrailingLength());
 		self::assertSame([], $padded->getUnreadData());
 		self::assertTrue(TJXL::fromString($this->container() . 'x')->removeTrailingData());
+	}
+
+	public function testZerosAfterTheLastBoxAreNoBox(): void
+	{
+		// Eight zero bytes read as a box of no type that runs to the end of the file: a
+		// file padded with zeros held a box of unknown purpose, which a scrub took out.
+		$found = [];
+		foreach (['zeros' => str_repeat("\0", 16), 'zeros and data' => str_repeat("\0", 16) . 'SECRET'] as $what => $tail) {
+			$bytes = $this->container() . $tail;
+			foreach (['whole' => TJXL::fromString($bytes), 'lazy' => TJXL::fromStreamLazy(TestIOHelper::dataResource($bytes))] as $how => $jxl) {
+				$found["$what, $how"] = [count($jxl->getBoxes()), $jxl->getTrailingData() === $tail, $jxl->getUnreadData()];
+			}
+		}
+		$trailing = [3, true, ['data after the last box' => '22 bytes that are no box']];
+		self::assertSame(['zeros, whole' => [3, true, []], 'zeros, lazy' => [3, true, []], 'zeros and data, whole' => $trailing, 'zeros and data, lazy' => $trailing], $found);
 	}
 
 	public function testACodestreamBoxCutShortIsStillThePicture(): void

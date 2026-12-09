@@ -5,6 +5,7 @@ use Prado\IO\Image\TBMFF;
 use Prado\IO\Image\TJXL;
 use Prado\IO\Image\IPrivacyScrubbable;
 use Prado\IO\Image\Meta\TEXIF;
+use Prado\IO\Image\Meta\TEXIFAudio;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\Meta\TJFXX;
@@ -35,7 +36,7 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 	public function testEveryCarrierAndContainerImplementsTheContract()
 	{
 		foreach ([TEXIF::class, TXMP::class, TIPTC::class, TPhotoshopIRB::class,
-			TJPEG::class, TPNG::class, TTIFF::class, TWebP::class, TGIF::class] as $class) {
+			TJPEG::class, TPNG::class, TTIFF::class, TWebP::class, TGIF::class, TEXIFAudio::class] as $class) {
 			self::assertContains(IPrivacyScrubbable::class, class_implements($class), "$class implements IPrivacyScrubbable");
 		}
 	}
@@ -548,6 +549,34 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 				self::assertNull($bmff->getUserDataValue(TBMFF::KeyEncoder), 'BMFF encoder user data gone');
 			},
 		);
+	}
+
+	/** A movie keeps where it was taken in a track as well, a sample for every moment, and what was said in it in another. */
+	public function testBmffMovieScrubReachesTheTracksThatAreNotItsPicturesOrSound()
+	{
+		$entry = [ContainerFixtures::class, 'sampleEntry'];
+		$movie = ContainerFixtures::movieOfTracks([
+			['vide', $entry('avc1'), ['the frames']],
+			['soun', $entry('mp4a'), ['the sound']],
+			['meta', $entry('gpmd'), ['+34.05-118.24/']],
+			['sbtl', $entry('tx3g'), ['Jane Doe speaks']],
+		]);
+
+		// One flag removes the track of its category, with its samples, and no other.
+		$file = TBMFF::fromString($movie);
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Location));
+		self::assertStringNotContainsString('+34.05', $file->toBinary());
+		self::assertStringContainsString('Jane Doe speaks', $file->toBinary());
+
+		$file = TBMFF::fromString($movie);
+		self::assertSame(2, $file->clearPrivateData());
+		$scrubbed = $file->toBinary();
+		self::assertSame(strlen($movie), strlen($scrubbed), 'nothing in the file has moved');
+		self::assertStringNotContainsString('+34.05', $scrubbed);
+		self::assertStringNotContainsString('Jane Doe', $scrubbed);
+		self::assertSame(strpos($movie, 'the framesthe sound'), strpos($scrubbed, 'the framesthe sound'), 'the pictures and the sound are where they were');
+		self::assertSame(2, substr_count($scrubbed, 'trak'));
+		self::assertSame(0, TBMFF::fromString($scrubbed)->clearPrivateData(), 'the scrub is idempotent');
 	}
 
 	/** A still keeps its EXIF in a `meta` item instead, which the same one call must reach. */

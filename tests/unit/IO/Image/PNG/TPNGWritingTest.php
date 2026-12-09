@@ -222,14 +222,14 @@ class TPNGWritingTest extends PHPUnit\Framework\TestCase
 		}
 		self::assertSame($bytes, $png->toBinary());
 
-		// A record set in a profile that is plain text is replaced by a block that is: the
+		// A record set in a profile that is plain text is written back there, plain: the
 		// profile used to go first and the write be refused after, which left the file with
 		// neither.
 		$png = TPngWritingNoZlib::fromString(self::png($bare));
 		self::assertSame(['SECRET-first'], $png->getIPTC()->itemAt('2#080'));
 		$png->setIPTC(self::iptc('someone'));
 		self::assertSame(['IHDR', 'tEXt', 'IDAT', 'IEND'], self::types($png));
-		self::assertStringStartsWith(TPNG::IrbKeyword . "\0", $png->getChunk(TPNGChunkType::Text)->getData());
+		self::assertStringStartsWith(TPNG::IptcKeyword . "\0", $png->getChunk(TPNGChunkType::Text)->getData());
 		self::assertSame(['someone'], TPNG::fromString($png->toBinary())->getIPTC()->itemAt('2#080'));
 		// A file with neither has no form to follow, and the chunk is deflated: refused.
 		$png = TPngWritingNoZlib::fromString(self::png());

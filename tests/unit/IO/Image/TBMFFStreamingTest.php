@@ -276,6 +276,40 @@ class TBMFFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, TBMFF::fromString($out)->clearPrivateData());
 	}
 
+	public function testTheTracksOfAMovieOpenedLazilyGoWithSamplesThatAreNotRead(): void
+	{
+		// The samples of a track are media data, which a lazy read leaves in its source.
+		// Where they lie is said by the tables of the movie box, which is held, and the
+		// zeros are held beside the source: with a file ceiling the media data is longer
+		// than, a scrub that read it would be refused.
+		$entry = [ContainerFixtures::class, 'sampleEntry'];
+		$movie = ContainerFixtures::movieOfTracks([
+			['vide', $entry('avc1'), [str_repeat("\x11", 30000)]],
+			['meta', $entry('gpmd'), ["SECRET-gps\0"]],
+			['text', $entry('text'), ["SECRET-chapter\0"]],
+			['meta', $entry('mett'), ["SECRET-other\0"]],
+			['hint', $entry('rtp '), ["SECRET-hint\0"]],
+		]);
+		$faults = [];
+		$flags = ['Location' => TPrivacyCategory::Location, 'Description' => TPrivacyCategory::Description, 'UnreadCarrier' => TPrivacyCategory::UnreadCarrier, 'All' => TPrivacyCategory::All];
+		foreach ($flags as $name => $flag) {
+			TImageFile::setMaxFileSize(null);
+			$eager = TBMFF::fromString($movie);
+			$report = $eager->getUnreadData();
+			$count = $eager->clearPrivateData($flag);
+			TImageFile::setMaxFileSize(20000);
+			$lazy = TBMFF::fromStreamLazy($this->source($movie));
+			if ($count === 0 || $lazy->getUnreadData() !== $report || $lazy->clearPrivateData($flag) !== $count
+				|| ($out = $this->streamed($lazy)) !== $eager->toBinary() || $lazy->getUnreadData() !== $eager->getUnreadData()) {
+				$faults[] = $name;
+			}
+		}
+		self::assertSame([], $faults);
+		self::assertSame(strlen($movie), strlen($out));
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame(strpos($movie, str_repeat("\x11", 30000)), strpos($out, str_repeat("\x11", 30000)), 'the pictures are where they were');
+	}
+
 	public function testEachEditOfAFileOpenedLazilyWritesWhatTheReaderOfTheWholeFileWrites(): void
 	{
 		$exif = function (string $artist): TEXIF {
@@ -431,12 +465,12 @@ class TBMFFStreamingTest extends PHPUnit\Framework\TestCase
 				self::assertSame('ISO base media data is invalid: missing a leading ftyp box.', $e->getMessage());
 			}
 		}
-		// One that states more than it gives: the boxes that are held cannot be read.
+		// One that states more than it gives: it is refused as it is measured.
 		try {
 			TBMFF::fromStreamLazy(new TBMFFOverstatedStream($this->still(true)));
 			self::fail('a source shorter than it said was read');
 		} catch (TIOException $e) {
-			self::assertStringContainsString('Unexpected end of stream', $e->getMessage());
+			self::assertStringContainsString('does not end where it says it does', $e->getMessage());
 		}
 
 		// Later: a source that was closed, and one that has become shorter.

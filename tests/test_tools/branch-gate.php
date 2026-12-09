@@ -26,7 +26,10 @@
  * Usage: php tests/test_tools/branch-gate.php <coverage.php | directory of reports>...
  *
  * Given the directory `branch-run.php` leaves its reports in, or several reports, it adds
- * them together: a branch is taken when any of them took it.
+ * them together: a branch is taken when any of them took it.  A part of a run that left no
+ * report would have its branches counted as untaken, in files it has nothing to do with,
+ * so the gate first reads the run's list of parts (`parts.json`) and refuses a run with
+ * any part missing, naming the parts and not the branches.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @link https://github.com/pradosoft/prado
@@ -55,14 +58,34 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 $paths = array_slice($argv, 1) ?: ['build/logs/coverage.php'];
 $reports = [];
+$missing = [];
 foreach ($paths as $path) {
 	// A directory is the reports of a run made in parts (branch-run.php), added together.
 	$found = is_dir($path) ? (glob(rtrim($path, '/') . '/*.php') ?: []) : (is_file($path) ? [$path] : []);
-	if ($found === []) {
+	$reports = array_merge($reports, $found);
+	// A part the run lists that came to no report: still to run, died twice, or removed since.
+	$list = rtrim($path, '/') . '/parts.json';
+	if (is_dir($path) && is_file($list)) {
+		foreach ((array) json_decode((string) file_get_contents($list), true) as $name => $outcome) {
+			$why = match ($outcome) {
+				'empty' => null,
+				'pending' => 'never finished',
+				'missing' => 'died twice',
+				default => is_file(rtrim($path, '/') . '/' . $name . '.php') ? null : 'its report is gone',
+			};
+			if ($why !== null) {
+				$missing[] = "{$name} ({$why})";
+			}
+		}
+	}
+	if ($found === [] && $missing === []) {
 		fwrite(STDERR, "branch gate: no coverage report at {$path}\n");
 		exit(2);
 	}
-	$reports = array_merge($reports, $found);
+}
+if ($missing !== []) {
+	fwrite(STDERR, sprintf("Branch gate FAILED: %d part(s) of the run left no report, and their branches would be counted as untaken in files they have nothing to do with:\n  %s\nRun the branch run again; no branch is reported from an incomplete run.\n", count($missing), implode("\n  ", $missing)));
+	exit(1);
 }
 
 $root = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR;

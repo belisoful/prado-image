@@ -139,8 +139,41 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 		self::assertCount(2, $exif->getUnreadData());
 		self::assertSame(4, $exif->clearPrivateData());
 		self::assertSame([], $exif->getUnreadData());
-		self::assertSame([257, 282], array_keys($exif->getIfd0()->getTags()));
+		// The orientation held at two values is cut to the one it takes, which is what a
+		// reader of the picture reads; the fields in a type their tag does not take go.
+		self::assertSame([257, 274, 282], array_keys($exif->getIfd0()->getTags()));
+		self::assertSame([1], $exif->getIfd0()->getTag(274)->getValues());
 		self::assertSame(0, $exif->clearPrivateData(), 'and a second scrub finds nothing');
+	}
+
+	public function testAPictureFieldOfMoreValuesThanItTakesIsCutAndWhatItRulesStays()
+	{
+		// A Compression field of two values was removed whole, and the picture was no
+		// longer JPEG: the next scrub found the JPEG tables misheld and removed them too,
+		// and a third found nothing.  It is cut to the value a reader reads, and both stay.
+		$tables = "\xFF\xD8\xFF\xDB\x00\x04ab\xFF\xC4\x00\x03c\xFF\xD9";
+		$exif = $this->block([
+			[259, TTIFFDataType::UShort, [7, 7]],
+			[262, TTIFFDataType::UShort, [6]],
+			[347, TTIFFDataType::Undefined, $tables],
+		], true);
+		self::assertSame([259 => 'misheld', 262 => 'kept', 347 => 'kept'], array_map(static fn (array $is): string => $is[0] === 0 ? 'kept' : ($is[1] ? 'misheld' : 'unknown'), $exif->classified()));
+		self::assertSame(1, $exif->clearPrivateData());
+		self::assertSame([[7], $tables], [$exif->getIfd0()->getTag(259)->getValues(), $exif->getIfd0()->getTagValue(347)]);
+		self::assertSame([], $exif->getUnreadData());
+		self::assertSame(0, $exif->clearPrivateData(), 'and a second scrub finds nothing');
+
+		// Only a category the scrub asks for cuts it, as only one removes a field.
+		$again = $this->block([[259, TTIFFDataType::UShort, [7, 7]], [347, TTIFFDataType::Undefined, $tables]], true);
+		self::assertSame(0, $again->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame([7, 7], $again->getIfd0()->getTag(259)->getValues());
+
+		// A field in a type its tag does not take is no value of it: the picture is judged
+		// as if it were absent, and a scrub removes it -- and, once more, nothing.
+		$byte = $this->block([[259, TTIFFDataType::UByte, [7]], [347, TTIFFDataType::Undefined, $tables]], true);
+		self::assertSame([259 => 'misheld', 347 => 'misheld'], array_map(static fn (array $is): string => $is[0] === 0 ? 'kept' : ($is[1] ? 'misheld' : 'unknown'), $byte->classified()));
+		self::assertSame(2, $byte->clearPrivateData());
+		self::assertSame(0, $byte->clearPrivateData());
 	}
 
 	public function testAFieldWithALayoutOfItsOwnIsHeldToThatLayout()
@@ -287,6 +320,201 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 		$fields = [[TEXIF::IccTag, TTIFFDataType::Undefined, str_repeat('no profile ', 20)]];
 		self::assertSame('kept', $this->verdict($fields, TEXIF::IccTag, true));
 		self::assertSame('misheld', $this->verdict($fields, TEXIF::IccTag, false));
+	}
+
+	public function testAFieldSetByNameIsWrittenInATypeItsTagTakes()
+	{
+		// Text was written as ASCII and whole numbers as Longs whatever the field took: a
+		// version set by name was five bytes of text, and a scrub of everything removed it
+		// as a field holding other than it is defined to.
+		TestExtensions::requireIconv();
+		$exif = new TEXIF();
+		$exif->getIfd0()->setTagValues(256, TTIFFDataType::ULong, [640]);
+		$exif->getIfd0()->setTagValues(282, TTIFFDataType::Float, [72.0]);
+		$values = [
+			'ExifVersion' => '0232',                      // bytes of no type, four digits
+			'FlashpixVersion' => '0100',
+			'Orientation' => 6,                           // a Short where it fits
+			'ISOSpeed' => 400,                            // defined as a Long
+			'ExposureBiasValue' => 1.5,                   // defined as signed
+			'FNumber' => 4,                               // a whole number in a field of rationals
+			'FocalLength' => [[50, 1]],
+			'GPSAltitudeRef' => 0,                        // defined as a Byte
+			'GPSVersionID' => [2, 3, 0, 0],
+			'GPSProcessingMethod' => 'GPS',               // character-coded
+			'FileSource' => 3,                            // one byte of no type
+			'ComponentsConfiguration' => [1, 2, 3, 0],
+			'ImageWidth' => 320,                          // the Long it has
+			'XResolution' => 96,                          // the float it has
+			'Artist' => 'Åse',                            // a field there is no form for: text
+			'ImageDescription' => 70000,                  // and a number by its range
+			'Copyright' => -2.5,
+			'UserComment' => 'Größe',
+		];
+		foreach ($values as $name => $value) {
+			self::assertTrue($exif->setValueByName($name, $value), $name);
+		}
+		$round = TEXIF::fromSegment($exif->toBinary());
+		$types = [];
+		foreach (array_keys($values) as $name) {
+			$types[$name] = $round->getTagByName($name)->getType();
+		}
+		self::assertSame([
+			'ExifVersion' => TTIFFDataType::Undefined, 'FlashpixVersion' => TTIFFDataType::Undefined,
+			'Orientation' => TTIFFDataType::UShort, 'ISOSpeed' => TTIFFDataType::ULong,
+			'ExposureBiasValue' => TTIFFDataType::SRational, 'FNumber' => TTIFFDataType::URational,
+			'FocalLength' => TTIFFDataType::URational, 'GPSAltitudeRef' => TTIFFDataType::UByte,
+			'GPSVersionID' => TTIFFDataType::UByte, 'GPSProcessingMethod' => TTIFFDataType::Undefined,
+			'FileSource' => TTIFFDataType::Undefined, 'ComponentsConfiguration' => TTIFFDataType::Undefined,
+			'ImageWidth' => TTIFFDataType::ULong, 'XResolution' => TTIFFDataType::Float,
+			'Artist' => TTIFFDataType::Utf8, 'ImageDescription' => TTIFFDataType::ULong,
+			'Copyright' => TTIFFDataType::SRational, 'UserComment' => TTIFFDataType::Undefined,
+		], $types);
+		self::assertSame(['0232', 'GPS', 'Größe', '96 pixels per \'Resolution Unit\''], [
+			$round->getTextByName('ExifVersion'), $round->getTextByName('GPSProcessingMethod'),
+			$round->getTextByName('UserComment'), $round->getTextByName('XResolution'),
+		]);
+		// Every field kept for the picture is in the form a scrub keeps.
+		self::assertSame([], $round->getUnreadData());
+	}
+
+	public function testTheWindowsFieldsSetByNameAreTheUtf16TextWindowsStores()
+	{
+		// XPTitle and the other Windows fields are UTF-16LE text, ended by a zero, in
+		// bytes.  Set by name they were written as ASCII, which Windows shows as other
+		// characters, and read back as numbers.
+		TestExtensions::requireIconv();
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$text = ['XPTitle' => 'Größe 😀', 'XPComment' => 'a comment', 'XPAuthor' => 'Jane', 'XPKeywords' => 'one;two', 'XPSubject' => ''];
+		foreach ($text as $name => $value) {
+			self::assertTrue($exif->setValueByName($name, $value), $name);
+		}
+		$round = TEXIF::fromTiffString($exif->toBinary());
+		$read = [];
+		foreach (array_keys($text) as $name) {
+			$tag = $round->getTagByName($name);
+			$read[$name] = [$tag->getType(), $tag->getBytes(), $round->getTextByName($name)];
+		}
+		self::assertSame(array_map(static fn (string $value): array => [TTIFFDataType::UByte, iconv('UTF-8', 'UTF-16LE', $value) . "\0\0", $value], $text), $read);
+		// A field holding the bytes is the text they are, and one some writer stored as
+		// text is that text; bytes that are no UTF-16 are shown as the numbers they are.
+		$ifd0 = $round->getIfd0();
+		$ifd0->setTagValues(40091, TTIFFDataType::Ascii, "Plain\0");
+		$ifd0->setTagValues(40092, TTIFFDataType::UByte, [0x48, 0, 0x69, 0]);
+		$ifd0->setTagValues(40093, TTIFFDataType::UByte, [0x48, 0, 0x69]);
+		$ifd0->setTagValues(40094, TTIFFDataType::Undefined, "H\0i\0\0\0");
+		self::assertSame(['Plain', 'Hi', '72, 0, 105', 'Hi'], [
+			$round->getTextByName('XPTitle'), $round->getTextByName('XPComment'),
+			$round->getTextByName('XPAuthor'), $round->getTextByName('XPKeywords'),
+		]);
+		// The bytes themselves may be given, and are kept as the bytes Windows stores.
+		self::assertTrue($round->setValueByName('XPSubject', [0x48, 0, 0x69, 0, 0, 0]));
+		self::assertSame([TTIFFDataType::UByte, 'Hi'], [$round->getTagByName('XPSubject')->getType(), $round->getTextByName('XPSubject')]);
+		// Text that does not read back as itself is refused before anything changes.
+		foreach (["\xFF\xFE", "ends in a zero\0"] as $value) {
+			try {
+				$round->setValueByName('XPTitle', $value);
+				self::fail('written: ' . bin2hex($value));
+			} catch (TInvalidDataValueException $e) {
+				self::assertSame('The text cannot be written as UTF-16LE: it holds what that character code has no way to write, or is not UTF-8.', $e->getMessage());
+			}
+		}
+		self::assertSame('Plain', $round->getTextByName('XPTitle'));
+		// And the fields go with the categories of what they say.
+		self::assertSame(1, $round->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame([null, 'Plain'], [$round->getTagByName('XPAuthor'), $round->getTextByName('XPTitle')]);
+	}
+
+	public function testTheLeastAndGreatestSampleValuesSetByNameAreInTheTypeOfTheSamples()
+	{
+		// TIFF 6.0 gives SMinSampleValue and SMaxSampleValue the type of the samples.  They
+		// had no name to be set by, and the form they are kept in, asked of whole numbers,
+		// chose a rational; a value for each of three samples was refused, the rule being
+		// asked of a directory with no samples per pixel.
+		$pictures = [
+			'no fields: one sample of a bit' => [[], [0, 1], TTIFFDataType::UByte],
+			'8-bit' => [[258 => [8]], [16, 235], TTIFFDataType::UByte],
+			'16-bit, three samples' => [[258 => [16, 16, 16], 277 => [3]], [[0, 0, 0], [65535, 65535, 65535]], TTIFFDataType::UShort],
+			'32-bit' => [[258 => [32]], [0, 70000], TTIFFDataType::ULong],
+			'8-bit signed' => [[258 => [8], 339 => [2]], [-128, 127], TTIFFDataType::SByte],
+			'16-bit signed' => [[258 => [16], 339 => [2]], [-300, 300], TTIFFDataType::SShort],
+			'32-bit signed' => [[258 => [32], 339 => [2]], [-70000, 70000], TTIFFDataType::SLong],
+			'32-bit floating point' => [[258 => [32], 339 => [3]], [-1.5, 2], TTIFFDataType::Float],
+			'64-bit floating point' => [[258 => [64], 339 => [3]], [0, 0.25], TTIFFDataType::Double],
+		];
+		$written = [];
+		$refused = [];
+		foreach ($pictures as $picture => [$fields, [$low, $high], $type]) {
+			$exif = new TEXIF();
+			$exif->setSignature('');
+			foreach ($fields as $id => $values) {
+				$exif->getIfd0()->setTagValues($id, TTIFFDataType::UShort, $values);
+			}
+			$exif->setValueByName('SMinSampleValue', $low);
+			$exif->setValueByName('SMaxSampleValue', $high);
+			$round = TEXIF::fromTiffString($exif->toBinary());
+			$written[$picture] = [$round->getTagByName('SMinSampleValue')->getType(), $round->getTagByName('SMaxSampleValue')->getType()];
+			// A value the samples cannot be is no sample value.
+			foreach (['past the samples' => 1 << 40, 'a fraction of whole samples' => 0.5, 'more values than samples' => [0, 0, 0, 0]] as $why => $value) {
+				try {
+					$round->setValueByName('SMinSampleValue', $value);
+				} catch (TInvalidDataValueException $e) {
+					$refused[$picture][] = $why;
+				}
+			}
+		}
+		self::assertSame(array_map(static fn (array $picture): array => [$picture[2], $picture[2]], $pictures), $written);
+		$wholeOnly = ['past the samples', 'a fraction of whole samples', 'more values than samples'];
+		self::assertSame(array_map(static fn (array $picture): array => in_array($picture[2], [TTIFFDataType::Float, TTIFFDataType::Double], true)
+			? ['more values than samples'] : $wholeOnly, $pictures), $refused);
+	}
+
+	public function testAValueAFieldSetByNameCannotHoldIsRefusedBeforeAnythingChanges()
+	{
+		$refused = [];
+		$cases = [
+			['ExifVersion', '02320'],                     // five digits where four are
+			['ExifVersion', 'abcd'],                      // not digits
+			['Orientation', 'six'],                       // text for a number
+			['Orientation', 1 << 40],                     // past every whole number of the type
+			['FNumber', [[1, 2, 3]]],                     // no rational
+			['FNumber', []],                              // nothing
+			['FNumber', 'f/4'],
+			['GPSLatitudeRef', 5],                        // a number for text
+			['GPSLatitude', [1.5, 'x']],
+			['GPSDifferential', '1'],                     // text for a field of numbers that takes a Byte
+			['Artist', "\xFF\xFE"],                       // text that is not UTF-8
+			['ComponentsConfiguration', [1, 2, 3, 0, 4]], // a count the field does not have
+		];
+		foreach ($cases as [$name, $value]) {
+			$exif = new TEXIF();
+			try {
+				$exif->setValueByName($name, $value);
+			} catch (TInvalidDataValueException $e) {
+				$refused[] = $name;
+				self::assertSame([[], null, null], [$exif->getIfd0()->getTags(), $exif->getGpsIfd(), $exif->getExifIfd()], "$name: nothing changed");
+			}
+		}
+		self::assertSame(array_column($cases, 0), $refused);
+		self::assertSame('The Exif field \'Orientation\' cannot hold the string given: no type, count or layout the field takes holds it.', (function (): string {
+			try {
+				(new TEXIF())->setValueByName('Orientation', 'six');
+			} catch (TInvalidDataValueException $e) {
+				return $e->getMessage();
+			}
+			return '';
+		})());
+		try {
+			(new TEXIF())->setValueByName('FNumber', [NAN]);
+			self::fail('a float that is no number was written');
+		} catch (TInvalidDataValueException $e) {
+			self::assertStringContainsString('NAN given', $e->getMessage());
+		}
+		// Removing a field makes no directory to remove it from.
+		$exif = new TEXIF();
+		self::assertTrue($exif->setValueByName('GPSLatitude', null));
+		self::assertNull($exif->getGpsIfd());
 	}
 
 	public function testAPositionOrAMeasureThatIsNoNumberIsRefusedBeforeAnythingChanges()

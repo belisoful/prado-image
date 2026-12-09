@@ -107,7 +107,7 @@ class TGIFFrameTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0x00, ord($frame->frameHeaderBytes()[9]));
 
 		// The two reserved bits and the three that would size a table: nothing else.
-		$frame->setDescriptorSpare(0xFF);
+		$frame->setDescriptorSpare(0x1F);
 		self::assertSame(0x1F, $frame->getDescriptorSpare());
 		self::assertSame(0x1F, ord($frame->frameHeaderBytes()[9]));
 

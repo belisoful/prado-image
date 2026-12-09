@@ -858,6 +858,82 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertArrayNotHasKey('xml', $namespaces);
 	}
 
+	public function testNamespaceDeclarationsReadTheSameWithoutSimpleXml()
+	{
+		// Declarations on an element around rdf:RDF, on rdf:RDF and on each description,
+		// a prefix declared again nearer, the default namespace, attributes in namespaces
+		// declared above them, one declared for nothing, and a namespace this class knows
+		// under a prefix of its own and under another.
+		$xml = '<w:wrap xmlns:w="urn:wrap" xmlns:z="urn:far" xmlns:a="urn:a"><x:xmpmeta xmlns:x="adobe:ns:meta/">'
+			. '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:z="urn:near" xmlns:b="urn:b" xmlns:unused="urn:unused">'
+			. '<rdf:Description rdf:about="" xmlns="urn:default" xmlns:dc="http://purl.org/dc/elements/1.1/" a:one="1" b:two="2" z:three="3" xml:lang="en">'
+			. '<dc:format>image/png</dc:format><plain>p</plain></rdf:Description>'
+			. '<rdf:Description rdf:about="" xmlns:alias="http://purl.org/dc/elements/1.1/" xmlns:z="urn:own" alias:source="s" z:four="4"/>'
+			. '</rdf:RDF></x:xmpmeta></w:wrap>';
+		$read = static function (TXMP $xmp): array {
+			$found = [$xmp->getNamespaces(), $xmp->getProperties(), $xmp->getUnreadData(), $xmp->prefixFor('urn:own')];
+			$xmp->setProperty('urn:near', 'added', 'v');
+			return [...$found, $xmp->clearPrivateData(), $xmp->toXml()];
+		};
+		$with = $read(TXMP::parse($xml));
+		self::assertSame(['a' => 'urn:a', 'w' => 'urn:wrap', 'unused' => 'urn:unused', 'b' => 'urn:b', 'z' => 'urn:own', 'dc' => TXMP::NS_DC, '' => 'urn:default', 'alias' => TXMP::NS_DC], $with[0]);
+		self::assertSame($with, $read(TNoSimpleXmlXMP::parse($xml)));
+	}
+
+	public function testAMergeIsWrittenAsTextAndReadTheSameWithoutSimpleXml()
+	{
+		// The other packet's descriptions were copied in node by node, and the library
+		// found the namespace of each node among every declaration in scope: thousands of
+		// namespaces took most of a second.  They are written as text into this packet's
+		// and the whole is read again.  A namespace is declared where it is used and not
+		// already in scope, a property left out takes its declaration with it, a child
+		// keeps what it declares itself, and values are escaped as XML.
+		$rdf = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"';
+		$main = $rdf . ' xmlns:dc="http://purl.org/dc/elements/1.1/">'
+			. '<rdf:Description rdf:about="" xmlns:q="u:Q" q:held="mine"><dc:format>image/png</dc:format></rdf:Description>'
+			. '<!-- after --></rdf:RDF></x:xmpmeta>';
+		$other = $rdf . ' xmlns:in="u:in" xmlns:q="u:Q" xmlns:unused="u:unused">'
+			. '<rdf:Description rdf:about="" xmlns="u:default" xmlns:n="u:n" q:held="theirs" n:attr="a &quot;q&quot; &lt;b&gt; &amp; c&#10;d&#9;e" xml:lang="en">'
+			. "\n <in:el><in:inner xmlns:in=\"u:other\" in:x=\"1\"/></in:el><!-- a comment --><plain>p</plain><n:attr2>two</n:attr2>"
+			. '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$merge = static function (string $class, bool $overwrite) use ($main, $other): array {
+			$xmp = $class::parse($main);
+			$xmp->merge($class::parse($other), $overwrite);
+			return [$xmp->toXml(), $xmp->getProperties()];
+		};
+		$kept = $merge(TXMP::class, false);
+		$added = substr($kept[0], strpos($kept[0], '<!-- after -->'));
+		self::assertSame(
+			['mine', 'a "q" <b> & c' . "\n" . 'd' . "\t" . 'e', 'p', 1],
+			[$kept[1]['q:held'], $kept[1]['n:attr'], $kept[1]['ns1:plain'], substr_count($added, '<!-- a comment -->')],
+		);
+		self::assertStringStartsWith('<!-- after --><rdf:Description xmlns:n="u:n" xmlns:in="u:in" xmlns="u:default" rdf:about="" n:attr=', $added);
+		self::assertStringContainsString('<in:inner xmlns:in="u:other" in:x="1"/>', $added);
+		self::assertSame($kept, $merge(TNoSimpleXmlXMP::class, false));
+
+		// Replaced, the property this packet held goes.
+		$replaced = $merge(TXMP::class, true);
+		self::assertSame(['theirs', 1], [$replaced[1]['q:held'], substr_count($replaced[0], 'q:held=')]);
+		self::assertSame($replaced, $merge(TNoSimpleXmlXMP::class, true));
+
+		// A declaration the library writes and does not read back is escaped and read
+		// again, as a write escapes it; a packet that still does not read refuses the
+		// merge and is left as it was.
+		$odd = TXMP::parse(self::packetHolding('<a:p>kept</a:p>', ' xmlns:a="urn:&lt;x&gt;"'));
+		$odd->merge(TXMP::parse($other));
+		self::assertSame(['kept', 'two'], [$odd->getProperty('urn:<x>', 'p'), $odd->getProperty('u:n', 'attr2')]);
+		$stand = TMisreadXMP::parse(self::packetHolding('<a:p>kept</a:p>', ' xmlns:a="urn:&lt;x&gt;"'));
+		TMisreadXMP::$mode = 'unreadable';
+		try {
+			$stand->merge(TXMP::parse($other));
+			self::fail('a packet that does not read was merged');
+		} catch (TIOException $e) {
+		} finally {
+			TMisreadXMP::$mode = '';
+		}
+		self::assertSame([null, 'kept'], [$stand->getProperty('u:n', 'attr2'), $stand->getProperty('urn:<x>', 'p')]);
+	}
+
 	public function testLanguageAlternativeWhoseFirstItemHasNoLanguage()
 	{
 		$xml = <<<'XML'
@@ -1813,6 +1889,15 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 class TFewAttributesXMP extends TXMP
 {
 	public const MaxAttributes = 7;
+}
+
+/** Stands in for an installation without ext-simplexml, which is suggested and not required. */
+class TNoSimpleXmlXMP extends TXMP
+{
+	protected static function hasSimpleXml(): bool
+	{
+		return false;
+	}
 }
 
 /** A packet that shows what it takes each property for. */

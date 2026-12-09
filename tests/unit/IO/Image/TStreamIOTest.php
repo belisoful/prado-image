@@ -1,6 +1,7 @@
 <?php
 
 use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
@@ -15,7 +16,9 @@ use Prado\IO\Image\TPhotoshopIRB;
 use Prado\IO\Image\TPhotoshopResource;
 use Prado\IO\Image\TTIFF;
 use Prado\IO\Stream\TBinaryStream;
+use Prado\IO\Stream\TCachingStream;
 use Prado\IO\Stream\TDroppingStream;
+use Prado\IO\Stream\TLazyOpenStream;
 use Prado\IO\Stream\TLimitStream;
 use Prado\IO\TStream;
 
@@ -52,6 +55,41 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		foreach ([$fromTStream, $fromBinary, $fromResource] as $jpeg) {
 			self::assertSame(12, $jpeg->getWidth());
 			self::assertSame(9, $jpeg->getHeight());
+		}
+	}
+
+	public function testAStreamThatHasNothingYetIsNotTakenToHaveEnded()
+	{
+		// PHP's own whole-stream reads stop at the first read that gives nothing, which a
+		// socket or a pipe gives before its next bytes have come: the file was read as its
+		// first part, and a part of a file is often a file that reads.
+		$bytes = $this->jpegBytes();
+		$stalling = new TestScriptedStream(['', substr($bytes, 0, 100), '', substr($bytes, 100)]);
+		self::assertSame(bin2hex($bytes), bin2hex(TJPEG::fromStream($stalling)->toBinary()));
+
+		// One that gives nothing and never says it has ended is refused after a bounded
+		// number of tries, and not waited on.
+		$endless = new TestScriptedStream([$bytes]);
+		$endless->eofWhenDrained = false;
+		$sources = ['a stream' => $endless];
+		if (defined('STREAM_PF_UNIX')) {
+			[$near, $far] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+			fwrite($far, $bytes);
+			stream_set_blocking($near, false);
+			$sources['a socket whose other end is still open'] = $near;
+		}
+		foreach ($sources as $what => $source) {
+			try {
+				TJPEG::fromStream($source);
+				self::fail("$what was read as a whole file");
+			} catch (TIOException $e) {
+				self::assertSame('streamio_source_stalled', $e->getErrorCode(), $what);
+				self::assertStringContainsString('gave nothing ' . TJPEG::MaxEmptyReads . ' times running and does not say it has ended', $e->getMessage(), $what);
+			}
+		}
+		if (isset($far, $near)) {
+			fclose($far);
+			fclose($near);
 		}
 	}
 
@@ -392,6 +430,27 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		});
 	}
 
+	public function testTheTemporaryFileIsPrivateFromTheMomentItIsMade()
+	{
+		// Made by opening a new name, it had what the mask allows -- readable to others --
+		// until it was given the target's bits, and a handle opened on it in that time
+		// read the new content of a private file.  It is made with the owner's bits alone.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			chmod($path, 0o644);
+			$jpeg = TCreationModeJpeg::fromString((string) file_get_contents($path));
+			$jpeg->setEXIF($this->sampleExif());
+			$jpeg->save($path);
+			self::assertSame(0o600, TCreationModeJpeg::$modeWhenMade);
+			clearstatcache();
+			self::assertSame(0o644, fileperms($path) & 0o777, "and given the target's bits before the bytes");
+
+			// A new file is given what the process's mask allows, as a file it opened would be.
+			$jpeg->save($dir . '/new.jpg');
+			self::assertSame(0o666 & ~umask(), fileperms($dir . '/new.jpg') & 0o777);
+			self::assertSame(['new.jpg', 'picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
+		});
+	}
+
 	public function testAWriteThatThrowsLeavesNothingBesideTheFile()
 	{
 		// An application that turns warnings into exceptions: the write does not return.
@@ -660,6 +719,75 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		});
 	}
 
+	public function testASchemePhpDoesNotKnowIsAFileNameAndRaisesNoWarning()
+	{
+		// Asked of such a path as it stands, every function that touches a file warns that
+		// the wrapper is missing, and an application that turns warnings into exceptions
+		// had one of those in place of the file or of the library's own exception.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			TestErrors::throwOnWarnings();
+			$work = getcwd();
+			chdir($dir);
+			try {
+				$jpeg = $this->editedJpeg($path);
+				try {
+					$jpeg->save('unknown://picture.jpg');
+					self::fail('a file was written under a directory that does not exist');
+				} catch (TIOException $e) {
+					self::assertStringContainsString('its directory does not take the temporary file', $e->getMessage());
+				}
+				mkdir('unknown:');
+				self::assertSame(strlen($jpeg->toBinary()), $jpeg->save('unknown://picture.jpg'));
+				self::assertSame(bin2hex($jpeg->toBinary()), bin2hex(TJPEG::fromFile('unknown://picture.jpg')->toBinary()));
+				self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir('unknown:'), ['.', '..'])));
+			} finally {
+				chdir((string) $work);
+				TestErrors::restore();
+				@unlink($dir . '/unknown:/picture.jpg');
+				@rmdir($dir . '/unknown:');
+			}
+		});
+	}
+
+	public function testFromFileOpensNoStreamWrapper()
+	{
+		// A name that comes from elsewhere, handed to fromFile(), read the process's input,
+		// decompressed or filtered another file, unpacked an archive or fetched a URL.
+		// A file of this machine is all a path names; a stream is given to fromStream().
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$wrapped = [
+				'data:image/jpeg;base64,' . base64_encode((string) file_get_contents($path)),
+				'data://image/jpeg;base64,' . base64_encode((string) file_get_contents($path)),
+				'php://filter/resource=' . $path,
+				'PHP://stdin',
+				'compress.zlib://' . $path,
+				'phar://' . $dir . '/archive.phar/picture.jpg',
+				'http://127.0.0.1:9/picture.jpg',
+			];
+			$opened = [];
+			foreach ($wrapped as $name) {
+				foreach ([fn () => TJPEG::fromFile($name), fn () => TEXIF::scanFile($name)] as $read) {
+					try {
+						$read();
+						$opened[] = $name;
+					} catch (TIOException $e) {
+						if ($e->getErrorCode() !== 'imagefile_wrapper_unread') {
+							$opened[] = "$name: " . $e->getMessage();
+						}
+					}
+				}
+			}
+			self::assertSame([], $opened);
+
+			// The file by its long name is a file, and the stream is read where it is given.
+			self::assertSame(12, TJPEG::fromFile('file://' . $path)->getWidth());
+			self::assertSame(12, TJPEG::fromFile('file://localhost' . $path)->getWidth());
+			$handle = fopen($wrapped[1], 'rb');
+			self::assertSame(12, TJPEG::fromStream($handle)->getWidth());
+			fclose($handle);
+		});
+	}
+
 	public function testAFileUrlThatNamesAnotherHostIsRefused()
 	{
 		$this->withSavedFile(function (string $path, string $dir): void {
@@ -761,6 +889,92 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		});
 	}
 
+	public function testALazyFileIsNotStreamedOverTheFileItIsStillReadFrom()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$source = fopen($path, 'r+b');
+			$second = fopen($path, 'r+b');
+			try {
+				$jpeg = TJPEG::fromStreamLazy($source);
+				$jpeg->setEXIF($this->sampleExif());
+				// The handle it was read from, a framework stream over it, another handle on
+				// the file, a decorator over a stream of the file, and a stream of another
+				// make that says which file it is: each is the source.
+				$targets = [
+					'the same handle' => $source,
+					'a framework stream over the handle' => TStream::fromResource($source, false),
+					'a second handle on the file' => $second,
+					'a decorator over a stream of the file' => new TBinaryStream(TStream::fromFile($path, 'r+b')),
+					'a stream over the file' => new TFileNamingStream($path),
+				];
+				foreach ($targets as $what => $target) {
+					try {
+						$jpeg->streamTo($target);
+						self::fail("$what was written over");
+					} catch (TInvalidDataValueException $e) {
+						self::assertSame('streamio_target_is_source', $e->getErrorCode(), $what);
+					}
+				}
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)), 'nothing was written');
+
+				// Another file, and memory, are not the source; save() over the file writes
+				// beside it and renames.
+				$memory = fopen('php://memory', 'w+b');
+				self::assertSame(strlen($this->editedJpeg($path)->toBinary()), $jpeg->streamTo($memory));
+				fclose($memory);
+				$jpeg->save($path);
+				self::assertSame(bin2hex($this->editedJpeg($path)->toBinary()), bin2hex((string) file_get_contents($path)));
+			} finally {
+				fclose($source);
+				fclose($second);
+			}
+		});
+	}
+
+	public function testALazyFileIsNotStreamedOverADecoratorOfTheStreamItIsReadFrom()
+	{
+		// A stream in memory names no file, so a framework decorator over the stream a
+		// lazy file was read from was another stream to the check, and was written over.
+		// A framework decorator says what it reads and writes, and is seen through.
+		$bytes = $this->jpegBytes();
+		$cases = [];
+		$source = TStream::fromString($bytes);
+		$cases['a window over the source'] = [$source, new TLimitStream($source)];
+		$cases['a typed reader over a window over the source'] = [$source, new TBinaryStream(new TLimitStream($source))];
+		$cases['a stream that opens the source when first used'] = [$source, new TLazyOpenStream(fn () => $source)];
+		$cases['the stream under a window it was read through'] = [new TLimitStream($source), $source];
+		$cases['the stream a cache it was read through fills from'] = [new TCachingStream($source), $source];
+		// Reached twice, by its window and as what the cache fills from, the source is named once.
+		$cases['a cache kept in a window over the stream it fills from'] = [$source, new TCachingStream($source, new TLimitStream($source))];
+		$cases['a stream under its own framework stream'] = [TStream::fromResource($source->getResource(), false), new TBinaryStream($source)];
+		$faults = [];
+		foreach ($cases as $what => [$from, $target]) {
+			$source->seek(0);
+			$source->write($bytes);
+			$source->seek(0);
+			$jpeg = TJPEG::fromStreamLazy($from);
+			$jpeg->setEXIF($this->sampleExif());
+			try {
+				$jpeg->streamTo($target);
+				$faults[] = "$what was written over";
+			} catch (TInvalidDataValueException|TIOException $e) {
+				if ($e->getErrorCode() !== 'streamio_target_is_source') {
+					$faults[] = "$what: " . $e->getMessage();
+				}
+			}
+			$source->seek(0);
+			if ($source->getContents() !== $bytes) {
+				$faults[] = "$what: the source was changed";
+			}
+		}
+		// A decorator over another stream is another stream.
+		$jpeg = TJPEG::fromStreamLazy(TStream::fromString($bytes));
+		$other = TStream::fromString('');
+		self::assertSame(strlen(TJPEG::fromString($bytes)->toBinary()), $jpeg->streamTo(new TBinaryStream(new TLimitStream($other))));
+		self::assertSame([], $faults);
+	}
+
 	public function testALazySaveThatFailsLeavesTheOriginalAsItWas()
 	{
 		$this->withSavedFile(function (string $path, string $dir): void {
@@ -783,14 +997,36 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		});
 	}
 
+	public function testALazySaveFromASourceThatHasChangedLeavesTheOriginalOrWritesTheFileThatWasRead()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$source = new TestMisstatedStream($original);
+			$jpeg = TJPEG::fromStreamLazy($source);
+
+			// Shorter than it was when it was read: the scan left in it is not all there.
+			$source->replace(substr($original, 0, -10));
+			foreach ([fn () => $jpeg->save($path), fn () => $jpeg->toBinary()] as $write) {
+				try {
+					$write();
+					self::fail('a file was written from a source that no longer holds all of it');
+				} catch (TIOException $e) {
+					self::assertStringContainsString('source ended after', $e->getMessage());
+				}
+			}
+			self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+			self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
+
+			// Longer: the file is the one that was read, and what came after is no part of it.
+			$source->replace($original . 'appended since');
+			self::assertSame(strlen($original), $jpeg->save($path));
+			self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+		});
+	}
+
 	public function testAFailureToOpenOrWriteIsTheDocumentedExceptionUnderAStrictHandler()
 	{
-		set_error_handler(static function (int $level, string $message): bool {
-			if ((error_reporting() & $level) === 0) {
-				return false;
-			}
-			throw new \ErrorException($message, 0, $level);
-		});
+		TestErrors::throwOnWarnings();
 		try {
 			// Asked of a scheme PHP does not know, even is_dir() warns.
 			try {
@@ -814,7 +1050,7 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 				fclose($near);
 			}
 		} finally {
-			restore_error_handler();
+			TestErrors::restore();
 		}
 	}
 }
@@ -920,6 +1156,40 @@ class TModeWatchingJpeg extends TJPEG
 	{
 		self::$modeWhileWriting = fstat($handle)['mode'] & 0o777;
 		return parent::writeHandle($handle, $bytes);
+	}
+}
+
+/**
+ * A JPEG that notes the permission bits its temporary file was made with, before it is
+ * given the target's.
+ */
+class TCreationModeJpeg extends TJPEG
+{
+	/** @var ?int The permission bits the temporary file had when it was made. */
+	public static ?int $modeWhenMade = null;
+
+	protected function changeGroup(string $file, int $group): bool
+	{
+		clearstatcache();
+		self::$modeWhenMade = fileperms($file) & 0o777;
+		return parent::changeGroup($file, $group);
+	}
+}
+
+/**
+ * A PSR-7 stream of another make that says which file of this machine it is.
+ */
+class TFileNamingStream extends TestPsr7Stream
+{
+	public function __construct(private string $path)
+	{
+		parent::__construct();
+	}
+
+	public function getMetadata(?string $key = null): mixed
+	{
+		$meta = ['wrapper_type' => 'plainfile', 'uri' => $this->path];
+		return $key === null ? $meta : ($meta[$key] ?? null);
 	}
 }
 

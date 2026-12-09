@@ -4,6 +4,7 @@ use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\TCCITTFaxCompressor;
 use Prado\IO\Compression\TLZWCompressor;
+use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Compression\TPackBitsCompressor;
 use Prado\IO\Image\Meta\TEXIF;
@@ -131,6 +132,22 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $faults);
 	}
 
+	public function testAPackBitsLiteralThatCarriesBytesPastTheRowsIsCutToThem()
+	{
+		// One literal packet of twenty bytes, eight of them the rows: the other twelve
+		// were measured as picture data and stayed through every scrub.
+		$literal = chr(19) . self::Rows . 'SECRET-slack';
+		$tiff = TTIFF::fromString($this->tiffOf([$literal], [259 => [TTIFFDataType::UShort, [32773]]]));
+		$before = TTIFFRaster::toRgb($tiff->getEXIF()->getIfd0(), 4, 2, false);
+		self::assertSame(['bytes after the image data' => '1 block, 12 bytes: ' . self::Slack], $tiff->getUnreadData());
+		self::assertSame(1, $tiff->clearPrivateData());
+		// Cut, the packet states the eight bytes it keeps, and decodes as it did.
+		$ifd = TTIFF::fromString($tiff->toBinary())->getEXIF()->getIfd0();
+		self::assertSame([chr(7) . self::Rows], $ifd->getTag(273)->getExternalData());
+		self::assertSame($before, TTIFFRaster::toRgb($ifd, 4, 2, false));
+		self::assertSame(0, $tiff->clearPrivateData());
+	}
+
 	public function testZerosAfterThePictureDataArePaddingAndAreLeft()
 	{
 		$bytes = $this->tiffOf([self::Rows . "\0\0\0"]);
@@ -142,7 +159,7 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame([[], 0], $this->measured($this->tiffOf([substr(self::Rows, 0, 5)])));
 		// And a picture with no image data holds none to measure.
 		$exif = new TEXIF();
-		self::assertSame([[], 0, 0], TTIFFRaster::measureBlocks($exif->getIfd0()));
+		self::assertSame([[], 0, 0, []], TTIFFRaster::measureBlocks($exif->getIfd0()));
 	}
 
 	public function testABlockThePictureHasNoRowsForIsNoneOfIt()
@@ -159,6 +176,30 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['bytes after the image data' => '2 blocks, 17 bytes: ' . self::Slack], $tiff->getUnreadData());
 		self::assertSame(1, $tiff->clearPrivateData());
 		self::assertSame([self::Rows, ''], $tiff->getEXIF()->getIfd0()->getTag(324)->getExternalData());
+	}
+
+	public function testTileFieldsOfNoEntriesAreMeasuredWithoutAWarning()
+	{
+		// A picture in strips whose directory states tiles as well, with offsets and
+		// counts of no entries: measuring it warned twice, and an application that turns
+		// warnings into exceptions could not report on the file or scrub it.
+		$entry = static fn (int $id, int $type, int $count, string $value): string => pack('vvV', $id, $type, $count) . str_pad($value, 4, "\0");
+		$short = static fn (int $id, int $value): string => $entry($id, 3, 1, pack('v', $value));
+		$fields = [
+			$short(256, 2), $short(257, 1), $short(258, 8), $short(259, 1), $short(262, 1), null, $short(277, 1), $short(278, 1),
+			$entry(279, 4, 1, pack('V', 2)), $short(322, 16), $short(323, 16), $entry(324, 4, 0, ''), $entry(325, 4, 0, ''),
+		];
+		$fields[5] = $entry(273, 4, 1, pack('V', 8 + 2 + 12 * count($fields) + 4));
+		$bytes = "II*\0" . pack('V', 8) . pack('v', count($fields)) . implode('', $fields) . pack('V', 0) . "\x10\x20";
+		TestErrors::throwOnWarnings();
+		try {
+			$tiff = TTIFF::fromString($bytes);
+			self::assertSame([[], 1, 0, []], TTIFFRaster::measureBlocks($tiff->getEXIF()->getIfd0()));
+			self::assertArrayHasKey('image data not measured', $tiff->getUnreadData());
+			self::assertGreaterThan(0, $tiff->clearPrivateData());
+		} finally {
+			TestErrors::restore();
+		}
 	}
 
 	public function testImageDataWhoseEndOnlyADecoderOfThePictureCanTellIsReportedAndKept()
@@ -213,7 +254,7 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		// A picture stored in tiles that holds strips as well is not stored in those.
 		$exif = TTIFF::fromString($this->tiffOf([self::Rows . 'SECRET'], [322 => [TTIFFDataType::ULong, [4]], 323 => [TTIFFDataType::ULong, [2]]], 324))->getEXIF();
 		$exif->getIfd0()->setTagValues(273, TTIFFDataType::ULong, [0])->setExternalData(['a strip', 'another']);
-		self::assertSame([[324 => [0 => 8]], 2, 0], TTIFFRaster::measureBlocks($exif->getIfd0()));
+		self::assertSame([[324 => [0 => 8]], 2, 0, []], TTIFFRaster::measureBlocks($exif->getIfd0()));
 	}
 
 	public function testAFaxCodedBlockEndsWithItsLastRowAndTheCodesThatEndIt()
@@ -322,10 +363,10 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 			$found[] = [TTIFFRaster::measureBlocks(TTIFF::fromString($strips)->getEXIF()->getIfd0(), $left), $left];
 		}
 		self::assertSame([
-			[[[273 => [0 => $length]], 1, 1], 0],
-			[[[273 => [0 => $length, 1 => $length]], 0, 0], 5],
-			[[[], 2, 2], 0],
-			[[[273 => [0 => $length, 1 => $length]], 0, 0], null],
+			[[[273 => [0 => $length]], 1, 1, []], 0],
+			[[[273 => [0 => $length, 1 => $length]], 0, 0, []], 5],
+			[[[], 2, 2, []], 0],
+			[[[273 => [0 => $length, 1 => $length]], 0, 0, []], null],
 		], $found);
 		// A block of many rows and few bytes counts the rows its bytes can hold: no row
 		// is coded in less than a bit.
@@ -361,6 +402,117 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		$tiff->setMaxFaxWork(-1);
 	}
 
+	public function testTheApplicationSegmentsOfAJpegStripAreNoPartOfItsPicture()
+	{
+		// A JPEG-coded strip is a JPEG stream, and the Exif block, the comments and the
+		// other application segments a camera or an editor put in it were kept through
+		// every scrub: the TIFF's own fields were cleaned and the strip's were not.  The
+		// two that say how the stream is coded -- Adobe's, and a bare JFIF header -- stay.
+		TestGraphics::requireGd();
+		$image = imagecreatetruecolor(16, 8);
+		imagefilledrectangle($image, 0, 0, 7, 7, imagecolorallocate($image, 200, 40, 40));
+		imagefilledrectangle($image, 8, 0, 15, 7, imagecolorallocate($image, 40, 40, 200));
+		ob_start();
+		imagejpeg($image, null, 90);
+		$written = (string) ob_get_clean();
+		$segment = static fn (int $marker, string $payload): string => "\xFF" . chr($marker) . pack('n', strlen($payload) + 2) . $payload;
+		$jfif = substr($written, 2, 18);
+		self::assertSame("\xFF\xE0\x00\x10JFIF\0", substr($jfif, 0, 9), 'GD begins with a bare JFIF header');
+		$adobe = $segment(0xEE, "Adobe\x00\x64\x00\x00\x00\x00\x01");
+		$camera = $segment(0xE1, "Exif\0\0SECRET camera block");
+		$comment = $segment(0xFE, 'SECRET comment');
+		$kept = "\xFF\xD8" . $jfif . $adobe . substr($written, 20);
+		$stream = "\xFF\xD8" . $camera . $jfif . $adobe . $comment . substr($written, 20);
+		// GD writes a comment of its own, which goes as well.
+		$gd = preg_match('/\xFF\xFE(..)/s', $kept, $match) === 1 ? substr($kept, strpos($kept, "\xFF\xFE"), unpack('n', $match[1])[1] + 2) : '';
+		$kept = str_replace($gd, '', $kept);
+		$tiff = TTIFF::fromString($this->tiffOf([$stream, $stream], [
+			256 => [TTIFFDataType::ULong, [16]], 257 => [TTIFFDataType::ULong, [16]], 258 => [TTIFFDataType::UShort, [8, 8, 8]],
+			259 => [TTIFFDataType::UShort, [7]], 262 => [TTIFFDataType::UShort, [6]], 277 => [TTIFFDataType::UShort, [3]],
+			278 => [TTIFFDataType::ULong, [8]],
+		]));
+		$length = 2 * (strlen($camera) + strlen($comment) + strlen($gd));
+		$count = $gd === '' ? 4 : 6;
+		$report = "$count segments, $length bytes: application segments and comments a JPEG-coded strip or tile holds, which no reader of the picture reads";
+		self::assertSame(['JPEG segments in image data' => $report], $tiff->getUnreadData());
+		self::assertSame(0, $tiff->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame([$stream, $stream], $tiff->getEXIF()->getIfd0()->getTag(273)->getExternalData());
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock), 'one kind of unread data');
+		self::assertSame([$kept, $kept], $tiff->getEXIF()->getIfd0()->getTag(273)->getExternalData());
+		self::assertSame(0, $tiff->clearPrivateData(), 'and a second scrub finds nothing');
+		self::assertSame([], TTIFF::fromString($tiff->toBinary())->getUnreadData());
+		// The stream decodes as it did.
+		self::assertSame(bin2hex(TImageGraphics::rgbPixels(imagecreatefromstring($stream))), bin2hex(TImageGraphics::rgbPixels(imagecreatefromstring($kept))));
+	}
+
+	public function testTheSegmentsOfTheOlderJpegAndOfJpegBlocksLeftInTheSourceAreFoundToo()
+	{
+		// The segments of a JPEG stream that are no part of its picture were found in the
+		// strips of the newer JPEG held whole, and nowhere else: not in the older JPEG,
+		// whose strips may each be a stream and whose directory names a stream of its own,
+		// and not in a strip a lazy read left in its source.
+		$segment = static fn (int $marker, string $payload): string => "\xFF" . chr($marker) . pack('n', strlen($payload) + 2) . $payload;
+		$camera = $segment(0xE1, "Exif\0\0SECRET camera block" . str_repeat('.', 3000));
+		$picture = $segment(0xDB, str_repeat("\x10", 65)) . $segment(0xDA, "\x01\x01\x00\x00\x3F\x00") . "\x12\xFF\x00\x34\xFF\xD9";
+		$stream = "\xFF\xD8" . $camera . $picture;
+		$kept = "\xFF\xD8" . $picture;
+		$old = [259 => [TTIFFDataType::UShort, [6]]];
+		$segments = '1 segment, ' . strlen($camera) . ' bytes: application segments and comments a JPEG-coded strip or tile holds, which no reader of the picture reads';
+		$slack = '1 block, 6 bytes: ' . self::Slack;
+
+		// A strip of the older JPEG that is a whole stream is measured as one of the newer.
+		$tiff = TTIFF::fromString($this->tiffOf([$stream . 'SECRET'], $old));
+		self::assertSame(['bytes after the image data' => $slack, 'JPEG segments in image data' => $segments], $tiff->getUnreadData());
+		self::assertSame(2, $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame([$kept], $tiff->getEXIF()->getIfd0()->getTag(273)->getExternalData());
+
+		// Its coded data alone is not, and the stream JPEGInterchangeFormat names is.
+		$exif = TTIFF::fromString($this->tiffOf([self::Rows], $old))->getEXIF();
+		$exif->getIfd0()->setTagValues(513, TTIFFDataType::ULong, [0])->setExternalData([$stream . 'SECRET']);
+		$exif->getIfd0()->setTagValues(514, TTIFFDataType::ULong, [strlen($stream) + 6]);
+		$tiff = TTIFF::fromString($exif->toBinary());
+		self::assertSame(['bytes after the image data', 'JPEG segments in image data', 'image data not measured'], array_keys($tiff->getUnreadData()));
+		self::assertSame(2, $tiff->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$round = TTIFF::fromString($tiff->toBinary());
+		self::assertSame([[$kept], [strlen($kept)], [self::Rows]], [
+			$round->getEXIF()->getIfd0()->getTag(513)->getExternalData(), $round->getEXIF()->getIfd0()->getTag(514)->getValues(),
+			$round->getEXIF()->getIfd0()->getTag(273)->getExternalData(),
+		]);
+		self::assertSame(['image data not measured'], array_keys($round->getUnreadData()));
+		// The stream the field names is measured where a lazy read left it as well.
+		$lazy = $this->lazily($exif->toBinary());
+		self::assertInstanceOf(TSourceRange::class, $lazy->getEXIF()->getIfd0()->getTag(513)->getExternalData()[0]);
+		self::assertSame(['bytes after the image data', 'JPEG segments in image data', 'image data not measured'], array_keys($lazy->getUnreadData()));
+		// A stream with no end, in the strips or in the field, is not measured.
+		$exif->getIfd0()->getTag(513)->setExternalData(["\xFF\xD8" . $camera]);
+		$exif->getIfd0()->setTagValues(514, TTIFFDataType::ULong, [2 + strlen($camera)]);
+		self::assertSame([[], 2, 0, []], TTIFFRaster::measureBlocks(TTIFF::fromString($exif->toBinary())->getEXIF()->getIfd0()));
+
+		// A JPEG strip a lazy read left in its source is read where it may be read whole,
+		// and keeps its length: the segment's marker and length stay, and what it held is
+		// zeros, which no measuring finds again.
+		$tiff = $this->lazily($this->tiffOf([$stream . 'SECRET'], [259 => [TTIFFDataType::UShort, [7]]]));
+		self::assertInstanceOf(TSourceRange::class, $tiff->getEXIF()->getIfd0()->getTag(273)->getExternalData()[0]);
+		self::assertSame(['bytes after the image data' => $slack, 'JPEG segments in image data' => $segments], $tiff->getUnreadData());
+		self::assertSame(2, $tiff->clearPrivateData());
+		$target = fopen('php://temp', 'w+b');
+		$tiff->streamTo($target);
+		rewind($target);
+		$written = TTIFF::fromString(stream_get_contents($target));
+		$blanked = "\xFF\xD8" . substr($camera, 0, 4) . str_repeat("\0", strlen($camera) - 4) . $picture;
+		self::assertSame([[$blanked], []], [$written->getEXIF()->getIfd0()->getTag(273)->getExternalData(), $written->getUnreadData()]);
+		// One longer than may be read whole is not measured, and says so.
+		$bytes = $this->tiffOf([$stream], [259 => [TTIFFDataType::UShort, [7]]]);
+		$tiff = $this->lazily($bytes);
+		TImageFile::setMaxFileSize(2048);
+		try {
+			self::assertSame(['image data not measured'], array_keys($tiff->getUnreadData()));
+		} finally {
+			TImageFile::setMaxFileSize(null);
+		}
+		self::assertSame(['JPEG segments in image data'], array_keys($tiff->getUnreadData()));
+	}
+
 	public function testAJpegBlockEndsAtTheMarkerThatEndsItsStream()
 	{
 		// A strip of the newer JPEG is a JPEG stream.  Its end is come to through its
@@ -376,9 +528,12 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 			277 => [TTIFFDataType::UShort, [3]], 530 => [TTIFFDataType::UShort, [2, 2]],
 		];
 		$tiff = TTIFF::fromString($this->tiffOf([$stream . 'SECRET'], $jpeg()));
-		self::assertSame(['bytes after the image data' => '1 block, 6 bytes: ' . self::Slack], $tiff->getUnreadData());
-		self::assertSame(1, $tiff->clearPrivateData());
-		self::assertSame([$stream], $tiff->getEXIF()->getIfd0()->getTag(273)->getExternalData());
+		self::assertSame('bytes after the image data', array_key_first($tiff->getUnreadData()));
+		self::assertSame('1 block, 6 bytes: ' . self::Slack, $tiff->getUnreadData()['bytes after the image data']);
+		// The application segment is no part of the picture either, and goes with it.
+		self::assertSame(2, $tiff->clearPrivateData());
+		$application = $segment(0xE0, "holds \xFF\xD9 and is not the end");
+		self::assertSame([str_replace($application, '', $stream)], $tiff->getEXIF()->getIfd0()->getTag(273)->getExternalData());
 		self::assertSame([], TTIFF::fromString($tiff->toBinary())->getUnreadData());
 		self::assertSame([[273 => [0 => strlen($stream)]], 0], $this->measured($this->tiffOf([$stream . 'SECRET'], $jpeg(34892))), 'the lossy JPEG of DNG is the same stream');
 

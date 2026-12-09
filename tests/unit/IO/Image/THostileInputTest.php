@@ -24,6 +24,8 @@ use Prado\IO\Image\Meta\Makernote\TMakernote;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TPNG;
 use Prado\IO\Image\TPrivacyCategory;
+use Prado\IO\Image\TRIFF;
+use Prado\IO\Image\TRIFFList;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFDocument;
 use Prado\IO\Image\TIFF\TTIFFIfd;
@@ -194,9 +196,9 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		$data = TLZWCompressor::compress(str_repeat("\x80", 20000));
 		self::assertLessThan(1000, strlen($data));
 		self::assertSame(str_repeat("\x80", 20000), TLZWCompressor::decompress($data));
-		self::assertSame(str_repeat("\x80", 1000), TLZWCompressor::decompress($data, 1000));
-		self::assertSame("\x80", TLZWCompressor::decompress($data, 1));   // the very first code is enough
-		self::assertSame('', TLZWCompressor::decompress($data, 0));
+		self::assertSame(str_repeat("\x80", 1000), TLZWCompressor::decompressUpTo($data, 1000));
+		self::assertSame("\x80", TLZWCompressor::decompressUpTo($data, 1));   // the very first code is enough
+		self::assertSame('', TLZWCompressor::decompressUpTo($data, 0));
 
 		// The limit holds across the pieces a stream arrives in, and nothing follows it.
 		$decoder = TLZWCompressor::decoder(1500);
@@ -214,15 +216,15 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		$data = $this->tiffLzwBomb(100);
 		$filled = 1 + (3839 * 3840 / 2 - 1);
 		self::assertSame($filled + 100 * 3839, strlen(TLZWCompressor::decompress($data)));
-		self::assertSame(4096, strlen(TLZWCompressor::decompress($data, 4096)));
+		self::assertSame(4096, strlen(TLZWCompressor::decompressUpTo($data, 4096)));
 	}
 
 	public function testPackBitsDecodingStopsAtTheLengthAskedFor()
 	{
 		$data = str_repeat("\x81\x41", 500);   // each two bytes are a run of 128
 		self::assertSame(64000, strlen(TPackBitsCompressor::decompress($data)));
-		self::assertSame(str_repeat('A', 300), TPackBitsCompressor::decompress($data, 300));
-		self::assertSame('', TPackBitsCompressor::decompress($data, 0));
+		self::assertSame(str_repeat('A', 300), TPackBitsCompressor::decompressUpTo($data, 300));
+		self::assertSame('', TPackBitsCompressor::decompressUpTo($data, 0));
 
 		$decoder = TPackBitsCompressor::decoder(200);
 		self::assertSame(str_repeat('A', 200), $decoder->add($data));
@@ -238,11 +240,11 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 	public function testGifLzwDecodingStopsAtTheLengthAskedFor()
 	{
 		$data = TGIFLZWCompressor::compress(str_repeat("\x01", 8000), 2);
-		self::assertSame(8000, strlen(TGIFLZWCompressor::decompress($data, 2)));
-		self::assertSame(str_repeat("\x01", 100), TGIFLZWCompressor::decompress($data, 2, 100));
+		self::assertSame(8000, strlen(TGIFLZWCompressor::decompress($data, 0, 2)));
+		self::assertSame(str_repeat("\x01", 100), TGIFLZWCompressor::decompressUpTo($data, 100, 2));
 		// Data that ends with no end code is cut at the limit all the same.
-		self::assertSame(str_repeat("\x01", 100), TGIFLZWCompressor::decompress(substr($data, 0, 12), 2, 100));
-		self::assertSame('', TGIFLZWCompressor::decompress($data, 2, 0));
+		self::assertSame(str_repeat("\x01", 100), TGIFLZWCompressor::decompressUpTo(substr($data, 0, 12), 100, 2));
+		self::assertSame('', TGIFLZWCompressor::decompressUpTo($data, 0, 2));
 	}
 
 	public function testAOnePixelGifFrameDecodesOnePixel()
@@ -287,6 +289,38 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		$ifd = $this->raster([256 => 1, 257 => 1, 258 => [8], 262 => 1, 277 => 1, 322 => 0x7FFFFFFF, 323 => 1], ['x'], 324);
 		$this->expectException(TIOException::class);
 		TTIFFRaster::toRgb($ifd, 1, 1, false);
+	}
+
+	public function testSubsampledUnitsAreHeldToTheFactorsOfTheFormatAndToTheSampleCeiling()
+	{
+		$this->failOnAnyWarning();
+		// A picture of one pixel whose chroma is said to be shared by 65,535 lumas across
+		// and as many down is one unit of four thousand million samples, and its strip,
+		// the LZW of a run of zeros, was decoded to fill it: 198 KB of file ended the
+		// process, whatever its memory limit.
+		$bomb = $this->tiffLzwBomb();
+		$fields = [256 => 1, 257 => 1, 258 => [8, 8, 8], 259 => 5, 262 => 6, 277 => 3, 278 => 1];
+		$held = memory_get_usage();
+		memory_reset_peak_usage();
+		$decoded = [];
+		foreach ([[65535, 65535], [1, 65535], [65535, 1], [3, 2], [2, 8]] as $factors) {
+			$decoded[implode(' by ', $factors)] = TTIFFRaster::toRgb($this->raster($fields + [530 => $factors], [$bomb]), 1, 1, false);
+		}
+		self::assertSame(array_fill_keys(array_keys($decoded), null), $decoded);
+		self::assertLessThan(1 << 20, memory_get_peak_usage() - $held, 'nothing was decoded for a unit the format does not have');
+
+		// The units reach past a picture that is no whole number of them: a column of a
+		// thousand pixels in units of four by four is 250 units of eighteen bytes, half
+		// again the samples of the picture, and is held to the ceiling as those are.
+		TImageGraphics::setMaxPixels(1000);
+		$fields = [258 => [8, 8, 8], 262 => 6, 277 => 3, 278 => 1000, 530 => [4, 4]];
+		self::assertSame(2400, strlen(TTIFFRaster::toRgb($this->raster($fields + [256 => 1, 257 => 800], ['x']), 1, 800, false)));
+		try {
+			TTIFFRaster::toRgb($this->raster($fields + [256 => 1, 257 => 1000], ['x']), 1, 1000, false);
+			self::fail('units of more samples than the ceiling allows were decoded');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('A 1x250 raster of 18 bytes a pixel exceeds the ceiling of 1000 pixels', $e->getMessage());
+		}
 	}
 
 	public function testATileOfManySamplesIsRefusedEvenInASmallPicture()
@@ -501,6 +535,80 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testStripsAreCountedWhateverTheirFieldsAreStoredAs()
+	{
+		$this->failOnAnyWarning();
+		// Two bytes of the file for a strip: its offset and its byte count, each a BYTE.
+		// A long field of bytes is held as a string and had cost nothing, and stored as
+		// numbers the two cost sixty-four bytes, where every strip went on to be a block,
+		// a place in the lists it is measured and written through, and a record of each:
+		// a file of 300 KB ended a process allowed 32 MB, on a plain read.
+		TImageFile::setMaxParts(600);
+		$read = [];
+		$refused = [];
+		foreach ([TTIFFDataType::UByte => 1, TTIFFDataType::UShort => 2, TTIFFDataType::ULong => 4] as $type => $size) {
+			$tiff = static function (int $strips) use ($type, $size): string {
+				$at = 8 + 2 + 12 * 4 + 4;
+				return "II*\0" . pack('V', 8) . pack('v', 4)
+					. pack('vvVV', 256, TTIFFDataType::ULong, 1, 1) . pack('vvVV', 257, TTIFFDataType::ULong, 1, $strips)
+					. pack('vvVV', 273, $type, $strips, $at) . pack('vvVV', 279, $type, $strips, $at + $size * $strips)
+					. pack('V', 0) . str_repeat("\0", 2 * $size * $strips);
+			};
+			$readers = [
+				'whole' => static fn (string $bytes): TTIFF => TTIFF::fromString($bytes),
+				'lazily' => static fn (string $bytes): TTIFF => TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes)),
+			];
+			foreach ($readers as $how => $open) {
+				// Eleven hundred strips are 183 parts held and 550 left in the source, and are read.
+				$read["$type $how"] = count($open($tiff(1100))->getEXIF()->getIfd0()->getTag(273)->getExternalData());
+				try {
+					$open($tiff(4000));
+					$refused["$type $how"] = 'read';
+				} catch (TIOException $e) {
+					$refused["$type $how"] = str_contains($e->getMessage(), 'parts its ceiling and length allow') ? 'refused' : $e->getMessage();
+				}
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($read), 1100), $read);
+		self::assertSame(array_fill_keys(array_keys($refused), 'refused'), $refused);
+
+		// In a JPEG such an Exif block reads as absent, and the file is still written back whole.
+		$at = 8 + 2 + 12 * 2 + 4;
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 2) . pack('vvVV', 273, TTIFFDataType::UByte, 4000, $at)
+			. pack('vvVV', 279, TTIFFDataType::UByte, 4000, $at + 4000) . pack('V', 0) . str_repeat("\0", 8000);
+		$jpeg = $this->jpeg("\xFF\xE1" . pack('n', strlen($tiff) + 8) . "Exif\0\0" . $tiff);
+		$image = TJPEG::fromString($jpeg);
+		self::assertNull($image->getEXIF());
+		self::assertSame($jpeg, $image->toBinary());
+	}
+
+	public function testNoRecordIsMadeForAStripToMeasureItOrToWriteIt()
+	{
+		// Four thousand strips of one row.  Measuring them for a report made a record
+		// of six fields for each and writing them one of two, sorted among the tables and
+		// values: four hundred bytes a strip and then two hundred and fifty, which is
+		// what a file of two bytes a strip ran a scrub out of memory with.  The two took
+		// two megabytes for these, and take under one.
+		$count = 4000;
+		$at = 8 + 2 + 12 * 9 + 4;
+		$offsets = '';
+		for ($strip = 0; $strip < $count; $strip++) {
+			$offsets .= pack('V', $at + 6 * $count + 2 * $strip);
+		}
+		$short = static fn (int $id, int $value): string => pack('vvVV', $id, TTIFFDataType::UShort, 1, $value);
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 9)
+			. $short(256, 2) . pack('vvVV', 257, TTIFFDataType::ULong, 1, $count) . $short(258, 8) . $short(259, 1) . $short(262, 1)
+			. pack('vvVV', 273, TTIFFDataType::ULong, $count, $at) . $short(277, 1) . $short(278, 1)
+			. pack('vvVV', 279, TTIFFDataType::UShort, $count, $at + 4 * $count) . pack('V', 0)
+			. $offsets . str_repeat(pack('v', 2), $count) . str_repeat("\x55\xAA", $count);
+		$image = TTIFF::fromString($tiff);
+		$held = memory_get_usage();
+		memory_reset_peak_usage();
+		self::assertSame([], $image->getUnreadData());
+		self::assertSame($tiff, $image->toBinary());
+		self::assertLessThan(1 << 20, memory_get_peak_usage() - $held);
+	}
+
 	public function testAToneCurveOfMoreSamplesThanAreReadIsNotDecoded()
 	{
 		// The count of a sampled curve is bounded only by the length of its tag, and a
@@ -534,13 +642,13 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 			str_split($bits, 8),
 		));
 		$left = $bytes(str_repeat('010', 8000));   // vertical, one to the left
-		self::assertSame(16, strlen(TCCITTFaxCompressor::decompress($left, 64, TCCITTFaxCompressor::Group4, 2)));
-		self::assertLessThan(8 * 8000, strlen(TCCITTFaxCompressor::decompress($left, 64, TCCITTFaxCompressor::Group4)));
+		self::assertSame(16, strlen(TCCITTFaxCompressor::decompress($left, 0, 64, TCCITTFaxCompressor::Group4, 2)));
+		self::assertLessThan(8 * 8000, strlen(TCCITTFaxCompressor::decompress($left, 0, 64, TCCITTFaxCompressor::Group4)));
 
 		$none = '00110101' . '0000110111';   // a white run and a black run of no length
 		$still = $bytes(str_repeat('001' . $none, 2000));   // horizontal, both runs of none
-		self::assertSame(1, strlen(TCCITTFaxCompressor::decompress($still, 8, TCCITTFaxCompressor::Group4, 1)));
-		self::assertSame(1, strlen(TCCITTFaxCompressor::decompress($bytes(str_repeat($none, 2000)), 8, TCCITTFaxCompressor::ModifiedHuffman, 1)));
+		self::assertSame(1, strlen(TCCITTFaxCompressor::decompress($still, 0, 8, TCCITTFaxCompressor::Group4, 1)));
+		self::assertSame(1, strlen(TCCITTFaxCompressor::decompress($bytes(str_repeat($none, 2000)), 0, 8, TCCITTFaxCompressor::ModifiedHuffman, 1)));
 	}
 
 	public function testAPictureOverTheCeilingIsNotGivenToAGraphicsLibrary()
@@ -551,7 +659,7 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 30000, 30000) . "\x01\x01\x11\x00" . "\xFF\xD9";
 		// A limit a coverage run can be given too: one under what the process already holds
 		// is refused.  The budget is 8 GiB, half of what the reserve leaves.
-		$limit = (string) ini_set('memory_limit', '16392M');
+		$limit = (string) ini_set('memory_limit', '16394M');
 		try {
 			self::assertSame(1 << 31, TImageGraphics::getMaxDecodedPixels(), 'four bytes of the budget a pixel');
 			ini_set('memory_limit', '-1');
@@ -658,6 +766,15 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame(10000, strlen($bytes));
 		self::assertSame([0, 255, 0, 43], [ord($bytes[0]), ord($bytes[255]), ord($bytes[256]), ord($bytes[299])]);
 		self::assertSame('', (new TTIFFTag(1, TTIFFDataType::UShort, []))->getBytes());
+
+		// And bytes are given as numbers a run at a time, into the one list: unpacked all
+		// at once they came back under keys of their own, three times what the list holds.
+		$long = implode('', array_map(static fn (int $i): string => chr($i % 251), range(0, 9999)));
+		$numbers = (new TTIFFTag(700, TTIFFDataType::UByte, $long))->getIntegers();
+		self::assertSame([10000, 0, 4095 % 251, 4096 % 251, 9999 % 251], [count($numbers), $numbers[0], $numbers[4095], $numbers[4096], $numbers[9999]]);
+		self::assertTrue(array_is_list($numbers));
+		$signed = (new TTIFFTag(700, TTIFFDataType::SByte, $long))->getIntegers();
+		self::assertSame([10000, 127, -128, 9999 % 251 - 256], [count($signed), $signed[127], $signed[128], $signed[9999]]);
 
 		// Bytes too many to be numbers within the part ceiling are no numbers.
 		TImageFile::setMaxParts(10);
@@ -839,13 +956,98 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 	{
 		// Written anyway, the sixteen-bit length wraps and the rest of the file is read as
 		// something else: no picture is left.
+		// The setter refuses such a block; one that grows once it is set is refused by
+		// the write.
 		$image = TJPEG::fromString($this->jpeg(''));
 		$exif = new TEXIF();
 		$exif->getExifIfd(true)->setTagValues(0x927C, TTIFFDataType::Undefined, str_repeat('m', 70000));
+		try {
+			$image->setEXIF($exif);
+			self::fail('A block longer than a segment was taken.');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('at most 65533 bytes', $e->getMessage());
+		}
+		self::assertNull($image->getEXIF());
+		$exif = new TEXIF();
 		$image->setEXIF($exif);
+		$exif->getExifIfd(true)->setTagValues(0x927C, TTIFFDataType::Undefined, str_repeat('m', 70000));
 		$this->expectException(TIOException::class);
 		$this->expectExceptionMessage('at most 65533 bytes');
 		$image->toBinary();
+	}
+
+	public function testTheTablesOfASegmentAreJudgedWithoutARecordOfEach()
+	{
+		// The conditioning of an arithmetic coder is two bytes a table, so a segment holds
+		// a table for every two bytes of it.  A record of each, to say which the picture
+		// uses, cost over a hundred times the bytes they were read from, counted by no
+		// ceiling: a quarter of a megabyte of them ran a report and every scrub out of
+		// memory under a limit of thirty-two.  They are gone through where they lie.
+		$tables = str_repeat("\x00\x10\x11\x20", 500);   // DC table 0, which the scans select, and AC table 1, which none does
+		$segment = "\xFF\xCC" . pack('n', 2 + strlen($tables)) . $tables;
+		$quantization = "\xFF\xDB" . pack('n', 67) . "\0" . str_repeat("\x01", 64);
+		$scan = "\xFF\xDA" . pack('nC', 8, 1) . "\x01\x00\x00\x3F\x00" . "\x00";
+		$picture = static fn (int $frame, string $conditioning): string => "\xFF\xD8" . $quantization . $conditioning
+			. "\xFF" . chr($frame) . pack('nCnnC', 11, 8, 1, 1, 1) . "\x01\x11\x00" . $scan . $conditioning . $scan . "\xFF\xD9";
+		$used = "\xFF\xCC" . pack('n', 4) . "\x00\x10";
+		$readers = [
+			'read whole' => static fn (string $bytes): TJPEG => TJPEG::fromString($bytes),
+			'read lazily' => static fn (string $bytes): TJPEG => TJPEG::fromStreamLazy(TestIOHelper::dataResource($bytes)),
+		];
+		// In a picture coded with it, the last table of a number a scan selects is the
+		// picture's; in one coded with Huffman tables the segments go whole.
+		$cases = [
+			'arithmetic' => [TJPEG::SOF9, $picture(TJPEG::SOF9, $used), '2 segments, ' . 2 * (strlen($tables) - 2) . ' bytes: '],
+			'Huffman' => [TJPEG::SOF0, $picture(TJPEG::SOF0, ''), '2 segments, ' . 2 * strlen($tables) . ' bytes: '],
+		];
+		$found = [];
+		$expected = [];
+		$peak = 0;
+		foreach ($cases as $coding => [$frame, $clean, $count]) {
+			$file = $picture($frame, $segment);
+			foreach ($readers as $how => $read) {
+				$read($clean)->clearPrivateData();   // every class a scrub loads, before memory is measured
+				$jpeg = $read($file);
+				memory_reset_peak_usage();
+				$held = memory_get_usage();
+				$report = $jpeg->getUnreadData()['tables the picture does not use'] ?? '';
+				$removed = $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock);
+				$peak = max($peak, memory_get_peak_usage() - $held);
+				$target = TestIOHelper::memoryResource();
+				$jpeg->streamTo($target);
+				rewind($target);
+				$found["$coding, $how"] = [substr($report, 0, strlen($count)), $removed, bin2hex((string) stream_get_contents($target))];
+				$expected["$coding, $how"] = [$count, 1, bin2hex($clean)];
+			}
+		}
+		// A record of each table was three hundred times the segment, over half a megabyte
+		// here; what is held is the segment in hand, and what a scrub holds of any file.
+		self::assertLessThan(64 * strlen($segment), $peak);
+		self::assertSame($expected, $found);
+	}
+
+	public function testAJumbfBoxIsPutTogetherFromTheSegmentsWhereTheyLie()
+	{
+		// The fragments of every box were gathered as a list, joined, read into a box and
+		// written out again to be compared, so a file that is one box was held four times
+		// over beside itself while it was opened.  A box is joined from the bytes of the
+		// file, one box at a time, and read: the box in hand, and the box as it is kept.
+		$box = pack('N', 8 + 2000000) . 'json' . str_repeat('j', 2000000);
+		$box = pack('N', 8 + 25 + strlen($box)) . 'jumb' . pack('N', 25) . 'jumd' . str_repeat("\x11", 16) . "\0" . $box;
+		$segments = '';
+		foreach (str_split(substr($box, 8), 60000) as $index => $fragment) {
+			$segments .= "\xFF\xEB" . pack('n', 2 + 16 + strlen($fragment)) . 'JP' . pack('nN', 1, $index + 1) . substr($box, 0, 8) . $fragment;
+		}
+		$file = $this->jpeg($segments);
+		TJPEG::fromString($this->jpeg(''));   // the classes a read loads, before memory is measured
+		memory_reset_peak_usage();
+		$held = memory_get_usage();
+		$jpeg = TJPEG::fromString($file);
+		$peak = memory_get_peak_usage() - $held;
+		self::assertCount(1, $jpeg->getJumbfBoxes());
+		self::assertSame(2000000, strlen((string) $jpeg->getJumbfBoxes()[0]->getContentData()));
+		self::assertSame($file, $jpeg->toBinary());
+		self::assertLessThan(3 * strlen($file), $peak);
 	}
 
 	// ---- reads are bounded by what the stream holds -----------------------------------
@@ -952,6 +1154,98 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		$file = TBMFF::fromString($ftyp . $full('meta', $handler . $full('iinf', pack('n', 0xFFFF) . $entries)) . $box('mdat', 'picture bytes'));
 		self::assertCount(1, $file->getItems(), 'an entry that repeats an id describes nothing');
 		self::assertSame([], $file->getBox(TBMFF::MetaBox)?->getChild(TBMFF::ItemInfoBox)?->getChildren());
+	}
+
+	public function testTheExtentsOfAnItemThatNameTheSameBytesAreNotReadOverAndOver()
+	{
+		// An item is what its extents hold, in turn, and every extent may name the whole
+		// file: two hundred of them in a file of a megabyte would be read as two hundred
+		// megabytes.  What they reach together is held to what the file holds, and past
+		// that the item reads as none; extents in the item data box alike.
+		$box = [ContainerFixtures::class, 'box'];
+		$full = [ContainerFixtures::class, 'fullBox'];
+		$ftyp = $box('ftyp', 'heic' . pack('N', 0) . 'mif1heic');
+		$handler = $box('hdlr', str_repeat("\0", 8) . 'pict' . str_repeat("\0", 12));
+		$entries = $full('iinf', pack('n', 2) . $full('infe', pack('nn', 1, 0) . 'hvc1' . "\0", 2) . $full('infe', pack('nn', 2, 0) . 'Exif' . "\0", 2));
+		$media = str_repeat("\x11", 1 << 16);
+		$faults = [];
+		foreach ([0 => 'the file', 1 => 'the item data box'] as $method => $where) {
+			$rows = pack('nnnNn', 1, 0, 0, 0, 1) . pack('NN', 0, 16)
+				. pack('nnnNn', 2, $method, 0, 0, 200) . str_repeat(pack('NN', 0, 1 << 16), 200);
+			$bytes = $ftyp . $full('meta', $handler . $entries . $full('iloc', chr(0x44) . chr(0x40) . pack('n', 2) . $rows, 1)
+				. $box('idat', $media)) . $box('mdat', $media);
+			$file = TBMFF::fromString($bytes);
+			if ($file->getEXIF() !== null || $file->getItemData($file->getItem('Exif')) !== null) {
+				$faults[] = $where;
+			}
+		}
+		self::assertSame([], $faults);
+	}
+
+	public function testTheTablesOfATrackAreWalkedByTheirBytesAndNotByWhatTheyState()
+	{
+		// The tables that say where a track's samples lie state three counts in four
+		// bytes each: how many chunks, how many samples in each, and how many sizes.
+		// Four thousand million of any is twelve bytes of table.  The walk steps through
+		// the rows the tables hold and multiplies where every sample has one size, and of
+		// a track that stays no chunk is kept, however many it has.
+		$full = [ContainerFixtures::class, 'fullBox'];
+		$entry = [ContainerFixtures::class, 'sampleEntry'];
+		$ftyp = ContainerFixtures::box('ftyp', 'isom' . pack('N', 0) . 'isommp41');
+		// A thousand chunks of one sample: of a byte each, the first so many bytes after the last.
+		$chunks = static function (int $step, int $size): string {
+			for ($offsets = '', $i = 0; $i < 1000; $i++) {
+				$offsets .= pack('N', 32 + $step * $i);
+			}
+			return ContainerFixtures::fullBox('stco', pack('N', 1000) . $offsets) . ContainerFixtures::fullBox('stsc', pack('NNNN', 1, 1, 1, 1)) . ContainerFixtures::fullBox('stsz', pack('NN', $size, 1000));
+		};
+		$movie = static fn (string $media, string $pictures, string $telemetry, string $more = ''): string => $ftyp . ContainerFixtures::box('mdat', $media)
+			. ContainerFixtures::box('moov', $full('mvhd', str_repeat("\0", 96))
+				. ContainerFixtures::track(1, 'vide', $entry('avc1'), $pictures, $more) . ContainerFixtures::track(2, 'meta', $entry('gpmd'), $telemetry));
+		$frames = str_repeat("\x11", 1000);
+		$stated = [
+			'chunks' => $full('stco', pack('NN', 0xFFFFFFFF, 1032)) . $full('stsc', pack('NNNN', 1, 1, 1, 1)) . $full('stsz', pack('NNN', 0, 1, 11)),
+			'samples of one size in a chunk' => $full('stco', pack('NN', 1, 1032)) . $full('stsc', pack('NNNN', 1, 1, 0xFFFFFFFF, 1)) . $full('stsz', pack('NN', 1, 0xFFFFFFFF)),
+			'samples of a size each in a chunk' => $full('stco', pack('NN', 1, 1032)) . $full('stsc', pack('NNNN', 1, 1, 0xFFFFFFFF, 1)) . $full('stsz', pack('NNN', 0, 0xFFFFFFFF, 11)),
+		];
+		$faults = [];
+		foreach ($stated as $what => $tables) {
+			$file = TBMFF::fromString($bytes = $movie($frames . "SECRET-gps\0", $chunks(1, 1), $tables));
+			if (!isset($file->getUnreadData()[TBMFF::UnlocatedTracks]) || $file->clearPrivateData() !== 0 || $file->toBinary() !== $bytes) {
+				$faults[] = $what;
+			}
+		}
+		self::assertSame([], $faults);
+
+		// Chunks may name the same bytes any number of times, and are joined before one
+		// list is held against another.  Held each against each, eight thousand chunks
+		// that were the whole of the media data against eight thousand of a byte took 25
+		// seconds, and the other way about more than a gibibyte; a thousand of each are
+		// here to be joined.
+		$zeroed = [];
+		foreach ([[$chunks(0, 2000), $chunks(2, 1)], [$chunks(2, 1), $chunks(0, 2000)]] as [$pictures, $telemetry]) {
+			$file = TBMFF::fromString($movie(str_repeat("\x11", 2000), $pictures, $telemetry));
+			$file->clearPrivateData(TPrivacyCategory::Location);
+			$zeroed[] = substr_count(substr($file->toBinary(), 32, 2000), "\x11\0");
+		}
+		self::assertSame([0, 1000], $zeroed, 'bytes the pictures name too stay, and the rest of the track is zeros');
+
+		// The references a track makes to a track that goes are written where they lie:
+		// forty thousand of them, each copied with the rest to be changed, were the
+		// square of half a megabyte.
+		$references = ContainerFixtures::box('tref', str_repeat(ContainerFixtures::box('cdsc', pack('N', 2)), 40000));
+		$file = TBMFF::fromString($movie("KEEP-frame\0SECRET-gps\0", ContainerFixtures::sampleTables([32 => [11]]), ContainerFixtures::sampleTables([43 => [11]]), $references));
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Location));
+		self::assertSame([0, 1], [substr_count($file->toBinary(), 'cdsc'), substr_count($file->toBinary(), 'KEEP-frame')]);
+
+		// Runs of chunks are as many as the table holds, whatever it states.  And under
+		// the ceiling of a small process the thousand chunks of the video are gone
+		// through and not held: the one chunk of the track that goes is all that is.
+		$bytes = $movie($frames . "SECRET-gps\0", $chunks(1, 1), $full('stco', pack('NN', 1, 1032)) . $full('stsc', pack('NNNN', 0xFFFFFFFF, 1, 1, 1)) . $full('stsz', pack('NNN', 0, 1, 11)));
+		TImageFile::setMaxParts(100);
+		$file = TBMFF::fromString($bytes);
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Location));
+		self::assertStringEndsWith($frames . str_repeat("\0", 11), substr($file->toBinary(), 0, 1043));
 	}
 
 	public function testAPacketWithNoTrailerIsLookedForOnce()
@@ -1143,6 +1437,36 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 			self::assertStringNotContainsString('JUNK', $out);
 			self::assertSame(strlen($bytes) - 300 * strlen($chunk('vndr', 'SECRET-a')), strlen($out));
 		}
+	}
+
+	public function testTheChunksOfAnAviHeaderArePlacedInOnePass()
+	{
+		// A chunk of the header that goes is found again in its list when it is removed,
+		// since removing another kind first may have moved it.  Each was searched for
+		// through the whole list: twenty-eight thousand chunks of unknown purpose, in a
+		// header of 280 kilobytes, held a scrub for seconds.  A list is gone through once
+		// for all of them, so it is asked for its chunks no more often for many than for few.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$file = static function (int $count) use ($chunk): string {
+			$stream = $chunk('LIST', 'strl' . $chunk('strh', str_repeat("\0", 56)) . str_repeat($chunk('vndr', 'SECRET-b') . $chunk('dmlh', pack('V', 1) . 'SECRET-c'), $count));
+			$header = $chunk('avih', pack('V14', 40000, 0, 0, 0x10, 12, 0, 1, 0, 320, 240, 0, 0, 0, 0)) . $stream
+				. str_repeat($chunk('vndr', 'SECRET-a') . $chunk('JUNK', 'SECRET-d'), $count) . $chunk('LIST', 'vndrSECRET-e');
+			$body = 'AVI ' . $chunk('LIST', 'hdrl' . $header) . $chunk('LIST', 'movi' . $chunk('00dc', str_repeat("\x11", 64))) . $chunk('idx1', '00dc' . pack('V3', 0x10, 0, 64));
+			return 'RIFF' . pack('V', strlen($body)) . $body;
+		};
+		$asked = [];
+		foreach ([3, 100] as $count) {
+			$bytes = $file($count);
+			$avi = TAviOfCountingLists::fromString($bytes);
+			TCountingRiffList::$asked = 0;
+			self::assertSame(4, $avi->clearPrivateData(), 'four kinds of them: chunks of unknown purpose, padding that holds data, bytes after the end of a chunk, and a list');
+			$asked[] = TCountingRiffList::$asked;
+			$out = $avi->toBinary();
+			self::assertStringNotContainsString('SECRET', $out);
+			self::assertSame([strlen($bytes), strpos($bytes, 'movi')], [strlen($out), strpos($out, 'movi')], 'the header keeps its length, and the media its place');
+			self::assertSame([], TAVI::fromString($out)->getUnreadData());
+		}
+		self::assertSame($asked[0], $asked[1], 'no list is asked for its chunks once for each of them');
 	}
 
 	public function testASizeTableIsGoneThroughOnceForAWrite()
@@ -1414,4 +1738,35 @@ class TCountingAVI extends TAVI
 		$this->classified++;
 		return parent::classifyUnreadChunks();
 	}
+}
+
+/**
+ * A RIFF list that counts how often a list is asked for its chunks.
+ */
+class TCountingRiffList extends TRIFFList
+{
+	public const RiffClass = TRiffOfCountingLists::class;
+
+	/** @var int The times a list was asked for its chunks. */
+	public static int $asked = 0;
+
+	public function getChunks(): array
+	{
+		self::$asked++;
+		return parent::getChunks();
+	}
+}
+
+/** A RIFF container whose lists are {@see TCountingRiffList}s. */
+class TRiffOfCountingLists extends TRIFF
+{
+	public const ListClass = TCountingRiffList::class;
+}
+
+/** An AVI whose lists are {@see TCountingRiffList}s. */
+class TAviOfCountingLists extends TAVI
+{
+	public const RiffClass = TRiffOfCountingLists::class;
+
+	public const ListClass = TCountingRiffList::class;
 }

@@ -13,6 +13,7 @@ use Prado\IO\Image\Meta\TJFIF;
 use Prado\IO\Image\Meta\TJFXX;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
+use Prado\IO\Image\TTIFF;
 
 class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 {
@@ -167,6 +168,63 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		imagefilledrectangle($im, 2, 0, 3, 1, imagecolorallocate($im, 255, 255, 255));
 		$mono = TImageGraphics::monoPixels($im, false);
 		self::assertSame("\x00\x00\x01\x01\x00\x00\x01\x01", $mono);
+	}
+
+	public function testAFlatPageIsReducedByGdToTheLevelOfItsColor()
+	{
+		// GD reduces a flat picture to one color, and that color was taken as black for
+		// being the closest there was to black: a white page came out black.  The colors
+		// are told apart by their brightness, as ImageMagick's levels are.
+		$flat = static function (int $red, int $green, int $blue): \GdImage {
+			$image = imagecreatetruecolor(5, 3);
+			imagefilledrectangle($image, 0, 0, 4, 2, imagecolorallocate($image, $red, $green, $blue));
+			return $image;
+		};
+		$seen = [];
+		foreach (['white' => [255, 255, 255], 'black' => [0, 0, 0], 'light' => [200, 220, 180], 'dark' => [40, 20, 60]] as $name => $color) {
+			$seen[$name] = bin2hex(TImageGraphics::monoPixels($flat(...$color), false));
+		}
+		$white = str_repeat('01', 15);
+		$black = str_repeat('00', 15);
+		self::assertSame(['white' => $white, 'black' => $black, 'light' => $white, 'dark' => $black], $seen);
+
+		// And a fax-coded TIFF of a white page is a white page.
+		$tiff = TTIFF::fromString(TTIFF::fromImage($flat(255, 255, 255), TTIFF::CompressionGroup4)->toBinary());
+		self::assertSame(str_repeat('ffffff', 15), bin2hex(TImageGraphics::rgbPixels($tiff->getImage())));
+	}
+
+	public function testAFlatPictureIsReducedAndQuantizedAlikeByBothLibraries()
+	{
+		TestGraphics::requireLibrary();
+		// Quantized to two grays, a picture of one color came out of ImageMagick as one
+		// level that had nothing to do with its own (a gray of 81 was white, and so was a
+		// green under half bright), while GD shifted its one color by a few levels either
+		// way, so a gray of 128 was black.  Both now take that one color's brightness from
+		// the picture, and give it back unshifted as the color of the palette.
+		$colors = ['81' => [81, 81, 81], '127' => [127, 127, 127], '128' => [128, 128, 128], 'green' => [10, 200, 30], 'light' => [200, 220, 180], 'dark' => [40, 20, 60], 'white' => [255, 255, 255], 'black' => [0, 0, 0]];
+		$expected = ['81' => '00', '127' => '00', '128' => '01', 'green' => '00', 'light' => '01', 'dark' => '00', 'white' => '01', 'black' => '00'];
+		$seen = [];
+		foreach (array_filter([TImageGraphicsMode::GD => TImageGraphics::hasGd(), TImageGraphicsMode::Imagick => TImageGraphics::hasImagick()]) as $mode => $loaded) {
+			foreach ($colors as $name => $color) {
+				$image = TImageGraphics::fromRgbPixels(str_repeat(pack('C3', ...$color), 15), 5, 3, $mode);
+				[$palette, $pixels] = TImageGraphics::paletteQuantize($image);
+				$used = array_unique(array_map(static fn (string $index): string => bin2hex(substr($palette, ord($index) * 3, 3)), str_split($pixels)));
+				$seen[$mode][$name] = [array_unique(str_split(bin2hex(TImageGraphics::monoPixels($image, false)), 2)), $used];
+			}
+			$want = [];
+			foreach ($colors as $name => $color) {
+				$want[$name] = [[$expected[$name]], [bin2hex(pack('C3', ...$color))]];
+			}
+			self::assertSame($want, $seen[$mode], $mode);
+		}
+
+		// A picture GD holds as a palette is matched as the truecolor picture it shows.
+		if (TImageGraphics::hasGd()) {
+			$indexed = imagecreate(5, 3);
+			imagecolorallocate($indexed, 128, 128, 128);
+			[$palette, $pixels] = TImageGraphics::paletteQuantize($indexed);
+			self::assertSame([str_repeat('01', 15), '808080'], [bin2hex(TImageGraphics::monoPixels($indexed, false)), bin2hex(substr($palette, ord($pixels[0]) * 3, 3))]);
+		}
 	}
 
 	public function testPaletteQuantizeGd()
@@ -706,6 +764,30 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(str_repeat("\x01", 6), TImageGraphics::monoPixels($white, false));
 	}
 
+	public function testImagickHandsOutTheColorsOfASeparatedPictureAsRedGreenAndBlue()
+	{
+		$this->requireImagick();
+		// ImageMagick hands out the channels an image holds under the names they are asked
+		// by: the cyan, magenta and yellow of a CMYK picture came out as its red, green and
+		// blue, and its quantizing goes back to the colorspace it began in.
+		$separated = new \Imagick();
+		$separated->newImage(4, 2, new \ImagickPixel('rgb(200,30,30)'));
+		$separated->transformImageColorspace(\Imagick::COLORSPACE_CMYK);
+		[$palette, $pixels] = TImageGraphics::paletteQuantize($separated);
+		$page = TImageGraphics::fromRgbPixels(str_repeat("\x00\x00\x00\x00\x00\x00\xFF\xFF\xFF\xFF\xFF\xFF", 2), 4, 2, TImageGraphicsMode::Imagick);
+		$page->transformImageColorspace(\Imagick::COLORSPACE_CMYK);
+		$found = [
+			'rgb' => substr(TImageGraphics::rgbPixels($separated), 0, 3),
+			'palette' => substr($palette, ord($pixels[0]) * 3, 3),
+			'mono' => bin2hex(TImageGraphics::monoPixels($page, false)),
+			'colorspace' => $separated->getImageColorspace(),
+		];
+		$this->assertNearColor([200, 30, 30], $found['rgb'], 'rgbPixels');
+		$this->assertNearColor([200, 30, 30], $found['palette'], 'paletteQuantize');
+		self::assertSame('0000010100000101', $found['mono'], 'black is black and white is white');
+		self::assertSame(\Imagick::COLORSPACE_CMYK, $found['colorspace'], 'the picture given is left as it was');
+	}
+
 	public function testPaletteQuantizeImagick()
 	{
 		$this->requireImagick();
@@ -852,6 +934,50 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		self::assertFalse(TImageGraphics::decode('not an image', TImageGraphicsMode::Imagick));
 		// The library asked on its own answers the same of them.
 		self::assertFalse(TImageGraphics::getLibrary(TImageGraphicsMode::Imagick)->decode('not an image'));
+	}
+
+	public function testImagickIsGivenOnlyTheFormatsItIsNamedFor()
+	{
+		$this->requireImagick();
+		// Left to choose, ImageMagick reads bytes by whatever coder or delegate its build has
+		// for what they say they are: SVG, whose references name other files and addresses,
+		// among them.  Bytes of no format the library decodes are not given to it, and those
+		// of one are read by that format's coder alone.
+		$svg = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7"/></svg>';
+		$png = TImageGraphics::encode(TImageGraphics::fromRgbPixels(str_repeat("\x0A\x78\xC8", 6), 3, 2, TImageGraphicsMode::Imagick), IImageGraphicsLibrary::FormatPng);
+		$frame = new \Imagick();
+		$frame->newImage(2, 2, 'red', 'gif');
+		$gif = $frame->getImageBlob();
+		$cases = [
+			'svg' => $svg,
+			'svg after a PNG signature' => "\x89PNG\r\n\x1A\n" . $svg,
+			'svg after a JPEG marker' => "\xFF\xD8\xFF" . $svg,
+			'png' => (string) $png,
+			'gif' => $gif,
+		];
+		$library = TImageGraphics::getLibrary(TImageGraphicsMode::Imagick);
+		$seen = [];
+		foreach ($cases as $name => $bytes) {
+			$decoded = $library->decode($bytes);
+			$seen[$name] = [$library->getEncodedSize($bytes), $decoded === false ? false : $decoded->getImageFormat()];
+		}
+		self::assertSame([
+			'svg' => [null, false],
+			'svg after a PNG signature' => [null, false],
+			'svg after a JPEG marker' => [null, false],
+			'png' => [[3, 2], 'PNG'],
+			'gif' => [[2, 2], 'GIF'],
+		], $seen);
+		self::assertSame(['JPEG', 'PNG', 'GIF', 'WEBP'], array_keys(TImageGraphicsImagick::DecodedFormats));
+
+		// A subclass names the formats it has read, and no others.
+		$ppm = "P6\n3 2\n255\n" . str_repeat("\x0A\x78\xC8", 6);
+		self::assertNull($library->getEncodedSize($ppm));
+		$other = new class () extends TImageGraphicsImagick {
+			public const DecodedFormats = ['PPM' => '/^P6\s/'];
+		};
+		self::assertSame([3, 2], $other->getEncodedSize($ppm));
+		self::assertNull($other->getEncodedSize((string) $png), 'nor is a format it does not name');
 	}
 
 	public function testImagickPassesARasterInBands()

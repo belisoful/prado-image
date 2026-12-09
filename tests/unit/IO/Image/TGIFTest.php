@@ -773,7 +773,7 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		self::assertNotSame($plain->getLzwData(), $interlaced->getLzwData());
 		self::assertSame(
 			TGIFFrame::interlace($plain->getPixels(), 8, 8),
-			TGIFLZWCompressor::decompress($interlaced->getLzwData(), $interlaced->getMinCodeSize()),
+			TGIFLZWCompressor::decompress($interlaced->getLzwData(), 0, $interlaced->getMinCodeSize()),
 		);
 
 		// And the rows still read back as the colors they were drawn with.
@@ -1340,7 +1340,8 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		// Written before an image, the control that was the last block of the file is read as that image's.
 		$read = TGIF::fromString($gif->toBinary());
 		self::assertSame(4, $read->getFrame(0)->getDelayTime());
-		self::assertSame(['graphic control extensions with no image', 'plain text extensions'], array_keys($read->getUnreadData()));
+		// The new picture is drawn in one of the four colors, and the others are no picture's.
+		self::assertSame(['graphic control extensions with no image', 'plain text extensions', 'colors no pixel uses'], array_keys($read->getUnreadData()));
 		self::assertStringStartsWith('2 extensions, ', $read->getUnreadData()['graphic control extensions with no image']);
 	}
 
@@ -1447,7 +1448,9 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, $gif->getFrame(0)->getMinCodeSize());
 		self::assertSame($bytes, $gif->toBinary());
 		self::assertSame("\x00\x01\x01\x00", $gif->getFrame(0)->getPixels());
-		self::assertSame([], $gif->getUnreadData());
+		// Codes of one bit name two colors, and the other two of the table are none of the picture's.
+		self::assertSame(['colors no pixel uses'], array_keys($gif->getUnreadData()));
+		self::assertSame([0, 1], $gif->getFrame(0)->getUsedIndexes());
 
 		// A size no decoder reads is no picture's, and the file is refused as data is.
 		foreach ([0, 9, 200] as $size) {
