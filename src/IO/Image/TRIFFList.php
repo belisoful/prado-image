@@ -23,9 +23,12 @@ use Prado\Exceptions\TInvalidDataTypeException;
  *
  * The children are **materialized on demand** — a list nobody looks into keeps its payload
  * exactly as it was read.  Once they are materialized the payload is always recomposed
- * from them, so a child edited in place is never lost to a stale copy; recomposition is
- * byte-faithful because the walker hands back any trailing bytes that are not a whole
- * chunk and {@see getData()} re-appends them.
+ * from them, so a child edited in place is never lost to a stale copy, and the payload is
+ * let go: held beside its children, every list read was held twice, and a file whose
+ * header lists were large stood at six times its length.  Recomposition is byte-faithful
+ * because the walker hands back any trailing bytes that are not a whole chunk and
+ * {@see getData()} re-appends them, and a last child the list held less of than it states
+ * states what it stated while it is still the last ({@see TRIFF::statedLength()}).
  *
  * A **deferred** list (one {@see TRIFF::fromStreamLazy()} was told to keep as a range into
  * its source, such as AVI's multi-gigabyte `LIST movi`) is deliberately not one of these:
@@ -63,14 +66,26 @@ class TRIFFList extends TImageChunk
 	/** @var ?TImageChunk The last child as it was read, where its length is odd and the list ended on it unpadded. */
 	private ?TImageChunk $_unpadded = null;
 
+	/**
+	 * @var ?array{0: TImageChunk, 1: int, 2: int} The last child as it was read, where it
+	 *   states more than the list holds of it: the child, the size it states and the bytes it held.
+	 */
+	private ?array $_cutShort = null;
+
 	/** @var bool Whether the container's sizes are big-endian, as an `RIFX` container's are. */
 	private bool $_bigEndian = false;
 
-	/** @var int The chunks counted in the walk this list was found by; shared with it by reference. */
-	private int $_partCount = 0;
+	/**
+	 * @var int The chunks counted in the walk this list was found by; shared with it by
+	 *   reference.  The property states no type on purpose, and neither does the next: PHP
+	 *   checks a value assigned through a reference against every typed property the
+	 *   reference is bound to, so with a type here each chunk counted cost a check for
+	 *   every list the walk had found -- the square of the lists a file holds.
+	 */
+	private $_partCount = 0;
 
 	/** @var ?int The length of the data that walk covers, or null when this list is a walk of its own. */
-	private ?int $_partBytes = null;
+	private $_partBytes;
 
 	/** @var ?int The length of the source that walk was a lazy read of, or null when it read the whole. */
 	private ?int $_partLength = null;
@@ -89,6 +104,17 @@ class TRIFFList extends TImageChunk
 		$this->_depth = $depth;
 		$this->_bigEndian = $bigEndian;
 		parent::__construct($type, $size, $offset, $data);
+	}
+
+	/**
+	 * Tells whether the children have been read out of the payload.  Until they are, the
+	 * payload is held as it was read and {@see getData()} hands it back without composing
+	 * anything; after, it is composed from them on every ask.
+	 * @return bool Whether the children are materialized.
+	 */
+	public function getIsMaterialized(): bool
+	{
+		return $this->_children !== null;
 	}
 
 	/**
@@ -166,8 +192,10 @@ class TRIFFList extends TImageChunk
 			$payload = parent::getData();
 			$this->_listType = substr($payload, 0, 4);
 			$this->_partBytes ??= strlen($payload);
-			[$this->_children, $this->_remainder] = static::RiffClass::parseChunks($payload, 4, strlen($payload), $this->getOffset(), $this->_depth + 1, $this->_bigEndian, [], $this->_partCount, $this->_partBytes, $this->_partLength);
+			[$this->_children, $this->_remainder, $this->_cutShort] = static::RiffClass::parseChunks($payload, 4, strlen($payload), $this->getOffset(), $this->_depth + 1, $this->_bigEndian, [], $this->_partCount, $this->_partBytes, $this->_partLength);
 			$this->_unpadded = static::RiffClass::findUnpadded($this->_children, $this->getOffset() + strlen($payload));
+			// The children hold the bytes now, and the payload is recomposed from them.
+			parent::setData('');
 		}
 		return $this->_children;
 	}
@@ -284,21 +312,56 @@ class TRIFFList extends TImageChunk
 	 */
 	public function getData(): string
 	{
+		return $this->_children === null ? parent::getData() : implode('', $this->toParts());
+	}
+
+	/**
+	 * Returns the payload as the pieces it is held in, for a writer that joins the whole
+	 * file once: the stored bytes while the children are untouched, otherwise the list
+	 * type, the header and the pieces of each child -- a list's own, gone into in the same
+	 * way -- and any trailing bytes the walker could not read as a whole chunk.  Joined,
+	 * they are {@see getData()}.
+	 * @return array<int, string> The pieces, in order.
+	 */
+	public function toParts(): array
+	{
 		if ($this->_children === null) {
-			return parent::getData();
+			return [parent::getData()];
 		}
 		$parts = [$this->_listType];
 		$last = end($this->_children);
 		foreach ($this->_children as $chunk) {
-			$data = $chunk->getData();
-			$parts[] = $chunk->getType() . TRIFF::packSize(strlen($data), $this->_bigEndian);
-			$parts[] = $data;
+			$held = $chunk->getHeldSize();
+			$parts[] = $chunk->getType() . TRIFF::packSize(static::RiffClass::statedLength($chunk, $held, $this->_children, $this->_cutShort), $this->_bigEndian);
+			foreach ($chunk instanceof self ? $chunk->toParts() : [$chunk->getData()] as $part) {
+				$parts[] = $part;
+			}
 			// Padded to an even length, but for the last child where the list was read
 			// ending on it unpadded: a list that was only read is written as it was.
-			$parts[] = str_repeat("\0", $chunk === $last && $chunk === $this->_unpadded ? 0 : strlen($data) & 1);
+			$parts[] = str_repeat("\0", $chunk === $last && $chunk === $this->_unpadded ? 0 : $held & 1);
 		}
 		$parts[] = $this->_remainder;
-		return implode('', $parts);
+		return $parts;
+	}
+
+	/**
+	 * Returns the length of the payload, measured and not composed: the stored bytes while
+	 * the children are untouched, otherwise what {@see getData()} would join, worked out
+	 * from the lengths of the children.
+	 * @return int The length in bytes.
+	 */
+	public function getHeldSize(): int
+	{
+		if ($this->_children === null) {
+			return parent::getHeldSize();
+		}
+		$length = strlen($this->_listType) + strlen($this->_remainder);
+		$last = end($this->_children);
+		foreach ($this->_children as $chunk) {
+			$held = $chunk->getHeldSize();
+			$length += 8 + $held + ($chunk === $last && $chunk === $this->_unpadded ? 0 : $held & 1);
+		}
+		return $length;
 	}
 
 	/**
@@ -308,7 +371,7 @@ class TRIFFList extends TImageChunk
 	 */
 	public function getSize(): int
 	{
-		return $this->_children === null ? parent::getSize() : strlen($this->getData());
+		return $this->_children === null ? parent::getSize() : $this->getHeldSize();
 	}
 
 	/**
@@ -321,6 +384,7 @@ class TRIFFList extends TImageChunk
 		$this->_children = null;
 		$this->_remainder = '';
 		$this->_unpadded = null;
+		$this->_cutShort = null;
 		$this->_listType = substr($value, 0, 4);
 		parent::setData($value);
 	}

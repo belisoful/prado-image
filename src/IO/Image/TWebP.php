@@ -12,6 +12,7 @@ namespace Prado\IO\Image;
 
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TIOException;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\TStream;
 use Prado\Prado;
@@ -673,11 +674,7 @@ class TWebP extends TImageFile
 		foreach (array_keys($found) as $name) {
 			$found[$name][2] = function () use ($chunk, $parsed): void {
 				$parsed?->removeUnknownData();
-				if ($parsed === null || $parsed->getTagSignatures() === []) {
-					$this->dropChunks([$chunk]);   // no profile, or one that describes no color
-					return;
-				}
-				$chunk->setData($parsed->toBinary());
+				$this->writeProfileChunk($chunk, $parsed);
 			};
 		}
 		$excess = $parsed === null ? 0 : strlen($profile) - self::profileLength($profile);
@@ -691,6 +688,32 @@ class TWebP extends TImageFile
 			];
 		}
 		return $found;
+	}
+
+	/**
+	 * Writes a color profile a scrub has cleaned into the `ICCP` chunk it was read from
+	 * ({@see writeProfileChunk()}).
+	 * @param TICCProfile $profile The profile, as cleaned.
+	 */
+	protected function writeCleanedProfile(TICCProfile $profile): void
+	{
+		$this->writeProfileChunk($this->_riff->getChunk(TRIFFChunkType::ICCProfile), $profile);
+	}
+
+	/**
+	 * Writes a color profile into an `ICCP` chunk, which stays the chunk it is to whatever
+	 * else a scrub found in it.  Bytes that are no profile, or a profile left with no tag,
+	 * describe no color, and go with their chunk.
+	 * @param TImageChunk $chunk The chunk.
+	 * @param ?TICCProfile $profile The profile, or null where the chunk holds none.
+	 */
+	private function writeProfileChunk(TImageChunk $chunk, ?TICCProfile $profile): void
+	{
+		if ($profile === null || $profile->getTagSignatures() === []) {
+			$this->dropChunks([$chunk]);
+			return;
+		}
+		$chunk->setData($profile->toBinary());
 	}
 
 	/**

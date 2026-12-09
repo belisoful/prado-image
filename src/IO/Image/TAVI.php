@@ -88,6 +88,9 @@ class TAVI extends TImageFile
 	/** The bytes of one `idx1` entry: a chunk id, flags, an offset and a length. */
 	public const IndexEntryLength = 16;
 
+	/** The bytes of a `BITMAPINFOHEADER`, the least a video stream's format chunk opens with. */
+	public const BitmapHeaderLength = 40;
+
 	/** The bytes of a `MainAVIHeader`, whose last two fields are the frame dimensions. */
 	public const MainHeaderLength = 40;
 
@@ -108,52 +111,10 @@ class TAVI extends TImageFile
 	public const InfoTechnician = 'ITCH';
 
 	/**
-	 * The INFO tags each {@see TPrivacyCategory} removes.  Only identifying fields are
-	 * listed: what the file says about the picture (dimensions, rates, stream formats)
-	 * is never touched, so a scrubbed AVI is still a playable video.
+	 * @var class-string<TRIFFTags> The class that says what a scrub makes of the tags of the
+	 *   `INFO` and `exif` lists.  A subclass names its own here to have that used instead.
 	 */
-	protected const PrivacyInfoTags = [
-		TPrivacyCategory::Location => ['IARL'],   // where the original is archived
-		TPrivacyCategory::Author => [
-			self::InfoArtist, self::InfoCopyright, self::InfoEngineer,
-			self::InfoTechnician, self::InfoSource, self::InfoProduct,
-			'ICMS',   // who commissioned it
-		],
-		TPrivacyCategory::Description => [
-			self::InfoName, self::InfoComment, self::InfoKeywords,
-			self::InfoSubject, self::InfoGenre,
-			'IMED', 'ISRF',   // the medium and the form of the original
-		],
-		TPrivacyCategory::Timestamp => [self::InfoCreationDate, TRIFFChunkType::DigitizationTime, 'ISMP'],
-		TPrivacyCategory::Software => [self::InfoSoftware],
-	];
-
-	/** @var string[] The INFO tags that describe the picture and stay through a scrub: its cropping, dimensions, resolution, lightness, palette, sharpness and language. */
-	protected const KeptInfoTags = ['ICRP', 'IDIM', 'IDPI', 'ILGT', 'ILNG', 'IPLT', 'ISHP'];
-
-	/**
-	 * The fields of a `LIST exif` list each {@see TPrivacyCategory} removes: the Exif
-	 * fields a camera writes into a movie, each a chunk named for its field.
-	 */
-	protected const PrivacyExifTags = [
-		TPrivacyCategory::Description => ['erel', 'eucm'],   // the related sound file, the user comment
-		TPrivacyCategory::CameraModel => ['ecor', 'emdl'],   // the maker, the model
-		TPrivacyCategory::Timestamp => ['etim'],
-		TPrivacyCategory::MakerNote => ['emnt'],
-	];
-
-	/** @var string[] The fields of a `LIST exif` list that stay through a scrub: the version of Exif. */
-	protected const KeptExifTags = ['ever'];
-
-	/**
-	 * @var array<string, array{0: array<int, string[]>, 1: string[]}> The lists of tags a
-	 *   scrub goes through, by list type: what each category removes of it, and what is
-	 *   kept.  A tag in neither is of unknown purpose.
-	 */
-	protected const TagLists = [
-		TRIFFChunkType::InfoList => [self::PrivacyInfoTags, self::KeptInfoTags],
-		TRIFFChunkType::ExifList => [self::PrivacyExifTags, self::KeptExifTags],
-	];
+	public const TagsClass = TRIFFTags::class;
 
 	/** How much of media left in its source is read at a time to go through the headers of its chunks. */
 	public const HeaderWindow = 4096;
@@ -195,11 +156,38 @@ class TAVI extends TImageFile
 	/** @var string The list type of the lists a media list groups its chunks in. */
 	public const RecordList = 'rec ';
 
+	/** @var string What the chunks of the media named for a stream the header has no list for are called where they are reported. */
+	public const UnlistedMedia = 'media of streams the header does not list';
+
+	/**
+	 * The two characters that name a stream in the id of a chunk of the media, as a
+	 * pattern: two hex digits, as Video for Windows writes them, or FFmpeg's tens and
+	 * units, whose tens past nine are the characters after `9` ({@see streamDigits()}).
+	 */
+	public const StreamPattern = '(?:[0-9A-Fa-f]{2}|[:-I][0-9])';
+
+	/**
+	 * @var array<string, string[]> What the two characters after the digits of a chunk of
+	 *   the media are, by the kind of its stream: a video stream's chunks are frames
+	 *   (`db` uncompressed, `dc` compressed), changes of its palette (`pc`) and the
+	 *   subtitles a widely used writer keeps in a stream of that kind (`sb`); a sound
+	 *   stream's are sound (`wb`); a text stream's are text (`tx`, `sb`).  The standard index
+	 *   of OpenDML is any stream's.  A stream of a kind not named here may hold any.
+	 */
+	public const StreamChunkCodes = [
+		'vids' => ['db', 'dc', 'pc', 'sb'],
+		'auds' => ['wb'],
+		'txts' => ['tx', 'sb'],
+	];
+
 	/** @var ?TRIFF The underlying RIFF container, or null before a parse. */
 	private ?TRIFF $_riff = null;
 
 	/** @var bool Whether a scrub removes the data a stream holds for its codec. */
 	private bool $_removeStreamData = false;
+
+	/** @var bool Whether a scrub removes the media of a stream the header has no list for. */
+	private bool $_removeUnlistedMedia = false;
 
 	/** @var ?int The total frame count from the main header. */
 	private ?int $_totalFrames = null;
@@ -572,10 +560,23 @@ class TAVI extends TImageFile
 	private array $_window = [null, 0, ''];
 
 	/**
-	 * @var ?int How many streams the movie has, for the walk of its media under way
-	 *   ({@see findStrayMedia()}); null where its header lists none.
+	 * @var array{0: ?int, 1: int, 2: array<string, true>, 3: array<int, string>, 4: array<string, true>} The streams the movie has, for
+	 *   the walk of its media under way ({@see findStrayMedia()}), as {@see findStreams()}
+	 *   gives them.
 	 */
-	private ?int $_streams = null;
+	private array $_streams = [null, 0, [], [], []];
+
+	/**
+	 * @var array{0: ?TRIFFList, 1: int, 2: bool} The media list last walked for a standard
+	 *   index ({@see holdsStandardIndex()}): the list, its length then, and the answer.
+	 */
+	private array $_standardIndex = [null, 0, false];
+
+	/**
+	 * @var array{0: int, 1: int} What the last walk of the media found of
+	 *   {@see UnlistedMedia}: how many chunks, and the bytes they hold.
+	 */
+	private array $_unlisted = [0, 0];
 
 	/**
 	 * Tells how many bytes of the file are held: all of one that was read whole, and of
@@ -661,17 +662,23 @@ class TAVI extends TImageFile
 	 * the never-move rule: it holds when **every structure that addresses the media can be
 	 * shown to survive the move**, and for an AVI that comes down to two questions.
 	 *
-	 * - Is there an OpenDML index?  `indx` super-indexes and the `ix##` chunks they point at
-	 *   hold **file-absolute** positions, so a move invalidates them.  A file carrying one is
-	 *   refused.  Only `indx` is looked for: `ix##` chunks exist only in files that also carry
-	 *   an `indx`, and finding them would mean reading the media this class never reads.
+	 * - Is there an OpenDML index anywhere?  `indx` super-indexes and the standard indexes
+	 *   they point at (`ix##`, or `##ix` as some writers name them) hold **file-absolute**
+	 *   positions, so a move invalidates them.  A file carrying one is refused: an `indx` in
+	 *   the header or in a stream's list, a standard index in the media, in a list that
+	 *   groups its chunks, or at the top level, and the further RIFF chunks of an OpenDML
+	 *   movie.  A standard index needs no super-index to address the media: a writer may
+	 *   leave the header without one, and the media moved under such an index was read from
+	 *   the wrong bytes.
 	 * - Are the `idx1` offsets relative to `movi`?  Both conventions are in the wild.  A
 	 *   relative table stays correct however far the media moves, because every entry is
 	 *   measured from the list's own start; an absolute one does not, so it is refused.
 	 *
 	 * The test compares the table's first entry against where the media list's first chunk
 	 * actually sits, which is a fact the parse already knows.  A **deferred** media list has
-	 * not been read, so nothing can be proven about it and the answer is no.
+	 * not been read, so nothing can be proven about it and the answer is no, with or without
+	 * an index.  Only the headers of the media's chunks are read for the standard indexes,
+	 * and once for the media as it is.
 	 * @return bool Whether chunks may be moved rather than fitted into the file's padding.
 	 */
 	public function getCanRearrange(): bool
@@ -679,29 +686,138 @@ class TAVI extends TImageFile
 		if ($this->getHasMovieSegments()) {
 			return false;   // the chunks after the first lie where an index says they do
 		}
-		if ($this->getRIFF()->getList(TRIFFChunkType::HeaderList)?->getChunk(TRIFFChunkType::OpenDmlIndex) !== null) {
-			return false;
-		}
-		foreach ($this->getRIFF()->getList(TRIFFChunkType::HeaderList)?->getChunks() ?? [] as $child) {
-			if ($child instanceof TRIFFList && $child->getChunk(TRIFFChunkType::OpenDmlIndex) !== null) {
-				return false;   // an OpenDML super-index inside a stream list
+		$riff = $this->getRIFF();
+		$header = $riff->getList(TRIFFChunkType::HeaderList);
+		$lists = $header === null ? [] : [$header, ...array_filter($header->getChunks(), static fn (TImageChunk $chunk): bool => $chunk instanceof TRIFFList)];
+		foreach ([...$lists, ...$this->findOuterStreamLists()] as $list) {
+			if ($list->getChunk(TRIFFChunkType::OpenDmlIndex) !== null) {
+				return false;   // an OpenDML super-index, in the header or a stream's list
 			}
 		}
-		$index = $this->getRIFF()->getChunk(TRIFFChunkType::Index);
+		foreach ($riff->getChunks() as $chunk) {
+			if (self::isStandardIndex($chunk->getType())) {
+				return false;   // a standard index outside the media addresses it all the same
+			}
+		}
+		$movi = $this->findMoviIndex();
+		$list = $movi === null ? null : $riff->getChunks()[$movi];
+		if ($list !== null && (!$list instanceof TRIFFList || $this->holdsStandardIndex($list))) {
+			return false;   // a deferred media list proves nothing
+		}
+		$index = $riff->getChunk(TRIFFChunkType::Index);
 		if ($index === null) {
 			return true;   // nothing addresses the media at all
 		}
-		$movi = $this->findMoviIndex();
-		$list = $movi === null ? null : $this->getRIFF()->getChunks()[$movi];
-		if (!$list instanceof TRIFFList || strlen($index->getData()) < self::IndexEntryLength) {
-			return false;   // a deferred or absent media list proves nothing
+		if ($list === null || strlen($index->getData()) < self::IndexEntryLength || $list->getHeldSize() < 4 + self::MinimumChunk) {
+			return false;   // an absent or empty media list proves nothing
 		}
-		$first = $list->getChunks()[0] ?? null;
-		if ($first === null) {
-			return false;
+		// The first chunk of a list that was read lies after its type: four bytes into it.
+		return (int) unpack('V', substr($index->getData(), 8, 4))[1] === 4;
+	}
+
+	/**
+	 * Finds the stream lists that lie at the top level of the file and not in the header
+	 * list: where a writer gave the header a length that ends before its last streams, they
+	 * follow it.  A player reads them as the streams they are -- the ones that stop at the
+	 * media read the chunks before it whatever list holds them -- so they are the movie's
+	 * streams here too, numbered after the header's own, and their chunks are header chunks
+	 * like any other.  Taken for lists of no known purpose, they were padding after a scrub,
+	 * and the movie had media for a stream with no header.
+	 * @return array<int, TRIFFList> The lists, in order.
+	 */
+	protected function findOuterStreamLists(): array
+	{
+		return array_values(array_filter($this->getRIFF()->getChunks(), static fn (TImageChunk $chunk): bool => $chunk instanceof TRIFFList && $chunk->getListType() === TRIFFChunkType::StreamList));
+	}
+
+	/**
+	 * Finds the movie's stream lists in the order of its streams: the ones the header list
+	 * holds, then the ones that follow it ({@see findOuterStreamLists()}).
+	 * @return array<int, TRIFFList> The lists, the first stream's first.
+	 */
+	protected function findStreamLists(): array
+	{
+		$header = $this->getRIFF()->getList(TRIFFChunkType::HeaderList);
+		$lists = array_filter($header?->getChunks() ?? [], static fn (TImageChunk $chunk): bool => $chunk instanceof TRIFFList && $chunk->getListType() === TRIFFChunkType::StreamList);
+		return [...array_values($lists), ...$this->findOuterStreamLists()];
+	}
+
+	/**
+	 * Tells whether an id is that of an OpenDML standard index: `ix` and the two digits of
+	 * its stream, or the digits first, as some writers name it.
+	 * @param string $id The four-character chunk id.
+	 * @return bool Whether it is.
+	 */
+	protected static function isStandardIndex(string $id): bool
+	{
+		return preg_match('/^(?:ix' . self::StreamPattern . '|' . self::StreamPattern . 'ix)$/D', $id) === 1;
+	}
+
+	/**
+	 * Tells whether the media list holds a standard index of OpenDML (`ix##` or `##ix`),
+	 * directly or in one of its record lists.  Such an index names the chunks of its stream
+	 * by their place in the file, so a file that holds one is not rearranged.  A list whose
+	 * children have not been read is gone through by its chunk headers where it lies, and
+	 * none of it is read into chunks: an edit of the tags of a long movie is not to cost
+	 * a part for every frame.  The answer is kept for the list at the length it holds.
+	 * @param TRIFFList $movi The media list.
+	 * @return bool Whether it holds a standard index.
+	 */
+	protected function holdsStandardIndex(TRIFFList $movi): bool
+	{
+		[$of, $length, $holds] = $this->_standardIndex;
+		$held = $movi->getHeldSize();
+		if ($of !== $movi || $length !== $held) {
+			$holds = $this->findStandardIndex($movi, false);
+			$this->_standardIndex = [$movi, $held, $holds];
 		}
-		$stored = (int) unpack('V', substr($index->getData(), 8, 4))[1];
-		return $stored === $first->getOffset() - self::MinimumChunk - $list->getOffset();
+		return $holds;
+	}
+
+	/**
+	 * Looks for a standard index among the chunks of a list, and of the record lists in it.
+	 * @param TRIFFList $list The list.
+	 * @param bool $grouped Whether the list is a record list, whose lists are not looked into.
+	 * @return bool Whether one is there.
+	 */
+	private function findStandardIndex(TRIFFList $list, bool $grouped): bool
+	{
+		if (!$list->getIsMaterialized()) {
+			return $this->findStandardIndexIn($list->getData(), 4, $grouped);
+		}
+		foreach ($list->getChunks() as $chunk) {
+			if (self::isStandardIndex($chunk->getType())
+				|| (!$grouped && $chunk instanceof TRIFFList && $chunk->getListType() === self::RecordList && $this->findStandardIndex($chunk, true))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Looks for a standard index among the chunk headers of the bytes of a list, a header
+	 * at a time, and in the record lists among them.
+	 * @param string $bytes The bytes.
+	 * @param int $at Where the first chunk header lies.
+	 * @param bool $grouped Whether the bytes are a record list's, whose lists are not looked into.
+	 * @param ?int $end Where the chunks end; null for the end of the bytes.
+	 * @return bool Whether one is there.
+	 */
+	private function findStandardIndexIn(string $bytes, int $at, bool $grouped, ?int $end = null): bool
+	{
+		$end ??= strlen($bytes);
+		$big = $this->getRIFF()->getIsBigEndian();
+		while ($at + self::MinimumChunk <= $end) {
+			$id = substr($bytes, $at, 4);
+			$held = min(TRIFF::unpackSize(substr($bytes, $at + 4, 4), $big), $end - $at - self::MinimumChunk);
+			if (self::isStandardIndex($id)
+				|| (!$grouped && $id === TRIFFChunkType::RiffList && substr($bytes, $at + 8, 4) === self::RecordList
+					&& $this->findStandardIndexIn($bytes, $at + 12, true, $at + self::MinimumChunk + $held))) {
+				return true;
+			}
+			$at += self::MinimumChunk + $held + ($held & 1);
+		}
+		return false;
 	}
 
 	/**
@@ -839,7 +955,9 @@ class TAVI extends TImageFile
 	/**
 	 * Says whether a scrub removes the data a stream holds for its codec: the `strd` chunk
 	 * of a stream, where it does not begin as a camera's does
-	 * ({@see CameraStreamData}; that goes with the maker notes).  It does not unless this
+	 * ({@see CameraStreamData}; that goes with the maker notes), and what its `strf` chunk
+	 * holds past the header of its format ({@see formatLength()}), which is made zeros
+	 * where it lies.  It does not unless this
 	 * is asked for.  What the chunk holds is the codec's to say and nothing here reads it;
 	 * some codecs cannot play the stream without it, and a scrubbed movie is to stay one
 	 * that plays.  It may as well hold what identifies someone -- a licence, the name of a
@@ -861,12 +979,57 @@ class TAVI extends TImageFile
 	public function getStreamDataLength(): int
 	{
 		$length = 0;
-		foreach ($this->classifyHeaderChunks() as [$list, $index, $name]) {
+		foreach ($this->classifyHeaderChunks() as [$list, $index, $name, , , $kept]) {
 			if ($name === self::CodecStreamData) {
-				$length += $list->getChunks()[$index]->getHeldSize();
+				$length += $list->getChunks()[$index]->getHeldSize() - (int) $kept;
 			}
 		}
 		return $length;
+	}
+
+	/**
+	 * Tells whether a scrub removes the media of a stream the header has no list for.
+	 * @return bool Whether it does; false unless {@see setRemoveUnlistedMedia()} asked for it.
+	 */
+	public function getRemoveUnlistedMedia(): bool
+	{
+		return $this->_removeUnlistedMedia;
+	}
+
+	/**
+	 * Says whether a scrub removes the chunks of the media that are named for a stream the
+	 * header has no list for, where something else in the file says the movie has that
+	 * stream: the count of streams in the main header, an entry of the index, or an
+	 * OpenDML index in the header.  It does not unless this is asked for.  The header and
+	 * the media of such a file disagree, and nothing here can tell which is right: a writer
+	 * that left a stream's list out wrote sound or pictures an index still addresses, and
+	 * padding in their place is the stream gone, with an index that names padding.  They
+	 * may as well be bytes nothing plays, so {@see getUnreadData()} reports them as
+	 * {@see UnlistedMedia} and {@see getUnlistedMediaLength()} says how much there is.
+	 * Asked for, they are chunks that are no media like any other
+	 * ({@see StrayMediaChunks}), and a scrub of {@see TPrivacyCategory::UnknownBlock} puts
+	 * padding in their place.  A chunk named for a stream that nothing in the file says the
+	 * movie has is no media whatever is set here.
+	 * @param bool $value Whether a scrub removes them.
+	 */
+	public function setRemoveUnlistedMedia(bool $value): void
+	{
+		$this->_removeUnlistedMedia = $value;
+	}
+
+	/**
+	 * Returns how much media the file holds for streams its header has no list for, which
+	 * a scrub leaves unless {@see setRemoveUnlistedMedia()} says otherwise.  The headers of
+	 * the chunks of the media are gone through for it, as a report of unread data does.
+	 * @throws TIOException When the header or the media holds more parts
+	 *   than the part ceiling allows.
+	 * @return int The bytes of it, zero where there is none.
+	 */
+	public function getUnlistedMediaLength(): int
+	{
+		$this->findStrayMedia();
+		$this->_window = [null, 0, ''];
+		return $this->_unlisted[1];
 	}
 
 	/**
@@ -1028,8 +1191,8 @@ class TAVI extends TImageFile
 	protected function clearFormatPrivateData(int $types): int
 	{
 		$removed = 0;
-		foreach (array_keys(self::TagLists) as $listType) {
-			$removed += $this->removeTags($listType, fn (string $id): bool => ($this->tagCategory($listType, $id) & $types) !== 0);
+		foreach (array_keys(static::TagsClass::TagLists) as $listType) {
+			$removed += $this->removeTags($listType, static fn (string $id): bool => (static::TagsClass::category($listType, $id) & $types) !== 0);
 		}
 		$blanked = array_filter($this->classifyHeaderChunks(), static fn (array $found): bool => ($found[3] & $types & ~TPrivacyCategory::Unread) !== 0);
 		$this->blankHeaderChunks($blanked);
@@ -1051,31 +1214,38 @@ class TAVI extends TImageFile
 	 */
 	protected function removeTags(string $listType, callable $remove): int
 	{
-		$chunks = $this->getRIFF()->getList($listType)?->getChunks() ?? [];
-		$kept = array_values(array_filter($chunks, static fn (TImageChunk $chunk): bool => !$remove($chunk->getType())));
-		$removed = count($chunks) - count($kept);
-		if ($removed > 0) {
-			$this->placeChunk($this->findChunkIndex(TRIFFChunkType::RiffList, $listType), $kept === [] ? null : $this->makeList($listType, $kept));
-		}
-		return $removed;
+		return $this->cutTags($listType, static fn (TImageChunk $chunk): ?int => $remove($chunk->getType()) ? 0 : null);
 	}
 
 	/**
-	 * Says what a tag of a list of tags is to a scrub.
+	 * Cuts tags of the first list of a type at the top level to the bytes of each that are
+	 * kept, and removes the ones of which none are, leaving the others the chunks they are.
+	 * A list left with no tag is dropped.
 	 * @param string $listType The list type: `INFO` or `exif`.
-	 * @param int|string $id The tag's four-character id.
-	 * @return int 0 for a tag that is kept, the {@see TPrivacyCategory} flag that removes
-	 *   it, or {@see TPrivacyCategory::UnknownBlock} for one in neither list.
+	 * @param callable(TImageChunk): ?int $keep Says of a tag how many of its bytes stay:
+	 *   null for all of them, zero for none.
+	 * @return int The number of tags cut or removed.
 	 */
-	protected function tagCategory(string $listType, int|string $id): int
+	protected function cutTags(string $listType, callable $keep): int
 	{
-		[$private, $kept] = self::TagLists[$listType];
-		foreach ($private as $category => $ids) {
-			if (in_array((string) $id, $ids, true)) {
-				return $category;
+		$chunks = $this->getRIFF()->getList($listType)?->getChunks() ?? [];
+		$kept = [];
+		$changed = 0;
+		foreach ($chunks as $chunk) {
+			$length = $keep($chunk);
+			if ($length === null) {
+				$kept[] = $chunk;
+				continue;
+			}
+			$changed++;
+			if ($length > 0) {
+				$kept[] = new (static::ChunkClass)($chunk->getType(), $length, 0, substr($chunk->getData(), 0, $length));
 			}
 		}
-		return in_array((string) $id, $kept, true) ? 0 : TPrivacyCategory::UnknownBlock;
+		if ($changed > 0) {
+			$this->placeChunk($this->findChunkIndex(TRIFFChunkType::RiffList, $listType), $kept === [] ? null : $this->makeList($listType, $kept));
+		}
+		return $changed;
 	}
 
 	/**
@@ -1098,9 +1268,14 @@ class TAVI extends TImageFile
 	{
 		$found = [];
 		$header = $this->getRIFF()->getList(TRIFFChunkType::HeaderList);
-		$pending = $header === null ? [] : [[$header, true]];
+		$pending = array_map(static fn (TRIFFList $list): array => [$list, false], $this->findOuterStreamLists());
+		if ($header !== null) {
+			$pending[] = [$header, true];
+		}
 		while ($pending !== []) {
 			[$list, $outer] = array_pop($pending);
+			// What kind of stream a stream list is for, which says what its format chunk holds.
+			$kind = $outer ? '' : substr((string) $list->getChunk(TRIFFChunkType::StreamHeader)?->getData(), 0, 4);
 			foreach ($list->getChunks() as $index => $chunk) {
 				$type = $chunk->getType();
 				if ($chunk instanceof TRIFFList) {
@@ -1124,6 +1299,13 @@ class TAVI extends TImageFile
 						// The codec's, and kept: listed under no flag unless the caller asked.
 						$found[] = [$list, $index, self::CodecStreamData, $this->_removeStreamData ? TPrivacyCategory::UnknownBlock : 0, 'what a stream keeps for its codec', null];
 					}
+				} elseif ($type === TRIFFChunkType::StreamFormat) {
+					// What follows the format's own header is the codec's, as stream data is.
+					$data = $chunk->getData();
+					$defined = self::formatLength($kind, $data);
+					if (trim(substr($data, $defined), "\0") !== '') {
+						$found[] = [$list, $index, self::CodecStreamData, $this->_removeStreamData ? TPrivacyCategory::UnknownBlock : 0, 'what a stream keeps for its codec', $defined];
+					}
 				} elseif (!in_array($type, self::KnownHeaderChunks, true)) {
 					$found[] = [$list, $index, 'header chunks of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a chunk of the header this library knows', null];
 				} else {
@@ -1146,9 +1328,10 @@ class TAVI extends TImageFile
 	 * bytes kept for later, which a scrub of everything leaves as zeros; a stream's header
 	 * ends with its frame, four numbers of sixteen bits or of thirty-two; the OpenDML
 	 * header is one number; an index and the video properties state how many entries
-	 * follow.  What a stream's format chunk holds past its own header is the codec's to
-	 * say, and all of it is the chunk.
-	 * @param string $type The chunk id, one of {@see KnownHeaderChunks}.
+	 * follow.  A stream's format chunk is measured by the kind of its stream instead
+	 * ({@see formatLength()}).
+	 * @param string $type The chunk id, one of {@see KnownHeaderChunks} other than the
+	 *   format chunk and padding.
 	 * @param string $data The bytes the chunk holds.
 	 * @return ?int The length; the length of the data or more where nothing lies after
 	 *   it, and null for a chunk that cannot be what its id says.
@@ -1168,12 +1351,38 @@ class TAVI extends TImageFile
 				return 4;
 			case TRIFFChunkType::OpenDmlIndex:
 				return $length < 24 ? $length : 24 + 4 * (int) unpack('v', $data)[1] * $longs(4, 8)[0];
-			case 'vprp':
+			default:   // the video properties, `vprp`
 				// Nine numbers, then eight for each field of a frame, of which there are one or two.
 				$fields = $length < 36 ? 3 : $longs(32, 36)[0];
 				return $fields > 2 || !$small([...$longs(0, 20), ...$longs(24, 32), ...$longs(36, 36 + 32 * $fields)]) ? null : 36 + 32 * $fields;
 		}
-		return $length;
+	}
+
+	/**
+	 * Says how many bytes of a stream's format chunk are the format's own header, so that
+	 * what follows can be told from it: what the codec of the stream keeps there.  A video
+	 * stream's is a bitmap header -- as long as its first number says, then the three masks
+	 * of a bitmap of bit fields and the colors of its palette -- and a sound stream's a wave
+	 * format, whose eighteen bytes end with the length of what the format adds to them.  Any
+	 * other stream's is what the chunk holds, since nothing here says what it is.
+	 * @param string $kind The kind of the stream, from its header: `vids`, `auds` or another.
+	 * @param string $data The bytes the chunk holds.
+	 * @return int The length, at most that of the data.
+	 */
+	protected static function formatLength(string $kind, string $data): int
+	{
+		$length = strlen($data);
+		if ($kind === 'auds' && $length >= 18) {
+			return min($length, 18 + (int) unpack('v', $data, 16)[1]);
+		}
+		if ($kind !== 'vids' || $length < self::BitmapHeaderLength) {
+			return $length;
+		}
+		$header = unpack('Vsize/x10/vbits/Vcompression/x12/Vcolors', $data);
+		$size = max(self::BitmapHeaderLength, $header['size']);
+		$masks = $header['compression'] === 3 && $size === self::BitmapHeaderLength ? 12 : 0;   // BI_BITFIELDS
+		$colors = $header['colors'] > 0 || $header['bits'] > 8 || $header['bits'] === 0 ? $header['colors'] : 1 << $header['bits'];
+		return min($length, $size + $masks + 4 * $colors);
 	}
 
 	/**
@@ -1205,6 +1414,25 @@ class TAVI extends TImageFile
 	}
 
 	/**
+	 * Reports what the file holds that the library does not read
+	 * ({@see TImageFile::getUnreadData()}), and the media it holds for streams its header
+	 * has no list for ({@see UnlistedMedia}), which a scrub keeps unless
+	 * {@see setRemoveUnlistedMedia()} says otherwise: reported and not removed, being
+	 * sound or pictures by every sign but the header's.
+	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name, with what it is and its size.
+	 */
+	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
+	{
+		$unread = parent::getUnreadData($types);
+		[$count, $bytes] = $this->_unlisted;
+		if ($count > 0 && !$this->_removeUnlistedMedia && ($types & TPrivacyCategory::UnknownBlock)) {
+			$unread[self::UnlistedMedia] = self::describeUnread($count, 'chunk', $bytes, 'named for a stream the header has no list for, which its count of streams or an index names: kept, unless setRemoveUnlistedMedia() asks for them to go');
+		}
+		return $unread;
+	}
+
+	/**
 	 * Finds what an AVI holds that this class does not read
 	 * ({@see classifyUnreadChunks()}).  Each is removed the way any chunk here is: where
 	 * the media or an index would move, its place is left as padding.
@@ -1221,9 +1449,10 @@ class TAVI extends TImageFile
 			$kinds[$name][3] += $chunks[$index]->getHeldSize();
 			$kinds[$name][4][spl_object_id($chunks[$index])] = $chunks[$index];
 		}
+		$listed = [];   // the chunks of each list of the header, asked of it once
 		foreach ($this->classifyHeaderChunks() as [$list, $index, $name, $category, $what, $kept]) {
 			if ($category & TPrivacyCategory::Unread) {
-				$chunk = $list->getChunks()[$index];
+				$chunk = ($listed[spl_object_id($list)] ??= $list->getChunks())[$index];
 				$kinds[$name] ??= [$category, $what, 0, 0, [], []];
 				$kinds[$name][2]++;
 				$kinds[$name][3] += $chunk->getHeldSize() - (int) $kept;
@@ -1254,16 +1483,29 @@ class TAVI extends TImageFile
 				$this->blankHeaderChunks($this->placeHeaderChunks($inHeader));
 			}];
 		}
-		foreach (array_keys(self::TagLists) as $listType) {
-			$unknown = array_filter(
-				$this->getRIFF()->getList($listType)?->getChunks() ?? [],
-				fn (TImageChunk $chunk): bool => $this->tagCategory($listType, $chunk->getType()) === TPrivacyCategory::UnknownBlock,
-			);
+		foreach (array_keys(static::TagsClass::TagLists) as $listType) {
+			$tags = $this->getRIFF()->getList($listType)?->getChunks() ?? [];
+			$unknown = array_filter($tags, static fn (TImageChunk $chunk): bool => static::TagsClass::category($listType, $chunk->getType()) === TPrivacyCategory::UnknownBlock);
 			if ($unknown !== []) {
 				$found["$listType tags of unknown purpose"] = [
 					TPrivacyCategory::UnknownBlock,
 					self::describeUnread(count($unknown), 'tag', array_sum(array_map(static fn (TImageChunk $chunk): int => $chunk->getHeldSize(), $unknown)), 'not a tag this library knows'),
-					fn () => $this->removeTags($listType, fn (string $id): bool => $this->tagCategory($listType, $id) === TPrivacyCategory::UnknownBlock),
+					fn () => $this->removeTags($listType, static fn (string $id): bool => static::TagsClass::category($listType, $id) === TPrivacyCategory::UnknownBlock),
+				];
+			}
+			// A tag that is kept, holding other than it is defined to: cut to what it is, or
+			// removed where none of it is.
+			$excess = 0;
+			$held = array_filter($tags, static function (TImageChunk $chunk) use ($listType, &$excess): bool {
+				$length = static::TagsClass::heldLength($listType, $chunk);
+				$excess += $length === null ? 0 : $chunk->getHeldSize() - $length;
+				return $length !== null;
+			});
+			if ($held !== []) {
+				$found[$listType . ' ' . static::TagsClass::HeldName] = [
+					TPrivacyCategory::UnknownBlock,
+					self::describeUnread(count($held), 'tag', $excess, 'past what the tag is defined to hold'),
+					fn () => $this->cutTags($listType, static fn (TImageChunk $chunk): ?int => static::TagsClass::heldLength($listType, $chunk)),
 				];
 			}
 		}
@@ -1272,12 +1514,7 @@ class TAVI extends TImageFile
 		// no index: they are made zeros, and the index keeps its length.
 		$index = $this->getRIFF()->getChunk(TRIFFChunkType::Index);
 		$entries = $index === null ? '' : $index->getData();
-		for ($whole = 0; $whole + self::IndexEntryLength <= strlen($entries); $whole += self::IndexEntryLength) {
-			$id = substr($entries, $whole, 4);
-			if (!self::isMediaChunk($id) && $id !== self::RecordList) {
-				break;
-			}
-		}
+		[$whole, $indexed] = self::readIndex($entries);
 		if (trim(substr($entries, $whole), "\0") !== '') {
 			$found['index bytes that are no entry'] = [
 				TPrivacyCategory::UnknownBlock,
@@ -1298,7 +1535,7 @@ class TAVI extends TImageFile
 				},
 			];
 		}
-		[$count, $bytes, $parts] = $this->findStrayMedia();
+		[$count, $bytes, $parts] = $this->findStrayMedia($indexed);
 		$this->_window = [null, 0, ''];
 		if ($count > 0) {
 			$found[self::StrayMediaChunks] = [
@@ -1325,7 +1562,10 @@ class TAVI extends TImageFile
 
 	/**
 	 * Finds where chunks of the header now lie in their lists, for
-	 * {@see blankHeaderChunks()}.  One that its list no longer holds is left out.
+	 * {@see blankHeaderChunks()}.  One that its list no longer holds is left out.  Each
+	 * list is gone through once, for all of its chunks that are looked for: searched for
+	 * each of them, a header of twenty-eight thousand chunks of unknown purpose held a
+	 * scrub for seconds, and a file states how many there are.
 	 * @param array<int, array{0: TRIFFList, 1: TImageChunk, 2: ?int}> $found For each: the
 	 *   list that held it, the chunk, and how many of its bytes stay.
 	 * @return array<int, array{0: TRIFFList, 1: int, 2: string, 3: int, 4: string, 5: ?int}>
@@ -1333,10 +1573,20 @@ class TAVI extends TImageFile
 	 */
 	private function placeHeaderChunks(array $found): array
 	{
-		$placed = [];
+		// By list: the list and, by the chunk looked for in it, how many of its bytes stay.
+		$wanted = [];
 		foreach ($found as [$list, $chunk, $kept]) {
-			foreach (array_keys($list->getChunks(), $chunk, true) as $index) {
-				$placed[] = [$list, $index, '', 0, '', $kept];
+			$key = spl_object_id($list);
+			$wanted[$key] ??= [$list, []];
+			$wanted[$key][1][spl_object_id($chunk)] = $kept;
+		}
+		$placed = [];
+		foreach ($wanted as [$list, $chunks]) {
+			foreach ($list->getChunks() as $index => $chunk) {
+				$id = spl_object_id($chunk);
+				if (array_key_exists($id, $chunks)) {   // null is a chunk that goes whole
+					$placed[] = [$list, $index, '', 0, '', $chunks[$id]];
+				}
 			}
 		}
 		return $placed;
@@ -1364,45 +1614,144 @@ class TAVI extends TImageFile
 	//
 
 	/**
-	 * Says whether a chunk of a media list is stored under an id the media is: two hex
-	 * digits naming a stream and two characters saying what of it the chunk holds (`00dc`
-	 * a compressed frame, `01wb` sound), or the `ix` of an OpenDML index and the stream's
-	 * two digits.  What such a chunk holds is the stream's and is never read -- which is
-	 * why the stream has to be one the movie has: a chunk named for the hundredth stream of
-	 * a movie of one is played by nothing, and was kept by a scrub of everything all the
-	 * same.  The digits are read as decimal where they can be, which is the lower of the
-	 * two numbers writers mean by them, so a chunk either reading makes a stream's is kept.
+	 * Reads the stream a chunk of a media list is named for.  The media is stored under
+	 * ids of one form: two characters naming a stream and two saying what of it the chunk
+	 * holds (`00dc` a compressed frame, `01wb` sound), or the `ix` of an OpenDML index and
+	 * the stream's two characters.  What such a chunk holds is the stream's and is never
+	 * read -- which is why the stream has to be one the movie has ({@see findStreams()}):
+	 * a chunk named for the hundredth stream of a movie of one is played by nothing, and
+	 * was kept by a scrub of everything all the same.
+	 *
+	 * Writers name a stream in two ways ({@see streamNumber()}): Video for Windows in two
+	 * hex digits, and FFmpeg as the tens and the units, each added to the character `0`,
+	 * so that the tens of a stream past the ninety-ninth are a character after `9` -- `:0`
+	 * is its stream 100.  The first character is therefore a hex digit or one of the
+	 * characters from `:` to `I`, the tens of FFmpeg's streams up to 259; taken for hex
+	 * digits alone, the chunks of a stream past the ninety-ninth were chunks of no stream.
 	 * @param string $id The four-character chunk id.
-	 * @param ?int $streams How many streams the movie has, where the chunk is to be of
-	 *   one of them; null to go by the form of the id alone.
-	 * @return bool Whether it is one.
+	 * @return ?string The two characters of the stream, a letter among them in upper case;
+	 *   null for an id that is not of that form.
 	 */
-	protected static function isMediaChunk(string $id, ?int $streams = null): bool
+	protected static function streamDigits(string $id): ?string
 	{
-		if (preg_match('/^(?:([0-9A-Fa-f]{2})[A-Za-z_]{2}|ix([0-9A-Fa-f]{2}))$/D', $id, $found) !== 1) {
-			return false;
+		if (preg_match('/^(?:(' . self::StreamPattern . ')[A-Za-z_]{2}|ix(' . self::StreamPattern . '))$/D', $id, $found) !== 1) {
+			return null;
 		}
-		$digits = $found[2] ?? $found[1];
-		return $streams === null || (strspn($digits, '0123456789') === 2 ? (int) $digits : hexdec($digits)) < $streams;
+		return strtoupper($found[2] ?? $found[1]);
 	}
 
 	/**
-	 * Counts the streams the movie has: the stream lists of its header.  A header that
-	 * lists none says nothing about which chunks of the media are a stream's.
-	 * @return ?int How many; null for a movie whose header lists no stream.
+	 * Reads the two characters of a stream as its number, the lower of the two numbers
+	 * writers mean by them, so a chunk either reading makes a stream's is kept: as hex
+	 * digits, and as FFmpeg's tens and units, which take the tens as the distance of the
+	 * first character from `0` and need a decimal digit for the units.
+	 * @param string $digits The characters, as {@see streamDigits()} gives them.
+	 * @return int The number of the stream, counted from zero.
 	 */
-	protected function countStreams(): ?int
+	protected static function streamNumber(string $digits): int
 	{
-		$streams = 0;
-		foreach ($this->getRIFF()->getList(TRIFFChunkType::HeaderList)?->getChunks() ?? [] as $chunk) {
-			$streams += $chunk instanceof TRIFFList && $chunk->getListType() === TRIFFChunkType::StreamList ? 1 : 0;
+		$readings = [];
+		if (strspn($digits, '0123456789ABCDEFabcdef') === 2) {
+			$readings[] = (int) hexdec($digits);
 		}
-		return $streams === 0 ? null : $streams;
+		if (strspn($digits, '0123456789', 1) === 1) {
+			$readings[] = (ord($digits[0]) - 0x30) * 10 + (int) $digits[1];
+		}
+		return min($readings);
+	}
+
+	/**
+	 * Goes through the entries of the index once: sixteen bytes each, opening with the id
+	 * of the chunk it names.  From the first that names none the media is stored under,
+	 * the bytes are no index.
+	 * @param string $entries The bytes the index holds.
+	 * @return array{0: int, 1: array<string, true>} How many of the bytes are entries, and
+	 *   the ids of the chunks of the media the entries name.
+	 */
+	protected static function readIndex(string $entries): array
+	{
+		$ids = [];
+		for ($whole = 0; $whole + self::IndexEntryLength <= strlen($entries); $whole += self::IndexEntryLength) {
+			$id = substr($entries, $whole, 4);
+			if (self::streamDigits($id) !== null) {
+				$ids[$id] = true;
+			} elseif ($id !== self::RecordList) {
+				break;
+			}
+		}
+		return [$whole, $ids];
+	}
+
+	/**
+	 * Says which streams the movie has, by everything in the file that says so.  The
+	 * header has a list for each stream, and a chunk of the media named for one of those
+	 * is that stream's.  A file may say of a further stream that the movie has it and
+	 * hold no list for it: the main header counts the streams, an entry of the index names
+	 * the chunk it addresses, and an OpenDML index in the header names the chunks of its
+	 * stream.  Counted by its lists alone, the sound of a movie whose header stated two
+	 * streams and listed one was chunks of no stream, and a scrub made padding of chunks
+	 * the index went on naming.  The header is gone through once.
+	 * @param array<string, true> $indexed The ids of the chunks the entries of the index
+	 *   name, as {@see readIndex()} gives them.
+	 * @return array{0: ?int, 1: int, 2: array<string, true>, 3: array<int, string>, 4: array<string, true>}
+	 *   How many stream lists the movie has ({@see findStreamLists()}), null for one that
+	 *   has none and so says nothing about which chunks of the media are a stream's; how
+	 *   many streams the main header states, zero where there is none; the streams an index
+	 *   names, by the digits of each; the kind of each listed stream, from its header
+	 *   (`vids`, `auds`, `txts` or another, empty where it has none); and the ids the index
+	 *   names.
+	 */
+	protected function findStreams(array $indexed): array
+	{
+		$header = $this->getRIFF()->getList(TRIFFChunkType::HeaderList);
+		$named = [];
+		foreach ($indexed as $id => $true) {
+			$named[(string) self::streamDigits((string) $id)] = true;
+		}
+		$streams = $this->findStreamLists();
+		$kinds = [];
+		foreach ([...($header === null ? [] : [$header]), ...$streams] as $list) {
+			foreach ($list->getChunks() as $chunk) {
+				if ($chunk->getType() === TRIFFChunkType::OpenDmlIndex) {
+					// An index opens with eight bytes of its own form, then the id of the chunks it indexes.
+					$digits = self::streamDigits(substr($chunk->getData(), 8, 4));
+					if ($digits !== null) {
+						$named[$digits] = true;
+					}
+				}
+			}
+		}
+		foreach ($streams as $list) {
+			$kinds[] = substr((string) $list->getChunk(TRIFFChunkType::StreamHeader)?->getData(), 0, 4);
+		}
+		// The seventh number of the main header, as readMainHeader() reads the others.
+		$avih = $header?->getChunk(TRIFFChunkType::AviHeader)?->getData() ?? '';
+		$stated = strlen($avih) < self::MainHeaderLength ? 0 : (int) unpack('V', substr($avih, 24, 4))[1];
+		return [$streams === [] ? null : count($streams), $stated, $named, $kinds, $indexed];
+	}
+
+	/**
+	 * Tells whether a chunk of the media is of what its stream is: the two characters after
+	 * the digits of a chunk of a video stream are those of a frame or of a change of its
+	 * palette, of a sound stream those of sound, and of a stream of text those of text
+	 * ({@see StreamChunkCodes}).  A standard index is any stream's, and a chunk the index
+	 * names is what the index says it is.  Of a stream of any other kind, and of one whose
+	 * header says no kind, nothing is known, and any two characters are taken.
+	 * @param string $kind The kind of the stream, from its header.
+	 * @param string $id The four-character chunk id.
+	 * @param array<string, true> $indexed The ids the index names.
+	 * @return bool Whether the chunk is the stream's.
+	 */
+	protected static function isStreamChunk(string $kind, string $id, array $indexed): bool
+	{
+		$codes = self::StreamChunkCodes[$kind] ?? null;
+		return $codes === null || isset($indexed[$id]) || self::isStandardIndex($id) || in_array(substr($id, 2, 2), $codes, true);
 	}
 
 	/**
 	 * Lists the lists whose chunks this class reads: the first header list with the
-	 * stream and OpenDML lists directly in it, and the first of each list of tags.  The
+	 * stream and OpenDML lists directly in it, the stream lists that follow it
+	 * ({@see findOuterStreamLists()}), and the first of each list of tags.  The
 	 * media list is gone through where it lies ({@see findStrayMedia()}), and any other
 	 * list is unread as a whole.
 	 * @return array<int, TRIFFList> The lists.
@@ -1419,7 +1768,7 @@ class TAVI extends TImageFile
 				}
 			}
 		}
-		foreach (array_keys(self::TagLists) as $listType) {
+		foreach (array_keys(static::TagsClass::TagLists) as $listType) {
 			$list = $this->getRIFF()->getList($listType);
 			if ($list !== null) {
 				$lists[] = $list;
@@ -1439,18 +1788,26 @@ class TAVI extends TImageFile
 	 * Only the headers of the chunks are read, one after another by where each says the
 	 * next lies, and nothing is made of them: a movie has a chunk for every frame.  The
 	 * media stays where a lazy read left it, and is then read a header at a time.
+	 *
+	 * A chunk named for a stream is that stream's where the header has a list for it.
+	 * Where it has none and something else in the file says the movie has the stream
+	 * ({@see findStreams()}), the chunk is counted apart ({@see UnlistedMedia}) and is no
+	 * media only when {@see setRemoveUnlistedMedia()} asked for that.
+	 * @param ?array<string, true> $indexed The ids of the chunks the entries of the index
+	 *   name, as {@see readIndex()} gives them; null to have the index read for them here.
 	 * @return array{0: int, 1: int, 2: array<int, array{0: string|TSourceRange, 1: array<int, array{0: int, 1: int, 2: int}>, 2: \Closure}>}
 	 *   How many such chunks there are, the bytes they hold, and for each part of the
 	 *   media that holds some: its bytes, the runs of them as {@see findStrayChunks()}
 	 *   gives them, and a function that takes the bytes back.
 	 */
-	protected function findStrayMedia(): array
+	protected function findStrayMedia(?array $indexed = null): array
 	{
 		$riff = $this->getRIFF();
 		$count = 0;
 		$size = 0;
 		$found = [];
-		$this->_streams = $this->countStreams();
+		$this->_streams = $this->findStreams($indexed ?? self::readIndex($riff->getChunk(TRIFFChunkType::Index)?->getData() ?? '')[1]);
+		$this->_unlisted = [0, 0];
 		$movi = $this->findMoviIndex();
 		if ($movi !== null) {
 			$chunk = $riff->getChunks()[$movi];
@@ -1501,7 +1858,7 @@ class TAVI extends TImageFile
 	private function findStrayChunks(TSourceRange|string $media, int $start, int $end, int $level, array &$runs, int &$count, int &$size): void
 	{
 		$big = $this->getRIFF()->getIsBigEndian();
-		$streams = $this->_streams;
+		[$listed, $stated, $named, $kinds, $indexed] = $this->_streams;
 		for ($at = $start; $at + self::MinimumChunk <= $end; $at += $whole) {
 			$header = $this->headerAt($media, $at);
 			$id = substr($header, 0, 4);
@@ -1512,7 +1869,22 @@ class TAVI extends TImageFile
 				$this->findStrayChunks($media, $at + 12, $at + self::MinimumChunk + $held, $level + 1, $runs, $count, $size);
 				continue;
 			}
-			if (($level > 0 && self::isMediaChunk($id, $streams)) || ($id === TRIFFChunkType::Junk && self::isZeros($media, $at + self::MinimumChunk, $held))) {
+			$digits = $level > 0 ? self::streamDigits($id) : null;
+			if ($digits !== null) {
+				$stream = self::streamNumber($digits);
+				if ($listed === null || ($stream < $listed && self::isStreamChunk($kinds[$stream], $id, $indexed))) {
+					continue;   // a chunk of a stream the header has a list for, or of a header that lists none
+				}
+				if ($stream >= $listed && ($stream < $stated || isset($named[$digits]))) {
+					// The header has no list for the stream, and its count or an index says
+					// the movie has it: kept and reported, unless the caller asked otherwise.
+					$this->_unlisted[0]++;
+					$this->_unlisted[1] += $held;
+					if (!$this->_removeUnlistedMedia) {
+						continue;
+					}
+				}
+			} elseif ($id === TRIFFChunkType::Junk && self::isZeros($media, $at + self::MinimumChunk, $held)) {
 				continue;
 			}
 			$count++;
@@ -1671,6 +2043,8 @@ class TAVI extends TImageFile
 				if (isset($seen[$key])) {
 					$unread[$index] = ['lists after the first of their kind', TPrivacyCategory::UnreadCarrier, 'a second list, where only the first is read'];
 				}
+			} elseif ($listType === TRIFFChunkType::StreamList) {
+				// A stream's list after the header: its chunks are the header's ({@see findOuterStreamLists()}).
 			} elseif ($listType !== null || $type === TRIFFChunkType::RiffList) {
 				$unread[$index] = ['lists of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a list this library knows'];
 			} elseif ($type === TRIFFChunkType::Junk && trim($chunk->getData(), "\0") !== '') {
