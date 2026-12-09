@@ -303,6 +303,18 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * Indicates whether ext-simplexml, which is suggested rather than required, is loaded.
+	 * It is the one way an element's own namespace declarations are listed in the time
+	 * the list takes to read ({@see readOwnDeclarations()}); without it they are read from
+	 * the DOM's namespace axis, which costs the square of what is in scope.
+	 * @return bool Whether SimpleXML can be made from a DOM node.
+	 */
+	protected static function hasSimpleXml(): bool
+	{
+		return function_exists('simplexml_import_dom');
+	}
+
+	/**
 	 * Builds the minimal x:xmpmeta / rdf:RDF skeleton.
 	 * @throws TIOException When ext-dom is not loaded.
 	 * @return \DOMDocument The blank packet DOM.
@@ -360,19 +372,12 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public static function parse(string $xml, ?int $held = null): false|static
 	{
-		if (!static::hasDom() || !static::allowsOpening($xml, $held)) {
+		$read = static::readDocument($xml, $held);
+		if ($read === null) {
 			return false;
 		}
-		$xml = static::normalizeText($xml);
-		if ($xml === null || !static::allowsMarkup($xml)) {
-			return false;
-		}
-		$dom = new \DOMDocument('1.0', 'UTF-8');
-		$useErrors = libxml_use_internal_errors(true);
-		$loaded = $dom->loadXML($xml);
-		libxml_clear_errors();
-		libxml_use_internal_errors($useErrors);
-		if (!$loaded || $dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
+		[$dom, $xml] = $read;
+		if ($dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
 			return false;
 		}
 		$xmp = new static($dom);
@@ -383,6 +388,37 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$xmp->_packetPadding = $end === false ? 0 : max(0, static::countSpaceBefore($xml, $end) - 1);
 		$xmp->_writable = $end === false || substr($xml, $end + 15, 1) !== 'r';
 		return $xmp;
+	}
+
+	/**
+	 * Reads text as an XML document the way a packet is read ({@see parse()}): refused
+	 * where ext-dom is not loaded, where the memory budget has no room to open it
+	 * ({@see allowsOpening()}), where it is in no encoding a packet has or declares a
+	 * document type ({@see normalizeText()}), and where it holds more markup than is read
+	 * ({@see allowsMarkup()}).  The other XML documents a file carries -- the iXML and
+	 * aXML chunks of a WAVE file ({@see TWAVEMetadata}) -- are read through it, so that
+	 * none of them is read with less care than a packet.
+	 * @param string $xml The text as it was stored.
+	 * @param ?int $held The bytes held that the text was read out of, as {@see parse()}
+	 *   takes them.
+	 * @return ?array{0: \DOMDocument, 1: string} The document, and the text it was read from
+	 *   as the parser was given it; null where the text is refused or does not parse.
+	 */
+	public static function readDocument(string $xml, ?int $held = null): ?array
+	{
+		if (!static::hasDom() || !static::allowsOpening($xml, $held)) {
+			return null;
+		}
+		$xml = static::normalizeText($xml);
+		if ($xml === null || !static::allowsMarkup($xml)) {
+			return null;
+		}
+		$dom = new \DOMDocument('1.0', 'UTF-8');
+		$useErrors = libxml_use_internal_errors(true);
+		$loaded = $dom->loadXML($xml);
+		libxml_clear_errors();
+		libxml_use_internal_errors($useErrors);
+		return $loaded ? [$dom, $xml] : null;
 	}
 
 	/**
@@ -1006,8 +1042,8 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * what it declares, at the cost of the square of that list every time it is asked: a
 	 * packet of a hundred kilobytes that declares two thousand namespaces on rdf:RDF, over
 	 * two thousand empty descriptions, took a minute to list.  What the descriptions
-	 * inherit is read once, from the element that holds them, and what each declares is
-	 * read from a copy of it that stands alone.
+	 * inherit is read once, from the elements that hold them, and what each declares is
+	 * read from it alone ({@see readOwnDeclarations()}).
 	 * @param \DOMElement[] $descriptions The rdf:Description elements.
 	 * @return array{0: array<string, string>, 1: array<int, array<string, string>>} The
 	 *   prefix => URI declarations every description inherits, then those each makes
@@ -1020,19 +1056,78 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			return [[], []];
 		}
 		$xpath = new \DOMXPath($this->_dom);
-		$read = static function (\DOMNode $element) use ($xpath): array {
-			$declared = [];
-			foreach ($xpath->query('namespace::*', $element) as $node) {
-				$declared[$node->localName === 'xmlns' ? '' : $node->localName] = $node->nodeValue;
-			}
-			return $declared;
-		};
-		$inherited = $read($descriptions[0]->parentNode);
 		$own = [];
 		foreach ($descriptions as $description) {
-			$own[] = $read($description->cloneNode(false));
+			$own[] = $this->readOwnDeclarations($description, $xpath);
 		}
-		return [$inherited, $own];
+		return [static::readScope($descriptions[0]->parentNode, $xpath), $own];
+	}
+
+	/**
+	 * Reads the namespace declarations in scope of a node: what it and the elements around
+	 * it declare, as its namespace axis lists them.  Listed by SimpleXML, element by
+	 * element, they cost what they are long; asked of the axis, the square of that.
+	 * @param \DOMNode $node The node.
+	 * @param \DOMXPath $xpath An XPath over the packet, for reading without SimpleXML.
+	 * @return array<string, string> The prefix => URI declarations; the default namespace
+	 *   is under the prefix ''.
+	 */
+	protected static function readScope(\DOMNode $node, \DOMXPath $xpath): array
+	{
+		if (!static::hasSimpleXml()) {
+			return static::readAxis($xpath, $node);
+		}
+		// The nearer declaration of a prefix is the one in scope, and the axis lists the
+		// scope from the farthest: the order is kept, since the first prefix a namespace
+		// is listed under is the one it is shown by.
+		$scope = [];
+		for ($holder = $node; $holder instanceof \DOMElement; $holder = $holder->parentNode) {
+			$scope += simplexml_import_dom($holder)->getDocNamespaces(false, false);
+		}
+		return ['xml' => self::NS_XML] + array_reverse($scope, true);
+	}
+
+	/**
+	 * Reads what an element declares itself, together with the namespaces its own name
+	 * and attributes are in: the declarations a copy of it that stood alone would have to
+	 * make, and the list its namespace axis would then give, in that order.  Listed by
+	 * SimpleXML, its declarations cost what they are long; the copy, with each name found
+	 * again among the declarations made so far and the axis putting its list together
+	 * the same way, cost the square of that: six descriptions with four thousand
+	 * attributes in as many namespaces took a second, which the parse had not.
+	 * @param \DOMElement $element The element.
+	 * @param \DOMXPath $xpath An XPath over the packet, for reading without SimpleXML.
+	 * @return array<string, string> The prefix => URI declarations; the default namespace
+	 *   is under the prefix ''.
+	 */
+	protected function readOwnDeclarations(\DOMElement $element, \DOMXPath $xpath): array
+	{
+		if (!static::hasSimpleXml()) {
+			return static::readAxis($xpath, $element->cloneNode(false));
+		}
+		$declared = simplexml_import_dom($element)->getDocNamespaces(false, false);
+		foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
+			if ($node->namespaceURI !== null) {
+				$declared += [(string) $node->prefix => $node->namespaceURI];
+			}
+		}
+		return ['xml' => self::NS_XML] + array_reverse($declared, true);
+	}
+
+	/**
+	 * Reads the namespace axis of a node: every declaration in its scope.
+	 * @param \DOMXPath $xpath An XPath over the packet.
+	 * @param \DOMNode $node The node.
+	 * @return array<string, string> The prefix => URI declarations; the default namespace
+	 *   is under the prefix ''.
+	 */
+	protected static function readAxis(\DOMXPath $xpath, \DOMNode $node): array
+	{
+		$declared = [];
+		foreach ($xpath->query('namespace::*', $node) as $declaration) {
+			$declared[$declaration->localName === 'xmlns' ? '' : $declaration->localName] = $declaration->nodeValue;
+		}
+		return $declared;
 	}
 
 	/**
@@ -1619,6 +1714,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::NS_DM, 'projectRef'], [self::NS_DM, 'tapeName'], [self::NS_DM, 'altTapeName'], [self::NS_DM, 'lyrics'],
 			[self::NS_DM, 'cameraLabel'], [self::NS_DM, 'instrument'], [self::NS_DM, 'absPeakAudioFilePath'],
 			[self::NS_DM, 'relativePeakAudioFilePath'], [self::NS_STVER, 'comments'], [self::NS_STREF, 'filePath'],
+			// The tracks of a recording, with the markers someone set in them: the names and
+			// the comments of its chapters, its cues and its scenes.
+			[self::NS_DM, 'Tracks'],
 		],
 		TPrivacyCategory::CameraModel => [
 			[self::NS_TIFF, 'Make'], [self::NS_TIFF, 'Model'],
@@ -2097,16 +2195,16 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$xpath = new \DOMXPath($this->_dom);
 		$declared = [];
 		$used = [];
-		foreach ($xpath->query('//*') as $element) {
+		foreach ($this->_dom->getElementsByTagName('*') as $element) {
 			foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
 				if ($node->namespaceURI !== null) {
 					$used[$node->prefix . ' ' . $node->namespaceURI] = true;
 				}
 			}
-			// What the element declares and what its own name and attributes use, read
-			// from a copy that stands alone, as readDeclarations() reads them.
-			foreach ($xpath->query('namespace::*', $element->cloneNode(false)) as $declaration) {
-				$declared[($declaration->localName === 'xmlns' ? '' : $declaration->localName) . ' ' . $declaration->nodeValue] = true;
+			// What the element declares and what its own name and attributes use, as
+			// readDeclarations() reads them.
+			foreach ($this->readOwnDeclarations($element, $xpath) as $prefix => $namespace) {
+				$declared[$prefix . ' ' . $namespace] = true;
 			}
 		}
 		$known = [self::NS_RDF => 'rdf', self::NS_X => 'x', self::NS_XML => 'xml'] + $this->_prefixes + self::Prefixes;
@@ -2770,42 +2868,146 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	/**
 	 * Merges another packet's properties into this one -- the operation that rejoins an
 	 * extended XMP packet with its main one.  Each rdf:Description of the other packet
-	 * is copied whole, with the namespaces it declares, and added beside this packet's
-	 * own once the properties that are not wanted have been taken out of the copy: a
-	 * packet may hold as many descriptions as it likes, and they read as one.  Both
-	 * packets are walked once.  Moved one at a time, each property was looked up in what
-	 * this packet held and laid into a description of it, and the library under this
-	 * class does both at the cost of everything already there: a file states how many
-	 * properties there are, and thirty thousand took seconds.
+	 * that holds a property wanted here is added beside this packet's own, with the
+	 * namespaces it uses and without the properties that are not wanted: a packet may hold
+	 * as many descriptions as it likes, and they read as one.  Both packets are walked
+	 * once.  Moved one at a time, each property was looked up in what this packet held and
+	 * laid into a description of it, and the library under this class does both at the
+	 * cost of everything already there: a file states how many properties there are, and
+	 * thirty thousand took seconds.  Nor is a node of the other packet copied into this
+	 * one, or added to it: the library finds the namespace of each node copied or added
+	 * among every declaration in scope, one after another, which was the square of their
+	 * number -- four thousand namespaces over six descriptions took four tenths of a
+	 * second, and a thousand descriptions added under four thousand declarations three
+	 * tenths, where reading either packet took a twentieth.  The descriptions are written
+	 * as text into the text of this packet, which is read again as a whole: what the
+	 * parser takes to read the packet the merge makes.  This packet's
+	 * {@see getDom() DOM} is that reading, and a node taken from the one before is no
+	 * longer this packet's.
 	 * @param TXMP $other The packet to merge in.
 	 * @param bool $overwrite Whether to replace properties this packet already has.
 	 *   Default true.
+	 * @throws TIOException When this packet cannot be written as XML that reads back,
+	 *   as {@see toXml()} would throw; it is left as it was.
 	 */
 	public function merge(TXMP $other, bool $overwrite = true): void
 	{
 		$held = $this->getPropertyNodes();
 		$rdf = $this->getRdf();
+		$present = static::readScope($rdf, new \DOMXPath($this->_dom));
+		$descriptions = $other->getDescriptions();
+		[$inherited, $own] = $other->readDeclarations($descriptions);
 		$taken = [];
-		foreach ($other->getDescriptions() as $description) {
-			/** @var \DOMElement $copy */
-			$copy = $this->_dom->importNode($description, true);
+		$replaced = [];
+		$added = [];
+		foreach ($descriptions as $at => $description) {
+			$left = new \SplObjectStorage();
 			$properties = 0;
-			foreach (self::propertyNodesOf($copy) as $key => $nodes) {
+			foreach (self::propertyNodesOf($description) as $key => $nodes) {
 				// The first of a property is the one that is read, here as in a packet.
 				$wanted = !isset($taken[$key]) && ($overwrite || !isset($held[$key]));
-				foreach ($wanted ? array_merge($held[$key] ?? [], array_slice($nodes, 1)) : $nodes as $node) {
-					if ($node instanceof \DOMAttr) {
-						$node->ownerElement->removeAttributeNode($node);
-					} else {
-						$node->parentNode->removeChild($node);
-					}
+				foreach ($wanted ? array_slice($nodes, 1) : $nodes as $node) {
+					$left->attach($node);
+				}
+				if ($wanted && isset($held[$key])) {
+					$replaced[$key] = true;
 				}
 				$taken[$key] = true;
 				$properties += (int) $wanted;
 			}
 			if ($properties > 0) {
-				$rdf->appendChild($copy);
+				array_push($added, ...static::writeDescription($description, $left, $own[$at] + $inherited, $present));
 			}
 		}
+		if ($added === []) {
+			return;
+		}
+		$count = count($this->getDescriptions());
+		// The new descriptions go where a node appended to rdf:RDF would: marked by an
+		// instruction no text can hold by chance, which is taken out again at once.
+		$marker = $this->_dom->createProcessingInstruction('merge' . bin2hex(random_bytes(8)));
+		$rdf->appendChild($marker);
+		$text = explode('<?' . $marker->target . '?>', (string) $this->_dom->saveXML(), 2);
+		$rdf->removeChild($marker);
+		// Joined once, and the pieces let go before the text is read.
+		$text = implode('', [$text[0], ...$added, $text[1]]);
+		unset($added);
+		$read = static::readXml($text) ?? static::readXml(static::escapeDeclarations($text));
+		if ($read === null) {
+			throw new TIOException('xmp_packet_unreadable');
+		}
+		$this->_dom = $read;
+		if ($replaced !== []) {
+			foreach (array_slice($this->getDescriptions(), 0, $count) as $description) {
+				foreach (array_intersect_key(self::propertyNodesOf($description), $replaced) as $nodes) {
+					foreach ($nodes as $node) {
+						if ($node instanceof \DOMAttr) {
+							$description->removeAttributeNode($node);
+						} else {
+							$description->removeChild($node);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Writes an rdf:Description of another packet as text that reads in this packet's
+	 * rdf:RDF: its name, the namespaces it and what it holds use that are declared where
+	 * it stood and not where it goes, its attributes and its children as they are, but
+	 * for the nodes it is written without.  A namespace declared inside a child is written
+	 * with the child.  Each node is gone through once.
+	 * @param \DOMElement $description The description.
+	 * @param \SplObjectStorage $left The attributes and children it is written without.
+	 * @param array<string, string> $scope The prefix => URI declarations in scope where it
+	 *   stood.
+	 * @param array<string, string> $present Those in scope of this packet's rdf:RDF.
+	 * @return array<int, string> The text, in the pieces it was written in, which are
+	 *   joined once with the rest of the packet.
+	 */
+	protected static function writeDescription(\DOMElement $description, \SplObjectStorage $left, array $scope, array $present): array
+	{
+		$escape = static fn (string $value): string => strtr($value, ['&' => '&amp;', '<' => '&lt;', '>' => '&gt;', '"' => '&quot;', "\t" => '&#9;', "\n" => '&#10;', "\r" => '&#13;']);
+		$used = [];
+		$attributes = '';
+		foreach ([$description, ...iterator_to_array($description->attributes, false)] as $node) {
+			if ($node !== $description) {
+				if ($left->contains($node)) {
+					continue;
+				}
+				$attributes .= ' ' . $node->nodeName . '="' . $escape($node->value) . '"';
+			}
+			if ($node->namespaceURI !== null) {
+				$used[$node->prefix . ' ' . $node->namespaceURI] = [(string) $node->prefix, $node->namespaceURI];
+			}
+		}
+		$content = [];
+		foreach ($description->childNodes as $child) {
+			if ($left->contains($child)) {
+				continue;
+			}
+			$content[] = $description->ownerDocument->saveXML($child);
+			if ($child instanceof \DOMElement) {
+				foreach ([$child, ...iterator_to_array($child->getElementsByTagName('*'), false)] as $element) {
+					foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
+						if ($node->namespaceURI !== null) {
+							$used[$node->prefix . ' ' . $node->namespaceURI] = [(string) $node->prefix, $node->namespaceURI];
+						}
+					}
+				}
+			}
+		}
+		$declarations = '';
+		foreach ($used as [$prefix, $namespace]) {
+			// Declared where it stood and not already where it goes (the xml prefix is in
+			// every scope); one in scope there under another binding is declared inside the
+			// child that uses it.
+			if (($scope[$prefix] ?? null) === $namespace && ($present[$prefix] ?? null) !== $namespace) {
+				$declarations .= ' xmlns' . ($prefix === '' ? '' : ':' . $prefix) . '="' . $escape($namespace) . '"';
+			}
+		}
+		$name = $description->nodeName;
+		return $content === [] ? ['<' . $name . $declarations . $attributes . '/>'] : ['<' . $name . $declarations . $attributes . '>', ...$content, '</' . $name . '>'];
 	}
 }

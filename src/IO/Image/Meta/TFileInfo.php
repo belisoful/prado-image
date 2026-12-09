@@ -15,6 +15,7 @@ use Prado\IO\Image\TJPEG;
 use Prado\IO\Image\TPhotoshopIRB;
 use Prado\IO\Image\TPhotoshopResource;
 use Prado\TComponent;
+use Prado\Util\TMultibyteString;
 
 /**
  * TFileInfo class.
@@ -42,7 +43,12 @@ use Prado\TComponent;
  *
  * `keywords` and `supplementalcategories` are string lists; `urgency` is '' or 1-8;
  * `date` is `YYYY-MM-DD`; `copyrightstatus` is one of {@see CopyrightUnknown},
- * {@see Copyrighted}, or {@see PublicDomain}; every other field is a string.
+ * {@see Copyrighted}, or {@see PublicDomain}; every other field is a string.  Text is
+ * UTF-8 holding only what XML can: a caller's text that is not is refused when it is
+ * set, and the text of a file is made so as it is gathered -- an EXIF or Photoshop
+ * field, which names no character set, read as IPTC reads text that declares none, and
+ * a control character XML has no way to write dropped -- so that what was read can
+ * always be applied back.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  */
@@ -232,8 +238,23 @@ class TFileInfo extends TComponent implements \ArrayAccess
 			return;
 		}
 		if (($this->_fields[$field] ?? '') === '') {
-			$this->_fields[$field] = trim((string) $value);
+			$this->_fields[$field] = trim(static::readText((string) $value));
 		}
+	}
+
+	/**
+	 * Reads text a file holds as the text a field holds: as UTF-8, bytes that are not
+	 * being read as IPTC reads text that declares no character set, and without the
+	 * characters XML has no way to write.  Gathered as they were, a by-line in Latin-1
+	 * or a caption with a control character in it made the File Info read from a file
+	 * one that could not be applied back to it.
+	 * @param string $value The text as the file holds it.
+	 * @return string The text.
+	 */
+	protected static function readText(string $value): string
+	{
+		$text = static::IptcClass::decodeUndeclared($value);
+		return (string) preg_replace('/[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]+/u', '', $text);
 	}
 
 	/**
@@ -244,7 +265,7 @@ class TFileInfo extends TComponent implements \ArrayAccess
 	 */
 	protected function mergeList(string $field, array $values): void
 	{
-		$values = array_values(array_filter(array_map(fn ($v) => trim((string) $v), array_filter($values, 'is_scalar')), fn ($v) => $v !== ''));
+		$values = array_values(array_filter(array_map(fn ($v) => trim(static::readText((string) $v)), array_filter($values, 'is_scalar')), fn ($v) => $v !== ''));
 		if ($values === []) {
 			return;
 		}
@@ -263,11 +284,17 @@ class TFileInfo extends TComponent implements \ArrayAccess
 
 	/**
 	 * Writes every field to the JPEG's EXIF, XMP, and IRB/IPTC stores, creating the
-	 * stores that are absent and truncating to the IPTC limits.
+	 * stores that are absent and truncating to the IPTC limits, between whole characters.
 	 * @param TJPEG $jpeg The image to update.
+	 * @throws TInvalidDataValueException When the date is not `YYYY-MM-DD`; nothing is
+	 *   changed then.
 	 */
 	public function applyTo(TJPEG $jpeg): void
 	{
+		$date = (string) ($this->_fields['date'] ?? '');
+		if ($date !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) !== 1) {
+			throw new TInvalidDataValueException('fileinfo_date_invalid', $date);
+		}
 		$exif = $jpeg->getEXIF() ?? new (static::ExifClass)();
 		$xmp = $jpeg->getXMP() ?? static::XmpClass::blank();
 		$iptc = $jpeg->getIPTC() ?? new (static::IptcClass)();
@@ -279,18 +306,15 @@ class TFileInfo extends TComponent implements \ArrayAccess
 			if ($value === '' || $value === []) {
 				unset($iptc[$tag]);
 			} elseif (is_array($value)) {
-				$iptc[$tag] = array_map(fn ($v) => substr($v, 0, $limit), $value);
+				$iptc[$tag] = array_map(fn ($v) => TMultibyteString::cut((string) $v, 0, $limit), $value);
 			} else {
-				$iptc[$tag] = substr($value, 0, $limit);
+				$iptc[$tag] = TMultibyteString::cut((string) $value, 0, $limit);
 			}
 		}
-		$date = (string) ($this->_fields['date'] ?? '');
-		if ($date !== '' && preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $date, $m)) {
-			$iptc[TIPTCTags::DateCreated] = "$m[1]$m[2]$m[3]";
-		} elseif ($date === '') {
+		if ($date === '') {
 			unset($iptc[TIPTCTags::DateCreated]);
 		} else {
-			throw new TInvalidDataValueException('fileinfo_date_invalid', $date);
+			$iptc[TIPTCTags::DateCreated] = str_replace('-', '', $date);
 		}
 		$urgency = (string) ($this->_fields['urgency'] ?? '');
 		if ($urgency !== '' && (int) $urgency >= 1 && (int) $urgency <= 8) {
@@ -410,10 +434,19 @@ class TFileInfo extends TComponent implements \ArrayAccess
 	 * Sets a field value.
 	 * @param mixed $offset The field name.
 	 * @param mixed $value The value (a string, or a string list for the list fields).
+	 * @throws TInvalidDataValueException When the name is not a field, or the text is not
+	 *   UTF-8 or holds a character XML has no way to write: refused here, it is not
+	 *   refused by the TXMP packet once {@see applyTo()} has begun.
 	 */
 	public function offsetSet(mixed $offset, mixed $value): void
 	{
-		$this->_fields[$this->fieldName($offset)] = $value;
+		$field = $this->fieldName($offset);
+		foreach (is_array($value) ? $value : [$value] as $text) {
+			if (is_string($text) && preg_match(TXMP::TextPattern, $text) !== 1) {
+				throw new TInvalidDataValueException('fileinfo_text_invalid', $field);
+			}
+		}
+		$this->_fields[$field] = $value;
 	}
 
 	/**
