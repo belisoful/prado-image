@@ -64,6 +64,7 @@
 		"ext-gd": "Raster conversion as \\GdImage objects (TImageGraphics's preferred library).",
 		"ext-imagick": "Raster conversion as \\Imagick objects (TImageGraphics's alternate library); required for lookup-table ICC transforms, embedded profiles, and high bit depths.",
 		"ext-dom": "The DOM behind TXMP; required for reading or writing XMP packets.",
+		"ext-simplexml": "Reads an XMP element's own namespace declarations in linear time; without it TXMP reads the namespace axis, with the same result.",
 		"ext-zlib": "Deflate for PNG iCCP/zTXt chunk payloads.",
 		"ext-brotli": "Opens the Brotli-compressed (brob) metadata boxes of a JPEG XL container.",
 		"ext-iconv": "Charset conversion of IPTC text, EXIF UserComment, and Photoshop unicode strings."

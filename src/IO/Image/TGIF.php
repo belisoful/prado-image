@@ -1205,29 +1205,6 @@ class TGIF extends TImageFile
 	}
 
 	/**
-	 * Returns the XMP packet parsed as a {@see \Prado\IO\Image\Meta\TXMP} DOM.
-	 * @return ?\Prado\IO\Image\Meta\TXMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?\Prado\IO\Image\Meta\TXMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?\Prado\IO\Image\Meta\TXMP $xmp The XMP, or null to drop the extension.
-	 */
-	public function setXMP(?\Prado\IO\Image\Meta\TXMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
-	}
-
-	/**
 	 * Returns the ICC color profile of the `ICCRGBG1012` application extension.
 	 * @return ?string The ICC profile bytes, or null when absent.
 	 */

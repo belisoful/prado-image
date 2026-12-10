@@ -250,6 +250,16 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	/** @var ?string The embedded ICC color profile, or null when absent. */
 	private ?string $_iccProfile = null;
 
+	/** @var bool Whether a scrub clears the identifying fields of the header of each color profile. */
+	private bool $_clearProfileHeader = false;
+
+	/**
+	 * @var array{0: ?string, 1: ?TXMP} The XMP packet last read ({@see readXmp()}): what
+	 *   tells its text apart -- the length and a digest, not the text, which would hold
+	 *   the packet once more -- and what it read as, null for text that is no packet.
+	 */
+	private array $_packet = [null, null];
+
 	/**
 	 * Returns the part ceiling: how many structural parts data may hold before its length
 	 * is counted.  A part is what a parser makes one record of: a JPEG segment, a PNG or
@@ -984,9 +994,13 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * leave half of one behind, and where it cannot be replaced that way the save throws
 	 * rather than write over it in place.  A file opened lazily is written as
 	 * {@see streamTo()} writes it, in bounded memory, and may be saved over the file it was
-	 * read from where the system lets an open file be replaced.
+	 * read from where the system lets an open file be replaced.  A path that names a stream
+	 * wrapper (`php://`, `phar://`, any other but `file://`) is refused, since there is no
+	 * file there to replace whole: a caller who means the stream opens it and hands the
+	 * handle to {@see writeTo()} or {@see streamTo()}.
 	 * @param string $path The destination file path.
-	 * @throws TIOException When the file cannot be written or replaced.
+	 * @throws TIOException When the file cannot be written or replaced, or the path names
+	 *   a stream wrapper.
 	 * @return int The number of bytes written.
 	 */
 	public function save(string $path): int
@@ -1057,20 +1071,55 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public function hasXMP(): bool
 	{
-		return $this->getXMP() !== null;   // via the accessor every container implements
+		return $this->readXmp() !== null;
 	}
 
 	/**
-	 * Returns the parsed XMP packet.
-	 * @return ?TXMP The XMP packet, or null when absent.
+	 * Returns the parsed XMP packet: a copy of its own for each call, so that a change
+	 * made to the object is in the file, and in what the next call gives, once it is given
+	 * to {@see setXMP()}, and not before.  The text is parsed once until it changes
+	 * ({@see readXmp()}); a copy costs about half of what a parse does.
+	 * @return ?TXMP The XMP packet, or null when absent or unparsable.
 	 */
-	abstract public function getXMP(): ?TXMP;
+	public function getXMP(): ?TXMP
+	{
+		$xmp = $this->readXmp();
+		return $xmp === null ? null : clone $xmp;
+	}
 
 	/**
-	 * Sets (or clears, when null) the XMP packet written back on compose.
+	 * Sets (or clears, when null) the XMP packet written back on compose, as the text it
+	 * writes ({@see setXmpText()}).
 	 * @param ?TXMP $xmp The XMP packet, or null to drop it.
 	 */
-	abstract public function setXMP(?TXMP $xmp): void;
+	public function setXMP(?TXMP $xmp): void
+	{
+		$this->_packet = [null, null];   // the packet read before is let go before the new text is made
+		$this->setXmpText($xmp?->toPacketText());
+	}
+
+	/**
+	 * Reads the XMP packet the file holds, parsing its text only where it is not the text
+	 * read last: a report and a scrub, and every carrier and format check between them,
+	 * read the packet once.  The text is asked for each time, so whatever changes it -- a
+	 * setter, a scrub, a carrier written over it -- is read anew.  What this answers is
+	 * the packet kept for that and is never handed to a caller ({@see getXMP()} gives a
+	 * copy): it is only read.
+	 * @return ?TXMP The packet, or null when absent or unparsable.
+	 */
+	protected function readXmp(): ?TXMP
+	{
+		$text = $this->getXmpText();
+		if ($text === null) {
+			return null;
+		}
+		$key = strlen($text) . ':' . hash('xxh128', $text, true);
+		if ($this->_packet[0] !== $key) {
+			$this->_packet = [null, null];
+			$this->_packet = [$key, static::XmpClass::parse($text, $this->getHeldSize()) ?: null];
+		}
+		return $this->_packet[1];
+	}
 
 	/**
 	 * Returns the XMP packet as the text the file holds, whether or not it reads as one.
@@ -1152,6 +1201,99 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	//
 
 	/**
+	 * Tells whether a scrub clears the fields of the header of each color profile the file
+	 * holds that say when, on what and with what it was made
+	 * ({@see TICCProfile::PrivacyHeaderFields}).
+	 * @return bool Whether it does; false unless {@see setClearProfileHeader()} said so.
+	 */
+	public function getClearProfileHeader(): bool
+	{
+		return $this->_clearProfileHeader;
+	}
+
+	/**
+	 * Says whether a scrub clears the fields of the header of each color profile the file
+	 * holds that say when, on what and with what it was made, each by its category: the
+	 * date with {@see TPrivacyCategory::Timestamp}, the device's maker, model and media
+	 * attributes with {@see TPrivacyCategory::CameraModel}, the creator and the preferred
+	 * CMM with {@see TPrivacyCategory::Software}.  It does not by default: a widely shared
+	 * profile -- sRGB, Display P3 -- says the same of every file that holds it, and
+	 * software tells such a profile by its header as well as by its description, so
+	 * clearing the header costs the picture its colors there and hides nothing.
+	 * {@see getProfileHeaderFields()} says what the fields hold, so a caller can tell.
+	 * Each field cleared counts as a removal, and the profile id goes with them, as it
+	 * does with any change to a profile.
+	 *
+	 * The setting reaches every profile the scrub cleans: the file's own, those of a
+	 * TIFF's other pages and of a HEIF's other pictures, the copy in a Photoshop resource
+	 * block, and the profiles of the carriers inside carriers, each of which is handed it
+	 * ({@see TEXIF::setClearProfileHeader()}, {@see TPhotoshopIRB::setClearProfileHeader()}).
+	 * @param bool $value Whether to clear them.
+	 */
+	public function setClearProfileHeader(bool $value): void
+	{
+		$this->_clearProfileHeader = $value;
+	}
+
+	/**
+	 * Reports the fields of the header of each color profile the file holds that a scrub
+	 * with {@see setClearProfileHeader()} clears ({@see TICCProfile::getPrivateHeaderFields()}),
+	 * whatever that setting is.  It changes nothing.
+	 * @param int $types The {@see TPrivacyCategory} flags to report. Default {@see TPrivacyCategory::All}.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any -- `ICC profile` for the file's own, and the name of a carrier before the
+	 *   places inside it -- what each field says, by its name.
+	 */
+	public function getProfileHeaderFields(int $types = TPrivacyCategory::All): array
+	{
+		$found = $this->findProfileHeaderFields($types);
+		foreach (['EXIF', 'PhotoshopIRB'] as $carrier) {
+			$getter = 'get' . $carrier;
+			$value = method_exists($this, $getter) ? call_user_func([$this, $getter]) : null;
+			if ($value instanceof TEXIF || $value instanceof TPhotoshopIRB) {
+				foreach ($value->getProfileHeaderFields($types) as $place => $fields) {
+					$found["$carrier $place"] = $fields;
+				}
+			}
+		}
+		foreach ($this->findFurtherCarriers() as [$name, $carrier]) {
+			if ($carrier instanceof TEXIF || $carrier instanceof TPhotoshopIRB) {
+				foreach ($carrier->getProfileHeaderFields($types) as $place => $fields) {
+					$found["$name: $place"] = $fields;
+				}
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Finds what the fields of the header of the color profiles the container holds
+	 * itself say, as {@see getProfileHeaderFields()} reports them: the file's own profile,
+	 * where it reads.  A container that holds more profiles than that adds theirs.
+	 * @param int $types The {@see TPrivacyCategory} flags to report.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any, what each field says.
+	 */
+	protected function findProfileHeaderFields(int $types): array
+	{
+		$bytes = $this->getICCProfile();
+		$fields = $bytes === null ? [] : (static::IccClass::parse($bytes)?->getPrivateHeaderFields($types) ?? []);
+		return $fields === [] ? [] : ['ICC profile' => $fields];
+	}
+
+	/**
+	 * Hands the container's {@see setClearProfileHeader() setting} to a carrier it is
+	 * about to scrub, where the carrier holds color profiles of its own.
+	 * @param IPrivacyScrubbable $carrier The carrier.
+	 */
+	protected function handProfileHeader(IPrivacyScrubbable $carrier): void
+	{
+		if ($carrier instanceof TEXIF || $carrier instanceof TPhotoshopIRB) {
+			$carrier->setClearProfileHeader($this->_clearProfileHeader);
+		}
+	}
+
+	/**
 	 * Removes identifying information from the whole file by category: every metadata
 	 * carrier this container holds — EXIF, XMP, IPTC, the Photoshop IRB, and, per format,
 	 * the Kodak Meta block, JFIF/JFXX thumbnails, comments, and text chunks — is scrubbed
@@ -1194,6 +1336,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 		// A carrier beside the ones the accessors read is cleaned like them, and written
 		// back in the place it was found.
 		foreach ($this->findFurtherCarriers() as [, $carrier, $write]) {
+			$this->handProfileHeader($carrier);
 			$count = $carrier->clearPrivateData($types);
 			if ($count > 0) {
 				$write(match (true) {
@@ -1215,6 +1358,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			}
 			$value = call_user_func([$this, $getter]);
 			if ($value instanceof IPrivacyScrubbable) {
+				$this->handProfileHeader($value);
 				$count = $value->clearPrivateData($types);
 				if ($count > 0) {
 					// A carrier that cannot be written back is not counted as cleaned: the
@@ -1258,7 +1402,12 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 		$unread = [];
 		foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB', 'IPTC'] as $carrier) {
 			$getter = 'get' . $carrier;
-			$value = method_exists($this, $getter) ? call_user_func([$this, $getter]) : null;
+			// The packet is only read here, and is read as it is kept rather than copied.
+			$value = match (true) {
+				$carrier === 'XMP' => $this->readXmp(),
+				method_exists($this, $getter) => call_user_func([$this, $getter]),
+				default => null,
+			};
 			if ($value instanceof IPrivacyScrubbable) {
 				foreach ($value->getUnreadData($types) as $name => $what) {
 					// The record set inside a resource block is the file's IPTC, under one name.
@@ -1381,7 +1530,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	{
 		// The packet is asked for before its text: with the text in hand first, a packet
 		// that reads was read out of a second copy of it.
-		if ($this->getXMP() !== null) {
+		if ($this->readXmp() !== null) {
 			return [];
 		}
 		$text = $this->getXmpText();
@@ -1447,17 +1596,20 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	/**
 	 * Removes from the color profile the tags a scrub of the given categories takes out
 	 * ({@see TICCProfile::PrivacyTags}): the device it was made for, the text a profiling
-	 * tool was given, when and on what it was calibrated.  The profile stays, written in
+	 * tool was given, when and on what it was calibrated -- and, where the container is
+	 * asked to ({@see setClearProfileHeader()}), the fields of its header that say the
+	 * same ({@see TICCProfile::removePrivateData()}).  The profile stays, written in
 	 * the place it was read from ({@see writeCleanedProfile()}), with its description and
-	 * copyright and every tag that says how colors are shown.
+	 * copyright and every tag that says how colors are shown.  A container that holds
+	 * more profiles cleans each through the same method of the profile.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove.
-	 * @return int The number of tags removed.
+	 * @return int The number of tags and fields removed.
 	 */
 	protected function clearProfilePrivateData(int $types): int
 	{
 		$bytes = $this->getICCProfile();
 		$profile = $bytes === null ? null : static::IccClass::parse($bytes);
-		$removed = $profile === null ? 0 : $profile->removePrivateTags($types);
+		$removed = $profile === null ? 0 : $profile->removePrivateData($types, $this->_clearProfileHeader);
 		if ($removed > 0) {
 			$this->writeCleanedProfile($profile);
 		}

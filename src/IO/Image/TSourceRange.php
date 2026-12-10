@@ -199,7 +199,7 @@ class TSourceRange extends TComponent
 		$length = strlen($bytes);
 		$total = 0;
 		while ($total < $length) {
-			$written = @$target->write($total === 0 ? $bytes : substr($bytes, $total, 0x10000));   // silenced as TStreamIOTrait::writeBytes() is
+			$written = @$target->write($total === 0 ? $bytes : substr($bytes, $total, TImageFile::WriteSize));   // silenced as TStreamIOTrait::writeBytes() is
 			if ($written < 1) {
 				throw new TIOException('streamio_write_failed', $total, $length);
 			}

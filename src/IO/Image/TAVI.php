@@ -13,7 +13,6 @@ namespace Prado\IO\Image;
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\Meta\TIPTC;
-use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\TStream;
 use Prado\Prado;
 use Psr\Http\Message\StreamInterface;
@@ -390,29 +389,6 @@ class TAVI extends TImageFile
 	public function setXmpText(?string $xmp): void
 	{
 		$this->setMetaChunk(TRIFFChunkType::XmpRiff, $xmp);
-	}
-
-	/**
-	 * Returns the parsed XMP packet of the `_PMX` chunk.
-	 * @return ?TXMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?TXMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?TXMP $xmp The XMP, or null to drop the chunk.
-	 */
-	public function setXMP(?TXMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
 	}
 
 	/**

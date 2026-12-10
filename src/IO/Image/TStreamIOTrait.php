@@ -47,6 +47,12 @@ use Psr\Http\Message\StreamInterface;
  */
 trait TStreamIOTrait
 {
+	/** @var int The bytes asked of a stream at a time when a read is bounded. */
+	public const ReadSize = 0x100000;
+
+	/** The most bytes cut from what is left to write, once a target has taken less than it was given. */
+	public const WriteSize = 0x10000;
+
 	/**
 	 * @var int How many reads running may give nothing from a source that says it has not
 	 *   ended before it is refused.  A read that gives nothing is the end only where the
@@ -106,7 +112,7 @@ trait TStreamIOTrait
 			// square of their count.
 			// Silenced: a target that has stopped taking bytes says so with a notice as
 			// well as with what the write answers, which is what is acted on here.
-			$written = @$target->write($total === 0 ? $bytes : substr($bytes, $total, 0x10000));
+			$written = @$target->write($total === 0 ? $bytes : substr($bytes, $total, self::WriteSize));
 			if ($written < 1) {
 				throw new TIOException('streamio_write_failed', $total, $length);
 			}
@@ -162,11 +168,15 @@ trait TStreamIOTrait
 	 * destroyed what it was replacing; a caller who wants one all the same hands
 	 * {@see writeTo()} a handle it opened itself.
 	 *
-	 * Only where there is no file to replace are the bytes written directly: a path that
-	 * begins with the scheme of a stream wrapper PHP has registered, other than `file://`,
-	 * and a target that is not a regular file -- a device, a pipe.  A `://` anywhere else
-	 * in a path is part of a file's name, and so is a scheme PHP does not know, which is
-	 * opened as the file it names and without the warning PHP gives for it.
+	 * A path that begins with the scheme of a stream wrapper PHP has registered, other than
+	 * `file://` (with no host or with `localhost`), is refused before anything is written:
+	 * a wrapper has no file to write beside and rename over, and a write to it that fails
+	 * has already destroyed what it replaces.  A caller who means the stream opens it and
+	 * hands the handle to {@see writeTo()}.  Only where there is no file to replace are the
+	 * bytes written directly: a target that exists and is not a regular file -- a device, a
+	 * pipe.  A `://` anywhere else in a path is part of a file's name, and so is a scheme
+	 * PHP does not know, which is opened as the file it names and without the warning PHP
+	 * gives for it.
 	 *
 	 * What this does not do: the new file is not flushed to the disk before the rename, so
 	 * a power failure just after can still lose it; and since it is a new file, the owner,
@@ -180,7 +190,8 @@ trait TStreamIOTrait
 	 * exceptions name the path as it was given.
 	 * @param string $path The destination file path.
 	 * @param string $bytes The bytes to write.
-	 * @throws TIOException When the file cannot be written, or cannot be replaced.
+	 * @throws TIOException When the file cannot be written, or cannot be replaced, or the
+	 *   path names a stream wrapper.
 	 * @return int The number of bytes written.
 	 */
 	protected function writeFile(string $path, string $bytes): int
@@ -190,15 +201,16 @@ trait TStreamIOTrait
 
 	/**
 	 * Replaces a file with what a function writes, as {@see writeFile()} describes: to a
-	 * temporary file beside the target that is renamed over it, or directly where there is
-	 * no file to replace.  This is how a container too long to hold is saved -- the function
+	 * temporary file beside the target that is renamed over it, or directly to a target
+	 * that is not a regular file, and never to a stream wrapper.  This is how a container too long to hold is saved -- the function
 	 * streams it -- with the same promise that the file holds the old content or the new.
 	 * @param string $path The destination file path.
 	 * @param \Closure $write Writes the content to the open handle it is given and answers
 	 *   the number of bytes written, or false; it may throw.
 	 * @param ?int $length The number of bytes the function must write, or null where it
 	 *   answers for that itself by throwing when it wrote too few.
-	 * @throws TIOException When the file cannot be written, or cannot be replaced.
+	 * @throws TIOException When the file cannot be written, or cannot be replaced, or the
+	 *   path names a stream wrapper.
 	 * @return int The number of bytes written.
 	 */
 	protected function replaceFile(string $path, \Closure $write, ?int $length = null): int
@@ -210,7 +222,10 @@ trait TStreamIOTrait
 		if ($name === null) {
 			throw new TIOException('imagefile_other_host', $path);
 		}
-		$target = self::isWrapperPath($name) ? null : self::replaceableFile($name);
+		if (self::isWrapperPath($name)) {
+			throw new TIOException('imagefile_wrapper_unwritten', $path);
+		}
+		$target = self::replaceableFile($name);
 		if ($target !== null && is_file($target) && !is_writable($target)) {
 			// Renaming a new file over it asks leave of the directory alone, and so would
 			// replace a file that says it is not to be written to.
@@ -409,7 +424,7 @@ trait TStreamIOTrait
 		// gives before its next bytes have come.
 		$limit ??= PHP_INT_MAX;
 		$data = '';
-		while (strlen($data) < $limit && ($piece = static::readSome($source, min($limit - strlen($data), 0x100000))) !== '') {
+		while (strlen($data) < $limit && ($piece = static::readSome($source, min($limit - strlen($data), self::ReadSize))) !== '') {
 			$data .= $piece;
 		}
 		return $data;

@@ -16,7 +16,6 @@ use Prado\Exceptions\TIOException;
 use Prado\IO\Image\BMFF\TBMFFBox;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
-use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Stream\TBinaryStream;
 use Prado\IO\TStream;
@@ -763,29 +762,6 @@ class TJXL extends TImageFile
 	public function setXmpText(?string $xmp): void
 	{
 		$this->setMetaBox(self::XmlBox, $xmp);
-	}
-
-	/**
-	 * Returns the parsed XMP packet.
-	 * @return ?TXMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?TXMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?TXMP $xmp The XMP, or null to drop the box.
-	 */
-	public function setXMP(?TXMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
 	}
 
 	/**
