@@ -468,29 +468,6 @@ class TPNG extends TImageFile
 	}
 
 	/**
-	 * Returns the XMP packet parsed as a {@see \Prado\IO\Image\Meta\TXMP} DOM.
-	 * @return ?\Prado\IO\Image\Meta\TXMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?\Prado\IO\Image\Meta\TXMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?\Prado\IO\Image\Meta\TXMP $xmp The XMP, or null to drop the chunk.
-	 */
-	public function setXMP(?\Prado\IO\Image\Meta\TXMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
-	}
-
-	/**
 	 * Returns all chunks in file order.
 	 * @return array<int, TImageChunk> The chunks.
 	 */
@@ -936,13 +913,23 @@ class TPNG extends TImageFile
 	protected function readIptcProfile(): ?array
 	{
 		$place = $this->findFirst(self::IptcKeyword)[self::IptcKeyword] ?? null;
-		if ($place === null) {
-			return null;
-		}
-		$chunk = $this->_chunks[$place];
-		$bytes = (string) $this->carrierValue($chunk, true);
+		return $place === null ? null : $this->readIptcChunk($this->_chunks[$place], true);
+	}
+
+	/**
+	 * Reads a chunk of the {@see IptcKeyword} profile as the record set or the resource
+	 * block it holds, and notes which.
+	 * @param TImageChunk $chunk The text chunk of the profile.
+	 * @param bool $evict Whether what it decodes to is kept at the cost of what is held of
+	 *   other chunks ({@see hold()}).
+	 * @return ?array{0: string, 1: TIPTC|TPhotoshopIRB, 2: string} `IPTC` or `Photoshop`, the
+	 *   carrier, and its bytes; null when it reads as neither.
+	 */
+	private function readIptcChunk(TImageChunk $chunk, bool $evict): ?array
+	{
+		$bytes = $this->carrierValue($chunk, true, $evict);
 		$found = null;
-		foreach (['Photoshop', 'IPTC'] as $kind) {
+		foreach ($bytes === null ? [] : ['Photoshop', 'IPTC'] as $kind) {
 			$carrier = $this->readFurtherCarrier($kind, $bytes);
 			if ($carrier instanceof TPhotoshopIRB || $carrier instanceof TIPTC) {
 				$found = [$kind, $carrier, $bytes];
@@ -1462,15 +1449,18 @@ class TPNG extends TImageFile
 	 * `APP1` profile that opens as a JPEG's packet segment does, hold a packet.  A chunk of
 	 * {@see OtherCarrierChunks} holds what its type says.
 	 * @param TImageChunk $chunk The text chunk of the profile, or the chunk.
+	 * @param bool $keep Whether what it decodes to, if it is worked out now, is held at the
+	 *   cost of what is held of other chunks: so for a chunk a carrier is read from, and
+	 *   not for a copy beside one ({@see hold()}). Default true.
 	 * @return string `Exif` or `XMP`.
 	 */
-	private function profileKind(TImageChunk $chunk): string
+	private function profileKind(TImageChunk $chunk, bool $keep = true): string
 	{
 		$key = (string) self::carrierKey($chunk);
 		if (str_starts_with($key, "\0")) {
 			return self::OtherCarrierChunks[substr($key, 1)];
 		}
-		return $this->carrierFacts($chunk)[3] !== '' || self::keywordOf($chunk) === 'Raw profile type xmp' ? 'XMP' : 'Exif';
+		return $this->carrierFacts($chunk, $keep)[3] !== '' || self::keywordOf($chunk) === 'Raw profile type xmp' ? 'XMP' : 'Exif';
 	}
 
 	/**
@@ -1502,18 +1492,39 @@ class TPNG extends TImageFile
 	}
 
 	/**
-	 * Tells what the {@see IptcKeyword} profile holds, reading it only where that is not
-	 * known.
+	 * Tells what a chunk of the {@see IptcKeyword} profile holds, reading it only where
+	 * that is not known.
 	 * @param TImageChunk $chunk The text chunk of the profile.
+	 * @param bool $evict Whether what it decodes to is kept at the cost of what is held of
+	 *   other chunks: so for the chunk the record set is read from, and not for a copy
+	 *   beside it ({@see hold()}). Default true.
 	 * @return string `Photoshop`, `IPTC`, or '' for a profile that reads as neither.
 	 */
-	private function iptcKind(TImageChunk $chunk): string
+	private function iptcKind(TImageChunk $chunk, bool $evict = true): string
 	{
 		$id = $this->touch($chunk);
 		if (!isset($this->_facts[$id]['iptc'])) {
-			$this->readIptcProfile();
+			$this->readIptcChunk($chunk, $evict);
 		}
 		return $this->_facts[$id]['iptc'];
+	}
+
+	/**
+	 * Tells what a raw profile after the first of its keyword is a copy of: a resource
+	 * block under the {@see IrbKeyword}, what an {@see IptcKeyword} profile holds, and the
+	 * carrier one of the {@see CarrierProfiles} holds.
+	 * @param TImageChunk $chunk The text chunk of the profile.
+	 * @param string $keyword Its keyword.
+	 * @return string `Exif`, `XMP`, `IPTC` or `Photoshop`, or '' for an {@see IptcKeyword}
+	 *   profile that reads as neither of its carriers.
+	 */
+	private function copyKind(TImageChunk $chunk, string $keyword): string
+	{
+		return match ($keyword) {
+			self::IrbKeyword => 'Photoshop',
+			self::IptcKeyword => $this->iptcKind($chunk, false),
+			default => $this->profileKind($chunk, false),
+		};
 	}
 
 	/**
@@ -1835,13 +1846,13 @@ class TPNG extends TImageFile
 	 * ({@see writeProfileChunk()}): {@see setICCProfile()} would rename the chunk and
 	 * remove the `sRGB` chunk and the profiles in text beside it.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove.
-	 * @return int The number of tags removed.
+	 * @return int The number of tags and fields removed.
 	 */
 	protected function clearProfilePrivateData(int $types): int
 	{
 		$chunk = $this->getChunk(TPNGChunkType::ICCProfile);
 		$parsed = $chunk === null ? null : $this->colorFacts($chunk)[3];
-		$removed = (int) $parsed?->removePrivateTags($types);
+		$removed = (int) $parsed?->removePrivateData($types, $this->getClearProfileHeader());
 		if ($removed > 0) {
 			$this->writeProfileChunk($chunk, $parsed);
 		}
@@ -1936,15 +1947,17 @@ class TPNG extends TImageFile
 	 * defined to.
 	 *
 	 * A carrier is read from one chunk ({@see findPlaces()}).  A packet's chunk after
-	 * that one, an `eXIf` chunk after the first, an {@see IrbKeyword} chunk after the
-	 * first, the {@see IptcKeyword} profile where
-	 * another chunk holds what is read, and the first raw profile of each of another
-	 * tool's keywords that is not the one read, are copies: read and cleaned by category
-	 * where they lie, the first {@see MaxFurtherCopies} of them.  Every other chunk of a
-	 * carrier's keyword is an unread carrier, wherever it stands: one that does not
-	 * decode, one that does not read as what its keyword says, a copy past those that are
-	 * read, a raw profile of a keyword this class does not know, and a color profile's
-	 * text chunk that holds no color profile.
+	 * that one, an `eXIf` chunk after the first, a raw profile after the first of its
+	 * keyword that decodes -- of the {@see IrbKeyword}, the {@see IptcKeyword} and each of
+	 * {@see CarrierProfiles} -- and a chunk of {@see OtherCarrierChunks} after the first
+	 * of its type, the {@see IptcKeyword} profile where another chunk holds what is read,
+	 * and the first raw profile of each of another tool's keywords that is not the one
+	 * read, are copies: read and cleaned by category where they lie, in the form they
+	 * have, the first {@see MaxFurtherCopies} of them.  Every other chunk of a carrier's
+	 * keyword is an unread carrier, wherever it stands: one that does not decode, one
+	 * that does not read as what its keyword says, a copy past those that are read, a raw
+	 * profile of a keyword this class does not know, a color profile's text chunk that
+	 * holds no color profile, and one more of the color profile's, which is read once.
 	 *
 	 * A text chunk under a keyword of no known purpose ({@see TextKeywords}), a chunk of
 	 * a type this class does not know -- whether the file says a decoder may ignore it or
@@ -1983,9 +1996,11 @@ class TPNG extends TImageFile
 				}
 			} elseif (isset(self::ProfileNames[(string) $keyword])) {
 				if ($place !== ($first[$keyword] ?? null)) {
-					// The block's own keyword is the file's, as `eXIf` is: a chunk after
-					// the first is a copy.  Another tool's is read once.
-					$kind = $keyword === self::IrbKeyword && $place > ($first[$keyword] ?? PHP_INT_MAX) ? 'Photoshop' : '';
+					// A chunk after the first of its keyword is a copy of what it holds, read
+					// and cleaned where it lies; one ahead of it did not decode.  A color
+					// profile is the picture's, and is read once.
+					$after = $place > ($first[$keyword] ?? PHP_INT_MAX) && !in_array($keyword, self::ColorProfileKeywords, true);
+					$kind = $after && $left > 0 ? $this->copyKind($chunk, $keyword) : '';
 				} elseif ($keyword === self::IrbKeyword) {
 					$kind = $this->readsAsRead($chunk, 'Photoshop') ? null : '';
 				} elseif ($keyword === self::IptcKeyword) {
@@ -2004,9 +2019,10 @@ class TPNG extends TImageFile
 				}
 			} elseif (str_starts_with((string) ($key = self::carrierKey($chunk)), "\0")) {
 				// Another tool's chunk, as a raw profile is: the first of its type that decodes
-				// is read where the file has nothing of the standard's, and a copy beside it.
+				// is read where the file has nothing of the standard's, and a copy beside it,
+				// and one after that is a copy too.
 				if ($place !== ($first[$key] ?? null)) {
-					$kind = '';
+					$kind = $place > ($first[$key] ?? PHP_INT_MAX) && $left > 0 ? $this->profileKind($chunk) : '';
 				} elseif ($place !== $places[$this->profileKind($chunk)]) {
 					$kind = $this->profileKind($chunk);
 				} elseif ($places['Exif'] === $place && !$this->readsAsRead($chunk, 'Exif')) {
@@ -2352,8 +2368,8 @@ class TPNG extends TImageFile
 			$chunk = $this->_chunks[$place];
 			$range = $chunk->getDeferredRange();
 			$size = $chunk->getHeldSize();
-			for ($at = $skip; $at < $size; $at += 0x100000) {
-				$piece = $range === null ? substr($chunk->getData(), $at, 0x100000) : $range->slice(8 + $at, min(0x100000, $size - $at))->read();
+			for ($at = $skip; $at < $size; $at += self::ReadSize) {
+				$piece = $range === null ? substr($chunk->getData(), $at, self::ReadSize) : $range->slice(8 + $at, min(self::ReadSize, $size - $at))->read();
 				for ($in = 0, $length = strlen($piece); $in < $length; $in += static::InflateStep) {
 					$read = inflate_get_read_len($context);
 					$inflated = @inflate_add($context, substr($piece, $in, static::InflateStep), ZLIB_SYNC_FLUSH);
@@ -3084,8 +3100,8 @@ class TPNG extends TImageFile
 				$written += static::writeBytes($target, pack('N', $size) . $type);
 				$checksum = hash_init('crc32b');
 				hash_update($checksum, $type);
-				for ($at = 0; $at < $size; $at += 0x100000) {
-					$piece = $range->slice(8 + $at, min(0x100000, $size - $at))->read();
+				for ($at = 0; $at < $size; $at += self::ReadSize) {
+					$piece = $range->slice(8 + $at, min(self::ReadSize, $size - $at))->read();
 					hash_update($checksum, $piece);
 					$written += static::writeBytes($target, $piece);
 				}

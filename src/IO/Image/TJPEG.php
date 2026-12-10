@@ -274,9 +274,6 @@ class TJPEG extends TImageFile
 	/** @var int How much of a stream a lazy read takes at a time while it looks for the scan. */
 	protected const HeadBlockSize = 0x10000;
 
-	/** @var int How much of a scan left in its source is read, or written, at a time. */
-	private const ScanBlockSize = 0x100000;
-
 	/**
 	 * @var int The class of Multi-Picture image types that are a rendering of the first
 	 *   image for a monitor: `Large Thumbnail (VGA equivalent)` (0x010001) and `(full HD
@@ -938,29 +935,6 @@ class TJPEG extends TImageFile
 	}
 
 	/**
-	 * Returns the XMP packet parsed as a {@see TXMP} DOM.
-	 * @return ?TXMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?TXMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or clears, when null) the XMP packet written on {@see compose()}.
-	 * @param ?TXMP $xmp The XMP, or null to drop the segment.
-	 */
-	public function setXMP(?TXMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
-	}
-
-	/**
 	 * Returns the JUMBF boxes carried in the APP11 segments (Exif 3.0 annotation data
 	 * and other box-structured metadata), reassembled across segment fragments.  The
 	 * boxes of another standard that shares the framing ({@see XtBoxTypes}) are not among
@@ -1376,8 +1350,8 @@ class TJPEG extends TImageFile
 			} elseif (is_array($piece)) {
 				yield [$this->_read, $piece[0], $piece[0] + $piece[1]];
 			} else {
-				for ($at = 0, $length = $piece->getLength(); $at < $length; $at += self::ScanBlockSize) {
-					$block = $piece->slice($at, self::ScanBlockSize)->read();
+				for ($at = 0, $length = $piece->getLength(); $at < $length; $at += self::ReadSize) {
+					$block = $piece->slice($at, self::ReadSize)->read();
 					yield [$block, 0, strlen($block)];
 				}
 			}
@@ -3048,7 +3022,7 @@ class TJPEG extends TImageFile
 	 */
 	protected function mergeExtendedXmp(array $places): array
 	{
-		$main = $this->getXMP();
+		$main = $this->readXmp();
 		$wanted = $main?->getProperty(TXMP::NS_NOTE, 'HasExtendedXMP');
 		if (!is_string($wanted)) {
 			return [];
@@ -3280,8 +3254,8 @@ class TJPEG extends TImageFile
 				} elseif (is_string($piece)) {
 					$written += static::writeBytes($target, $piece);
 				} else {
-					for ($at = $piece[0], $end = $piece[0] + $piece[1]; $at < $end; $at += self::ScanBlockSize) {
-						$written += static::writeBytes($target, substr($this->_read, $at, min(self::ScanBlockSize, $end - $at)));
+					for ($at = $piece[0], $end = $piece[0] + $piece[1]; $at < $end; $at += self::ReadSize) {
+						$written += static::writeBytes($target, substr($this->_read, $at, min(self::ReadSize, $end - $at)));
 					}
 				}
 			}
@@ -3891,6 +3865,7 @@ class TJPEG extends TImageFile
 				continue;
 			}
 			$picture = $this->readMultiPictureImage($start, $length);
+			$picture->setClearProfileHeader($this->getClearProfileHeader());
 			$count = $picture->clearPrivateData($types);
 			if ($count > 0) {
 				$bytes[$image] = $picture->toBinary();
@@ -4080,6 +4055,26 @@ class TJPEG extends TImageFile
 			}
 		}
 		return $unread;
+	}
+
+	/**
+	 * Reports the fields of the header of each color profile the file holds that a scrub
+	 * asked to clears ({@see TImageFile::getProfileHeaderFields()}): the first image's, and
+	 * those of the further images of a Multi-Picture file, each under its number, which a
+	 * scrub cleans with the same setting.
+	 * @param int $types The {@see TPrivacyCategory} flags to report. Default {@see TPrivacyCategory::All}.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any, what each field says, by its name.
+	 */
+	public function getProfileHeaderFields(int $types = TPrivacyCategory::All): array
+	{
+		$found = parent::getProfileHeaderFields($types);
+		foreach ($this->findMultiPictureImages()['images'] ?? [] as $image => [$start, $length]) {
+			foreach ($this->readMultiPictureImage($start, $length)->getProfileHeaderFields($types) as $place => $fields) {
+				$found[sprintf('image %d: %s', $image + 1, $place)] = $fields;
+			}
+		}
+		return $found;
 	}
 
 	/**
