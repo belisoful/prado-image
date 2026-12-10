@@ -1,6 +1,7 @@
 <?php
 
 use Prado\IO\Image\ICC\TICCProfile;
+use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\TImageFile;
@@ -185,6 +186,45 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		// A profile that held nothing else describes no color, and goes.
 		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')])));
 		self::assertSame([1, null], [$irb->clearPrivateData(TPrivacyCategory::CameraModel), $irb->getICCProfile()]);
+	}
+
+	public function testTheHeaderOfTheCopyOfTheColorProfileIsClearedWhereTheBlockIsAsked()
+	{
+		// The block's copy of the color profile, and the copy inside a block held by the
+		// block's copy of the Exif block: each is reported, kept by a scrub, and cleared
+		// by category where the block is asked to, which it hands to what it holds.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setManufacturer('SECm');
+		$profile->setCreator('SECc');
+		$inner = new TPhotoshopIRB();
+		$inner->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, $profile->toBinary()));
+		$exif = new TEXIF();
+		$exif->setIRB($inner);
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, $profile->toBinary()));
+		$irb->setEXIF($exif);
+		$bytes = $irb->toBinary();
+		$fields = ['DateTime' => '2026-01-01 00:00:00', 'Manufacturer' => 'SECm', 'Creator' => 'SECc'];
+
+		$irb = TPhotoshopIRB::parse($bytes);
+		self::assertSame([
+			'copy of ICC profile' => $fields,
+			'copy of Exif: field holding a Photoshop resource block: copy of ICC profile' => $fields,
+		], $irb->getProfileHeaderFields());
+		self::assertSame(['copy of ICC profile' => ['Creator' => 'SECc']], array_slice($irb->getProfileHeaderFields(TPrivacyCategory::Software), 0, 1));
+		self::assertSame([false, 0, $bytes], [$irb->getClearProfileHeader(), $irb->clearPrivateData(TPrivacyCategory::Timestamp | TPrivacyCategory::CameraModel | TPrivacyCategory::Software), $irb->toBinary()]);
+
+		$irb->setClearProfileHeader(true);
+		self::assertSame([4, 2], [$irb->clearPrivateData(TPrivacyCategory::CameraModel | TPrivacyCategory::Software), $irb->clearPrivateData(TPrivacyCategory::Timestamp)]);
+		self::assertSame([[], true, true], [$irb->getProfileHeaderFields(), $irb->getEXIF()->getClearProfileHeader(), $irb->getEXIF()->getIRB()->getClearProfileHeader()]);
+		$again = TPhotoshopIRB::parse($irb->toBinary());
+		$again->setClearProfileHeader(true);
+		self::assertSame([0, []], [$again->clearPrivateData(), $again->getProfileHeaderFields()]);
+		// No profile, and bytes that are no profile, say nothing.
+		$broken = new TPhotoshopIRB();
+		$none = $broken->getProfileHeaderFields();
+		$broken->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, 'not a profile'));
+		self::assertSame([[], []], [$none, $broken->getProfileHeaderFields()]);
 	}
 
 	public function testTheCopyOfTheColorProfileIsHeldToWhatAProfileIs()

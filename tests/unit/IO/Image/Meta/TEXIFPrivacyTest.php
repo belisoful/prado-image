@@ -1,5 +1,6 @@
 <?php
 
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\Meta\TEXIFTags;
@@ -33,6 +34,18 @@ class TOpenEXIF extends TEXIF
 	{
 		return static::fieldForm($space, $id);
 	}
+}
+
+/** An Exif block that reads and cleans no more than two different color profiles. */
+class TFewProfilesEXIF extends TEXIF
+{
+	public const MaxFurtherCopies = 2;
+}
+
+/** A JPEG whose Exif block reads no more than two different color profiles. */
+class TFewProfilesJPEG extends TJPEG
+{
+	public const ExifClass = TFewProfilesEXIF::class;
 }
 
 /**
@@ -555,6 +568,101 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::UnreadCarrier));
 		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::UnknownBlock));
 		self::assertSame([], $exif->getIfd0()->getTags());
+	}
+
+	public function testTheHeaderOfAProfileAnExifBlockHoldsIsClearedWhereAsked()
+	{
+		// The header of a profile held as a field of an Exif block names the device it was
+		// made on: reported, kept by a scrub, and cleared by category where the file asks.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setModel('SEC9');
+		$exif = new TEXIF();
+		$exif->getIfd0()->setTagValues(33434, TTIFFDataType::URational, [[1, 60]]);
+		$exif->getExifIfd(true)->setTagValues(TEXIF::IccTag, TTIFFDataType::Undefined, $profile->toBinary());
+		$segment = $exif->toSegment();
+		$bytes = "\xFF\xD8\xFF\xE1" . pack('n', 2 + strlen($segment)) . $segment . "\xFF\xD9";
+		$file = TJPEG::fromString($bytes);
+		self::assertSame(['EXIF ICC profile 1 (field 34675)' => ['Model' => 'SEC9']], $file->getProfileHeaderFields(TPrivacyCategory::CameraModel));
+		self::assertSame([0, $bytes], [$file->clearPrivateData(TPrivacyCategory::CameraModel), $file->toBinary()]);
+		$file->setClearProfileHeader(true);
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::CameraModel));
+		$again = TJPEG::fromString($file->toBinary());
+		self::assertSame([], $again->getProfileHeaderFields(TPrivacyCategory::CameraModel));
+	}
+
+	public function testTheColorProfilesAnExifBlockHoldsLoseTheirTextByCategory()
+	{
+		// A color profile held as a field of an Exif block -- in its first directory, the
+		// Exif directory or the thumbnail's -- is read by no container, which reads its
+		// own: a scrub held it to the form of a profile and left the device and the dates
+		// it named.  Each is cleaned by category where it lies, as any other profile is.
+		$profile = static function (string $name): string {
+			$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->setTag('dmnd', ICCProfileBuilder::descTag("SECRET-maker-$name"));
+			$profile->setTag('calt', 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, strlen($name), 3, 4, 5));
+			return $profile->toBinary();
+		};
+		$jpeg = static function (string $first, string $exifIfd, string $thumbnail): string {
+			$exif = new TEXIF();
+			$exif->getIfd0()->setTagValues(33434, TTIFFDataType::URational, [[1, 60]]);
+			$exif->getIfd0()->setTagValues(TEXIF::IccTag, TTIFFDataType::Undefined, $first);
+			$exif->getExifIfd(true)->setTagValues(TEXIF::IccTag, TTIFFDataType::UByte, $exifIfd);
+			$second = new TTIFFIfd();
+			$exif->getTiff()->addIfd($second);
+			$second->setTagValues(256, TTIFFDataType::ULong, [1]);
+			$second->setTagValues(TEXIF::IccTag, TTIFFDataType::Undefined, $thumbnail);
+			$segment = $exif->toSegment();
+			return "\xFF\xD8\xFF\xE1" . pack('n', 2 + strlen($segment)) . $segment . "\xFF\xD9";
+		};
+		$tags = static function (TJPEG $file): array {
+			$found = [];
+			foreach ($file->getEXIF()->getTiff()->getAllIfds() as $directory) {
+				$tag = $directory->getTag(TEXIF::IccTag);
+				if ($tag !== null) {
+					$found[] = [$tag->getType(), TICCProfile::parse($tag->getBytes())?->getTagSignatures()];
+				}
+			}
+			return $found;
+		};
+		$colour = TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures();
+		$bytes = $jpeg($profile('first'), $profile('exif'), $profile('thumbnail'));
+
+		$file = TJPEG::fromString($bytes);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(3, $file->clearPrivateData(TPrivacyCategory::CameraModel));
+		$round = TJPEG::fromString($file->toBinary());
+		self::assertStringNotContainsString('SECRET', $round->toBinary());
+		$cleaned = [...$colour, 'calt'];
+		self::assertSame([[TTIFFDataType::Undefined, $cleaned], [TTIFFDataType::UByte, $cleaned], [TTIFFDataType::Undefined, $cleaned]], $tags($round));
+		self::assertSame(0, $round->clearPrivateData(TPrivacyCategory::CameraModel));
+		// Everything takes the thumbnail with its profile, and the dates out of the others.
+		self::assertSame(1 + 2, $round->clearPrivateData());
+		self::assertSame([[TTIFFDataType::Undefined, $colour], [TTIFFDataType::UByte, $colour]], $tags(TJPEG::fromString($round->toBinary())));
+
+		// Past the different profiles that are read, a field is an unread carrier; the same
+		// bytes in two fields are one profile, read once and written to both.
+		$few = TFewProfilesJPEG::fromString($bytes);
+		$past = '1 field, ' . strlen($profile('thumbnail')) . ' bytes: color profiles past the 2 different ones that are read and cleaned by category';
+		self::assertSame(['EXIF ICC profile fields past those read' => $past], $few->getUnreadData());
+		self::assertSame(2, $few->clearPrivateData(TPrivacyCategory::CameraModel));
+		self::assertStringContainsString('SECRET-maker-thumbnail', $few->toBinary());
+		self::assertSame(1, $few->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertSame([[], 0], [$few->getUnreadData(), $few->clearPrivateData(TPrivacyCategory::CameraModel)]);
+		$shared = TFewProfilesJPEG::fromString($jpeg($profile('first'), $profile('exif'), $profile('first')));
+		self::assertSame([], $shared->getUnreadData());
+		self::assertSame(3, $shared->clearPrivateData(TPrivacyCategory::CameraModel));
+		self::assertStringNotContainsString('SECRET', $shared->toBinary());
+
+		// A profile that is nothing but such tags describes no color, and goes with its
+		// field; a directory that leaves empty goes with the field that points at it.
+		$exif = new TEXIF();
+		$exif->getIfd0()->setTagValues(33434, TTIFFDataType::URational, [[1, 60]]);
+		$under = new TTIFFIfd();
+		$exif->getIfd0()->setTagValues(TTIFFDocument::SubIfdsTag, TTIFFDataType::ULong, [0])->setSubIfd($under);
+		$under->setTagValues(TEXIF::IccTag, TTIFFDataType::Undefined, ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')]));
+		$exif = TEXIF::fromSegment($exif->toBinary());
+		self::assertSame(1, $exif->clearPrivateData(TPrivacyCategory::CameraModel));
+		self::assertSame([33434], array_keys($exif->getIfd0()->getTags()));
 	}
 
 	public function testBytesNoFieldOwnsAreReportedAndGoWithTheUnknown()

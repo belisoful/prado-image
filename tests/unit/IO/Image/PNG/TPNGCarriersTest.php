@@ -763,8 +763,8 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		foreach ([
 			// The second block is a copy, read and cleaned; the third is no block.
 			TPNG::IrbKeyword => [$chunks(TPNG::IrbKeyword, '8bim', 'SECRET-notablock'), 2, ['SECRET-notablock']],
-			// Another tool's profile is read once: what follows it is not read, and stays.
-			TPNG::IptcKeyword => [$chunks(TPNG::IptcKeyword, 'iptc', 'SECRET-notarecord'), 1, ['SECRET-notarecord', 'SECRET-second']],
+			// So under the keyword another tool keeps it in.
+			TPNG::IptcKeyword => [$chunks(TPNG::IptcKeyword, 'iptc', 'SECRET-notarecord'), 2, ['SECRET-notarecord']],
 			// A record set the scrub empties goes, and only that one.
 			'a record set' => [self::text(TPNG::IptcKeyword, self::profile('iptc', "\x1C\x02\x50\x00\x0DSECRET-byline")) . self::text(TPNG::IptcKeyword, self::profile('iptc', 'SECRET-notarecord')), 1, ['SECRET-notarecord']],
 		] as $keyword => [$text, $cleaned, $left]) {
@@ -781,6 +781,45 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		$file = TPNG::fromString(self::png($chunks(TPNG::IrbKeyword, '8bim', 'SECRET-notablock')));
 		$file->setPhotoshopIRB($file->getPhotoshopIRB());
 		self::assertSame([['IHDR', 'tEXt', 'IDAT', 'IEND'], ['SECRET-first']], [self::types($file), self::markers($file->toBinary())]);
+	}
+
+	public function testALaterRawProfileOfAKeywordIsACopyCleanedWhereItLies()
+	{
+		TestExtensions::requireZlib();
+		// A second chunk of another tool's keyword was a carrier nothing read: a scrub of a
+		// category left it whole, the name or the place in it too.  It is a copy now, read,
+		// cleaned where it lies and written back in the form it had, compressed as it was;
+		// one that does not decode is still a carrier nothing reads.
+		$exif = static fn (string $artist): string => self::profile('exif', self::exif($artist, TEXIF::ExifSignature));
+		$app1 = static fn (string $creator): string => self::profile('APP1', "http://ns.adobe.com/xap/1.0/\0" . self::packet($creator));
+		$zxif = static fn (string $artist): string => self::chunk('zxIf', "\0" . pack('N', strlen(self::exif($artist))) . gzcompress(self::exif($artist)));
+		foreach ([
+			// The block read from the first goes into the standard's chunk.
+			'Raw profile type exif' => [self::text('Raw profile type exif', $exif('SECRET-first')) . self::ztxt('Raw profile type exif', $exif('SECRET-second')), 2, ['IHDR', 'eXIf', 'zTXt', 'zTXt', 'IDAT', 'IEND']],
+			// A first packet that holds nothing to remove is not written, and takes no copy with it.
+			'Raw profile type xmp' => [self::text('Raw profile type xmp', self::profile('xmp', self::packet())) . self::ztxt('Raw profile type xmp', self::profile('xmp', self::packet('SECRET-second'))), 1, ['IHDR', 'tEXt', 'zTXt', 'zTXt', 'IDAT', 'IEND']],
+			'Raw profile type APP1' => [self::text('Raw profile type APP1', $app1('')) . self::ztxt('Raw profile type APP1', $app1('SECRET-second')), 1, ['IHDR', 'tEXt', 'zTXt', 'zTXt', 'IDAT', 'IEND']],
+			// A record set is written back where it was read from.
+			TPNG::IptcKeyword => [self::text(TPNG::IptcKeyword, self::profile('iptc', self::records('SECRET-first'))) . self::ztxt(TPNG::IptcKeyword, self::profile('iptc', self::records('SECRET-second'))), 2, ['IHDR', 'tEXt', 'zTXt', 'zTXt', 'IDAT', 'IEND']],
+			// And a chunk of a draft's name the same.
+			'zxIf' => [$zxif('SECRET-first') . $zxif('SECRET-second'), 2, ['IHDR', 'zxIf', 'zxIf', 'eXIf', 'IDAT', 'IEND']],
+		] as $keyword => [$chunks, $cleaned, $types]) {
+			$bad = $keyword === 'zxIf' ? self::chunk('zxIf', "\0" . pack('N', 9) . 'SECRET-nostream') : self::ztxt($keyword, 'SECRET-nothex');
+			$file = TPNG::fromString(self::png($chunks . $bad));
+			self::assertStringStartsWith('1 chunk, ', $file->getUnreadData()['metadata chunks not read'], $keyword);
+			self::assertSame($cleaned, $file->clearPrivateData(TPrivacyCategory::Author), $keyword);
+			$out = $file->toBinary();
+			self::assertSame([$keyword === 'zxIf' ? 'SECRET-nostream' : 'SECRET-nothex'], self::markers($out), $keyword);
+			// The copy is in its own chunk, of its type, compressed as it was.
+			self::assertSame($types, self::types($file), $keyword);
+			$round = TPNG::fromString($out);
+			self::assertSame([0, 1, [], []], [$round->clearPrivateData(TPrivacyCategory::Author), $round->clearPrivateData(TPrivacyCategory::UnreadCarrier), self::markers($round->toBinary()), $round->getUnreadData()], $keyword);
+		}
+
+		// The copies that are read are no more than the file's ceiling for them; the rest
+		// are carriers nothing reads.
+		$many = str_repeat(self::text('Raw profile type exif', $exif('SECRET-copy')), TPNG::MaxFurtherCopies + 2) . str_repeat(self::chunk('exIf', self::exif('SECRET-copy')), 2);
+		self::assertStringStartsWith('3 chunks, ', TPNG::fromString(self::png($many))->getUnreadData()['metadata chunks not read']);
 	}
 
 	// ─── What a chunk holds beside what it is defined to ─────────────────────

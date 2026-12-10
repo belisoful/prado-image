@@ -712,6 +712,24 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		self::assertStringNotContainsString('SECRET', $bmff->toBinary());
 	}
 
+	public function testWhatOneReportFindsIsNotKeptForTheNext(): void
+	{
+		// A report or a scrub sorts the boxes and reads the further copies once, and keeps
+		// what it found only while it runs: a box changed in place between two, which no
+		// setter of the file is told of, is seen by the second.
+		$xmp = new TXMP();
+		$xmp->setProperty(TXMP::NS_DC, 'creator', 'SECRET');
+		$bmff = TBMFF::fromString($this->movie($this->box('uuid', TBMFF::XmpUuid . $xmp->toPacketText()), $this->box('uuid', TBMFF::XmpUuid . $xmp->toPacketText())));
+		self::assertSame([], $bmff->getUnreadData());
+		$boxes = $bmff->getBoxes();
+		end($boxes)->setPayload(TBMFF::XmpUuid . 'SECRET that is no packet');
+		self::assertSame(['boxes after the first of their kind'], array_keys($bmff->getUnreadData()));
+		$bmff->setBoxes([...$boxes, TBMFFFileBox::uuidBox(str_repeat("\x01", 16), 'SECRET')]);
+		self::assertSame(['boxes after the first of their kind', 'uuid boxes of unknown purpose'], array_keys($bmff->getUnreadData()));
+		self::assertSame(2, $bmff->clearPrivateData(TPrivacyCategory::Unread));
+		self::assertSame([], $bmff->getUnreadData());
+	}
+
 	public function testAProfileIsHeldToWhatAProfileIs(): void
 	{
 		// A profile stayed whole through every scrub, a writer's own tag with it.  The tag
@@ -811,6 +829,33 @@ class TBMFFTest extends PHPUnit\Framework\TestCase
 		self::assertSame(TICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures(), TICCProfile::parse((string) $again->getICCProfile())->getTagSignatures());
 		self::assertSame([1, 1], [substr_count($out, 'colrprof'), substr_count($out, 'colrrICC')], 'the second stays, and the third, which held nothing else, is free space');
 		self::assertSame([[], 0], [$again->getUnreadData(), $again->clearPrivateData(TPrivacyCategory::CameraModel)]);
+	}
+
+	public function testTheHeaderOfEveryProfileIsClearedWhereItLiesWhereAsked(): void
+	{
+		// The device a profile names in its header, in the profile of the picture and in
+		// those of the others: reported, kept by a scrub, and cleared where the file is
+		// asked to, each profile written where it lay.
+		$named = static function (string $model): string {
+			$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->setModel($model);
+			return $profile->toBinary();
+		};
+		$bytes = $this->heifWithProperties([
+			$this->colr('prof', $named('SEC1')),
+			$this->fullBox('ispe', pack('NN', 6, 4)),
+			$this->colr('rICC', $named('SEC2')),
+		]);
+		$bmff = TBMFF::fromString($bytes);
+		self::assertSame(['ICC profile' => ['Model' => 'SEC1'], 'ICC profile of property 2' => ['Model' => 'SEC2']], $bmff->getProfileHeaderFields(TPrivacyCategory::CameraModel));
+		self::assertSame([0, $bytes], [$bmff->clearPrivateData(TPrivacyCategory::CameraModel), $bmff->toBinary()]);
+		$bmff->setClearProfileHeader(true);
+		self::assertSame(2, $bmff->clearPrivateData(TPrivacyCategory::CameraModel));
+		$out = $bmff->toBinary();
+		self::assertSame([strlen($bytes), strpos($bytes, 'item bytes'), false], [strlen($out), strpos($out, 'item bytes'), strpos($out, 'SEC')]);
+		$again = TBMFF::fromString($out);
+		$again->setClearProfileHeader(true);
+		self::assertSame([[], 0], [$again->getProfileHeaderFields(TPrivacyCategory::CameraModel), $again->clearPrivateData(TPrivacyCategory::CameraModel)]);
 	}
 
 	public function testAKeyThatDescribesTheVideoIsKeptForTheNumberItSays(): void

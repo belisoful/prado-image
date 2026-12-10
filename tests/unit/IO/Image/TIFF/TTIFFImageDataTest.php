@@ -598,9 +598,79 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $this->lazily($bytes)->getUnreadData());
 		self::assertSame(['bytes after the image data' => '1 block, 6 bytes: ' . self::Slack], $this->lazily($bytes, TShortSlackTIFF::class)->getUnreadData());
 
-		// A compressed block would have to be read whole: it is not measured, and says so.
+		// A compressed block is read whole to be measured, and one longer than may be read
+		// whole is not measured, and says so.
 		$tiff = $this->lazily($this->tiffOf([TLZWCompressor::compress(self::Rows) . 'SECRET'], [259 => [TTIFFDataType::UShort, [5]]]));
-		self::assertSame(['image data not measured'], array_keys($tiff->getUnreadData()));
-		self::assertSame(0, $tiff->clearPrivateData());
+		TImageFile::setMaxFileSize(8);
+		try {
+			$found = [array_keys($tiff->getUnreadData()), $tiff->clearPrivateData()];
+		} finally {
+			TImageFile::setMaxFileSize(null);
+		}
+		self::assertSame([['image data not measured'], 0], $found);
+	}
+
+	public function testBothReadersMeasureTheImageDataOfEveryCodingAlike()
+	{
+		// A JPEG block a lazy read left in its source was read to be measured, and a block
+		// in any other coding was not: the same file, opened lazily, kept what followed
+		// the picture in its LZW, PackBits, Deflate and fax-coded strips through every
+		// scrub, and reported them as not measured.
+		$fax = [
+			256 => [TTIFFDataType::ULong, [16]], 257 => [TTIFFDataType::ULong, [3]], 258 => [TTIFFDataType::UShort, [1]],
+			278 => [TTIFFDataType::ULong, [3]],
+		];
+		$faxRows = "\xF0\x0F\x00\xFF\xAA\x55";
+		$mirror = static fn (string $data): string => implode('', array_map(static fn (string $byte): string => chr(bindec(strrev(str_pad(decbin(ord($byte)), 8, '0', STR_PAD_LEFT)))), str_split($data)));
+		$codings = [
+			'LZW' => [TLZWCompressor::compress(self::Rows), [259 => [TTIFFDataType::UShort, [5]]]],
+			'PackBits' => [TPackBitsCompressor::compress(self::Rows), [259 => [TTIFFDataType::UShort, [32773]]]],
+			'PackBits, a literal past the rows' => [chr(19) . self::Rows, [259 => [TTIFFDataType::UShort, [32773]]]],
+			'Deflate' => [hex2bin('789c1350307008482868000007880241'), [259 => [TTIFFDataType::UShort, [8]]]],
+			'Group 4' => [TCCITTFaxCompressor::compress($faxRows, 16, TCCITTFaxCompressor::Group4), [259 => [TTIFFDataType::UShort, [4]]] + $fax],
+			'Group 3, reversed fill order' => [
+				$mirror(TCCITTFaxCompressor::compress($faxRows, 16, TCCITTFaxCompressor::Group3)),
+				[259 => [TTIFFDataType::UShort, [3]], 266 => [TTIFFDataType::UShort, [2]]] + $fax,
+			],
+		];
+		$state = static function (TTIFF $tiff, int $faxWork): array {
+			$tiff->setMaxFaxWork($faxWork);
+			$report = $tiff->getUnreadData();
+			$removed = $tiff->clearPrivateData();
+			$target = fopen('php://temp', 'w+b');
+			$tiff->streamTo($target);
+			rewind($target);
+			$written = TTIFF::fromString(stream_get_contents($target));
+			return [$report, $removed, $written->getEXIF()->getIfd0()->getTag(273)->getExternalData(), $written->getUnreadData()];
+		};
+		$eager = [];
+		$lazy = [];
+		$over = [];
+		foreach ($codings as $name => [$coded, $tags]) {
+			$bytes = $this->tiffOf([$coded . 'SECRET-slack'], $tags);
+			// And the fax-coded data a file has measured counts the same, by either reader.
+			foreach ([TTIFF::MaxFaxWork, 0] as $work) {
+				$eager["$name, $work"] = $state(TTIFF::fromString($bytes), $work);
+				$lazy["$name, $work"] = $state($this->lazily($bytes), $work);
+			}
+			// A block longer than may be read whole is not measured, and costs no work.
+			$tiff = $this->lazily($bytes);
+			TImageFile::setMaxFileSize(16);
+			try {
+				$over[$name] = [$tiff->getUnreadData(), $tiff->clearPrivateData()];
+			} finally {
+				TImageFile::setMaxFileSize(null);
+			}
+		}
+		self::assertSame($eager, $lazy);
+		$unmeasured = '1 strip or tile whose coding, raster or place does not let the end of the picture data be told without decoding the picture: kept, with whatever follows that end';
+		self::assertSame(array_fill_keys(array_keys($codings), [['image data not measured' => $unmeasured], 0]), $over);
+		$slack = static fn (array $found): array => [$found[0]['bytes after the image data'] ?? null, str_contains(serialize($found[2]), 'SECRET')];
+		self::assertSame(
+			// Where there is no ext-zlib, neither reader follows a Deflate stream.
+			array_merge(array_fill_keys(array_keys($codings), ['1 block, 12 bytes: ' . self::Slack, false]), function_exists('inflate_init') ? [] : ['Deflate' => [null, true]]),
+			array_combine(array_keys($codings), array_map(static fn (string $name): array => $slack($lazy["$name, " . TTIFF::MaxFaxWork]), array_keys($codings))),
+		);
+		self::assertSame([chr(7) . self::Rows], $lazy['PackBits, a literal past the rows, ' . TTIFF::MaxFaxWork][2], 'the literal states the bytes it keeps');
 	}
 }

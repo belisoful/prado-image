@@ -153,6 +153,84 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 		};
 	}
 
+	/**
+	 * A file of every container that carries a packet, holding one that names its author.
+	 * @return array<string, array{0: class-string<TImageFile>, 1: string}> By container: the
+	 *   class that counts its parses, and the bytes.
+	 */
+	private function filesWithAPacket(): array
+	{
+		$xmp = $this->xmp();
+		$xmp->setProperty(TXMP::NS_DC, 'creator', 'SECRET-creator');
+		$cases = [
+			'JPEG' => [TCountedXmpJpeg::class, $this->jpeg()],
+			'PNG' => [TCountedXmpPng::class, $this->png()],
+			'GIF' => [TCountedXmpGif::class, $this->gif()],
+			'TIFF' => [TCountedXmpTiff::class, TTIFF::fromImage($this->gdImage())->toBinary()],
+			'AVI' => [TCountedXmpAvi::class, ContainerFixtures::avi()],
+			'HEIF' => [TCountedXmpBmff::class, ContainerFixtures::heif()],
+			'movie' => [TCountedXmpBmff::class, ContainerFixtures::movie()],
+			'JPEG XL' => [TCountedXmpJxl::class, ContainerFixtures::jxl()],
+		];
+		if (function_exists('imagewebp')) {
+			$cases['WebP'] = [TCountedXmpWebp::class, $this->webp()];
+		}
+		foreach ($cases as $name => [$class, $bytes]) {
+			$file = $class::fromString($bytes);
+			$file->setXMP($xmp);
+			$cases[$name][1] = $file->toBinary();
+		}
+		return $cases;
+	}
+
+	public function testEveryContainerParsesItsPacketOnceUntilItChanges()
+	{
+		// The packet was parsed again by every call that asked for it: nine times for a
+		// report, a scrub, a report and three questions, two of them for each report and
+		// each scrub alone.  Now it is parsed once for the packet the file was read with
+		// and once for the one the scrub wrote.
+		$parsed = [];
+		$left = [];
+		foreach ($this->filesWithAPacket() as $name => [$class, $bytes]) {
+			$file = $class::fromString($bytes);
+			TCountedXmp::$parsed = 0;
+			$file->getUnreadData();
+			$file->clearPrivateData(TPrivacyCategory::Author);
+			$file->getUnreadData();
+			$file->hasXMP();
+			$file->getXMP();
+			$file->getXMP();
+			$parsed[$name] = TCountedXmp::$parsed;
+			$left[$name] = [$file->getXMP()?->getLangAltValue(TXMP::NS_DC, 'title'), str_contains((string) $file->getXmpText(), 'SECRET')];
+		}
+		self::assertSame(array_fill_keys(array_keys($parsed), 2), $parsed);
+		self::assertSame(array_fill_keys(array_keys($left), ['Container test', false]), $left);
+	}
+
+	public function testAPacketGivenOutIsACopyOfItsOwn()
+	{
+		// Each call gives a packet of its own, as it did when each call parsed the text: a
+		// change made to one is in the file, and in what the next call gives, once it is
+		// set, and not before -- nor after, made to the object that was set.
+		$seen = [];
+		foreach ($this->filesWithAPacket() as $name => [$class, $bytes]) {
+			$file = $class::fromString($bytes);
+			$text = $file->getXmpText();
+			$first = $file->getXMP();
+			$first->setProperty(TXMP::NS_DC, 'title', 'Changed');
+			$unset = [$first !== $file->getXMP(), $file->getXMP()->getLangAltValue(TXMP::NS_DC, 'title'), $file->getXmpText() === $text];
+			$file->setXMP($first);
+			$first->setProperty(TXMP::NS_DC, 'title', 'Changed again');
+			$set = [$file->getXMP() !== $first, $file->getXMP()->getLangAltValue(TXMP::NS_DC, 'title')];
+			// A copy holds a document of its own.
+			$copy = clone $first;
+			$copy->setProperty(TXMP::NS_DC, 'title', 'Copied');
+			$seen[$name] = [$unset, $set, $first->getLangAltValue(TXMP::NS_DC, 'title')];
+		}
+		$expected = [[true, 'Container test', true], [true, 'Changed'], 'Changed again'];
+		self::assertSame(array_fill_keys(array_keys($seen), $expected), $seen);
+	}
+
 	private function jpeg(): string
 	{
 		ob_start();
@@ -1371,4 +1449,56 @@ class TNoZlibPNG extends TPNG
 	{
 		return false;
 	}
+}
+
+/** An XMP packet that counts how often a packet's text is parsed. */
+class TCountedXmp extends TXMP
+{
+	public static int $parsed = 0;
+
+	public static function readDocument(string $xml, ?int $held = null): ?array
+	{
+		self::$parsed++;
+		return parent::readDocument($xml, $held);
+	}
+}
+
+class TCountedXmpJpeg extends TJPEG
+{
+	public const XmpClass = TCountedXmp::class;
+}
+
+class TCountedXmpPng extends TPNG
+{
+	public const XmpClass = TCountedXmp::class;
+}
+
+class TCountedXmpWebp extends TWebP
+{
+	public const XmpClass = TCountedXmp::class;
+}
+
+class TCountedXmpGif extends TGIF
+{
+	public const XmpClass = TCountedXmp::class;
+}
+
+class TCountedXmpTiff extends TTIFF
+{
+	public const XmpClass = TCountedXmp::class;
+}
+
+class TCountedXmpAvi extends TAVI
+{
+	public const XmpClass = TCountedXmp::class;
+}
+
+class TCountedXmpBmff extends TBMFF
+{
+	public const XmpClass = TCountedXmp::class;
+}
+
+class TCountedXmpJxl extends TJXL
+{
+	public const XmpClass = TCountedXmp::class;
 }

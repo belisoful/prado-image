@@ -7,6 +7,7 @@ use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TPhotoshopIRB;
+use Prado\IO\Image\TPhotoshopResource;
 use Prado\IO\Image\TPrivacyCategory;
 
 /**
@@ -430,5 +431,66 @@ class TCarrierCopiesTest extends PHPUnit\Framework\TestCase
 		$png = TImageFile::fromString($formats['PNG']($profile));
 		$png->clearPrivateData(TPrivacyCategory::Timestamp);
 		self::assertStringContainsString("iCCPA writer's name\0\0\x78", $png->toBinary());
+	}
+
+	public function testTheHeaderOfAProfileIsClearedByCategoryOnlyWhereAsked()
+	{
+		TestExtensions::requireZlib();
+		// The header of a profile names when it was made, the device and the software that
+		// made it.  A scrub keeps it, as a shared profile is known by it; a container asked
+		// to clears it by category in every profile it holds, the copy in a Photoshop
+		// resource block among them.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setDateTime('2024-05-06 07:08:09+00:00');
+		$profile->setManufacturer('SECm');
+		$profile->setModel('SECd');
+		$profile->setCreator('SECc');
+		$profile = $profile->toBinary();
+		$fields = ['DateTime' => '2024-05-06 07:08:09', 'Manufacturer' => 'SECm', 'Model' => 'SECd', 'Creator' => 'SECc'];
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::ICCProfile, $profile));
+		$exif = new TEXIF();
+		$exif->setIRB($irb);
+		$exif->setSignature('');
+		$formats = [
+			'PNG' => [
+				self::png(self::pngChunk('iCCP', "ICC Profile\0\0" . gzcompress($profile)) . self::part('PNG raw 8bim', $irb->toBinary()) . self::part('PNG raw 8bim', $irb->toBinary())
+					. self::part('PNG xmp', (new TXMP())->toPacketText()) . self::part('PNG xmp', (new TXMP())->toPacketText())),
+				['ICC profile', 'PhotoshopIRB copy of ICC profile', 'other Photoshop: copy of ICC profile'],
+			],
+			'WebP' => [self::webp(self::part('WebP icc', $profile), 0x20), ['ICC profile']],
+			'JPEG' => [
+				self::jpeg(self::part('JPEG exif', $exif->toBinary()) . self::part('JPEG icc', $profile) . self::segment(0xED, "Photoshop 3.0\0" . $irb->toBinary())),
+				['ICC profile', 'EXIF field holding a Photoshop resource block: copy of ICC profile', 'PhotoshopIRB copy of ICC profile'],
+			],
+			'GIF' => [self::gif(self::part('GIF icc', $profile)), ['ICC profile']],
+		];
+		foreach ($formats as $format => [$bytes, $places]) {
+			$image = TImageFile::fromString($bytes);
+			self::assertSame(
+				[array_fill_keys($places, $fields), array_fill_keys($places, ['Manufacturer' => 'SECm', 'Model' => 'SECd'])],
+				[$image->getProfileHeaderFields(), $image->getProfileHeaderFields(TPrivacyCategory::CameraModel)],
+				$format,
+			);
+			// Not asked, a scrub of everything leaves the header byte for byte.
+			self::assertSame([false, 0, $bytes], [$image->getClearProfileHeader(), $image->clearPrivateData(), $image->toBinary()], $format);
+
+			// Asked, each field goes with its category and no other, in every profile.
+			$image->setClearProfileHeader(true);
+			$count = count($places);
+			$removed = [];
+			foreach ([TPrivacyCategory::Location, TPrivacyCategory::Timestamp, TPrivacyCategory::CameraModel, TPrivacyCategory::Software] as $category) {
+				$removed[] = $image->clearPrivateData($category);
+			}
+			self::assertSame([0, $count, 2 * $count, $count], $removed, $format);
+			$again = TImageFile::fromString($image->toBinary());
+			$again->setClearProfileHeader(true);
+			self::assertSame([[], 0, 'sRGB built for tests', null], [$again->getProfileHeaderFields(), $again->clearPrivateData(), TICCProfile::parse((string) $again->getICCProfile())->getDescription(), TICCProfile::parse((string) $again->getICCProfile())->getProfileId()], $format);
+		}
+		// No profile, and bytes that are no profile, say nothing.
+		$image = TImageFile::fromString(self::jpeg(''));
+		$none = $image->getProfileHeaderFields();
+		$image->setICCProfile('not a profile');
+		self::assertSame([[], []], [$none, $image->getProfileHeaderFields()]);
 	}
 }

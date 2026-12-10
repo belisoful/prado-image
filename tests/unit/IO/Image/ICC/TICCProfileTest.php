@@ -1193,6 +1193,55 @@ class TICCProfileTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $profile->removePrivateTags(), 'and a second pass finds nothing');
 	}
 
+	public function testTheHeaderSaysWhenOnWhatAndWithWhatAProfileWasMadeAndIsClearedOnlyOnRequest()
+	{
+		// The header names the date a profile was made, the maker, the model and the media
+		// of the device, and the software that made it.  A scrub keeps them unless asked,
+		// since a shared profile is known by them; asked, it clears them by category.
+		$built = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$built->setDateTime('2024-05-06 07:08:09+00:00');
+		$built->setManufacturer('SECm');
+		$built->setModel('SECd');
+		$built->setAttributes(5);
+		$built->setCreator('SECc');
+		$built->setCMMType('SECk');
+		$built->computeProfileId();
+		$bytes = $built->toBinary();
+		$fields = [
+			'DateTime' => '2024-05-06 07:08:09',
+			'Manufacturer' => 'SECm', 'Model' => 'SECd', 'Attributes' => '0x0000000000000005',
+			'CMMType' => 'SECk', 'Creator' => 'SECc',
+		];
+		$profile = TICCProfile::parse($bytes);
+		self::assertSame($fields, $profile->getPrivateHeaderFields());
+		$found = [];
+		foreach (array_keys(TICCProfile::PrivacyHeaderFields) as $category) {
+			$found[$category] = array_keys($profile->getPrivateHeaderFields($category));
+		}
+		self::assertSame(array_map('array_keys', TICCProfile::PrivacyHeaderFields), $found);
+		self::assertSame([], $profile->getPrivateHeaderFields(TPrivacyCategory::Location));
+
+		// Not asked, the header is left byte for byte, and so is the profile.
+		self::assertSame(0, $profile->removePrivateData());
+		self::assertSame($bytes, $profile->toBinary());
+
+		// Asked, each field goes with its own category and no other.
+		self::assertSame([0, 1, 3], [$profile->removePrivateData(TPrivacyCategory::Location, true), $profile->removePrivateData(TPrivacyCategory::Timestamp, true), $profile->removePrivateData(TPrivacyCategory::CameraModel, true)]);
+		self::assertSame(['CMMType' => 'SECk', 'Creator' => 'SECc'], $profile->getPrivateHeaderFields());
+		self::assertSame(2, $profile->clearPrivateHeaderFields());
+		$written = $profile->toBinary();
+		$again = TICCProfile::parse($written);
+		self::assertSame([[], null, null, 'sRGB built for tests'], [$again->getPrivateHeaderFields(), $again->getProfileId(), $again->getDateTime(), $again->getDescription()]);
+		self::assertSame(str_repeat("\0", 4), substr($written, 48, 4));
+		self::assertStringNotContainsString('SEC', $written);
+		self::assertSame(0, $again->removePrivateData(TPrivacyCategory::All, true), 'and a second pass finds nothing');
+		self::assertSame($written, $again->toBinary());
+
+		// A field of spaces or zeros says nothing, and is not counted.
+		$plain = TICCProfile::parse(ICCProfileBuilder::build(['wtpt' => ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249)], ['date' => [0, 0, 0, 0, 0, 0]]));
+		self::assertSame([[], 0], [$plain->getPrivateHeaderFields(), $plain->clearPrivateHeaderFields()]);
+	}
+
 	public function testBytesOfAProfileThatNoTagHoldsAreCountedAndNotWritten()
 	{
 		// Between the tag table and the tags, between two tags, after the last, and where

@@ -1248,6 +1248,24 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertStringEndsWith($frames . str_repeat("\0", 11), substr($file->toBinary(), 0, 1043));
 	}
 
+	public function testTheElementsOfAPacketAreGoneThroughOnce()
+	{
+		// Every element of a packet was gone through as a list by tag name, which PHP 8.2
+		// walks from its start again for each element it hands out: twenty thousand
+		// keywords took over a second to report on and as long again to merge.  Asked of
+		// XPath, the list is made once.
+		$keywords = '';
+		for ($i = 0; $i < 10000; $i++) {
+			$keywords .= "<rdf:li>k$i</rdf:li>";
+		}
+		$packet = TXMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:unused="u:unused"><dc:subject><rdf:Bag>'
+			. $keywords . '</rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>');
+		$merged = TXMP::blank();
+		$merged->merge($packet);
+		self::assertSame([['properties of unknown purpose'], 10000], [array_keys($packet->getUnreadData()), count((array) $merged->getProperty(TXMP::NS_DC, 'subject'))]);
+	}
+
 	public function testAPacketWithNoTrailerIsLookedForOnce()
 	{
 		// Four thousand XMP extensions and no trailer anywhere in a megabyte: looked for from

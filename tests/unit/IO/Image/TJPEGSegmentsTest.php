@@ -2,6 +2,7 @@
 
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
@@ -1145,6 +1146,27 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testTheHeaderOfTheProfileOfAFurtherImageIsClearedWhereAsked()
+	{
+		// The profile of the second image of a stereo pair names the device in its header:
+		// reported under the image's number, and cleared with the first image's only where
+		// the file is asked to.
+		$profile = TICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setModel('SEC2');
+		$icc = $this->segment(0xE2, "ICC_PROFILE\0\x01\x01" . $profile->toBinary());
+		$file = $this->multiPicture([[$this->minimalJpeg($icc)]], ['head' => $icc]);
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			self::assertSame(['ICC profile' => ['Model' => 'SEC2'], 'image 2: ICC profile' => ['Model' => 'SEC2']], $jpeg->getProfileHeaderFields(TPrivacyCategory::CameraModel), $how);
+			self::assertSame([0, bin2hex($file)], [$jpeg->clearPrivateData(TPrivacyCategory::CameraModel), bin2hex($this->written($jpeg))], $how);
+			$jpeg->setClearProfileHeader(true);
+			self::assertSame(2, $jpeg->clearPrivateData(TPrivacyCategory::CameraModel), $how);
+			$out = $this->written($jpeg);
+			self::assertSame([strlen($file), false], [strlen($out), strpos($out, 'SEC2')], $how);
+			self::assertSame([], TJPEG::fromString($out)->getProfileHeaderFields(TPrivacyCategory::CameraModel), $how);
+		}
+	}
+
 	public function testAMultiPictureIndexIsCleanedOfWhatItsStandardDoesNotDefine()
 	{
 		// The index is a small file of its own.  Kept whole for its entries, it kept the
@@ -1972,7 +1994,7 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			. $this->segment(TJPEG::COM, 'between') . self::SOS . "more\xFF\xD9" . 'trailing';
 		$end = "\xFF\x00\xFF\xD3" . $this->segment(TJPEG::DRI, "\x00\x04") . "\xFF\xFF" . $frame . "\xFF\xFF\xFF" . self::SOS . "more\xFF\xD9";
 		$names = ['data after the end of the image', 'bytes between the segments', 'segments between the scans'];
-		$block = 0x100000;   // the length a scan left in its source is read in
+		$block = TJPEG::ReadSize;
 		$fill = '';
 		// Each place the end of a block can fall is tried for what the walk finds, and one
 		// in eight for what a scrub leaves: every walk reads the scan from its source, and a
