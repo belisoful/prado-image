@@ -98,6 +98,9 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	/** @var int How many carriers this one lies inside: 0 for one a container holds. */
 	private int $_nestingDepth = 0;
 
+	/** @var bool Whether a scrub clears the identifying fields of the header of the copy of the color profile. */
+	private bool $_clearProfileHeader = false;
+
 	/**
 	 * @var string The bytes a block that was read held before its first resource, where
 	 *   they are not zeros.  The reader finds each resource by its signature and steps
@@ -395,6 +398,7 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 		}
 		$exif->setIsTiffFile(false);
 		$exif->setNestingDepth($this->_nestingDepth + 1);
+		$exif->setClearProfileHeader($this->_clearProfileHeader);
 		return $exif;
 	}
 
@@ -461,6 +465,59 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	public function setNestingDepth(int $value): void
 	{
 		$this->_nestingDepth = max(0, $value);
+	}
+
+	/**
+	 * Tells whether a scrub clears the fields of the header of the copy of the color
+	 * profile that say when, on what and with what it was made
+	 * ({@see TICCProfile::PrivacyHeaderFields}), and of the profiles in the copy of the
+	 * Exif block.
+	 * @return bool Whether it does; false unless {@see setClearProfileHeader()} said so.
+	 */
+	public function getClearProfileHeader(): bool
+	{
+		return $this->_clearProfileHeader;
+	}
+
+	/**
+	 * Says whether a scrub clears the fields of the header of the copy of the color
+	 * profile that say when, on what and with what it was made, each by its category, as
+	 * a container's scrub does where it is asked to ({@see TImageFile::setClearProfileHeader()}),
+	 * which hands its setting to the block before the block is scrubbed.  The copy of the
+	 * Exif block read from here is given the same setting.
+	 * @param bool $value Whether to clear them.
+	 */
+	public function setClearProfileHeader(bool $value): void
+	{
+		$this->_clearProfileHeader = $value;
+	}
+
+	/**
+	 * Reports the fields of the header of the copy of the color profile, and of the
+	 * profiles in the copy of the Exif block, that a scrub with
+	 * {@see setClearProfileHeader()} clears ({@see TICCProfile::getPrivateHeaderFields()}),
+	 * whatever that setting is.  It changes nothing.
+	 * @param int $types The {@see TPrivacyCategory} flags to report. Default {@see TPrivacyCategory::All}.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any -- `copy of ICC profile`, and the name of a copy of a carrier before the
+	 *   places inside it -- what each field says, by its name.
+	 */
+	public function getProfileHeaderFields(int $types = TPrivacyCategory::All): array
+	{
+		$found = [];
+		$profile = $this->getICCProfile();
+		$fields = $profile === null ? [] : (static::IccClass::parse($profile)?->getPrivateHeaderFields($types) ?? []);
+		if ($fields !== []) {
+			$found['copy of ICC profile'] = $fields;
+		}
+		foreach ($this->findNestedCarriers() as $name => [$carrier]) {
+			if ($carrier instanceof TEXIF) {
+				foreach ($carrier->getProfileHeaderFields($types) as $place => $inner) {
+					$found["$name: $place"] = $inner;
+				}
+			}
+		}
+		return $found;
 	}
 
 	/**
@@ -788,7 +845,8 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 	 * scrubs the embedded IPTC record set and the copies of the Exif block and the XMP
 	 * packet with the same flags, so each is redacted rather than dropped.  Layout,
 	 * resolution, guide, and colour resources are left; the copy of the color profile
-	 * loses the tags a scrub takes out of the file's own ({@see TICCProfile::PrivacyTags}).  Under
+	 * loses the tags a scrub takes out of the file's own ({@see TICCProfile::PrivacyTags}),
+	 * and the fields of its header where the block is asked to ({@see setClearProfileHeader()}).  Under
 	 * {@see TPrivacyCategory::UnknownBlock} the bytes that are no resource's are dropped
 	 * as well ({@see getLooseLength()}), counted as one.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
@@ -824,7 +882,7 @@ class TPhotoshopIRB extends TComponent implements \IteratorAggregate, \Countable
 		$profile = $this->getICCProfile();
 		$parsed = $profile === null ? null : static::IccClass::parse($profile);
 		$count = ($types & TPrivacyCategory::UnknownBlock) && $parsed?->removeUnknownData() > 0 ? 1 : 0;
-		$count += (int) $parsed?->removePrivateTags($types);
+		$count += (int) $parsed?->removePrivateData($types, $this->_clearProfileHeader);
 		if ($count > 0) {
 			if ($parsed->getTagSignatures() === []) {
 				$this->removeResource(TPhotoshopResource::ICCProfile);   // it describes no color

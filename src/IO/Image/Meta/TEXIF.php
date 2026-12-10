@@ -154,6 +154,21 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	/** The ICC color profile tag (InterColorProfile). */
 	public const IccTag = 34675;
 
+	/**
+	 * @var int[] The fields that hold an ICC color profile: InterColorProfile, and DNG's
+	 *   AsShotICCProfile and CurrentICCProfile.
+	 */
+	public const ProfileTags = [self::IccTag, 50831, 50833];
+
+	/**
+	 * @var int The most different color profiles held as fields of an Exif block that a
+	 *   scrub reads and cleans by category ({@see getProfileFields()}), as many as a
+	 *   container reads further copies of a carrier ({@see TImageFile::MaxFurtherCopies});
+	 *   the fields that hold others are unread carriers.  A TIFF file's container reads
+	 *   those of its directories by its own ceiling.
+	 */
+	public const MaxFurtherCopies = TImageFile::MaxFurtherCopies;
+
 	/** The highest and the deepest altitude, in metres, the altitude field has room for: it counts thousandths in 32 bits. */
 	public const MaxAltitude = 4294967.295;
 
@@ -195,6 +210,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 
 	/** @var int How many carriers this one lies inside: 0 for one a container holds. */
 	private int $_nestingDepth = 0;
+
+	/** @var bool Whether a scrub clears the identifying fields of the header of the color profiles the block holds. */
+	private bool $_clearProfileHeader = false;
 
 	/** @var ?string The original TIFF bytes the EXIF was parsed from, for makernote decoding. */
 	private ?string $_rawTiff = null;
@@ -1202,6 +1220,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			return null;
 		}
 		$irb->setNestingDepth($this->_nestingDepth + 1);
+		$irb->setClearProfileHeader($this->_clearProfileHeader);
 		return $irb;
 	}
 
@@ -1811,7 +1830,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			[self::FormBytes, 6, PHP_INT_MAX, [37511], 'intentions'],
 			[self::FormBytes, 4, PHP_INT_MAX, [51008, 51009, 51022], 'opcodes'],
 			[self::FormBytes, 1, PHP_INT_MAX, [self::PimTag], 'printim'],
-			[self::FormBytes, 132, PHP_INT_MAX, [self::IccTag, 50831, 50833], 'profile'],
+			[self::FormBytes, 132, PHP_INT_MAX, self::ProfileTags, 'profile'],
 			// What is the picture's only where the picture is of the kind that uses it.
 			[self::FormInteger, 1, PHP_INT_MAX, [320], 'palette'],
 			[self::FormText, 1, PHP_INT_MAX, [333], 'inks'],
@@ -1935,7 +1954,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * fields are the file's carriers and the container answers for each.  In an Exif
 	 * block inside another format this class reads them: one that reads reports what it
 	 * holds unread itself, under the name of its field, and one that does not read is
-	 * reported whole.
+	 * reported whole.  So it is with the color profiles held as fields of an Exif block,
+	 * in any directory: past the {@see MaxFurtherCopies} different ones that are read
+	 * and cleaned by category, a field that holds one is an unread carrier.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name.
 	 */
@@ -1946,6 +1967,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			'unknown' => [TPrivacyCategory::UnknownBlock, 'fields of unknown purpose', 'not a field this library knows'],
 			'misheld' => [TPrivacyCategory::UnknownBlock, 'fields holding other than they are defined to', 'kept for the picture by their number, and stored in a type, at a length or in a layout that number does not have'],
 			'carrier' => [TPrivacyCategory::UnreadCarrier, 'carrier fields not read', 'an XMP packet, an IPTC record set or a Photoshop resource block in a directory it is not read from'],
+			'profile' => [TPrivacyCategory::UnreadCarrier, 'ICC profile fields past those read', sprintf('color profiles past the %d different ones that are read and cleaned by category', static::MaxFurtherCopies)],
 		];
 		// A field that points at directories takes them with it when it goes, so what they
 		// hold is not counted beside it: a scrub does not count it either.
@@ -1955,7 +1977,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			$below = isset($under[spl_object_id($directory)]);
 			$kind = match ($category) {
 				TPrivacyCategory::UnknownBlock => $misheld ? 'misheld' : 'unknown',
-				TPrivacyCategory::UnreadCarrier => 'carrier',
+				TPrivacyCategory::UnreadCarrier => in_array($tag->getId(), static::ProfileTags, true) ? 'profile' : 'carrier',
 				default => null,
 			};
 			if ($kind !== null && !$below) {
@@ -2040,6 +2062,84 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	public function setNestingDepth(int $value): void
 	{
 		$this->_nestingDepth = max(0, $value);
+	}
+
+	/**
+	 * Tells whether a scrub clears the fields of the header of the color profiles the
+	 * block holds that say when, on what and with what each was made
+	 * ({@see TICCProfile::PrivacyHeaderFields}).
+	 * @return bool Whether it does; false unless {@see setClearProfileHeader()} said so.
+	 */
+	public function getClearProfileHeader(): bool
+	{
+		return $this->_clearProfileHeader;
+	}
+
+	/**
+	 * Says whether a scrub clears the fields of the header of the color profiles the
+	 * block holds that say when, on what and with what each was made, each by its
+	 * category, as a container's scrub does where it is asked to
+	 * ({@see TImageFile::setClearProfileHeader()}), which hands its setting to the block
+	 * before the block is scrubbed.  The Photoshop resource block read from a field of
+	 * this one is given the same setting.
+	 * @param bool $value Whether to clear them.
+	 */
+	public function setClearProfileHeader(bool $value): void
+	{
+		$this->_clearProfileHeader = $value;
+	}
+
+	/**
+	 * Reports the fields of the header of the color profiles the block holds that a scrub
+	 * with {@see setClearProfileHeader()} clears ({@see TICCProfile::getPrivateHeaderFields()}),
+	 * whatever that setting is: those of the copy in a Photoshop resource block the block
+	 * holds as a field.  It changes nothing.
+	 * @param int $types The {@see TPrivacyCategory} flags to report. Default {@see TPrivacyCategory::All}.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any, the name of the field that holds a carrier before the places inside it, what
+	 *   each field of the header says, by its name.
+	 */
+	public function getProfileHeaderFields(int $types = TPrivacyCategory::All): array
+	{
+		$found = [];
+		foreach ($this->findNestedCarriers() as $name => [, $carrier]) {
+			if ($carrier instanceof TPhotoshopIRB) {
+				foreach ($carrier->getProfileHeaderFields($types) as $place => $inner) {
+					$found["$name: $place"] = $inner;
+				}
+			}
+		}
+		return $this->describesTiffFile() ? $found : $found + $this->getProfileFieldHeaders($types, static::MaxFurtherCopies);
+	}
+
+	/**
+	 * Reports the fields of the header of the color profiles the block holds as fields
+	 * ({@see getProfileFields()}) that a scrub with {@see setClearProfileHeader()} clears,
+	 * each different profile once, no more than the caller says.  The scrub of an Exif
+	 * block reads {@see MaxFurtherCopies} of them; a TIFF file's are its container's to
+	 * report, with its own ceiling.  It changes nothing.
+	 * @param int $types The {@see TPrivacyCategory} flags to report.
+	 * @param int $limit The most different profiles to read.
+	 * @return array<string, array<string, string>> By `ICC profile N (field T)`, the Nth
+	 *   different profile and the field it was first found in, what each field of its
+	 *   header says, by its name.
+	 */
+	public function getProfileFieldHeaders(int $types, int $limit): array
+	{
+		$found = [];
+		$seen = [];
+		foreach ($this->getProfileFields($limit) as [, $tag, $bytes, $read]) {
+			$key = sha1($bytes, true);
+			if (!$read || isset($seen[$key])) {
+				continue;
+			}
+			$seen[$key] = true;
+			$fields = static::IccClass::parse($bytes)?->getPrivateHeaderFields($types) ?? [];
+			if ($fields !== []) {
+				$found[sprintf('ICC profile %d (field %d)', count($seen), $tag->getId())] = $fields;
+			}
+		}
+		return $found;
 	}
 
 	/**
@@ -2138,6 +2238,11 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 				$removed++;
 			}
 		}
+		// The color profiles the block holds as fields lose their text by category, as any
+		// other profile does; a TIFF file's container cleans those of its directories.
+		if (!$this->describesTiffFile()) {
+			$removed += $this->cleanProfileFields($types, static::MaxFurtherCopies, $emptied);
+		}
 		if ($types & TPrivacyCategory::UnknownBlock) {
 			// What no field owns goes by not being written: the block is laid out afresh.
 			$removed += $this->_tiff->dropUnowned();
@@ -2190,6 +2295,14 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		foreach (array_reverse($this->_tiff->getIfds(), true) as $index => $ifd) {
 			$pending[] = [$ifd, self::MainSpace, $index === 0 || $pages];
 		}
+		// The color profiles of an Exif block past those that are read are unread
+		// carriers; those of a TIFF file are its container's to read and report.
+		$past = [];
+		foreach ($pages ? [] : $this->getProfileFields(static::MaxFurtherCopies) as [, $tag, , $read]) {
+			if (!$read) {
+				$past[spl_object_id($tag)] = true;
+			}
+		}
 		while ($pending !== []) {
 			[$directory, $space, $read] = array_pop($pending);
 			// Calibrations the two signatures withhold from the picture are no part of it.
@@ -2200,7 +2313,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 				$kept = $category === 0;
 				$misheld = false;
 				$keep = null;
-				if ($kept && !$read && in_array($id, static::CarrierTags, true)) {
+				if ($kept && ((!$read && in_array($id, static::CarrierTags, true)) || isset($past[spl_object_id($tag)]))) {
 					$category = TPrivacyCategory::UnreadCarrier;
 				} elseif ($kept && $unused && in_array($id, static::CalibrationTags, true)) {
 					$category = TPrivacyCategory::UnknownBlock;
@@ -2568,6 +2681,115 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			}
 		}
 		return $removed;
+	}
+
+	/**
+	 * Goes through the fields of the block that hold an ICC color profile
+	 * ({@see ProfileTags}), in every directory whose fields are of the main run: those of
+	 * the chain, and the directories under them that their SubIFDs and Exif pointers lead
+	 * to, at any depth.  The profile of a TIFF file, its first directory's
+	 * InterColorProfile, is its container's to read and is not among them.  Each holds
+	 * text a scrub takes out by category, as any other profile does; the profiles are
+	 * read the same bytes once however many fields hold them, and no more different ones
+	 * than the caller says.
+	 * @param int $limit The most different profiles to read. Default all of them.
+	 * @return \Generator<int, array{0: TTIFFIfd, 1: TTIFFTag, 2: string, 3: bool}> For each
+	 *   field, in the order of the directories: its directory, the field, its bytes, and
+	 *   whether its profile is among those read.
+	 */
+	public function getProfileFields(int $limit = PHP_INT_MAX): \Generator
+	{
+		$read = [];
+		$first = $this->describesTiffFile() ? $this->_tiff->getIfd(0) : null;
+		$pending = array_reverse($this->_tiff->getIfds());
+		while ($pending !== []) {
+			$directory = array_pop($pending);
+			$children = [];
+			foreach ($directory->getTags() as $id => $tag) {
+				if (in_array($id, static::ProfileTags, true) && !($directory === $first && $id === self::IccTag)) {
+					$bytes = $tag->getBytes();
+					$key = sha1($bytes, true);
+					if (!isset($read[$key]) && count($read) < $limit) {
+						$read[$key] = true;
+					}
+					yield [$directory, $tag, $bytes, isset($read[$key])];
+				}
+				foreach ((self::PointerSpaces[$id] ?? '') === self::MainSpace ? $tag->getSubIfds() : [] as $child) {
+					$children[] = $child;
+				}
+			}
+			array_push($pending, ...array_reverse($children));
+		}
+	}
+
+	/**
+	 * Removes from each color profile the block holds as a field that is read
+	 * ({@see getProfileFields()}) the tags a scrub of the given categories takes out of a
+	 * profile, and the fields of its header where {@see setClearProfileHeader()} says so
+	 * ({@see TICCProfile::removePrivateData()}): each profile is read once, and
+	 * written back to every field that holds it, in the type the field had.  One left with
+	 * no tag describes no color, and goes with its field.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @param int $limit The most different profiles to read. Default all of them.
+	 * @return int The number of tags and header fields removed, from each field.
+	 */
+	public function clearProfileFields(int $types, int $limit = PHP_INT_MAX): int
+	{
+		$emptied = [];
+		return $this->cleanProfileFields($types, $limit, $emptied);
+	}
+
+	/**
+	 * Cleans the color profiles the block holds as fields ({@see clearProfileFields()}).
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @param int $limit The most different profiles to read.
+	 * @param array<int, bool> &$emptied The directories a field was removed from, by
+	 *   object id, added to.
+	 * @return int The number of tags removed.
+	 */
+	protected function cleanProfileFields(int $types, int $limit, array &$emptied): int
+	{
+		$removed = 0;
+		$cleaned = [];
+		foreach ($this->getProfileFields($limit) as [$directory, $tag, $bytes, $read]) {
+			if (!$read) {
+				continue;
+			}
+			// One parse for the bytes, which the fields of many directories may share.
+			$key = sha1($bytes, true);
+			if (!isset($cleaned[$key])) {
+				$profile = static::IccClass::parse($bytes);
+				$count = (int) $profile?->removePrivateData($types, $this->_clearProfileHeader);
+				$cleaned[$key] = [$count, $count === 0 || $profile->getTagSignatures() === [] ? null : $profile->toBinary()];
+			}
+			[$count, $written] = $cleaned[$key];
+			if ($count > 0) {
+				$this->writeProfileField($directory, $tag, $written);
+				$removed += $count;
+				if ($written === null) {
+					$emptied[spl_object_id($directory)] = true;
+				}
+			}
+		}
+		return $removed;
+	}
+
+	/**
+	 * Writes a color profile back to the field it was read from, in the type the field had.
+	 * @param TTIFFIfd $directory The directory holding the field.
+	 * @param TTIFFTag $tag The field.
+	 * @param ?string $bytes The profile, as cleaned; null for one left with no tag, which
+	 *   describes no color, and the field goes.
+	 */
+	protected function writeProfileField(TTIFFIfd $directory, TTIFFTag $tag, ?string $bytes): void
+	{
+		if ($bytes === null) {
+			$directory->removeTag($tag->getId());
+			return;
+		}
+		$size = TTIFFDataType::getSize($tag->getType());
+		$bytes .= str_repeat("\0", ($size - strlen($bytes) % $size) % $size);
+		$directory->setTagValues($tag->getId(), $tag->getType(), TTIFFDataType::unpack($tag->getType(), $bytes, $this->_tiff->getIsBigEndian()));
 	}
 
 	/**

@@ -167,6 +167,25 @@ class TICCProfile
 		TPrivacyCategory::SerialNumber => ['mmod'],
 	];
 
+	/**
+	 * @var array<int, array<string, array{0: int, 1: int}>> The fields of the header that
+	 *   say when, on what and with what the profile was made, by the {@see TPrivacyCategory}
+	 *   flag each goes with, each with its offset and its length: the date and time it was
+	 *   made (`Timestamp`); the maker and the model of the device it describes and the
+	 *   attributes of that device's media (`CameraModel`); and the software that made it
+	 *   and the color management it asks for, which name a program as Exif's Software
+	 *   field does (`Software`).  The platform is not among them: it is one of five
+	 *   registered signatures and names no more than the system a profile is for.  A scrub
+	 *   leaves them unless asked ({@see removePrivateData()}): they are raw bytes the
+	 *   profile id is the digest of, and software tells a widely shared profile, sRGB
+	 *   among them, by its header as well as by its description.
+	 */
+	public const PrivacyHeaderFields = [
+		TPrivacyCategory::Timestamp => ['DateTime' => [24, 12]],
+		TPrivacyCategory::CameraModel => ['Manufacturer' => [48, 4], 'Model' => [52, 4], 'Attributes' => [56, 8]],
+		TPrivacyCategory::Software => ['CMMType' => [4, 4], 'Creator' => [80, 4]],
+	];
+
 	/** @var string The 128-byte header. */
 	private string $_header;
 
@@ -965,6 +984,69 @@ class TICCProfile
 			$this->removeTag($signature);
 		}
 		return count($tags);
+	}
+
+	/**
+	 * Lists the fields of the header a scrub of some categories clears where it is asked
+	 * to ({@see PrivacyHeaderFields}) that say anything: a date that is not all zero, a
+	 * signature that is neither zero nor spaces, attributes that are not zero.
+	 * @param int $types The {@see TPrivacyCategory} flags.
+	 * @return array<string, string> What each says, by its name: the date as
+	 *   'YYYY-MM-DD HH:MM:SS', a signature as its four characters, the attributes in
+	 *   hexadecimal.
+	 */
+	public function getPrivateHeaderFields(int $types = TPrivacyCategory::All): array
+	{
+		$fields = [];
+		foreach (static::PrivacyHeaderFields as $category => $named) {
+			if (($category & $types) === 0) {
+				continue;
+			}
+			foreach ($named as $name => [$offset, $length]) {
+				$bytes = substr($this->_header, $offset, $length);
+				if (trim($bytes, $length === 4 ? "\0 " : "\0") !== '') {
+					$fields[$name] = match ($length) {
+						4 => $bytes,
+						8 => '0x' . bin2hex($bytes),
+						default => sprintf('%04d-%02d-%02d %02d:%02d:%02d', ...array_values(unpack('n6', $bytes))),
+					};
+				}
+			}
+		}
+		return $fields;
+	}
+
+	/**
+	 * Zeroes the fields {@see getPrivateHeaderFields()} lists, which is what the
+	 * specification has a field that is not used hold.  Like any other change to the
+	 * profile, it leaves the profile id zero, the digest of bytes the profile no longer is.
+	 * @param int $types The {@see TPrivacyCategory} flags.
+	 * @return int How many fields were cleared.
+	 */
+	public function clearPrivateHeaderFields(int $types = TPrivacyCategory::All): int
+	{
+		$fields = $this->getPrivateHeaderFields($types);
+		foreach (static::PrivacyHeaderFields as $named) {
+			foreach (array_intersect_key($named, $fields) as [$offset, $length]) {
+				$this->writeHeader($offset, str_repeat("\0", $length));
+			}
+		}
+		return count($fields);
+	}
+
+	/**
+	 * Removes what a scrub of some categories takes out of a profile: the tags
+	 * {@see getPrivateTags()} lists, and, where the caller asks, the fields of the header
+	 * {@see getPrivateHeaderFields()} lists.  Every container's scrub cleans its profiles
+	 * through here, with the header asked for by its own setting
+	 * ({@see TImageFile::setClearProfileHeader()}).
+	 * @param int $types The {@see TPrivacyCategory} flags. Default {@see TPrivacyCategory::All}.
+	 * @param bool $header Whether the fields of the header are cleared. Default false.
+	 * @return int How many tags and fields were removed.
+	 */
+	public function removePrivateData(int $types = TPrivacyCategory::All, bool $header = false): int
+	{
+		return $this->removePrivateTags($types) + ($header ? $this->clearPrivateHeaderFields($types) : 0);
 	}
 
 	/**

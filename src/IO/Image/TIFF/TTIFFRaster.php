@@ -223,11 +223,12 @@ class TTIFFRaster
 	 * where it is such a stream, and so is the stream its directory names in
 	 * JPEGInterchangeFormat ({@see OldJpegCompression}); its coded data alone, which only
 	 * its decoder can follow, is not measured, and neither is a block in any other coding
-	 * this class does not know, or of a raster it does not model.  A JPEG block a lazy
-	 * read left in its source is read to be measured where it may be read whole
-	 * ({@see TImageFile::getMaxFileSize()}); a block in another coding is not, since
-	 * measuring it would read it whole.  A block the picture has no rows for is none of
-	 * it.
+	 * this class does not know, or of a raster it does not model.  A compressed block a
+	 * lazy read left in its source is read to be measured, one at a time and let go,
+	 * where it may be read whole ({@see TImageFile::getMaxFileSize()}), and one longer
+	 * than that is not measured; an uncompressed one is measured by its length and not
+	 * read.  So a file is measured the same whichever way it was opened.  A block the
+	 * picture has no rows for is none of it.
 	 *
 	 * Nothing is decoded to a picture and nothing is sized by what the file states: the
 	 * work is the reading of the bytes the blocks hold.  A fax-coded block is the one
@@ -247,6 +248,8 @@ class TTIFFRaster
 	 *   tag's {@see TTIFFTag::getExternalData() external data}.
 	 * @param ?int $faxWork The bytes and rows of fax-coded data that may still be
 	 *   measured, less on return by what was; null for any number.
+	 * @throws TIOException When the source of a block a lazy read left in it ends before
+	 *   the block does, or cannot be read.
 	 * @return array{0: array<int, array<int, int>>, 1: int, 2: int, 3: array<int, array<int, array<int, array{0: int, 1: int}>>>}
 	 *   By the id of the offsets tag and the place of a block among its blocks, how many
 	 *   leading bytes of the block are the picture's, where that is fewer than it holds;
@@ -335,8 +338,8 @@ class TTIFFRaster
 			$rows = $place['rows'] ?? 0;
 			$length = is_string($block) ? strlen($block) : $block->getLength();
 			$needed = $rowBytes > intdiv(PHP_INT_MAX, max(1, $rows)) ? null : $rowBytes * $rows;
-			// What decoding the block costs, where it is decoded: fax-coded rows held whole.
-			$work = $fax && $needed !== null && $needed > 0 && is_string($block) ? static::faxWork($length, $rows) : 0;
+			// What decoding the block costs, where it is decoded: fax-coded rows that may be read whole.
+			$work = $fax && $needed !== null && $needed > 0 && static::canBeRead($block) ? static::faxWork($length, $rows) : 0;
 			if ($faxWork !== null && $work > $faxWork) {
 				$missed++;
 				$over++;
@@ -366,19 +369,32 @@ class TTIFFRaster
 	 * measured, in the form it is held in.  A PackBits block is cut so that it still reads
 	 * as packets ({@see TPackBitsCompressor::cut()}): the literal packet that ends its rows
 	 * can hold bytes past them, and cut short and left stating its count it was a packet
-	 * that a decoder may give up on.
+	 * that a decoder may give up on.  One a lazy read left in its source is read again for
+	 * that, as it was to be measured, and keeps the bytes it is cut to in the source, the
+	 * count of that packet written over the one there.
 	 * @param TTIFFIfd $ifd The image IFD the block is of.
 	 * @param string|TSourceRange $block The block: its bytes, or the range a lazily opened
 	 *   file left them in.
 	 * @param int $length The bytes to keep.
+	 * @throws TIOException When the source of a PackBits block left in it ends before the
+	 *   block does, or cannot be read.
 	 * @return string|TSourceRange The block cut.
 	 */
 	public static function cutBlock(TTIFFIfd $ifd, TSourceRange|string $block, int $length): TSourceRange|string
 	{
-		if (!is_string($block)) {
-			return $block->withLength($length);
+		$packBits = ($ifd->getTag(259)?->getIntegers()[0] ?? 1) === 32773;
+		if (is_string($block)) {
+			return $packBits ? TPackBitsCompressor::cut($block, $length) : substr($block, 0, $length);
 		}
-		return ($ifd->getTag(259)?->getIntegers()[0] ?? 1) === 32773 ? TPackBitsCompressor::cut($block, $length) : substr($block, 0, $length);
+		$block = $block->withLength($length);
+		if (!$packBits) {
+			return $block;
+		}
+		$kept = $block->read();
+		$cut = TPackBitsCompressor::cut($kept, $length);
+		// The one byte the cut changes, if any: the count of the packet it falls in.
+		$at = strspn($kept ^ $cut, "\0");
+		return $at === strlen($cut) ? $block : $block->withPatches([[$at, $cut[$at]]]);
 	}
 
 	/**
@@ -443,9 +459,11 @@ class TTIFFRaster
 		if ($compression === self::OldJpegCompression || in_array($compression, self::JpegCompressions, true)) {
 			return static::measureJpegBlock($block, $unknown);
 		}
-		if (!is_string($block)) {
+		// Read only where it is measured once it is: a block is read whole for it.
+		if (!static::isMeasured($geometry) || !static::canBeRead($block)) {
 			return null;
 		}
+		$block = is_string($block) ? $block : $block->read();
 		if ($compression === 5) {
 			return TLZWCompressor::measure($block, $needed);
 		}
@@ -453,16 +471,28 @@ class TTIFFRaster
 			return TPackBitsCompressor::measure($block, $needed);
 		}
 		if (in_array($compression, self::FaxCompressions, true)) {
-			// One sample of one bit, as the decoder takes it; the codes in the order of
-			// their bits, which the reversed fill order stores the other way about.
-			return $geometry['bits'] !== 1 || $geometry['samples'] !== 1 ? null : static::FaxCompressorClass::measure(
-				$geometry['fillOrder'] === 2 ? static::reverseBits($block) : $block,
-				$width,
-				static::faxMode($geometry),
-				$rows,
-			);
+			// The codes in the order of their bits, which the reversed fill order stores
+			// the other way about.
+			return static::FaxCompressorClass::measure($geometry['fillOrder'] === 2 ? static::reverseBits($block) : $block, $width, static::faxMode($geometry), $rows);
 		}
-		return in_array($compression, self::DeflateCompressions, true) ? static::measureDeflate($block, $needed) : null;
+		return static::measureDeflate($block, $needed);
+	}
+
+	/**
+	 * Tells whether the compressed blocks of an image are in a coding this class follows
+	 * to the end of its picture data: LZW, PackBits, the fax codings of one sample of one
+	 * bit, as their decoder takes it, and Deflate where ext-zlib is there to follow it.
+	 * @param array $geometry The geometry of the image.
+	 * @return bool Whether its blocks are measured.
+	 */
+	protected static function isMeasured(array $geometry): bool
+	{
+		$compression = $geometry['compression'];
+		return match (true) {
+			$compression === 5, $compression === 32773 => true,
+			in_array($compression, self::FaxCompressions, true) => $geometry['bits'] === 1 && $geometry['samples'] === 1,
+			default => in_array($compression, self::DeflateCompressions, true) && static::hasZlib(),
+		};
 	}
 
 	/**
@@ -493,14 +523,24 @@ class TTIFFRaster
 	protected static function measureJpegBlock(TSourceRange|string $block, array &$unknown = []): ?int
 	{
 		$unknown = [];
-		if (!is_string($block)) {
-			$ceiling = TImageFile::getMaxFileSize();
-			if ($ceiling !== null && $block->getLength() > $ceiling) {
-				return null;
-			}
-			$block = $block->read();
+		if (!static::canBeRead($block)) {
+			return null;
 		}
-		return static::measureJpeg($block, $unknown);
+		return static::measureJpeg(is_string($block) ? $block : $block->read(), $unknown);
+	}
+
+	/**
+	 * Tells whether a block may be read to be measured: one that is held, and one a lazy
+	 * read left in its source that is no longer than may be read whole
+	 * ({@see TImageFile::getMaxFileSize()}).  It is read, measured and let go, one block
+	 * at a time.
+	 * @param string|TSourceRange $block The block.
+	 * @return bool Whether it may be read.
+	 */
+	protected static function canBeRead(TSourceRange|string $block): bool
+	{
+		$ceiling = TImageFile::getMaxFileSize();
+		return is_string($block) || $ceiling === null || $block->getLength() <= $ceiling;
 	}
 
 	/**
@@ -598,14 +638,11 @@ class TTIFFRaster
 	 * @param string $data The block.
 	 * @param int $needed The bytes the rows of the block decode to.
 	 * @return ?int The length of the stream -- all of the block where the stream has no
-	 *   end in it -- or null when it is not measured: no stream, one that inflates past
-	 *   its rows, or no ext-zlib to follow it with.
+	 *   end in it -- or null when it is not measured: no stream, or one that inflates past
+	 *   its rows.  It is asked only where ext-zlib is there ({@see isMeasured()}).
 	 */
 	protected static function measureDeflate(string $data, int $needed): ?int
 	{
-		if (!static::hasZlib()) {
-			return null;
-		}
 		$context = inflate_init(ZLIB_ENCODING_DEFLATE);
 		$inflated = 0;
 		for ($at = 0, $length = strlen($data); $at < $length; $at += static::InflateStep) {

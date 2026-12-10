@@ -691,24 +691,6 @@ class TTIFF extends TImageFile
 	}
 
 	/**
-	 * Returns the XMP packet parsed as a {@see \Prado\IO\Image\Meta\TXMP} DOM.
-	 * @return ?\Prado\IO\Image\Meta\TXMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?\Prado\IO\Image\Meta\TXMP
-	{
-		return $this->_exif?->getXMP();
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?\Prado\IO\Image\Meta\TXMP $xmp The XMP, or null to drop the tag.
-	 */
-	public function setXMP(?\Prado\IO\Image\Meta\TXMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
-	}
-
-	/**
 	 * Returns the Photoshop image-resource block of IFD0's tag 34377.
 	 * @return ?TPhotoshopIRB The resource block, or null when absent.
 	 */
@@ -735,8 +717,9 @@ class TTIFF extends TImageFile
 
 	/**
 	 * @var int The most fields of the pages after the first that are read and cleaned by
-	 *   category.  A field is written back where it lies at the cost of its own bytes, so
-	 *   a file of many pages has each of them cleaned.
+	 *   category, and the most different color profiles the file holds as fields beside
+	 *   its own.  A field is written back where it lies at the cost of its own bytes, so a
+	 *   file of many pages has each of them cleaned.
 	 */
 	public const MaxFurtherCopies = 1024;
 
@@ -756,87 +739,42 @@ class TTIFF extends TImageFile
 	}
 
 	/**
-	 * Goes through the ICC profile fields of the pages after the first, each a profile of
-	 * its own page that the accessor, which reads the first page's, does not reach.  The
-	 * profiles are read in the order of the pages, the same bytes once however many pages
-	 * hold them, and no more than {@see MaxFurtherCopies} different ones.
-	 * @return \Generator<int, array{0: TTIFFIfd, 1: TTIFFTag, 2: string, 3: bool}> For each
-	 *   field: its page, the field, its bytes, and whether its profile is among those read.
-	 */
-	protected function pageProfiles(): \Generator
-	{
-		$read = [];
-		foreach ($this->_exif?->getTiff()->getIfds() ?? [] as $index => $page) {
-			$tag = $index === 0 ? null : $page->getTag(self::ICCTag);
-			if ($tag === null) {
-				continue;
-			}
-			$bytes = $tag->getBytes();
-			$key = sha1($bytes, true);
-			if (!isset($read[$key]) && count($read) < static::MaxFurtherCopies) {
-				$read[$key] = true;
-			}
-			yield [$page, $tag, $bytes, isset($read[$key])];
-		}
-	}
-
-	/**
-	 * Writes a page's color profile back to its field, in the type the field had.
-	 * @param TTIFFIfd $page The page.
-	 * @param TTIFFTag $tag The field.
-	 * @param ?string $bytes The profile, as cleaned; null for one left with no tag, which
-	 *   describes no color, and the field goes.
-	 */
-	protected function writePageProfile(TTIFFIfd $page, TTIFFTag $tag, ?string $bytes): void
-	{
-		if ($bytes === null) {
-			$page->removeTag(self::ICCTag);
-			return;
-		}
-		$size = TTIFFDataType::getSize($tag->getType());
-		$bytes .= str_repeat("\0", ($size - strlen($bytes) % $size) % $size);
-		$page->setTagValues(self::ICCTag, $tag->getType(), TTIFFDataType::unpack($tag->getType(), $bytes, $this->_exif->getTiff()->getIsBigEndian()));
-	}
-
-	/**
-	 * Removes the tags a scrub of the given categories takes out of a color profile
-	 * ({@see TImageFile::clearProfilePrivateData()}) from the first page's profile and from
-	 * the profiles of the pages after it that are read ({@see pageProfiles()}), each
-	 * written back to its own field.
+	 * Removes the tags a scrub of the given categories takes out of a color profile, and
+	 * the fields of its header where the file is asked to
+	 * ({@see TImageFile::clearProfilePrivateData()}), from the file's profile and from every
+	 * other profile the file holds as a field ({@see TEXIF::getProfileFields()}): those of
+	 * the pages after the first, of the pictures under each page and DNG's, no more than
+	 * {@see MaxFurtherCopies} different ones, each written back to its own field.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove.
 	 * @return int The number of tags removed.
 	 */
 	protected function clearProfilePrivateData(int $types): int
 	{
-		$removed = parent::clearProfilePrivateData($types);
-		$cleaned = [];
-		foreach ($this->pageProfiles() as [$page, $tag, $bytes, $read]) {
-			if (!$read) {
-				continue;
-			}
-			// One parse for the bytes, which pages of a scanned document share.
-			$key = sha1($bytes, true);
-			if (!isset($cleaned[$key])) {
-				$profile = static::IccClass::parse($bytes);
-				$count = (int) $profile?->removePrivateTags($types);
-				$cleaned[$key] = [$count, $count === 0 || $profile->getTagSignatures() === [] ? null : $profile->toBinary()];
-			}
-			[$count, $written] = $cleaned[$key];
-			if ($count > 0) {
-				$this->writePageProfile($page, $tag, $written);
-				$removed += $count;
-			}
-		}
-		return $removed;
+		$this->_exif?->setClearProfileHeader($this->getClearProfileHeader());
+		return parent::clearProfilePrivateData($types) + ($this->_exif?->clearProfileFields($types, static::MaxFurtherCopies) ?? 0);
 	}
 
 	/**
-	 * Finds a color profile the file holds and does not read: the first page's, as any
-	 * container's ({@see TImageFile::findUnreadProfile()}), and those of the pages after it
+	 * Finds what the fields of the header of the color profiles the file holds say
+	 * ({@see TImageFile::getProfileHeaderFields()}): the file's own, and those of the
+	 * profiles its other fields hold ({@see TEXIF::getProfileFieldHeaders()}), no more than
+	 * {@see MaxFurtherCopies} different ones, the ones a scrub reads.
+	 * @param int $types The {@see TPrivacyCategory} flags to report.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any, what each field says.
+	 */
+	protected function findProfileHeaderFields(int $types): array
+	{
+		return parent::findProfileHeaderFields($types) + ($this->_exif?->getProfileFieldHeaders($types, static::MaxFurtherCopies) ?? []);
+	}
+
+	/**
+	 * Finds a color profile the file holds and does not read: the file's own, as any
+	 * container's ({@see TImageFile::findUnreadProfile()}), and those its other fields hold
 	 * past the {@see MaxFurtherCopies} different ones that are read, which are unread
-	 * carriers.  A profile of a later page that does not read, or holds what a profile is
-	 * not defined to, is a field of unknown form to the page's directory, and is reported
-	 * and removed as such by the EXIF it is part of.
+	 * carriers.  A profile of another field that does not read, or holds what a profile is
+	 * not defined to, is a field of unknown form to its directory, and is reported and
+	 * removed as such by the EXIF it is part of.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> What is found, in the
 	 *   form {@see findUnreadData()} gives.
 	 */
@@ -845,20 +783,20 @@ class TTIFF extends TImageFile
 		$found = parent::findUnreadProfile();
 		$past = [];
 		$bytes = 0;
-		foreach ($this->pageProfiles() as [$page, $tag, $held, $read]) {
+		foreach ($this->_exif?->getProfileFields(static::MaxFurtherCopies) ?? [] as [$directory, $tag, $held, $read]) {
 			if (!$read) {
-				$past[] = [$page, $tag];
+				$past[] = [$directory, $tag];
 				$bytes += strlen($held);
 			}
 		}
 		if ($past !== []) {
-			$found['ICC profiles of other pages past those read'] = [
+			$found['ICC profile fields past those read'] = [
 				TPrivacyCategory::UnreadCarrier,
-				self::describeUnread(count($past), 'profile', $bytes, sprintf('ICC profile fields of the pages after the first, past the %d different ones that are read', static::MaxFurtherCopies)),
+				self::describeUnread(count($past), 'profile', $bytes, sprintf('ICC profile fields of the directories of the file beside its own profile, past the %d different ones that are read', static::MaxFurtherCopies)),
 				static function () use ($past): void {
-					foreach ($past as [$page, $tag]) {
-						if ($page->getTag(self::ICCTag) === $tag) {
-							$page->removeTag(self::ICCTag);
+					foreach ($past as [$directory, $tag]) {
+						if ($directory->getTag($tag->getId()) === $tag) {
+							$directory->removeTag($tag->getId());
 						}
 					}
 				},
@@ -1068,10 +1006,10 @@ class TTIFF extends TImageFile
 	 * coding this library does not decode -- fax-coded ones that do not decode to their
 	 * rows, whose rows are wider than their changes are held for or that are more than the
 	 * file has measured ({@see setMaxFaxWork()}), those of a raster it does not model, and
-	 * compressed ones a lazy read left in the source, which measuring would read whole,
-	 * but for a JPEG stream no longer than may be read whole
-	 * ({@see TImageFile::getMaxFileSize()}).  That is reported and not removed, being the
-	 * picture: what such a block holds after its picture data, if anything, stays.
+	 * compressed ones a lazy read left in the source that are longer than may be read
+	 * whole ({@see TImageFile::getMaxFileSize()}), which measuring would read whole.  That
+	 * is reported and not removed, being the picture: what such a block holds after its
+	 * picture data, if anything, stays.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name, with what it is and its size.
 	 */
