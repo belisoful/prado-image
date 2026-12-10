@@ -59,7 +59,8 @@ use Psr\Http\Message\StreamInterface;
  * length its format gives it.  The broadcast extension (`bext`), the `iXML`, `axml`, `cart`
  * and ID3 chunks are read by their published layouts ({@see TWAVEMetadata}) and cleaned by
  * category where they lie, every copy of each, and so are the labels and notes of an
- * `adtl` list.  What this class does not read is reported ({@see getUnreadData()}) and
+ * `adtl` list; a picture an ID3 tag holds is cleaned as the image it is, with the same
+ * flags, and written back into its frame.  What this class does not read is reported ({@see getUnreadData()}) and
  * removed whole only when its own flag is asked for: one of those chunks that does not read
  * as its layout, and what one holds of no known purpose; a second `INFO` list, `exif` list
  * or packet; chunks and lists of no known purpose; padding that holds data; and what
@@ -163,7 +164,11 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	/** @var ?int The length of the file this was read from; null for one built here. */
 	private ?int $_held = null;
 
-	/** @var array{0: ?string, 1: ?TXMP} The text of the packet last read, and what it read as. */
+	/**
+	 * @var array{0: ?string, 1: ?TXMP} The XMP packet last read ({@see readXmp()}): what
+	 *   tells its text apart -- the length and a digest, not the text, which would hold
+	 *   the packet once more -- and what it read as, null for text that is no packet.
+	 */
 	private array $_packet = [null, null];
 
 	/**
@@ -631,35 +636,46 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	}
 
 	/**
-	 * Returns the parsed XMP packet.  The packet is parsed once and the same object given
-	 * back until the text of the packet changes, so a report and a scrub read it once
-	 * between them: a change made to the object is in the file once it is given to
-	 * {@see setXMP()}.
+	 * Returns the parsed XMP packet: a copy of its own for each call, so that a change
+	 * made to the object is in the file, and in what the next call gives, once it is given
+	 * to {@see setXMP()}, and not before.  The text is parsed once until it changes
+	 * ({@see readXmp()}), as an image's is ({@see \Prado\IO\Image\TImageFile::getXMP()}).
 	 * @return ?TXMP The XMP, or null when absent or unparsable.
 	 */
 	public function getXMP(): ?TXMP
+	{
+		$xmp = $this->readXmp();
+		return $xmp === null ? null : clone $xmp;
+	}
+
+	/**
+	 * Sets (or removes, when null) the XMP packet, as the text it writes.
+	 * @param ?TXMP $xmp The XMP, or null to drop the chunk.
+	 */
+	public function setXMP(?TXMP $xmp): void
+	{
+		$this->_packet = [null, null];   // the packet read before is let go before the new text is made
+		$this->setXmpText($xmp?->toPacketText());
+	}
+
+	/**
+	 * Reads the XMP packet the file holds, parsing its text only where it is not the text
+	 * read last, so that a report and a scrub read it once between them.  What this
+	 * answers is never handed to a caller ({@see getXMP()} gives a copy): it is only read.
+	 * @return ?TXMP The packet, or null when absent or unparsable.
+	 */
+	protected function readXmp(): ?TXMP
 	{
 		$text = $this->getXmpText();
 		if ($text === null) {
 			return null;
 		}
-		[$read, $xmp] = $this->_packet;
-		if ($read !== $text) {
-			$xmp = static::XmpClass::parse($text, $this->_held) ?: null;
-			$this->_packet = [$text, $xmp];
+		$key = strlen($text) . ':' . hash('xxh128', $text, true);
+		if ($this->_packet[0] !== $key) {
+			$this->_packet = [null, null];
+			$this->_packet = [$key, static::XmpClass::parse($text, $this->_held) ?: null];
 		}
-		return $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.  The packet given is the one
-	 * {@see getXMP()} then gives back.
-	 * @param ?TXMP $xmp The XMP, or null to drop the chunk.
-	 */
-	public function setXMP(?TXMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
-		$this->_packet = [$this->getXmpText(), $xmp];
+		return $this->_packet[1];
 	}
 
 	/**
@@ -668,7 +684,7 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 */
 	public function hasXMP(): bool
 	{
-		return $this->getXMP() !== null;
+		return $this->readXmp() !== null;
 	}
 
 	//
@@ -822,7 +838,7 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
 		$unread = [];
-		foreach ($this->getXMP()?->getUnreadData($types) ?? [] as $name => $what) {
+		foreach ($this->readXmp()?->getUnreadData($types) ?? [] as $name => $what) {
 			$unread["XMP $name"] = $what;
 		}
 		foreach ($this->findUnreadData() as $name => [$category, $what]) {
@@ -899,7 +915,7 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 		}
 		$found += $this->findUnreadCarrierParts();
 		$text = $this->getXmpText();
-		if ($text !== null && $text !== '' && $this->getXMP() === null) {
+		if ($text !== null && $text !== '' && $this->readXmp() === null) {
 			$found['XMP packet not read'] = [TPrivacyCategory::UnreadCarrier, sprintf('%d bytes that do not parse as a packet', strlen($text)), fn () => $this->setXmpText(null)];
 		}
 		return $found;
@@ -1108,29 +1124,52 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	}
 
 	/**
+	 * Removes parts of the same name from chunks of {@see CarrierChunks}, each where it lies.
+	 * @param TImageChunk[] $chunks The chunks.
+	 * @param int $flag The {@see TPrivacyCategory::Unread} flag of the parts.
+	 * @param string $name Their name, as {@see TWAVEMetadata::getUnread()} or
+	 *   {@see TWAVEMetadata::getPictureUnread()} gives it.
+	 */
+	protected function clearCarriers(array $chunks, int $flag, string $name): void
+	{
+		foreach ($chunks as $chunk) {
+			$this->clearCarrier($chunk, $flag, $name);
+		}
+	}
+
+	/**
 	 * Finds what the chunks of {@see CarrierChunks} and the `adtl` lists hold that is not
 	 * read, each kind once across every chunk that holds it, with the means of removing it
-	 * from the chunks it was found in.
+	 * from the chunks it was found in.  What an attached picture of an ID3 tag holds unread
+	 * is named after it ({@see TWAVEMetadata::PictureName}), with what the image says of it.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> In the form {@see findUnreadData()} gives.
 	 */
 	protected function findUnreadCarrierParts(): array
 	{
 		$kinds = [];
+		$pictures = [];
 		foreach ($this->findCarrierChunks() as $chunk) {
-			foreach ($this->readCarrier($chunk)?->getUnread() ?? [] as $name => [$flag, $count, $bytes, $what]) {
+			$metadata = $this->readCarrier($chunk);
+			foreach ($metadata?->getUnread() ?? [] as $name => [$flag, $count, $bytes, $what]) {
 				$kinds[$name] ??= [$flag, $what, 0, 0, []];
 				$kinds[$name][2] += $count;
 				$kinds[$name][3] += $bytes;
 				$kinds[$name][4][] = $chunk;
 			}
+			foreach ($metadata?->getPictureUnread() ?? [] as $name => [$flag, $what]) {
+				$pictures[$name] ??= [$flag, [], []];
+				array_push($pictures[$name][1], ...$what);
+				$pictures[$name][2][] = $chunk;
+			}
 		}
 		$found = [];
 		foreach ($kinds as $name => [$flag, $what, $count, $bytes, $chunks]) {
-			$found[$name] = [$flag, sprintf('%d part%s, %d bytes: %s', $count, $count === 1 ? '' : 's', $bytes, $what), function () use ($chunks, $flag, $name): void {
-				foreach ($chunks as $chunk) {
-					$this->clearCarrier($chunk, $flag, $name);
-				}
-			}];
+			$found[$name] = [$flag, sprintf('%d part%s, %d bytes: %s', $count, $count === 1 ? '' : 's', $bytes, $what), fn () => $this->clearCarriers($chunks, $flag, $name)];
+		}
+		// What an attached picture holds unread, in the words of the image, each picture's
+		// beside the others'.
+		foreach ($pictures as $name => [$flag, $what, $chunks]) {
+			$found[$name] = [$flag, implode('; ', $what), fn () => $this->clearCarriers($chunks, $flag, $name)];
 		}
 		$labels = [];
 		$loose = [0, []];
@@ -1169,9 +1208,11 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 
 	/**
 	 * Writes the rebuilt WAVE file to disk.  An existing file is replaced whole or left as
-	 * it was; see {@see writeFile()}.
+	 * it was; see {@see writeFile()}.  A path that names a stream wrapper is refused: a
+	 * caller who means the stream opens it and hands the handle to {@see writeTo()}.
 	 * @param string $path The destination path.
-	 * @throws TIOException When the file cannot be written.
+	 * @throws TIOException When the file cannot be written, or the path names a stream
+	 *   wrapper.
 	 * @return int The number of bytes written.
 	 */
 	public function save(string $path): int
