@@ -148,11 +148,16 @@
   chase one, the `--only` recipe in CLAUDE.md runs just the test classes that touch the file. One branch can have two records in a
   report: Xdebug files a method called through a first-class callable (`$this->method(...)`)
   under its bare name, beside the record its direct calls have, and each holds only the calls
-  made that way. The gate counts the branch taken when either record has it. And the closures
+  made that way. The gate counts the branch taken when either record has it, and even so it
+  was seen to lose taken branches of a method handed on that way. So a method that has
+  branches is not handed to another function as a first-class callable: wrap it
+  in an arrow function, `fn (...$args) => $this->method(...$args)`, which calls it as any
+  direct call does. And the closures
   of a file in a namespace share one record: php-code-coverage strips the braces Xdebug names
   a closure with, so each overwrites the last and the record is no one closure's branches.
   The gate leaves that record out and says how many files it did so for; the body of a
-  closure is held to the line gate, and a decision worth a branch test belongs in a method.
+  closure is held to the line gate, and a decision worth a branch test belongs in a method:
+  keep branch logic out of closures, which the gate does not count.
 - Line coverage of `src` is **99.97%** and is expected to stay there: a change that adds
   an uncovered line is a change that needs a test.  Exactly three lines are knowingly
   unreachable from a test, and each is unreachable for a stated reason — do not "cover"
@@ -183,7 +188,7 @@ Versions are identical between the repos except for the sub-fix component (`v0.0
 
 ## Development Environment
 - PHP 8.2 or higher required
-- PHP extensions: ctype, dom, intl, json, pcre, spl (required); gd (required for the unit tests' generated fixtures; one of gd/imagick is required for raster conversion); imagick (optional alternate graphics library); iconv (IPTC charset conversion)
+- PHP extensions: ctype, dom, intl, json, pcre, spl (required); gd (required for the unit tests' generated fixtures; one of gd/imagick is required for raster conversion); imagick (optional alternate graphics library); iconv (IPTC charset conversion); simplexml (optional: an XMP element's own namespace declarations in linear time)
 - Composer for dependency management
 - Required developer dependencies for code checking: phpunit/phpunit, phpstan/phpstan, friendsofphp/php-cs-fixer
 - Presume that project dependencies are installed

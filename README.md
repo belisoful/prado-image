@@ -91,7 +91,8 @@ its setters for those throw as well.
   Info**, the Photoshop **File Info** 22-field sync layer, and the **WAVE audio** files cameras
   record beside photographs, which a scrub cleans like an image: their `exif` and `INFO` tag
   lists, their `_PMX` XMP packet and their broadcast extension, cart, iXML, aXML, ID3 and
-  cue-point labels by category, the rest reported.
+  cue-point labels by category, a picture attached to an ID3 tag as the image it is, the
+  rest reported.
 
 ## Two things worth knowing about
 
@@ -218,6 +219,7 @@ $exif->getThumbnail();
 | `ext-gd` | suggested | Thumbnail/caption conversion as `\GdImage` (the preferred `TImageGraphics` library); generates the unit-test fixtures |
 | `ext-imagick` | suggested | Thumbnail/caption conversion as `\Imagick` (the alternate `TImageGraphics` library) |
 | `ext-dom` | suggested | The DOM behind `TXMP`; the framework requires it already |
+| `ext-simplexml` | suggested | Reads an XMP element's own namespace declarations in linear time; without it `TXMP` reads the namespace axis, with the same result |
 | `ext-zlib` | suggested | Deflate for the compressed PNG chunks (`iCCP`, `zTXt`, compressed `iTXt`) |
 | `ext-brotli` | suggested | Opens the Brotli-compressed (`brob`) metadata boxes of a JPEG XL container |
 | `ext-iconv` | suggested | Charset conversion of IPTC text, the EXIF `UserComment`, and Photoshop Unicode strings |
@@ -307,7 +309,7 @@ ignores them in a dependency:
 | `TPhotoshopIRB` / `TPhotoshopResource` | The Photoshop 8BIM resource set with per-resource typed decoders and APP13 chunking |
 | `TFileInfo` | The Photoshop File Info emulation: the 22 synchronized fields across EXIF + XMP + IRB/IPTC |
 | `TJUMBFBox` / `TJUMBFDescription` | The JUMBF box model (ISO/IEC 19566-5): superboxes, description boxes with the reserved content-type UUIDs, and the `xml()`/`json()`/`exifAnnotation()` builders; carried by `TJPEG::getJumbfBoxes()`/`setJumbfBoxes()` as APP11 |
-| `TEXIFAudio` | The Exif WAVE audio file: the `exif` LIST attribute chunks, XMP in `_PMX`, `fmt `/duration accessors, privacy scrubbing (`clearPrivateData()`/`getUnreadData()`) with the broadcast extension, cart, iXML, aXML, ID3 and cue-point labels cleaned by category (`TWAVEMetadata`), and lossless rewriting of the audio |
+| `TEXIFAudio` | The Exif WAVE audio file: the `exif` LIST attribute chunks, XMP in `_PMX`, `fmt `/duration accessors, privacy scrubbing (`clearPrivateData()`/`getUnreadData()`) with the broadcast extension, cart, iXML, aXML, ID3 (v2.2 to 2.4, and v1) and cue-point labels cleaned by category (`TWAVEMetadata`), the pictures attached to an ID3 tag cleaned as the images they are, and lossless rewriting of the audio |
 | `TPIM` | The Print Image Matching block codec (byte-order aware, Panasonic quirk handled) |
 | `TPictureInfo` | The legacy APP12 picture-info text with vendor signatures and `Key=Value` field parsing |
 | `TImageGraphics` | The graphics-library seam: routes RGB24 and CMYK export/import, decode, JPEG/PNG/WebP encode, ICC profile read/attach/transform, resample, black-and-white reduction, and palette quantization to the backend of the image's own library (or of the requested mode), with a settable default, a `supports()` capability query, `getCapableLibrary()`, and the pixel ceiling the raster decoders honour (`getMaxPixels()`/`setMaxPixels()`) |
@@ -420,6 +422,11 @@ the file holds the old content or the new and never part of one; whatever stops 
   the set-user-id, set-group-id and sticky bits. Until then it is private to its owner, from
   the moment it is made, and one the system makes in another directory is refused. Its owner,
   access-control list and hard links do not carry over, since it is a new file.
+- A path that names a stream wrapper other than `file://` — `compress.zlib://`, `php://`,
+  `ftp://` and the rest — is refused with `TIOException` before anything is written:
+  a wrapper has no file to write beside and rename over. Open the stream yourself and hand
+  it to `writeTo()`. A target that exists and is not a regular file, a device or a pipe, is
+  written directly, there being no file to replace.
 - A path whose scheme PHP has no stream wrapper for is a relative file name, as PHP reads it.
 - A file that does not allow writing is not replaced. A rename would do it with the leave of
   the directory alone, so `save()` asks the file, and throws.
@@ -597,10 +604,19 @@ Seven things are left by decision, and a scrub of everything does not take them:
   Photoshop block's copy of it: the device's maker and model and the profiles it was made
   from with `CameraModel`, viewing and screening conditions, the measured target and the
   metadata dictionary with `Description`, the calibration date with `Timestamp`, and Apple's
-  display serial with `SerialNumber` (`TICCProfile::PrivacyTags`). A tag the profile specification does not define, one in a type or at a
+  display serial with `SerialNumber` (`TICCProfile::PrivacyTags`), in the profiles a TIFF
+  or an Exif block holds as fields too, in every directory. A tag the profile specification does not define, one in a type or at a
   length its signature does not take, and bytes no tag holds are of unknown purpose:
   reported as `ICC profile data of unknown purpose` and removed from the profile, which
-  stays.
+  stays. Its header is kept as well unless you ask: the date the profile was made, the
+  maker, model and media attributes of the device it describes, and the software that made
+  it and the color management it asks for. `setClearProfileHeader(true)` has a scrub zero
+  each of those fields by its category (`Timestamp`, `CameraModel`, `Software`;
+  `TICCProfile::PrivacyHeaderFields`) in every profile it cleans, and `getProfileHeaderFields()`
+  says what they hold, whatever the setting. A widely shared profile, sRGB among them, says
+  the same of every file that holds it and is told apart by its header, so clearing it there
+  costs the picture its colors in some software and hides nothing. The platform is always
+  kept.
 - **A reference a movie makes to media in another file**: a data reference (`dref`) entry
   that does not say its media is in this file. It holds a path or a URL, and it is what
   plays that track, so a scrubbed movie keeps it. A caller has the say:
@@ -682,8 +698,8 @@ Image data that cannot be measured to its end is the case that is reported, as
 gibibyte of picture; and the strips or tiles of a TIFF in the older JPEG coding (6) that are
 not whole JPEG streams or in a coding with no decoder here, of a raster not modelled,
 fax-coded ones that do not decode to their rows or are past what one file has measured
-(`setMaxFaxWork()`), and compressed ones a lazy read left in the source, but for JPEG ones,
-which are read to be measured where they are no longer than the file ceiling; and the
+(`setMaxFaxWork()`), and compressed ones a lazy read left in the source that are longer than
+the file ceiling, the others being read one at a time to be measured; and the
 frames of a GIF past what one file has measured
 (`setMaxLzwWork()`). A movie track whose samples the tables do not locate — in
 fragments, in another file, or behind a table cut short — is kept whole the same way and
@@ -794,6 +810,10 @@ $png->setXMP($xmp);                                        // PNG iTXt
 $webp->setXMP($xmp);                                       // WebP XMP chunk (adds VP8X)
 ```
 
+`getXMP()` hands each caller a copy of the packet of its own: a change to it is in the file
+once it is given to `setXMP()`, and not before. The text is parsed once until it changes, so
+asking again costs a copy and not a parse.
+
 ### File Info: one edit, three stores
 
 ```php
@@ -856,7 +876,9 @@ records travel inside the Photoshop image-resource block of the `Raw profile typ
 text chunk — the form ImageMagick, Photoshop, and ExifTool exchange — or, where the set was
 read from a `Raw profile type iptc` chunk, back into that chunk in the form it had. The
 `exIf`, `zxIf` and `tXMP` chunks of the drafts before the standard are read as the carrier
-where the file has no chunk of the standard's own, and written back as that chunk.
+where the file has no chunk of the standard's own, and written back as that chunk. A raw
+profile after the first of its keyword, or a draft chunk after the first of its type, is a
+copy of what it holds: a scrub reads it and cleans it where it lies, in the form it had.
 
 ```php
 use Prado\IO\Image\TPNG;
