@@ -209,9 +209,9 @@ so.
   `TTIFFDataType::MaxUnpackedBytes`: a longer BYTE field is held as a string and not as an array of
   numbers. `TImageFile::assertHeldSize()`: what a lazy reader reads whole, beside the picture data it
   leaves in its source, counts against the file ceiling.
-- **A reserve in the memory budget**: `TImageFile::BudgetReserve`, 8 MiB, which is what PHP and the
-  classes of the library hold before a file is read. A share of the memory limit is taken of
-  what the limit leaves after it.
+- **A reserve in the memory budget**: `TImageFile::BudgetReserve`, 12 MiB, which is what PHP, the
+  framework and the classes of the library hold before a file is read and while one is. A
+  share of the memory limit is taken of what the limit leaves after it.
 - **Conformance of two formats themselves**: `validate()` reports a GIF87a that holds
   extension blocks, a PNG with an `sRGB` chunk beside an ICC profile, and PNG chunks that were
   read stating a checksum that was not theirs — the one place a damaged PNG can be told from
@@ -616,10 +616,15 @@ Passing the memory limit is a fatal error that no caller can catch.
   (`TPNG::getMaxInflatedSize()`, named by the filter's `PngClass`) and throws `TIOException`
   for data that goes on past it.
 - **Under a small memory limit a file within every ceiling could still run the process out of
-  memory** (prado-image only). `TImageFile::BudgetReserve`, what the budget leaves aside for
-  what is held before a file is read, was 8 MiB, the sibling's measure; the framework holds
-  about 1.3 MiB more, and under a limit of 16 MB a TIFF of 1 MB was a fatal error. The reserve
-  is 10 MiB, measured, and that file is refused with `TIOException`.
+  memory.** `TImageFile::BudgetReserve`, what the budget leaves aside for what is held before a
+  file is read and while one is, was 8 MiB, the sibling's measure; the framework holds about
+  1 MiB more and a call 0.6 MiB more again, and under a limit of 16 MB a TIFF of 1 MB was a
+  fatal error. 10 MiB, measured with the classes one file loads, was not enough once the
+  library grew: with every source file loaded it holds 11.7 to 12.1 MiB, and a TIFF of 0.6 MB
+  within every ceiling was a fatal error at 16 MB on PHP 8.4 and 8.5 (and under 11 MiB, at 17
+  MB: PHP takes memory in chunks of 2 MiB, so an odd limit holds what the even one under it
+  does). The reserve is 12 MiB, the least that left no fatal error at 16, 17, 19 and 21 MB on
+  PHP 8.2, 8.4 and 8.5. The sibling's is 9 MiB, for the same reason.
 
 #### A small file could hold the processor
 
@@ -1720,7 +1725,7 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **`TEXIF::PrivacyTags` lists tag ids by flag**, where it listed pairs of group and id: a field
   is removed from whichever directory holds it.
 - **The default memory budget is half of what the limit leaves after `TImageFile::BudgetReserve`.**
-  Under the stock 128M that is 60 MiB where it was 64: a file of 15 MiB, 30,720 parts. Under a
+  Under the stock 128M that is 58 MiB where it was 64: a file of 14.5 MiB, 29,696 parts. Under a
   limit of 16M a file at its ceiling had run out of memory for want of the room the library
   itself stands in.
 - **A lazy read refuses a file whose parts beside the picture data pass the file ceiling**,

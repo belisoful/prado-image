@@ -201,18 +201,24 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	/**
 	 * What a share of the memory limit is taken of: the limit less this much, which is
 	 * what PHP, the autoloader, the framework and the classes of this library hold before
-	 * a file is read and while one is.  Measured on PHP 8.2 without opcache, the classes
-	 * loaded: 1.4 MiB once the autoloader is in, 6.3 MiB through the read, scrub and
-	 * write of a JPEG and 7.3 MiB of a TIFF, 11.1 MiB with every source file loaded --
-	 * each some 1.2 to 1.3 MiB over the sibling library, whose reserve is 8 MiB, for the
-	 * framework the classes stand on.  The ratios have no term for it, so under a limit
-	 * of 16 MiB a TIFF of 1 MB, within every ceiling an 8 MiB reserve gave, was a fatal
-	 * error for want of the room the framework stands in; with this reserve the same
-	 * file is past the file ceiling and refused.  Opcache keeps the classes in shared
-	 * memory, where they cost some 0.7 to 0.9 MiB of the limit, so there this leaves room
-	 * to spare.
+	 * a file is read and while one is.  Measured without opcache on PHP 8.2 and 8.5, the
+	 * classes loaded: 1.4 MiB once the autoloader is in, 5.1 to 5.2 MiB through the read,
+	 * scrub and write of a JPEG, 7.6 to 7.9 MiB of a TIFF, 9.1 to 9.5 MiB of a file of
+	 * each of the nine containers in one process, and 11.7 to 12.1 MiB with every source
+	 * file loaded -- each some 1 MiB over the sibling library, whose reserve is 9 MiB, for
+	 * the framework the classes stand on, and a call costs some 0.6 MiB more again as the
+	 * framework's own classes load during it.  The ratios have no term for it, so under a
+	 * small limit a file at its ceiling otherwise ran out of memory for want of the room
+	 * the framework and the library stand in: with every source file loaded, a reserve of
+	 * 10 MiB left a TIFF of 0.6 MB, within every ceiling, a fatal error at 16 MiB on PHP
+	 * 8.4 and 8.5, and one of 11 MiB at 17 MiB -- PHP takes memory in chunks of 2 MiB, so
+	 * an odd limit holds what the even one under it does while the budget is a share of
+	 * more.  This is the least that left none at 16, 17, 19 and 21 MiB on PHP 8.2, 8.4 and
+	 * 8.5; under 16 MiB, every class loaded is past the limit with nothing read.  Opcache
+	 * keeps the classes in shared memory, where they cost some 0.7 to 1.9 MiB of the
+	 * limit, so there this leaves room to spare.
 	 */
-	public const BudgetReserve = 0xA00000;
+	public const BudgetReserve = 0xC00000;
 
 	/** @var ?int The part ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxParts = null;

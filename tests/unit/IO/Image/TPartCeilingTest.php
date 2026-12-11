@@ -111,16 +111,16 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		// Half of what the limit leaves after the room PHP and the library's own classes
 		// stand in, which no ratio has a term for: the limits set here are that much over
 		// a round number.
-		self::assertSame(10 << 20, TImageFile::BudgetReserve);
+		self::assertSame(12 << 20, TImageFile::BudgetReserve);
 
-		ini_set('memory_limit', '16394M');
+		ini_set('memory_limit', '16396M');
 		self::assertSame(8 * $gib, TImageFile::getMemoryBudget());
 		self::assertSame(intdiv(8 * $gib, TImageFile::BudgetBytesPerPart), TImageFile::getMaxParts());
 		self::assertSame($gib, TPNG::getMaxInflatedSize());
 		self::assertSame(intdiv($gib, 2), TImageGraphics::getMaxPixels());
 
 		// The limit is read each time, in whichever way PHP was given it.
-		ini_set('memory_limit', '32778m');
+		ini_set('memory_limit', '32780m');
 		self::assertSame(16 * $gib, TImageFile::getMemoryBudget());
 		ini_set('memory_limit', (string) (64 * $gib + TImageFile::BudgetReserve));
 		self::assertSame(32 * $gib, TImageFile::getMemoryBudget());
@@ -141,10 +141,10 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 	public function testTheMemoryLimitIsReadAsPhpReadsIt()
 	{
 		$gib = 1 << 30;
-		// Every one of these is 16,394 MiB to PHP, the last three with a warning as it is
+		// Every one of these is 16,396 MiB to PHP, the last three with a warning as it is
 		// set.  Read by a pattern of the library's own, each but the first was no limit:
 		// no file ceiling at all, in a process that had a limit to run out of.
-		foreach (['16394M', '+16394M', '0x400a00000', '0b10000000000101000000000000000000000', '040012M', '16394.5M', ' 16394M'] as $text) {
+		foreach (['16396M', '+16396M', '0x400c00000', '0b10000000000110000000000000000000000', '040014M', '16396.5M', ' 16396M'] as $text) {
 			@ini_set('memory_limit', $text);
 			self::assertSame($text, ini_get('memory_limit'));
 			self::assertSame(8 * $gib, TImageFile::getMemoryBudget(), "'$text'");
@@ -182,14 +182,14 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		})());
 
 		// A share is of the limit the process runs under, read when it is asked for.
-		ini_set('memory_limit', '16394M');
+		ini_set('memory_limit', '16396M');
 		$gib = 1 << 30;
 		foreach (['25%' => 4 * $gib, '12.5%' => 2 * $gib, ' 100 % ' => 16 * $gib, '0%' => 0] as $text => $bytes) {
 			TImageFile::setMemoryBudget($text);
 			self::assertSame($bytes, TImageFile::getMemoryBudget(), "'$text'");
 		}
 		TImageFile::setMemoryBudget('25%');
-		ini_set('memory_limit', '32778M');
+		ini_set('memory_limit', '32780M');
 		self::assertSame(8 * $gib, TImageFile::getMemoryBudget());
 		self::assertSame($gib, TPNG::getMaxInflatedSize());
 
@@ -329,7 +329,7 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		// Reading and saving a file peaks at up to 3.8 times its length, so a budget allows
 		// a quarter of itself.  (The limit set here is one the suite's own memory fits under
 		// however it is run: PHP refuses a limit below what is already in use.)
-		ini_set('memory_limit', '16394M');
+		ini_set('memory_limit', '16396M');
 		self::assertSame(4, TImageFile::BudgetBytesPerFileByte);
 		self::assertSame(2 << 30, TImageFile::getMaxFileSize());
 		TImageFile::setMemoryBudget('100M');
