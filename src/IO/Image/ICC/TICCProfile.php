@@ -100,6 +100,16 @@ class TICCProfile
 	 */
 	public const UnpackedRecordSize = 128;
 
+	/**
+	 * @var int The bytes one entry of the tag table takes while the profile is parsed: the
+	 *   tag in the map of the tags, a copy of its content, and its place while the profile
+	 *   is measured.  Measured at 136 to 297 for the twelve bytes it is in the table, the
+	 *   most where the maps have just doubled.  A profile's entries are counted against
+	 *   the {@see TImageFile::getMaxParts() part ceiling} at this size beside the bytes of
+	 *   the profile, and a profile over it reads as absent: real ones hold under a hundred.
+	 */
+	public const UnpackedEntrySize = 320;
+
 	/** @var string[] The tag signatures whose content is a multi-dimensional lookup table. */
 	public const LutTags = ['A2B0', 'A2B1', 'A2B2', 'B2A0', 'B2A1', 'B2A2', 'gamt', 'pre0', 'pre1', 'pre2'];
 
@@ -151,18 +161,24 @@ class TICCProfile
 	 *   profile and stay, the ICC specification defines tags of text that a profiling tool
 	 *   fills with whatever it is given: the maker and the model of the device
 	 *   (`dmnd`, `dmdd`), as each profile of a sequence states them (`pseq`), and the
-	 *   PostScript product a printer profile is for (`crdi`); the viewing conditions and the
-	 *   screening, described in words (`vued`, `scrd`); the characterization target,
+	 *   PostScript product a printer profile is for (`crdi`), with the identifiers and
+	 *   descriptions of the profiles of a sequence (`psid`); the viewing conditions and
+	 *   the screening, described in words (`vued`, `scrd`); the characterization target,
 	 *   which is a name or the measurement data with its originator and date (`targ`);
-	 *   Apple's description in other languages (`dscm`); and the dictionary of metadata
-	 *   (`meta`), names and values of the writer's choosing.  Two more say when and on what
-	 *   the profile was made: the date a device was calibrated (`calt`) and Apple's make
-	 *   and model of a display, its serial number among them (`mmod`).  Every other tag
-	 *   says how colors are shown, or is of unknown purpose ({@see getUnknownTags()}).
+	 *   Apple's description in other languages (`dscm`); the dictionary of metadata
+	 *   (`meta`), names and values of the writer's choosing; and the tags that hold names
+	 *   beside their numbers, whatever the writer called them: the colorants of a printer
+	 *   (`clrt`, `clot`), the named colors with their prefix and suffix (`ncl2`, and
+	 *   `ncol` of version 2), and the account of how the under-color removal and black
+	 *   generation were made (`bfd `).  None of those is read to convert a color.  Two more
+	 *   say when and on what the profile was made: the date a device was calibrated
+	 *   (`calt`) and Apple's make and model of a display, its serial number among them
+	 *   (`mmod`).  Every other tag says how colors are shown, or is of unknown purpose
+	 *   ({@see getUnknownTags()}).
 	 */
 	public const PrivacyTags = [
-		TPrivacyCategory::CameraModel => ['dmnd', 'dmdd', 'pseq', 'crdi'],
-		TPrivacyCategory::Description => ['vued', 'scrd', 'targ', 'dscm', 'meta'],
+		TPrivacyCategory::CameraModel => ['dmnd', 'dmdd', 'pseq', 'psid', 'crdi'],
+		TPrivacyCategory::Description => ['vued', 'scrd', 'targ', 'dscm', 'meta', 'clrt', 'clot', 'ncl2', 'ncol', 'bfd '],
 		TPrivacyCategory::Timestamp => ['calt'],
 		TPrivacyCategory::SerialNumber => ['mmod'],
 	];
@@ -185,6 +201,21 @@ class TICCProfile
 		TPrivacyCategory::CameraModel => ['Manufacturer' => [48, 4], 'Model' => [52, 4], 'Attributes' => [56, 8]],
 		TPrivacyCategory::Software => ['CMMType' => [4, 4], 'Creator' => [80, 4]],
 	];
+
+	/**
+	 * @var array{0: int, 1: int} Where the reserved field of the header lies and its
+	 *   length: after the profile id, to the end of the header, which the specification
+	 *   has hold zeros.  What it holds is no field's, and goes as data of unknown purpose
+	 *   ({@see getReservedLength()}).
+	 */
+	public const ReservedHeader = [100, 28];
+
+	/**
+	 * @var array{0: int, 1: int} The reserved field of the header of a profile of version
+	 *   5 (ICC.2, iccMAX), which defines the spectral fields, the multiplex space and the
+	 *   sub-class before it: the last four bytes.
+	 */
+	public const ExtendedReservedHeader = [124, 4];
 
 	/** @var string The 128-byte header. */
 	private string $_header;
@@ -234,36 +265,48 @@ class TICCProfile
 		$profile->_header = substr($bytes, 0, self::HeaderSize);
 
 		$count = unpack('N', substr($bytes, self::HeaderSize, 4))[1];
-		if ($count > 0xFFFF || strlen($bytes) < self::HeaderSize + 4 + $count * 12) {
+		if ($count > 0xFFFF || strlen($bytes) < self::HeaderSize + 4 + $count * 12 || !TImageFile::allowsPartCount(intdiv($count * static::UnpackedEntrySize, TImageFile::BudgetBytesPerPart), strlen($bytes))) {
 			return null;
 		}
-		// Tags that name the same bytes share one copy of them, as a profile's three tone
-		// curves usually do; the copies together may not be longer than the profile, since
-		// a table of entries twelve bytes each could otherwise have it held thousands of
-		// times, each entry naming all of it but for a byte.
-		$ranges = [];
-		$held = 0;
+		// A place is one integer, the offset in the high half and the length in the low,
+		// with the sign bit turned over so that integers sort as the places do: an array of
+		// two for each entry, sorted by a function, cost forty times the table.  A map
+		// keyed by the place would be keyed by integers whose low bits, all a map looks at
+		// first, are what the file says, and a table of tags of one length was the square.
 		$places = [];
 		for ($i = 0; $i < $count; $i++) {
-			$entry = substr($bytes, self::HeaderSize + 4 + $i * 12, 12);
-			$signature = substr($entry, 0, 4);
-			$offset = unpack('N', substr($entry, 4, 4))[1];
-			$size = unpack('N', substr($entry, 8, 4))[1];
+			$at = self::HeaderSize + 4 + $i * 12;
+			$signature = substr($bytes, $at, 4);
+			['offset' => $offset, 'size' => $size] = unpack('Noffset/Nsize', $bytes, $at + 4);
 			if ($offset + $size > strlen($bytes)) {
 				continue;   // a truncated tag is dropped rather than failing the profile
 			}
-			if (!isset($ranges["$offset:$size"])) {
+			$profile->_tags[$signature] = '';   // in the order of the table
+			$places[$signature] = ($offset << 32 | $size) ^ PHP_INT_MIN;   // of a signature stated twice, the last is the tag
+		}
+		// Tags that name the same bytes share one copy of them, as a profile's three tone
+		// curves usually do: in the order of their places, they are side by side.  The
+		// copies together may not be longer than the profile, since a table of entries
+		// twelve bytes each could otherwise have it held thousands of times, each entry
+		// naming all of it but for a byte.
+		asort($places);
+		$held = 0;
+		$last = null;
+		$content = '';
+		foreach ($places as $signature => $place) {
+			if ($place !== $last) {
+				$size = $place & 0xFFFFFFFF;
 				$held += $size;
 				if ($held > strlen($bytes)) {
 					return null;
 				}
-				$ranges["$offset:$size"] = substr($bytes, $offset, $size);
+				$content = substr($bytes, ($place ^ PHP_INT_MIN) >> 32 & 0xFFFFFFFF, $size);
+				$last = $place;
 			}
-			$profile->_tags[$signature] = $ranges["$offset:$size"];
-			$places[$signature] = [$offset, $size];   // of a signature stated twice, the last is the tag
+			$profile->_tags[$signature] = $content;
 		}
 		$profile->_asRead = $bytes;
-		$profile->_loose = self::measureLoose($bytes, self::HeaderSize + 4 + $count * 12, $places);
+		$profile->_loose = self::measureLoose($bytes, self::HeaderSize + 4 + $count * 12, array_values($places));
 		return $profile;
 	}
 
@@ -276,25 +319,28 @@ class TICCProfile
 	 * past that is not the profile's, and is for whatever holds the profile to answer for.
 	 * @param string $bytes The profile.
 	 * @param int $head The length of its header and tag table together.
-	 * @param array<string, array{0: int, 1: int}> $places Where each tag lies, and its length.
+	 * @param int[] $places Where each tag lies and its length, as {@see parse()} makes
+	 *   them one integer, in order.
 	 * @return int The length of the runs that hold something.
 	 */
 	private static function measureLoose(string $bytes, int $head, array $places): int
 	{
-		usort($places, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
 		$length = unpack('N', $bytes)[1];
-		foreach ($places as [$offset, $size]) {
-			$length = max($length, $offset + $size);
+		foreach ($places as $place) {
+			$place ^= PHP_INT_MIN;
+			$length = max($length, ($place >> 32 & 0xFFFFFFFF) + ($place & 0xFFFFFFFF));
 		}
-		$length = min($length, strlen($bytes));
-		$places[] = [$length, 0];
+		// The end of the profile goes last: no tag ends past it.
+		$places[] = (min($length, strlen($bytes)) << 32) ^ PHP_INT_MIN;
 		$loose = 0;
 		$position = $head;
-		foreach ($places as [$offset, $size]) {
+		foreach ($places as $place) {
+			$place ^= PHP_INT_MIN;
+			$offset = $place >> 32 & 0xFFFFFFFF;
 			if ($offset > $position && strspn($bytes, "\0", $position, $offset - $position) < $offset - $position) {
 				$loose += $offset - $position;
 			}
-			$position = max($position, $offset + $size);
+			$position = max($position, $offset + ($place & 0xFFFFFFFF));
 		}
 		return $loose;
 	}
@@ -918,14 +964,14 @@ class TICCProfile
 
 	/**
 	 * Describes what {@see removeUnknownData()} removes, as a report of unread data words
-	 * it: the tags of unknown purpose by signature, the bytes no tag holds, and how many
-	 * bytes that is in all.
+	 * it: the tags of unknown purpose by signature, the bytes no tag holds (those of the
+	 * reserved field of the header among them), and how many bytes that is in all.
 	 * @return ?string The description, or null where the profile holds neither.
 	 */
 	public function describeUnknownData(): ?string
 	{
 		$tags = $this->getUnknownTags();
-		$loose = $this->getLooseLength();
+		$loose = $this->getLooseLength() + $this->getReservedLength();
 		if ($tags === [] && $loose === 0) {
 			return null;
 		}
@@ -934,15 +980,34 @@ class TICCProfile
 	}
 
 	/**
-	 * Removes what {@see getUnknownTags()} and {@see getLooseLength()} report: the tags of
-	 * unknown purpose, and the bytes no tag holds, which go by the profile being laid out
-	 * afresh.  The tags that convert colors and the text that names the profile stay, so
-	 * the profile is the one it was to whatever reads it.
+	 * Returns the length of the reserved field of the header ({@see ReservedHeader}, or
+	 * {@see ExtendedReservedHeader} in a profile of version 5) where it holds anything
+	 * but zeros: bytes no field owns, which last through every change to the profile but
+	 * {@see removeUnknownData()}.
+	 * @return int Its length, or none where it holds only zeros.
+	 */
+	public function getReservedLength(): int
+	{
+		[$offset, $length] = $this->getVersionMajor() >= 5 ? static::ExtendedReservedHeader : static::ReservedHeader;
+		return strspn($this->_header, "\0", $offset, $length) === $length ? 0 : $length;
+	}
+
+	/**
+	 * Removes what {@see getUnknownTags()}, {@see getLooseLength()} and
+	 * {@see getReservedLength()} report: the tags of unknown purpose, and the bytes no tag
+	 * holds, which go by the profile being laid out afresh, and those of the reserved
+	 * field of the header, which are zeroed.  The tags that convert colors and the text
+	 * that names the profile stay, so the profile is the one it was to whatever reads it.
 	 * @return int How many tags were removed, and one more where bytes no tag holds went.
 	 */
 	public function removeUnknownData(): int
 	{
 		$removed = $this->getLooseLength() > 0 ? 1 : 0;
+		$reserved = $this->getReservedLength();
+		if ($reserved > 0) {
+			$this->writeHeader(self::HeaderSize - $reserved, str_repeat("\0", $reserved));
+			$removed = 1;
+		}
 		foreach ($this->getUnknownTags() as $signature) {
 			unset($this->_tags[$signature]);
 			$removed++;

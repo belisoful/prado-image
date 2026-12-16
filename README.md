@@ -218,6 +218,7 @@ $exif->getThumbnail();
 | PRADO Framework `^4.4` | required | `TComponent`/`TMap`, the `TStream` IO layer (`TLimitStream`, `TResourceType`, the stream filters, whose `create()` needs commit `53b2902` or later), and `Prado\IO\Compression\ICompressor` |
 | `ext-gd` | suggested | Thumbnail/caption conversion as `\GdImage` (the preferred `TImageGraphics` library); generates the unit-test fixtures |
 | `ext-imagick` | suggested | Thumbnail/caption conversion as `\Imagick` (the alternate `TImageGraphics` library) |
+| `ext-intl` | required by the framework | Formats every exception's message: without it a `TException` is itself an `\Error` (`MessageFormatter` not found). Composer refuses an install without it; a tree copied whole to a host that lacks it reaches this |
 | `ext-dom` | suggested | The DOM behind `TXMP`; the framework requires it already |
 | `ext-simplexml` | suggested | Reads an XMP element's own namespace declarations in linear time; without it `TXMP` reads the namespace axis, with the same result |
 | `ext-zlib` | suggested | Deflate for the compressed PNG chunks (`iCCP`, `zTXt`, compressed `iTXt`) |

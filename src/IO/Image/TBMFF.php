@@ -1480,7 +1480,7 @@ class TBMFF extends TImageFile
 		foreach ($this->getPropertyContainer()?->getChildren() ?? [] as $place => $property) {
 			$parsed = $property === $first || !in_array($property, $colours, true) ? null : static::IccClass::parse(substr($property->getPayload(), 4));
 			$tags = $parsed?->getUnknownTags() ?? [];
-			$loose = (int) $parsed?->getLooseLength();
+			$loose = (int) $parsed?->getLooseLength() + (int) $parsed?->getReservedLength();
 			if ($tags !== [] || $loose > 0) {
 				$odd[$place] = $parsed;
 				$bytes += $loose + array_sum(array_map(static fn (string $signature): int => strlen((string) $parsed->getTag($signature)), $tags));

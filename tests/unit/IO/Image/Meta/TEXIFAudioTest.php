@@ -829,6 +829,96 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		);
 	}
 
+	public function testAFrameOfNumbersIsHeldToItsLayout()
+	{
+		// The adjustments of volume and equalization, the timing codes and the tables a
+		// player seeks by were kept whatever they held: the identification of an `RVA2` or
+		// an `EQU2` frame is words, and an `ETCO` frame took text after its events.  Each
+		// is read by its layout now; one that is not is of no known purpose, and an
+		// adjustment someone named goes with the description.
+		$n = static fn (int ...$values): string => pack('n*', ...$values);
+		$cases = [
+			['RVA2', "track\0\x01" . $n(0x0200) . "\x10\x7F\xFF", 'kept'],
+			['RVA2', "\0\x01" . $n(0) . "\x00\x02" . $n(0) . "\x00", 'kept'],
+			['RVA2', "SECRET-rva2\0\x01" . $n(0) . "\x00", 'named'],
+			['RVA2', "track\0\x01" . $n(0) . "\x00SECRET-type", 'other'],
+			['RVA2', "track\0\x01" . $n(0) . "\x00SE", 'other'],
+			['RVA2', 'SECRET-unended', 'other'],
+			['EQU2', "\x00Album\0" . $n(1000, 0), 'kept'],
+			['EQU2', "\x01SECRET-equ2\0" . $n(1000, 0), 'named'],
+			['EQU2', "\x02\0" . $n(1000, 0) . 'SECRET-method', 'other'],
+			['EQU2', "\x00SECRET-unended", 'other'],
+			['EQU2', "\x00\0SECRET-points", 'other'],
+			['RVAD', "\x03\x10" . $n(1, 2, 3, 4), 'kept'],
+			['RVAD', "\x03\x00SECRET-none", 'other'],
+			['RVAD', "\xC0\x10" . $n(1, 2), 'other'],
+			['RVAD', "\x03\x08SECRET-fields", 'other'],
+			['RVAD', "\x03\x08SEC", 'other'],
+			['RVAD', "\x03\x10" . $n(1, 2) . 'S', 'other'],
+			['RVAD', '', 'other'],
+			['EQUA', "\x10" . $n(0x8000 | 1000, 5), 'kept'],
+			['EQUA', "\x00SECRET-bits", 'other'],
+			['EQUA', "\x10" . $n(1000, 5) . 'S', 'other'],
+			['EQUA', '', 'other'],
+			['RVRB', str_repeat("\x01", 12), 'kept'],
+			['RVRB', str_repeat("\x02", 12) . 'SECRET-rvrb', 'other'],
+			['MLLT', $n(1) . "\0\0\x10\0\0\x1A\x04\x04\x01\x02", 'kept'],
+			['MLLT', 'SECRET-ml', 'other'],
+			['MLLT', $n(2) . "\0\0\x10\0\0\x1A\x00\x00", 'other'],
+			['MLLT', $n(3) . "\0\0\x10\0\0\x1A\x03\x03", 'other'],
+			['MLLT', $n(4) . "\0\0\x10\0\0\x1A\x08\x04S", 'other'],
+			['SYTC', "\x02\x78" . pack('N', 0) . "\xFF\x01" . pack('N', 1000), 'kept'],
+			['SYTC', "\x00SECRET-sytc", 'other'],
+			['SYTC', "\x02\x78" . pack('N', 0) . 'S', 'other'],
+			['ETCO', "\x02\x01" . pack('N', 0) . "\xE5" . pack('N', 10) . "\xFD" . pack('N', 5000), 'kept'],
+			['ETCO', "\x02SECRET-etco_tail", 'other'],
+			['ETCO', "\x02\xF0" . pack('N', 0), 'other'],
+			['ETCO', "\x01\x80" . pack('N', 0), 'other'],
+			['ETCO', "\x00\x01" . pack('N', 0), 'other'],
+			['ETCO', "\x02\x01" . pack('N', 0) . 'SE', 'other'],
+			['SEEK', pack('N', 100), 'kept'],
+			['SEEK', 'SECRET-seek', 'other'],
+			['ASPI', pack('NN', 0, 1000) . $n(2) . "\x08\x10\x20", 'kept'],
+			['ASPI', pack('NN', 0, 2000) . $n(1) . "\x10\x10\x20", 'kept'],
+			['ASPI', 'SECRET', 'other'],
+			['ASPI', pack('NN', 0, 3000) . $n(2) . "\x04\x10", 'other'],
+			['ASPI', pack('NN', 0, 4000) . $n(2) . "\x08\x10\x20S", 'other'],
+			['POSS', "\x02" . pack('N', 1234), 'kept'],
+			['POSS', "\x00" . pack('N', 1234), 'other'],
+			['POSS', "\x01", 'other'],
+			['POSS', "\x02SECRET-poss", 'other'],
+			['RBUF', "\x00\x10\x00\x01", 'kept'],
+			['RBUF', "\x00\x20\x00\x00" . pack('N', 0), 'kept'],
+			['RBUF', "\x00\x10\x00\x01S", 'other'],
+			['RBUF', "\x00\x30\x00\x02", 'other'],
+			['SEEK', pack('N', 200), 'other', 0x08],
+		];
+		$frames = array_map(fn (array $case): string => $this->frame($case[0], $case[1], $case[3] ?? 0), $cases);
+		$wave = ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $this->id3(4, implode('', $frames))));
+		$held = 0;
+		foreach ($cases as $at => $case) {
+			$held += $case[2] === 'other' ? strlen($frames[$at]) : 0;
+		}
+		$other = count(array_filter($cases, static fn (array $case): bool => $case[2] === 'other'));
+		self::assertSame(
+			['ID3 fields holding other than they are defined to' => "$other parts, $held bytes: past what the field is defined to hold"],
+			TEXIFAudio::fromString($wave)->getUnreadData(),
+		);
+		$left = [];
+		foreach ([TPrivacyCategory::Description, TPrivacyCategory::UnknownBlock, TPrivacyCategory::All] as $types) {
+			$audio = TEXIFAudio::fromString($wave);
+			$audio->clearPrivateData($types);
+			$data = $audio->getRiff()->getChunk('id3 ')->getData();
+			$left[$types] = array_keys(array_filter($frames, static fn (string $frame): bool => str_contains($data, $frame)));
+		}
+		$by = static fn (string ...$outcomes): array => array_keys(array_filter($cases, static fn (array $case): bool => in_array($case[2], $outcomes, true)));
+		self::assertSame([
+			TPrivacyCategory::Description => $by('kept', 'other'),
+			TPrivacyCategory::UnknownBlock => $by('kept', 'named'),
+			TPrivacyCategory::All => $by('kept'),
+		], $left);
+	}
+
 	public function testAnId3v1TagIsReadByItsFields()
 	{
 		// An ID3v1 tag alone did not read and went whole, and one after an ID3v2 tag was

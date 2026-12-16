@@ -375,9 +375,10 @@ class TWAVEMetadata extends TComponent
 	/**
 	 * @var array<string, ?string> The frames of an ID3 tag that describe the sound and are
 	 *   kept, with the pattern the text of a text frame is held to, or null for a frame of
-	 *   numbers in a layout of its own: the tempo, the length, the key, the language, the
-	 *   delay and the size, and the adjustments of volume and equalization, the timing
-	 *   codes and the tables a player seeks by.
+	 *   numbers in a layout of its own, which it is held to ({@see readId3Layout()}): the
+	 *   tempo, the length, the key, the language, the delay and the size, and the
+	 *   adjustments of volume and equalization, the timing codes and the tables a player
+	 *   seeks by.
 	 */
 	public const Id3KeptFrames = [
 		'TBPM' => self::NumberForm,
@@ -389,6 +390,14 @@ class TWAVEMetadata extends TComponent
 		'RVA2' => null, 'RVAD' => null, 'EQU2' => null, 'EQUA' => null, 'RVRB' => null, 'MLLT' => null,
 		'SYTC' => null, 'ETCO' => null, 'SEEK' => null, 'ASPI' => null, 'POSS' => null, 'RBUF' => null,
 	];
+
+	/**
+	 * @var string[] The identifications an adjustment of volume or of equalization
+	 *   (`RVA2`, `EQU2`) is given that are no one's words: none, and the two that say
+	 *   whether it is the track's or the album's, as ReplayGain writes them.  Any other is
+	 *   text someone wrote, and the frame goes with {@see TPrivacyCategory::Description}.
+	 */
+	public const Id3AdjustmentNames = ['', 'track', 'album'];
 
 	/**
 	 * @var array<string, string> The frames of an ID3v2.2 tag, by their three-character
@@ -1079,12 +1088,98 @@ class TWAVEMetadata extends TComponent
 			return [TPrivacyCategory::UnknownBlock, 'ID3 fields of unknown purpose'];
 		}
 		$form = self::Id3KeptFrames[$id];
-		// Compressed, encrypted, grouped or made safe from synchronization, a frame's text
-		// is not where a frame of text has it: any flag of how it is stored says so.
-		if ($form === null || ($format === 0 && in_array($payload[0] ?? '', ["\0", "\3"], true) && preg_match($form, rtrim(substr($payload, 1), "\0")) === 1)) {
-			return null;
+		// Compressed, encrypted, grouped or made safe from synchronization, a frame's
+		// fields are not where its layout has them: any flag of how it is stored says so.
+		$name = $format !== 0 ? null : ($form === null ? static::readId3Layout($id, $payload) : (in_array($payload[0] ?? '', ["\0", "\3"], true) && preg_match($form, rtrim(substr($payload, 1), "\0")) === 1 ? '' : null));
+		return match (true) {
+			$name === null => [TPrivacyCategory::UnknownBlock, 'ID3 fields holding other than they are defined to'],
+			in_array(strtolower($name), static::Id3AdjustmentNames, true) => null,
+			default => [TPrivacyCategory::Description, null],
+		};
+	}
+
+	/**
+	 * Reads a frame of numbers in the layout its id gives it, as ID3v2.3 and ID3v2.4
+	 * define them (an ID3v2.2 frame is in the layout of the frame its id maps to): every
+	 * field in its place and of its length, a field that says what follows holding a value
+	 * it defines, and nothing after the last.  An adjustment of volume or of equalization
+	 * of ID3v2.4 (`RVA2`, `EQU2`) is named by an identification, text ended by a zero,
+	 * which is handed back.  What a number says is not judged: a frame of numbers holds
+	 * numbers.
+	 * @param string $id The four-character frame id.
+	 * @param string $payload The bytes it holds.
+	 * @return ?string The identification of an adjustment, an empty string for a frame that
+	 *   has none, or null where the frame is not held to its layout.
+	 */
+	protected static function readId3Layout(string $id, string $payload): ?string
+	{
+		$length = strlen($payload);
+		$byte = static fn (int $at): int => ord($payload[$at] ?? "\xFF");
+		$stamped = in_array($byte(0), [1, 2], true);   // timestamps in MPEG frames or in milliseconds
+		switch ($id) {
+			case 'RVA2':
+				$end = strpos($payload, "\0");
+				// Each channel: its type (0 to 8), the adjustment in two bytes, and the bits
+				// of its peak, then the peak in as many bytes as those bits take.
+				$at = $end === false ? $length + 1 : $end + 1;
+				while ($at + 4 <= $length && $byte($at) <= 8) {
+					$at += 4 + (($byte($at + 3) + 7) >> 3);
+				}
+				return $at === $length ? substr($payload, 0, (int) $end) : null;
+			case 'EQU2':
+				// The method of interpolation, the identification, and points of a frequency
+				// and an adjustment, two bytes each.
+				$end = strpos($payload, "\0", 1);
+				return $byte(0) <= 1 && $end !== false && ($length - $end - 1) % 4 === 0 ? substr($payload, 1, $end - 1) : null;
+			case 'RVAD':
+				// Which way each channel goes, the bits of each field, and two to twelve fields
+				// of those bits: right and left, then their peaks, then the back, the center
+				// and the bass, each with its peak.
+				$size = ($byte(1) + 7) >> 3;
+				$fields = $size === 0 || $byte(0) > 0x3F ? 0 : intdiv($length - 2, $size);
+				return $fields >= 2 && $fields <= 12 && $fields % 2 === 0 && $length === 2 + $fields * $size ? '' : null;
+			case 'EQUA':
+				// The bits of an adjustment, then a frequency in two bytes and an adjustment of
+				// those bits for each point.
+				$size = ($byte(0) + 7) >> 3;
+				return $byte(0) > 0 && ($length - 1) % (2 + $size) === 0 ? '' : null;
+			case 'RVRB':
+				return $length === 12 ? '' : null;
+			case 'MLLT':
+				// The frames, bytes and milliseconds between references, the bits of the two
+				// deviations, which together are a multiple of four, then the deviations.
+				$bits = $byte(8) + $byte(9);
+				return $length >= 10 && $bits > 0 && $bits % 4 === 0 && ($length - 10) * 8 % $bits === 0 ? '' : null;
+			case 'SYTC':
+				// The format of the timestamps, then each tempo in a byte, or two where the
+				// first is 255, and the timestamp it begins at.
+				$at = $stamped ? 1 : $length + 1;
+				while ($at < $length) {
+					$at += ($byte($at) === 0xFF ? 2 : 1) + 4;
+				}
+				return $at === $length ? '' : null;
+			case 'ETCO':
+				// The format of the timestamps, then events of a type and a timestamp: the
+				// types the standard defines, those it leaves to synchronization, and the two
+				// that mark the end of the sound and of the file.
+				$at = $stamped ? 1 : $length + 1;
+				while ($at + 5 <= $length && ($byte($at) <= 0x16 || ($byte($at) >= 0xE0 && $byte($at) <= 0xEF) || in_array($byte($at), [0xFD, 0xFE], true))) {
+					$at += 5;
+				}
+				return $at === $length ? '' : null;
+			case 'SEEK':
+				return $length === 4 ? '' : null;
+			case 'ASPI':
+				// Where the indexed data begins and its length, the points of the index and
+				// the bits of each, eight or sixteen, then the points.
+				$bits = $byte(10);
+				return $length >= 11 && in_array($bits, [8, 16], true) && $length === 11 + unpack('n', $payload, 8)[1] * ($bits >> 3) ? '' : null;
+			case 'POSS':
+				// The format of the timestamp, then the position, a number of one to eight bytes.
+				return $stamped && $length >= 2 && $length <= 9 ? '' : null;
+			default:   // RBUF: the size of the buffer in three bytes, a flag, and where the next tag lies
+				return ($length === 4 || $length === 8) && $byte(3) <= 1 ? '' : null;
 		}
-		return [TPrivacyCategory::UnknownBlock, 'ID3 fields holding other than they are defined to'];
 	}
 
 	/**

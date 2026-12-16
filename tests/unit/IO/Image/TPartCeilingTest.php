@@ -5,6 +5,7 @@ use Prado\Exceptions\TIOException;
 use Prado\IO\Image\BMFF\TBMFFBox;
 use Prado\IO\Image\TAVI;
 use Prado\IO\Image\TBMFF;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\TGIF;
 use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TImageGraphics;
@@ -1131,6 +1132,37 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 		self::assertInstanceOf(TTIFFDocument::class, TTIFFDocument::fromString($tiff(1, $count)));
 		$this->assertRefused(fn () => TTIFFDocument::fromString($tiff(300, $count)), 'the fields and the values together');
 		$this->assertRefused(fn () => TTIFFDocument::scanStream(TestIOHelper::dataResource($tiff(300, $count))), 'the same, scanned');
+	}
+
+	public function testTheEntriesOfAProfilesTagTableAreCountedAgainstTheBudget(): void
+	{
+		// A table of 65,535 entries is under a megabyte, and parsed it was forty times
+		// that: an uncatchable fatal error under a limit of 32 MiB.  Each entry is counted
+		// at what it costs parsed, beside the bytes of the profile, and a profile of more
+		// reads as absent, as a JPEG holding it reports.
+		TImageFile::setMemoryBudget(1 << 20);
+		$profile = static function (int $count): string {
+			$table = '';
+			for ($i = 0; $i < $count; $i++) {
+				$table .= pack('NNN', 0x41000000 + $i, 132 + 12 * $count + $i, 1);
+			}
+			$body = pack('N', $count) . $table . str_repeat('x', $count);
+			$bytes = ICCProfileBuilder::build([]);
+			return pack('N', 128 + strlen($body)) . substr($bytes, 4, 124) . $body;
+		};
+		$allowed = $profile(1000);
+		$over = $profile(4000);
+		self::assertSame([true, false], [
+			intdiv(1000 * TICCProfile::UnpackedEntrySize, TImageFile::BudgetBytesPerPart) <= TImageFile::getPartAllowance(strlen($allowed)),
+			intdiv(4000 * TICCProfile::UnpackedEntrySize, TImageFile::BudgetBytesPerPart) <= TImageFile::getPartAllowance(strlen($over)),
+		]);
+		self::assertSame([1000, null], [count((array) TICCProfile::parse($allowed)?->getTagSignatures()), TICCProfile::parse($over)]);
+		$jpeg = "\xFF\xD8";
+		foreach (str_split($over, 65519) as $at => $part) {
+			$jpeg .= "\xFF\xE2" . pack('n', 2 + 14 + strlen($part)) . "ICC_PROFILE\0" . chr($at + 1) . chr((int) ceil(strlen($over) / 65519)) . $part;
+		}
+		$jpeg .= "\xFF\xD9";
+		self::assertSame(['ICC profile not read'], array_keys(TJPEG::fromString($jpeg)->getUnreadData()));
 	}
 
 	public function testALargeFileOfOrdinaryPartsIsNotRefused(): void
