@@ -85,6 +85,49 @@ class TNoDomJPEG extends TJPEG
 	public const XmpClass = TNoDomXMP::class;
 }
 
+/** Has no room in its budget to make a preview again, nor to read one. */
+abstract class TNoRoomImage extends TImageFile
+{
+	public static function allowsPreviewCut(int $length): bool
+	{
+		return false;
+	}
+}
+
+/** Reads its thumbnails beside an image class with no room for them, and lists the queries it makes for them. */
+class TNoRoomXMP extends TXMP
+{
+	public const ImageClass = TNoRoomImage::class;
+
+	/** @var string[] The queries made. */
+	public static array $queries = [];
+
+	protected function queryNodes(\DOMXPath $xpath, string $expression, \DOMNode $context): \DOMNodeList|false
+	{
+		self::$queries[] = $expression;
+		return parent::queryNodes($xpath, $expression, $context);
+	}
+
+	/** @var int The bytes of thumbnail text read. */
+	public static int $read = 0;
+
+	protected static function readPiece(\DOMText $piece): string
+	{
+		$text = parent::readPiece($piece);
+		self::$read += strlen($text);
+		return $text;
+	}
+}
+
+/** A JPEG whose scrub is refused part-way, after the file was counted among those gone through. */
+class TRefusedScrubJPEG extends TJPEG
+{
+	protected function clearFormatPrivateData(int $types): int
+	{
+		throw new \LogicException('refused');
+	}
+}
+
 /**
  * What a file holds that the library does not read.  A scrub by category cleans what is
  * read; the rest it cannot look inside, so it is reported ({@see TImageFile::getUnreadData()})
@@ -867,6 +910,598 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 			'PhotoshopIRB resources with no known purpose' => TPrivacyCategory::UnknownBlock,
 			'IPTC datasets with no definition' => TPrivacyCategory::UnknownBlock,
 		]);
+	}
+
+	public function testAPreviewIsAJpegWhoseOwnSegmentsAreNotRead()
+	{
+		// Each carrier that keeps a picture of the file keeps it as a JPEG, which holds an
+		// Exif block and a comment of its own: a scrub by category reports them, and a
+		// scrub of unread carriers takes them out of the preview, which stays.
+		$preview = fn (string $tag): string => "\xFF\xD8\xFF" . $this->segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0")
+			. $this->segment(0xE1, "Exif\0\0SECRET-{$tag}exif") . $this->segment(0xFE, "SECRET-{$tag}comment") . "\xFF\xD9";
+		$jpeg = TJPEG::fromString($this->jpeg(''));
+		$exif = new TEXIF();
+		$exif->setThumbnail($preview('exif'));
+		$jpeg->setEXIF($exif);
+		$jfxx = new TJFXX();
+		$jfxx->setFormat(TJFXX::JPEG_THUMB);
+		$jfxx->setThumbnail($preview('jfxx'));
+		$jpeg->setJFXX($jfxx);
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::Thumbnail5, pack('N6nn', 1, 1, 1, 3, 3, 77, 24, 1) . $preview('irb')));
+		$jpeg->setPhotoshopIRB($irb);
+		$iptc = new TIPTC();
+		$iptc[TIPTCTags::ObjectPreviewData] = $preview('iptc');
+		$jpeg->setIPTC($iptc);
+		$xmp = new TXMP();
+		$xmp->registerNamespace('http://ns.adobe.com/xap/1.0/g/img/', 'xmpGImg');
+		$xmp->setProperty(TXMP::NS_XMP, 'Thumbnails', [['xmpGImg:format' => 'JPEG', 'xmpGImg:image' => base64_encode($preview('xmp'))]]);
+		$jpeg->setXMP($xmp);
+		$round = $this->assertUnread($jpeg->toBinary(), [
+			'EXIF thumbnail holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'XMP thumbnail holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'PhotoshopIRB previews holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'IPTC preview holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'JFXX thumbnail holding metadata' => TPrivacyCategory::UnreadCarrier,
+		]);
+		self::assertNull($round->getEXIF()?->getThumbnail());
+
+		// Only what is not the picture's goes, and the previews stay: the JFIF header of
+		// each is kept, and the header of the Photoshop thumbnail states its new length.
+		$file = TJPEG::fromString($jpeg->toBinary());
+		self::assertSame(6, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier));   // the record set is counted in its block too
+		$file = TJPEG::fromString($file->toBinary());
+		$bare = "\xFF\xD8\xFF" . $this->segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . "\xFF\xD9";   // the fill before a marker is kept
+		$resource = $file->getPhotoshopIRB()->getResource(TPhotoshopResource::Thumbnail5)->getData();
+		self::assertSame(
+			[$bare, $bare, $bare, $bare, [strlen($bare)], 1],
+			[$file->getEXIF()->getThumbnail(), $file->getJFXX()->getThumbnail(), $file->getIPTC()[TIPTCTags::ObjectPreviewData],
+				$file->getPhotoshopIRB()->getThumbnail(), array_values(unpack('N', $resource, 20)), substr_count((string) $file->getXmpText(), '>' . base64_encode($bare) . '<')],
+		);
+		self::assertSame([], $file->getUnreadData());
+	}
+
+	public function testWhatAPreviewKeepsAsItsPictureIsHeldToTheRulesOfTheFile()
+	{
+		// A preview as Photoshop writes it -- its JFIF header, Adobe_CM, Adobe's segment --
+		// with what a camera leaves after the end of it, in each carrier that keeps one.
+		// The JFIF header holds more than its fourteen bytes, Adobe_CM more than its ten
+		// and Adobe's segment more than its twelve, and a color-profile segment holds no
+		// profile: each is reported under its category and taken out where it is asked
+		// for, and what is the picture's stays, the zeros after it with it.
+		$picture = "\xFF\xD8" . $this->segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . $this->segment(0xED, "Adobe_CM\0\1");
+		$adobe = 'Adobe' . str_repeat("\0", 7);
+		$end = "\xFF\xD9" . str_repeat("\0", 16);
+		$preview = fn (string $tag): string => "\xFF\xD8" . $this->segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0SECRET-{$tag}jfif") . $this->segment(0xED, "Adobe_CM\0\1SECRET-{$tag}cm")
+			. $this->segment(0xEE, $adobe . "SECRET-{$tag}tail")
+			. $this->segment(0xE2, "ICC_PROFILE\0\1\1SECRET-{$tag}icc") . $end;
+		$jpeg = TJPEG::fromString($this->jpeg(''));
+		$exif = new TEXIF();
+		$exif->setThumbnail($preview('exif'));
+		$jpeg->setEXIF($exif);
+		$jfxx = new TJFXX();
+		$jfxx->setFormat(TJFXX::JPEG_THUMB);
+		$jfxx->setThumbnail($preview('jfxx'));
+		$jpeg->setJFXX($jfxx);
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::Thumbnail5, pack('N6nn', 1, 1, 1, 3, 3, 77, 24, 1) . $preview('irb')));
+		$jpeg->setPhotoshopIRB($irb);
+		$iptc = new TIPTC();
+		$iptc[TIPTCTags::ObjectPreviewData] = $preview('iptc');
+		$jpeg->setIPTC($iptc);
+		$xmp = new TXMP();
+		$xmp->registerNamespace('http://ns.adobe.com/xap/1.0/g/img/', 'xmpGImg');
+		$xmp->setProperty(TXMP::NS_XMP, 'Thumbnails', [['xmpGImg:format' => 'JPEG', 'xmpGImg:image' => base64_encode($preview('xmp'))]]);
+		$jpeg->setXMP($xmp);
+		$this->assertUnread($jpeg->toBinary(), [
+			'EXIF thumbnail holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'EXIF thumbnail holding bytes past the end of a segment' => TPrivacyCategory::UnknownBlock,
+			'XMP thumbnail holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'XMP thumbnail holding bytes past the end of a segment' => TPrivacyCategory::UnknownBlock,
+			'PhotoshopIRB previews holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'PhotoshopIRB previews holding bytes past the end of a segment' => TPrivacyCategory::UnknownBlock,
+			'IPTC preview holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'IPTC preview holding bytes past the end of a segment' => TPrivacyCategory::UnknownBlock,
+			'JFXX thumbnail holding metadata' => TPrivacyCategory::UnreadCarrier,
+			'JFXX thumbnail holding bytes past the end of a segment' => TPrivacyCategory::UnknownBlock,
+		]);
+
+		// Each kind is counted once in each preview; the previews stay, each segment that
+		// was cut stating its length, and the header of the Photoshop thumbnail its own.
+		$file = TJPEG::fromString($jpeg->toBinary());
+		self::assertSame(12, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock));   // the record set is counted in its block too
+		$file = TJPEG::fromString($file->toBinary());
+		$bare = $picture . $this->segment(0xEE, $adobe) . $end;
+		$resource = $file->getPhotoshopIRB()->getResource(TPhotoshopResource::Thumbnail5)->getData();
+		self::assertSame(
+			[$bare, $bare, $bare, $bare, [strlen($bare)], 1],
+			[$file->getEXIF()->getThumbnail(), $file->getJFXX()->getThumbnail(), $file->getIPTC()[TIPTCTags::ObjectPreviewData],
+				$file->getPhotoshopIRB()->getThumbnail(), array_values(unpack('N', $resource, 20)), substr_count((string) $file->getXmpText(), '>' . base64_encode($bare) . '<')],
+		);
+		self::assertSame([[], 0], [$file->getUnreadData(), $file->clearPrivateData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock)]);
+
+		// A JFXX thumbnail that goes with the thumbnails goes once, whatever it holds.
+		$counts = [];
+		foreach ([$preview('jfxx'), $bare] as $thumbnail) {
+			$file = TJPEG::fromString($this->jpeg(''));
+			$jfxx->setThumbnail($thumbnail);
+			$file->setJFXX($jfxx);
+			$file = TJPEG::fromString($file->toBinary());
+			$counts[] = $file->clearPrivateData(TPrivacyCategory::Thumbnail | TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock);
+			$counts[] = TJPEG::fromString($file->toBinary())->getJFXX();
+		}
+		self::assertSame([1, null, 1, null], $counts);
+	}
+
+	public function testAPreviewOfManySegmentsIsWalkedInMemoryThatDoesNotGrowWithThem()
+	{
+		// A preview of tiny segments -- empty comments, color-profile segments of nothing,
+		// restart intervals a byte too long -- holds as many of them as its length allows.
+		// Found, reported and taken out, it costs the bytes of the preview and not a record
+		// for each: one each cost thirty to eighty bytes for every byte of the preview, and
+		// a thumbnail of two megabytes ended the process.
+		$kinds = ["\xFF\xFE\x00\x02" => TPrivacyCategory::UnreadCarrier, "\xFF\xE2\x00\x10ICC_PROFILE\0\1\1" => TPrivacyCategory::UnreadCarrier, "\xFF\xDD\x00\x05\x00\x10\x00" => TPrivacyCategory::UnknownBlock];
+		$exif = new TEXIF();
+		foreach ($kinds as $segment => $category) {
+			$exif->setThumbnail("\xFF\xD8" . $segment . "\xFF\xD9");
+			$exif->getUnreadData();
+			$exif->clearPrivateData();   // every class the walk uses is loaded before it is measured
+		}
+		$results = [];
+		foreach ($kinds as $segment => $category) {
+			$count = intdiv(120000, strlen($segment));
+			$jpeg = "\xFF\xD8" . str_repeat($segment, $count) . "\xFF\xD9";
+			$exif->setThumbnail($jpeg);
+			memory_reset_peak_usage();
+			$before = memory_get_usage();
+			$report = $exif->getUnreadData();
+			$removed = $exif->clearPrivateData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock);
+			$peak = memory_get_peak_usage() - $before;
+			$results[] = [count($report), $removed, strlen((string) $exif->getThumbnail()) < strlen($jpeg), $peak < 3 * strlen($jpeg) ? 'within' : "$peak bytes for " . strlen($jpeg)];
+		}
+		self::assertSame(array_fill(0, 3, [1, 1, true, 'within']), $results);
+	}
+
+	public function testAPreviewIsMadeAgainWithoutCopiesOfIt()
+	{
+		// A preview of tails, cut: the preview made again is the one copy of it, made
+		// where it lies -- not a copy of the preview apart from its header, the cut one,
+		// and the two joined -- and a packet's thumbnails are each let go once judged.
+		// Long segments, each with a tail: what is measured is the bytes, and a segment
+		// more is calls the branch run pays for.
+		TImageFile::setMemoryBudget(PHP_INT_MAX);
+		try {
+			$table = "\xFF\xC4" . pack('n', 2 + 4097 + 1) . "\x00" . str_repeat("\xFF", 16) . str_repeat('x', 4080) . 'x';
+			$preview = "\xFF\xD8" . str_repeat($table, 45) . "\xFF\xD9";
+			$carriers = [
+				'exif' => static function () use ($preview): TEXIF {
+					$exif = new TEXIF();
+					$exif->setThumbnail($preview);
+					return $exif;
+				},
+				'iptc' => static function () use ($preview): TIPTC {
+					$iptc = new TIPTC();
+					$iptc[TIPTCTags::ObjectPreviewData] = $preview;
+					return $iptc;
+				},
+				'irb' => static function () use ($preview): TPhotoshopIRB {
+					$irb = new TPhotoshopIRB();
+					$irb->setResource(new TPhotoshopResource(TPhotoshopResource::Thumbnail5, pack('N6nn', 1, 1, 1, 3, 3, 77, 24, 1) . $preview));
+					return $irb;
+				},
+			];
+			foreach ($carriers as $make) {
+				$make()->clearPrivateData(TPrivacyCategory::UnknownBlock);   // every class it uses is loaded before it is measured
+			}
+			$results = [];
+			foreach ($carriers as $name => $make) {
+				$carrier = $make();
+				memory_reset_peak_usage();
+				$before = memory_get_usage();
+				$removed = $carrier->clearPrivateData(TPrivacyCategory::UnknownBlock);
+				$peak = memory_get_peak_usage() - $before;
+				$results[$name] = [$removed, $peak < 1.5 * strlen($preview) ? 'within' : "$peak bytes for " . strlen($preview)];
+			}
+
+			// Twelve thumbnails in a packet are reported on holding one of them at a time.
+			$small = "\xFF\xD8\xFF\xDD\x52\x0C\x00\x10" . str_repeat('x', 21000) . "\xFF\xD9";
+			$xmp = TXMP::blank();
+			$xmp->registerNamespace('http://ns.adobe.com/xap/1.0/g/img/', 'xmpGImg');
+			$xmp->setProperty(TXMP::NS_XMP, 'Thumbnails', array_fill(0, 12, ['xmpGImg:format' => 'JPEG', 'xmpGImg:image' => base64_encode($small)]));
+			$xmp->getUnreadData();
+			memory_reset_peak_usage();
+			$before = memory_get_usage();
+			$report = $xmp->getUnreadData();
+			$peak = memory_get_peak_usage() - $before;
+			$results['xmp'] = [count($report), $peak < 6 * strlen($small) ? 'within' : "$peak bytes for 12 of " . strlen($small)];
+			self::assertSame(['exif' => [1, 'within'], 'iptc' => [1, 'within'], 'irb' => [1, 'within'], 'xmp' => [1, 'within']], $results);
+		} finally {
+			TImageFile::setMemoryBudget(null);
+		}
+	}
+
+	public function testAPreviewTheBudgetHasNoRoomToMakeAgainIsRemovedWhole()
+	{
+		// Made again without its tails, a preview costs twice its length beside what is
+		// held: the length itself for a carrier on its own, the file for one in a file.
+		// Where the budget has no room for that, the preview is reported whole under the
+		// category of what it holds -- these, tails: unknown blocks -- and goes whole with
+		// it, while a scrub of the other leaves it.  An XMP thumbnail is read from its base64 first, which holds the text and the bytes
+		// beside each other: twice the text, a third more than the preview, so a budget
+		// with room to make the preview again may have none to read it.
+		$tail = 14000;
+		$preview = "\xFF\xD8\xFF\xDD" . pack('n', 4 + $tail) . "\x00\x10" . str_repeat('x', $tail) . "\xFF\xD9";
+		$length = strlen($preview);
+		$carriers = [
+			'EXIF thumbnail' => [static function () use ($preview): TEXIF {
+				$exif = new TEXIF();
+				$exif->setThumbnail($preview);
+				return $exif;
+			}, static fn (TEXIF $exif): ?string => $exif->getThumbnail()],
+			'IPTC preview' => [static function () use ($preview): TIPTC {
+				$iptc = new TIPTC();
+				$iptc[TIPTCTags::ObjectPreviewData] = $preview;
+				return $iptc;
+			}, static fn (TIPTC $iptc): ?string => $iptc[TIPTCTags::ObjectPreviewData]],
+			'PhotoshopIRB previews' => [static function () use ($preview): TPhotoshopIRB {
+				$irb = new TPhotoshopIRB();
+				$irb->setResource(new TPhotoshopResource(TPhotoshopResource::Thumbnail5, pack('N6nn', 1, 1, 1, 3, 3, 77, 24, 1) . $preview));
+				return $irb;
+			}, static fn (TPhotoshopIRB $irb): ?string => $irb->getThumbnail()],
+			'XMP thumbnail' => [static function () use ($preview): TXMP {
+				$xmp = TXMP::blank();
+				$xmp->registerNamespace('http://ns.adobe.com/xap/1.0/g/img/', 'xmpGImg');
+				$xmp->setProperty(TXMP::NS_XMP, 'Thumbnails', [['xmpGImg:format' => 'JPEG', 'xmpGImg:image' => base64_encode($preview)]]);
+				return $xmp;
+			}, static fn (TXMP $xmp): ?string => base64_decode((string) $xmp->getProperty(TXMP::NS_XMP, 'Thumbnails')[0]['image'])],
+		];
+		$results = [];
+		try {
+			foreach ([5, 7, 9] as $times) {
+				TImageFile::setMemoryBudget($times * $length);
+				foreach ($carriers as $name => [$make, $picture]) {
+					$report = array_keys($make()->getUnreadData());
+					$unknown = $make();
+					$counts = [$unknown->clearPrivateData(TPrivacyCategory::UnknownBlock)];
+					$carrier = $make();
+					$counts[] = $carrier->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+					$results[$times][$name] = [$report, $counts, strlen((string) $picture($unknown)), strlen((string) $picture($carrier))];
+				}
+				// A JFXX thumbnail is reckoned beside the file it lies in.
+				$jfxx = new TJFXX();
+				$jfxx->setFormat(TJFXX::JPEG_THUMB);
+				$jfxx->setThumbnail($preview);
+				$file = TJPEG::fromString($this->jpeg(''));
+				$file->setJFXX($jfxx);
+				$bytes = $file->toBinary();
+				$report = array_keys(TJPEG::fromString($bytes)->getUnreadData());
+				$unknown = TJPEG::fromString($bytes);
+				$counts = [$unknown->clearPrivateData(TPrivacyCategory::UnknownBlock)];
+				$carrier = TJPEG::fromString($bytes);
+				$counts[] = $carrier->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+				$results[$times]['JFXX thumbnail'] = [$report, $counts, $unknown->getJFXX() === null ? 0 : $length, $carrier->getJFXX() === null ? 0 : $length];
+			}
+			// Two thumbnails of a block, each judged on its own, are reported together.
+			TImageFile::setMemoryBudget(5 * $length);
+			$irb = new TPhotoshopIRB();
+			$irb->setResource(new TPhotoshopResource(TPhotoshopResource::Thumbnail5, pack('N6nn', 1, 1, 1, 3, 3, 77, 24, 1) . $preview));
+			$irb->setResource(new TPhotoshopResource(TPhotoshopResource::Thumbnail4, pack('N6nn', 1, 1, 1, 3, 3, 77, 24, 1) . $preview));
+			$results['two'] = substr($irb->getUnreadData()['previews not cut'], 0, strlen('2 previews, ' . (2 * $length) . ' bytes: the thumbnail may hold'));
+		} finally {
+			TImageFile::setMemoryBudget(null);
+		}
+		// A preview of tails goes whole with unknown blocks, and stays with unread carriers;
+		// one not read at all may hold either, and goes with both.
+		$whole = static fn (string $name): array => [["$name not cut"], [1, 0], 0, $length];
+		$unread = [['thumbnail not cut'], [1, 1], 0, 0];
+		$cut = static fn (string $name, int $kept): array => [["$name holding bytes past the end of a segment"], [1, 0], $length - $tail, $kept];
+		self::assertSame([
+			5 => [
+				'EXIF thumbnail' => $whole('thumbnail'), 'IPTC preview' => $whole('preview'), 'PhotoshopIRB previews' => $whole('previews'), 'XMP thumbnail' => $unread,
+				'JFXX thumbnail' => $whole('JFXX thumbnail'),
+			],
+			7 => [
+				'EXIF thumbnail' => $cut('thumbnail', $length), 'IPTC preview' => $cut('preview', $length), 'PhotoshopIRB previews' => $cut('previews', $length), 'XMP thumbnail' => $unread,
+				'JFXX thumbnail' => [['JFXX thumbnail holding bytes past the end of a segment'], [1, 0], $length, $length],
+			],
+			9 => [
+				'EXIF thumbnail' => $cut('thumbnail', $length), 'IPTC preview' => $cut('preview', $length), 'PhotoshopIRB previews' => $cut('previews', $length), 'XMP thumbnail' => $cut('thumbnail', $length),
+				'JFXX thumbnail' => [['JFXX thumbnail holding bytes past the end of a segment'], [1, 0], $length, $length],
+			],
+			'two' => '2 previews, ' . (2 * $length) . ' bytes: the thumbnail may hold',
+		], $results);
+	}
+
+	public function testAPreviewTheBudgetCannotCutGoesWithTheCategoryOfWhatItHolds()
+	{
+		// A file of segments of unknown purpose and a Photoshop thumbnail with tails, under
+		// a budget that has no room to make the thumbnail again beside the file, and room
+		// once those segments are gone.  Left by a scrub of unknown blocks, the tails were
+		// found once the file was written smaller, by a second scrub of the same flags.
+		$table = "\xFF\xC4" . pack('n', 2 + 4097 + 60000) . "\x00" . str_repeat("\xFF", 16) . str_repeat('x', 4080) . str_repeat('t', 60000);
+		$preview = "\xFF\xD8" . $table . $table . "\xFF\xD9";
+		$file = TJPEG::fromString($this->jpeg(str_repeat($this->segment(0xEF, str_repeat('J', 64000)), 2)));
+		$irb = new TPhotoshopIRB();
+		$irb->setResource(new TPhotoshopResource(TPhotoshopResource::Thumbnail5, pack('N6nn', 1, 1, 1, 3, 3, 77, 24, 1) . $preview));
+		$file->setPhotoshopIRB($irb);
+		$bytes = $file->toBinary();
+		try {
+			$held = (fn (): int => $this->getHeldSize())->call(TJPEG::fromString($bytes));
+			TImageFile::setMemoryBudget(TImageFile::BudgetBytesPerFileByte * $held + strlen($preview));
+			$file = TJPEG::fromString($bytes);
+			$report = in_array('PhotoshopIRB previews not cut', array_keys($file->getUnreadData(TPrivacyCategory::UnknownBlock)), true);
+			$removed = $file->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$again = TJPEG::fromString($file->toBinary());
+			$results = [$report, $removed, $again->getUnreadData(TPrivacyCategory::UnknownBlock), $again->clearPrivateData(TPrivacyCategory::UnknownBlock), $again->getPhotoshopIRB()?->getThumbnail() === null];
+		} finally {
+			TImageFile::setMemoryBudget(null);
+		}
+		self::assertSame([true, 2, [], 0, true], $results);
+	}
+
+	public function testAScrubThatIsRefusedLetsGoOfTheFileItCounted()
+	{
+		// Under a budget that has room for the file and its parts and little beside, a
+		// preview is judged by its own length once a scrub of the file has ended, however it
+		// ended: counted with the file, this one had no room.
+		$file = TRefusedScrubJPEG::fromString($this->jpeg(str_repeat($this->segment(0xEF, str_repeat('J', 64000)), 2)));
+		$held = (fn (): int => $this->getHeldSize())->call($file);
+		try {
+			TImageFile::setMemoryBudget(TImageFile::BudgetBytesPerFileByte * $held + 200000);
+			try {
+				$file->clearPrivateData(TPrivacyCategory::Location);
+			} catch (\LogicException) {
+			}
+			$results = [TImageFile::allowsPreviewCut(110000), $held > 100000 && $held < 130000];
+		} finally {
+			TImageFile::setMemoryBudget(null);
+		}
+		self::assertSame([true, true], $results);
+	}
+
+	public function testAThumbnailOfAPacketIsGoneThroughByItsPictureAlone()
+	{
+		// Where there is no room to read the pictures of two thumbnails, the two are what is
+		// reported and emptied: the fields beside each picture, the white space between them
+		// and the attributes of the markup are no picture, and stay as they were.
+		$thumbnail = "\xFF\xD8" . $this->segment(0xFE, 'comment') . "\xFF\xD9";
+		$item = "\n<rdf:li rdf:parseType=\"Resource\">\n <xmpGImg:format>JPEG</xmpGImg:format>\n <xmpGImg:width>1</xmpGImg:width>\n <xmpGImg:image>" . base64_encode($thumbnail) . "</xmpGImg:image>\n</rdf:li>";
+		$xmp = TNoRoomXMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><xmp:Thumbnails><rdf:Alt>' . $item . $item . "\n</rdf:Alt></xmp:Thumbnails></rdf:Description></rdf:RDF></x:xmpmeta>");
+		$report = substr($xmp->getUnreadData()['thumbnail not cut'], 0, strlen('2 previews,'));
+		$other = $xmp->clearPrivateData(TPrivacyCategory::Location);   // neither of what they may hold
+		$removed = $xmp->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+		$again = TNoRoomXMP::parse($xmp->toXml());
+		$fields = array_map(static fn (array $item): array => [$item['format'] ?? null, $item['width'] ?? null, $item['image'] ?? null], $again->getProperty(TXMP::NS_XMP, 'Thumbnails'));
+		self::assertSame(['2 previews,', 0, 1, [['JPEG', '1', ''], ['JPEG', '1', '']], 2, [], 0], [$report, $other, $removed, $fields, substr_count($again->toXml(), 'rdf:parseType="Resource"'), $again->getUnreadData(), $again->clearPrivateData(TPrivacyCategory::UnreadCarrier)]);
+	}
+
+	public function testThePicturesOfAPacketsThumbnailsAreFoundByAQueryForEachKindOfNode()
+	{
+		// The elements that hold text and the attributes of the property are asked for
+		// apart: a union of the two is merged by libxml with a check for duplicates that is
+		// the square of them.
+		$item = '<rdf:li rdf:parseType="Resource"><xmpGImg:format>JPEG</xmpGImg:format><xmpGImg:image>' . base64_encode("\xFF\xD8\xFF\xD9") . '</xmpGImg:image></rdf:li>';
+		$xmp = TNoRoomXMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><xmp:Thumbnails><rdf:Alt>' . str_repeat($item, 3) . '</rdf:Alt></xmp:Thumbnails></rdf:Description></rdf:RDF></x:xmpmeta>');
+		TNoRoomXMP::$queries = [];
+		$xmp->getUnreadData();
+		self::assertSame(['descendant-or-self::*[text()]', 'descendant-or-self::*/@*'], TNoRoomXMP::$queries);
+	}
+
+	public function testTheTextOfAThumbnailIsReadOnce()
+	{
+		// White space before a picture, alone in a field, between the fields and in an
+		// attribute is gone through once: read again for each window of it, as the length
+		// of a piece was measured again, it cost the square of its length.
+		$picture = base64_encode("\xFF\xD8" . $this->segment(0xFE, 'COM-Oslo') . "\xFF\xD9");
+		$space = str_repeat(' ', 100000);
+		$xmp = TNoRoomXMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><xmp:Thumbnails><rdf:Alt><rdf:li rdf:parseType="Resource">' . $space . '<xmpGImg:image>' . $space . $picture . '</xmpGImg:image><xmpGImg:width>' . $space . '</xmpGImg:width></rdf:li><rdf:li xmpGImg:image="' . $space . '"/></rdf:Alt></xmp:Thumbnails></rdf:Description></rdf:RDF></x:xmpmeta>');
+		TNoRoomXMP::$read = 0;
+		$report = substr($xmp->getUnreadData()['thumbnail not cut'] ?? '', 0, strlen('1 preview,'));
+		self::assertSame(['1 preview,', 4 * strlen($space) + strlen($picture) + strlen('Resource')], [$report, TNoRoomXMP::$read]);   // and rdf:parseType's value
+	}
+
+	public function testAPictureInAFieldOfAThumbnailIsReadAsOne()
+	{
+		// A JPEG is a picture in whatever field of a thumbnail it lies: its format, its width,
+		// its height with a byte after its end, or a field the schema does not define; passed
+		// over, its comment outlived every scrub but one of everything.  A format whose first
+		// characters read as no more than the start of an image is a format, and stays.
+		$picture = base64_encode("\xFF\xD8" . $this->segment(0xFE, 'COM-Oslo') . "\xFF\xD9");
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><xmp:Thumbnails><rdf:Alt><rdf:li rdf:parseType="Resource"><xmpGImg:format>' . $picture . '</xmpGImg:format><xmpGImg:height>' . base64_encode((string) base64_decode($picture) . "\0") . '</xmpGImg:height><xmpGImg:imagedata>' . $picture . '</xmpGImg:imagedata></rdf:li><rdf:li xmpGImg:width="' . $picture . '"/><rdf:li xmpGImg:format="/9gAEA=="/></rdf:Alt></xmp:Thumbnails></rdf:Description></rdf:RDF></x:xmpmeta>';
+		$results = [];
+		foreach ([TXMP::class, TNoRoomXMP::class] as $class) {
+			$xmp = $class::parse($packet);
+			$report = array_map(static fn (string $what): string => substr($what, 0, strlen('4 p')), $xmp->getUnreadData());
+			$removed = $xmp->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+			$text = $xmp->toXml();
+			$results[] = [$report, $removed, substr_count(implode('', array_map(static fn (string $run): string => (string) base64_decode($run), preg_match_all('#[A-Za-z0-9+/=]{16,}#', $text, $runs) ? $runs[0] : [])), 'COM-Oslo'), substr_count($text, 'xmpGImg:format="/9gAEA=="')];
+		}
+		self::assertSame([[['thumbnail holding metadata' => '4 s'], 4, 0, 1], [['thumbnail not cut' => '4 p'], 1, 0, 1]], $results);
+	}
+
+	public function testAThumbnailsPictureIsFoundAfterAnyWhiteSpace()
+	{
+		// The white space before a picture is passed over however long it is, in an
+		// element and in an attribute; cut at 256 characters, a picture after more than 253
+		// was no picture, and its comment outlived a scrub.
+		$picture = base64_encode("\xFF\xD8" . $this->segment(0xFE, 'COM-Oslo') . "\xFF\xD9");
+		$space = str_repeat(' ', 150) . str_repeat('&#xA;', 150) . "\t&#xD;";
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><xmp:Thumbnails><rdf:Alt><rdf:li rdf:parseType="Resource"><xmpGImg:image>' . $space . $picture . '</xmpGImg:image></rdf:li><rdf:li xmpGImg:image="' . $space . $picture . '"/></rdf:Alt></xmp:Thumbnails></rdf:Description></rdf:RDF></x:xmpmeta>';
+		$results = [];
+		foreach ([TXMP::class, TNoRoomXMP::class] as $class) {
+			$xmp = $class::parse($packet);
+			$report = array_map(static fn (string $what): string => substr($what, 0, strlen('2 p')), $xmp->getUnreadData());
+			$removed = $xmp->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+			$results[] = [$report, $removed, substr_count(implode('', array_map(static fn (string $run): string => (string) base64_decode($run), preg_match_all('#[A-Za-z0-9+/=]{16,}#', $xmp->toXml(), $runs) ? $runs[0] : [])), 'COM-Oslo'), $class::parse($xmp->toXml())->getUnreadData()];
+		}
+		self::assertSame([[['thumbnail holding metadata' => '2 s'], 2, 0, []], [['thumbnail not cut' => '2 p'], 1, 0, []]], $results);
+	}
+
+	public function testAPictureSplitByACommentIsReadAndRemovedAsOneText()
+	{
+		// A picture's text is all of its text and CDATA, the comment between them no part of
+		// it: read whole, and emptied whole where it is too long to read.  Emptied a piece at
+		// a time, the rest of the picture and its comment stayed.
+		$picture = base64_encode("\xFF\xD8" . $this->segment(0xFE, 'COM-Oslo') . "\xFF\xD9");
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><xmp:Thumbnails><rdf:Alt><rdf:li rdf:parseType="Resource"><xmpGImg:image>' . substr($picture, 0, 8) . '<!-- x -->' . substr($picture, 8, 20) . '<![CDATA[' . substr($picture, 28) . ']]></xmpGImg:image></rdf:li></rdf:Alt></xmp:Thumbnails></rdf:Description></rdf:RDF></x:xmpmeta>';
+		$results = [];
+		foreach ([TXMP::class, TNoRoomXMP::class] as $class) {
+			$xmp = $class::parse($packet);
+			$report = array_keys($xmp->getUnreadData());
+			$removed = $xmp->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+			preg_match('#<xmpGImg:image>(.*)</xmpGImg:image>#s', $xmp->toXml(), $image);
+			$text = (string) preg_replace('#<!-- x -->|<!\[CDATA\[|\]\]>#', '', $image[1] ?? '');
+			$results[] = [$report, $removed, $text === '' ? '' : (str_contains((string) base64_decode($text), 'COM-Oslo') ? 'comment' : 'picture'), $class::parse($xmp->toXml())->getUnreadData()];
+		}
+		self::assertSame([[['thumbnail holding metadata'], 1, 'picture', []], [['thumbnail not cut'], 1, '', []]], $results);
+	}
+
+	public function testOnlyTheFieldsOfAThumbnailThatHoldItsPictureAreRead()
+	{
+		// A format whose first characters read as no more than a JPEG's start of image is a
+		// format, and stays; an attribute of the property itself is read like any other.
+		$picture = base64_encode("\xFF\xD8" . $this->segment(0xFE, 'COM-Oslo') . "\xFF\xD9");
+		$xmp = TNoRoomXMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><xmp:Thumbnails xmpGImg:format="/9gAEA==" xmpGImg:image="' . $picture . '"/></rdf:Description></rdf:RDF></x:xmpmeta>');
+		$report = substr($xmp->getUnreadData()['thumbnail not cut'] ?? '', 0, strlen('1 preview,'));
+		$removed = $xmp->clearPrivateData(TPrivacyCategory::UnreadCarrier);
+		self::assertSame(['1 preview,', 1, 1, 1], [$report, $removed, substr_count($xmp->toXml(), 'xmpGImg:format="/9gAEA=="'), substr_count($xmp->toXml(), 'xmpGImg:image=""')]);
+	}
+
+	public function testOnlyTheSegmentsOfAPreviewThatAreNotItsPicturesAreItsMetadata()
+	{
+		// A preview's JFIF header, Adobe's segment, its color profile, Photoshop's Adobe_CM
+		// and a box of JPEG XT say how its picture is stored and are kept, by the rules a
+		// JPEG keeps them by: a second JFIF header, and color-profile segments that do not
+		// read as a profile, are copies no reader reads, and Adobe's segment holds no more
+		// than twelve bytes.  Any other application segment, another JUMBF box and a
+		// comment are its own metadata.  The walk stops where the picture's data begins,
+		// at a marker that has no length, or at a segment that does not fit.
+		$segment = fn (int $marker, string $payload): string => $this->segment($marker, $payload);
+		$segments = [
+			$segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0jf"), $segment(0xE0, "JFXX\0\x10"), $segment(0xEE, 'Adobe' . str_repeat("\0", 7) . 'tail'), $segment(0xEE, 'Other'),
+			$segment(0xE2, "ICC_PROFILE\0\1\1"), $segment(0xE2, "MPF\0"), $segment(0xDB, "\0" . str_repeat("\1", 64)), $segment(0xF0, 'x'), $segment(0xFE, 'comment'),
+			$segment(0xEB, "JP\0\1\0\0\0\1" . pack('N', 8) . 'SPEC'), $segment(0xEB, "JP\0\1\0\0\0\1" . pack('N', 8) . 'jumb'),
+			$segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0"), $segment(0xED, "Adobe_CM\0\1cm"),
+		];
+		$kinds = static function (array $kinds): array {
+			ksort($kinds);
+			return $kinds;
+		};
+		$found = static fn (string $jpeg, int $types = TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock): array => TImageFile::findPreviewMetadata($jpeg, $types);
+		$scan = "\xFF\xDA" . pack('n', 2) . $segment(0xFE, 'after the scan');
+		$jpeg = "\xFF\xD8" . implode('', $segments) . $scan;
+		$cut = "\xFF\xD8" . $segment(0xFE, 'one') . "\xFF\xFE\x00\x01" . $segment(0xFE, 'two');
+		$one = [TPrivacyCategory::UnreadCarrier => [1, strlen($segment(0xFE, 'one'))]];
+		$metadata = [1, 3, 4, 5, 8, 10, 11];
+		$bytes = array_sum(array_map(static fn (int $index): int => strlen($segments[$index]), $metadata));
+		self::assertSame([
+			$kinds([TPrivacyCategory::UnreadCarrier => [7, $bytes], TPrivacyCategory::UnknownBlock => [3, 8]]),
+			[TPrivacyCategory::UnknownBlock => [3, 8]],
+			[],
+			$one, $one, $one, $one,
+			[],
+		], [
+			$found($jpeg),
+			$found($jpeg, TPrivacyCategory::UnknownBlock),
+			$found($jpeg, TPrivacyCategory::Description),
+			$found($cut),
+			$found("\xFF\xD8" . $segment(0xFE, 'one') . "\xFF\x01" . $segment(0xFE, 'two')),
+			$found("\xFF\xD8" . $segment(0xFE, 'one') . "\0" . $segment(0xFE, 'two')),
+			$found("\xFF\xD8" . $segment(0xFE, 'one') . "\xFF\xFE\x01\x00longer than the preview"),
+			$found('not a JPEG' . $segment(0xFE, 'one')),
+		]);
+
+		// Taken out, a tail leaves its segment stating its new length, and nothing is found
+		// again; what is not asked for stays.
+		$stripped = TImageFile::stripPreviewMetadata($jpeg);
+		self::assertSame([
+			"\xFF\xD8" . $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . $segment(0xEE, 'Adobe' . str_repeat("\0", 7)) . $segments[6] . $segments[7] . $segments[9] . $segment(0xED, "Adobe_CM\0\1") . $scan,
+			[],
+			"\xFF\xD8" . $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . implode('', array_slice($segments, 1, 1)) . $segment(0xEE, 'Adobe' . str_repeat("\0", 7)) . implode('', array_slice($segments, 3, 9)) . $segment(0xED, "Adobe_CM\0\1") . $scan,
+			$jpeg,
+		], [
+			$stripped,
+			$found($stripped),
+			TImageFile::stripPreviewMetadata($jpeg, TPrivacyCategory::UnknownBlock),
+			TImageFile::stripPreviewMetadata($jpeg, TPrivacyCategory::Description),
+		]);
+
+		// A preview after the header of another structure is walked from where it begins,
+		// and made again with the header as it was.
+		$header = str_repeat("\x01", 28);
+		self::assertSame([[], $one, $header . "\xFF\xD8" . $scan], [
+			TImageFile::findPreviewMetadata($header . "\xFF", TPrivacyCategory::UnreadCarrier, 28),
+			TImageFile::findPreviewMetadata($header . "\xFF\xD8" . $segment(0xFE, 'one') . $scan, TPrivacyCategory::UnreadCarrier, 28),
+			TImageFile::stripPreviewMetadata($header . "\xFF\xD8" . $segment(0xFE, 'one') . $scan, TPrivacyCategory::UnreadCarrier, 28),
+		]);
+
+		// A JFIF header is fourteen bytes and the thumbnail its last two state.  One too
+		// short to state them is no header, as in the file itself, and the next is the
+		// picture's.
+		$thumbnail = "JFIF\0\1\1\0\0\1\0\1\1\2" . str_repeat("\x80", 6);
+		$short = $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0");
+		self::assertSame([[], [TPrivacyCategory::UnknownBlock => [1, 4]], [TPrivacyCategory::UnreadCarrier => [1, strlen($short)]]], [
+			$found("\xFF\xD8" . $segment(0xE0, $thumbnail) . $scan),
+			$found("\xFF\xD8" . $segment(0xE0, $thumbnail . 'XS-O') . $scan),
+			$found("\xFF\xD8" . $short . $segment(0xE0, $thumbnail) . $scan),
+		]);
+
+		// A profile is read from its segments in the order they state, and one is kept
+		// where they read as one; a segment too short to state its place is no part of one,
+		// and with it none of them is.
+		$profile = ICCProfileBuilder::sRgb();
+		$half = intdiv(strlen($profile), 2);
+		$short = $segment(0xE2, "ICC_PROFILE\0");
+		$second = $segment(0xE2, "ICC_PROFILE\0\2\2" . substr($profile, $half));
+		$first = $segment(0xE2, "ICC_PROFILE\0\1\2" . substr($profile, 0, $half));
+		self::assertSame([[], [TPrivacyCategory::UnreadCarrier => [1, strlen($short)]], [TPrivacyCategory::UnreadCarrier => [3, strlen($second . $first . $short)]], "\xFF\xD8" . $scan], [
+			$found("\xFF\xD8" . $second . $first . $scan),
+			$found("\xFF\xD8" . $short . $scan),
+			$found("\xFF\xD8" . $second . $first . $short . $scan),
+			TImageFile::stripPreviewMetadata("\xFF\xD8" . $second . $first . $short . $scan),
+		]);
+
+		// Each kind is reported once, however many previews hold it.
+		self::assertSame([
+			'p holding metadata' => '14 segments, ' . (2 * $bytes) . ' bytes: the p is a JPEG with segments of its own -- an Exif block, a packet, a comment -- which are not read',
+			'p holding bytes past the end of a segment' => '6 segments, 16 bytes: what a segment of the p holds past the length its definition gives it, where no reader looks',
+		], TImageFile::reportPreviewMetadata(TImageFile::addPreviewFindings([$found($jpeg), $found($jpeg), []]), 'p', 'the p'));
+		self::assertSame(
+			[
+				'p holding metadata' => '1 segment, ' . strlen($segment(0xFE, 'one')) . ' bytes: the p is a JPEG with segments of its own -- an Exif block, a packet, a comment -- which are not read',
+				'p holding bytes past the end of a segment' => '1 segment, 4 bytes: what a segment of the p holds past the length its definition gives it, where no reader looks',
+			],
+			TImageFile::reportPreviewMetadata($kinds($found($cut) + $found("\xFF\xD8" . $segments[2] . $scan)), 'p', 'the p'),
+		);
+
+		// A thumbnail of the packet stated in an attribute is found as well.
+		$preview = "\xFF\xD8" . $segment(0xFE, 'SECRET-attribute') . "\xFF\xD9";
+		$xmp = TXMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Thumbnails="' . base64_encode($preview) . '"/></rdf:RDF></x:xmpmeta>');
+		self::assertSame(['thumbnail holding metadata'], array_keys($xmp->getUnreadData(TPrivacyCategory::UnreadCarrier)));
+		self::assertSame(1, $xmp->clearPrivateData(TPrivacyCategory::UnreadCarrier));
+		self::assertStringNotContainsString(base64_encode('SECRET'), $xmp->toPacketText());
+	}
+
+	public function testEveryRemovalIsCountedWhateverItsRemoverAnswers()
+	{
+		// A remover written as an arrow function answers what the call it makes answers --
+		// removing the data after the last box answers false where the box before it took
+		// that byte with it -- and is counted all the same; only the answer that says it
+		// went with something removed before it is not.
+		$file = new class () extends TJPEG {
+			protected function findUnreadData(): array
+			{
+				return [
+					'false' => [TPrivacyCategory::UnknownBlock, '', fn () => false],
+					'nothing' => [TPrivacyCategory::UnknownBlock, '', function (): void {
+					}],
+					'zero' => [TPrivacyCategory::UnknownBlock, '', fn () => 0],
+					'gone' => [TPrivacyCategory::UnknownBlock, '', fn () => self::RemovedAlready],
+					'gone too' => [TPrivacyCategory::UnknownBlock, '', fn () => self::RemovedAlready],
+				];
+			}
+		};
+		self::assertSame(3, $file::fromString($this->jpeg(''))->clearPrivateData(TPrivacyCategory::UnknownBlock));
 	}
 
 	public function testAPacketThatDoesNotParseIsAnUnreadCarrier()

@@ -387,6 +387,52 @@ class TJPEGStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(strlen($file) - 3 * 4 - strlen('onetwothree'), strlen($this->written($lazy)));
 	}
 
+	public function testAScrubOfALazyFileStopsAtTheImageThatPassesTheCeilingAndChangesNothing()
+	{
+		// The cleaned images were gathered, all of them, before the ceiling was asked: a
+		// file of fourteen images of two megabytes each ran a process of 32 MB out of memory
+		// instead of being refused.  The ceiling is asked as each is held.  And the first
+		// image was cleaned before the further ones, so a refusal left it changed.
+		$image = fn (string $comment): string => $this->minimalJpeg($this->segment(0xE5, str_repeat('v', 1500)) . $this->segment(0xFE, $comment));
+		$others = [$image('one'), $image('two'), $image('three'), $image('four')];
+		$index = static fn (string $table): string => "MPF\0II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvV', 0xB000, 7, 4) . '0100' . pack('vvVV', 0xB001, 4, 1, 5) . pack('vvVV', 0xB002, 7, 80, 50) . pack('V', 0) . $table;
+		$comment = $this->segment(0xFE, 'SECRET-first');
+		$make = function (string $scan) use ($comment, $index, $others): string {
+			$jpeg = fn (string $table): string => "\xFF\xD8" . $comment . $this->segment(0xE2, $index($table)) . self::SOF . self::SOS . $scan . "\xFF\xD9";
+			$first = strlen($jpeg(str_repeat("\0", 80)));
+			$table = pack('V3v2', 0x20030000, $first, 0, 0, 0);
+			$at = $first - 10 - strlen($comment);
+			foreach ($others as $other) {
+				$table .= pack('V3v2', 0x020002, strlen($other), $at, 0, 0);
+				$at += strlen($other);
+			}
+			return $jpeg($table) . implode('', $others);
+		};
+		$file = $make('scandata');
+		// A scan a cut has written into is held in part, which counts beside the images.
+		$cut = $make('scandata' . $this->segment(0xDA, "\x01\x01\x00\x00\x3F\x00SECRET-tail") . 'more');
+		TJPEG::setMaxFileSize(4000);
+		try {
+			$lazy = TJPEG::fromStreamLazy(TestIOHelper::dataResource($cut));
+			$lazy->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$cleaned = $lazy->clearPrivateData(TPrivacyCategory::Description);
+			self::assertSame([5, 0], [$cleaned, substr_count($this->written($lazy), 'SECRET')]);
+			$lazy = TReadCountingJpeg::fromStreamLazy(TestIOHelper::dataResource($file));
+			$lazy->getUnreadData();
+			$lazy->reads = 0;
+			$refused = 'no';
+			try {
+				$lazy->clearPrivateData(TPrivacyCategory::Description);
+			} catch (\Prado\Exceptions\TIOException $e) {
+				$refused = 'refused';
+			}
+			self::assertSame(['refused', 3, 'SECRET-first', md5($file)], [$refused, $lazy->reads, $lazy->getComment(), md5($this->written($lazy))]);
+		} finally {
+			TJPEG::setMaxFileSize(null);
+		}
+	}
+
 	public function testALazilyOpenedJpegGivesItsPictureWhereItMayBeReadWhole()
 	{
 		// getImage() decoded the bytes the file was read from, which a lazy read does not
@@ -397,5 +443,18 @@ class TJPEGStreamingTest extends PHPUnit\Framework\TestCase
 		$image = $lazy->getImage();
 		self::assertNotFalse($image);
 		self::assertSame([24, 16], [imagesx($image), imagesy($image)]);
+	}
+}
+
+/** Counts the further images of a Multi-Picture file it reads. */
+class TReadCountingJpeg extends TJPEG
+{
+	/** @var int The images read. */
+	public int $reads = 0;
+
+	protected function readMultiPictureImage(int $start, int $length): static
+	{
+		$this->reads++;
+		return parent::readMultiPictureImage($start, $length);
 	}
 }

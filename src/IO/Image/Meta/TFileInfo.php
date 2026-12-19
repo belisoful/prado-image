@@ -42,7 +42,9 @@ use Prado\Util\TMultibyteString;
  * ```
  *
  * `keywords` and `supplementalcategories` are string lists; `urgency` is '' or 1-8;
- * `date` is `YYYY-MM-DD`; `copyrightstatus` is one of {@see CopyrightUnknown},
+ * `date` is `YYYY-MM-DD` -- a date read with a time is the date it names, and one read
+ * with less than a day is as it was read, and either is written back as it was read for
+ * as long as the field is not changed; `copyrightstatus` is one of {@see CopyrightUnknown},
  * {@see Copyrighted}, or {@see PublicDomain}; every other field is a string.  Text is
  * UTF-8 holding only what XML can: a caller's text that is not is refused when it is
  * set, and the text of a file is made so as it is gathered -- an EXIF or Photoshop
@@ -141,6 +143,20 @@ class TFileInfo extends TComponent implements \ArrayAccess
 	private array $_fields = [];
 
 	/**
+	 * @var ?array{0: string, 1: string} The date as the field read it from the XMP
+	 *   packet, and as the packet held it: written back as the packet held it, with its
+	 *   time, for as long as the field is the same.
+	 */
+	private ?array $_readDate = null;
+
+	/**
+	 * @var ?array{0: string, 1: mixed} The job name as the field read it from the XMP
+	 *   packet, and the job reference the packet held: left as it was, with the jobs and
+	 *   their ids it lists, for as long as the field is the same.
+	 */
+	private ?array $_readJob = null;
+
+	/**
 	 * Constructs an empty File Info view.
 	 */
 	final public function __construct()
@@ -169,15 +185,24 @@ class TFileInfo extends TComponent implements \ArrayAccess
 			}
 			$supplemental = $xmp->getProperty(TXMP::NS_PHOTOSHOP, 'SupplementalCategories');
 			$info->mergeList('supplementalcategories', is_array($supplemental) ? $supplemental : []);
-			$info->mergeString('date', self::primaryString($xmp->getProperty(TXMP::NS_PHOTOSHOP, 'DateCreated')));
+			$date = self::primaryString($xmp->getProperty(TXMP::NS_PHOTOSHOP, 'DateCreated'));
+			$info->mergeString('date', $date !== null && preg_match('/^\d{4}-\d{2}-\d{2}(?=T)/', $date, $day) === 1 ? $day[0] : $date);
+			if (($info->_fields['date'] ?? '') !== '') {
+				$info->_readDate = [$info->_fields['date'], (string) $date];
+			}
 			$info->mergeString('urgency', self::primaryString($xmp->getProperty(TXMP::NS_PHOTOSHOP, 'Urgency')));
 			$marked = self::primaryString($xmp->getProperty(TXMP::NS_RIGHTS, 'Marked'));
 			if ($marked !== null) {
 				$info['copyrightstatus'] = strcasecmp($marked, 'True') === 0 ? self::Copyrighted : self::PublicDomain;
 			}
 			$info->mergeString('ownerurl', self::primaryString($xmp->getProperty(TXMP::NS_RIGHTS, 'WebStatement')));
+			// A Bag of jobs, as the schema has it, or the one structure this class once wrote.
 			$job = $xmp->getProperty(TXMP::NS_BJ, 'JobRef');
-			$info->mergeString('jobname', is_array($job) ? ($job['name'] ?? null) : $job);
+			$first = is_array($job) && array_is_list($job) ? ($job[0] ?? null) : $job;
+			$info->mergeString('jobname', self::primaryString(is_array($first) ? ($first['name'] ?? $first['stJob:name'] ?? null) : $first));
+			if (($info->_fields['jobname'] ?? '') !== '') {
+				$info->_readJob = [$info->_fields['jobname'], $job];
+			}
 		}
 		$iptc = $jpeg->getIPTC();
 		if ($iptc !== null) {
@@ -270,29 +295,51 @@ class TFileInfo extends TComponent implements \ArrayAccess
 			return;
 		}
 		if ($field === 'keywords' || $field === 'supplementalcategories') {
-			$current = (array) ($this->_fields[$field] ?? []);
-			foreach ($values as $value) {
-				if (!in_array($value, $current, true)) {
-					$current[] = $value;
-				}
-			}
-			$this->_fields[$field] = $current;
+			$this->_fields[$field] = self::firstOfEach([...array_values((array) ($this->_fields[$field] ?? [])), ...$values]);
 			return;
 		}
 		$this->mergeString($field, implode(', ', $values));
 	}
 
 	/**
+	 * Answers the first of each text in a list, in the order of the list.  Found by
+	 * sorting and not by searching the list for each, which costs the square of its
+	 * length, nor by a table keyed by the text, which costs that for texts a file
+	 * chooses to hash alike.
+	 * @param array<int, mixed> $values The texts, and any number a caller set.
+	 * @return array<int, mixed> The first of each.
+	 */
+	protected static function firstOfEach(array $values): array
+	{
+		$order = array_keys($values);
+		usort($order, static fn (int $a, int $b): int => strcmp((string) $values[$a], (string) $values[$b]) ?: $a <=> $b);
+		$first = [];
+		$last = null;
+		foreach ($order as $index) {
+			if ($last === null || $values[$index] !== $last) {
+				$first[] = $index;
+				$last = $values[$index];
+			}
+		}
+		sort($first);
+		return array_map(static fn (int $index): mixed => $values[$index], $first);
+	}
+
+	/**
 	 * Writes every field to the JPEG's EXIF, XMP, and IRB/IPTC stores, creating the
 	 * stores that are absent and truncating to the IPTC limits, between whole characters.
 	 * @param TJPEG $jpeg The image to update.
-	 * @throws TInvalidDataValueException When the date is not `YYYY-MM-DD`; nothing is
-	 *   changed then.
+	 * A date or a job name that is as it was read leaves the XMP property it was read
+	 * from as it was: the date with its time, the job reference with the jobs it lists.
+	 * @throws TInvalidDataValueException When the date is not `YYYY-MM-DD` and not as it
+	 *   was read; nothing is changed then.
 	 */
 	public function applyTo(TJPEG $jpeg): void
 	{
 		$date = (string) ($this->_fields['date'] ?? '');
-		if ($date !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) !== 1) {
+		$dateAsRead = $this->_readDate !== null && $date === $this->_readDate[0];
+		$fullDate = preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) === 1;
+		if ($date !== '' && !$fullDate && !$dateAsRead) {
 			throw new TInvalidDataValueException('fileinfo_date_invalid', $date);
 		}
 		$exif = $jpeg->getEXIF() ?? new (static::ExifClass)();
@@ -305,15 +352,17 @@ class TFileInfo extends TComponent implements \ArrayAccess
 			$value = $this->_fields[$field] ?? '';
 			if ($value === '' || $value === []) {
 				unset($iptc[$tag]);
-			} elseif (is_array($value)) {
+			} elseif (is_array($value) && (TIPTC::TAG_MAP[$tag][TIPTC::PROPERTY_KEY] & TIPTC::PROP_REPEATABLE)) {
 				$iptc[$tag] = array_map(fn ($v) => TMultibyteString::cut((string) $v, 0, $limit), $value);
+			} elseif (is_array($value)) {
+				$iptc[$tag] = TMultibyteString::cut((string) $value[0], 0, $limit);   // a dataset of one value holds the first
 			} else {
 				$iptc[$tag] = TMultibyteString::cut((string) $value, 0, $limit);
 			}
 		}
 		if ($date === '') {
 			unset($iptc[TIPTCTags::DateCreated]);
-		} else {
+		} elseif ($fullDate) {
 			$iptc[TIPTCTags::DateCreated] = str_replace('-', '', $date);
 		}
 		$urgency = (string) ($this->_fields['urgency'] ?? '');
@@ -335,7 +384,9 @@ class TFileInfo extends TComponent implements \ArrayAccess
 		}
 		$supplemental = (array) ($this->_fields['supplementalcategories'] ?? []);
 		$xmp->setProperty(TXMP::NS_PHOTOSHOP, 'SupplementalCategories', $supplemental === [] ? null : $supplemental);
-		$xmp->setProperty(TXMP::NS_PHOTOSHOP, 'DateCreated', $this->stringOrNull('date'));
+		if (!$dateAsRead) {
+			$xmp->setProperty(TXMP::NS_PHOTOSHOP, 'DateCreated', $this->stringOrNull('date'));
+		}
 		$xmp->setProperty(TXMP::NS_PHOTOSHOP, 'Urgency', $urgency !== '' && (int) $urgency >= 1 && (int) $urgency <= 8 ? $urgency : null);
 		$status = (string) ($this->_fields['copyrightstatus'] ?? '');
 		$xmp->setProperty(TXMP::NS_RIGHTS, 'Marked', match ($status) {
@@ -345,7 +396,9 @@ class TFileInfo extends TComponent implements \ArrayAccess
 		});
 		$xmp->setProperty(TXMP::NS_RIGHTS, 'WebStatement', $this->stringOrNull('ownerurl'));
 		$job = $this->stringOrNull('jobname');
-		$xmp->setProperty(TXMP::NS_BJ, 'JobRef', $job === null ? null : ['name' => $job]);
+		if ($this->_readJob === null || $job !== $this->_readJob[0]) {
+			$xmp->setProperty(TXMP::NS_BJ, 'JobRef', $job === null ? null : ['name' => $job]);
+		}
 
 		// EXIF tags.
 		$exif->setValueByName('Artist', $author);
@@ -434,19 +487,24 @@ class TFileInfo extends TComponent implements \ArrayAccess
 	 * Sets a field value.
 	 * @param mixed $offset The field name.
 	 * @param mixed $value The value (a string, or a string list for the list fields).
-	 * @throws TInvalidDataValueException When the name is not a field, or the text is not
-	 *   UTF-8 or holds a character XML has no way to write: refused here, it is not
-	 *   refused by the TXMP packet once {@see applyTo()} has begun.
+	 * @throws TInvalidDataValueException When the name is not a field, the value is
+	 *   neither text, a number nor a list of those, or the text is not UTF-8 or holds a
+	 *   character XML has no way to write: refused here, it is not refused by the XMP
+	 *   packet once {@see applyTo()} has begun, and a list in a list or an object was an
+	 *   error of PHP's own there.
 	 */
 	public function offsetSet(mixed $offset, mixed $value): void
 	{
 		$field = $this->fieldName($offset);
 		foreach (is_array($value) ? $value : [$value] as $text) {
+			if ($text !== null && !is_scalar($text) || ($text === null && is_array($value))) {
+				throw new TInvalidDataValueException('fileinfo_value_invalid', $field, get_debug_type($text));
+			}
 			if (is_string($text) && preg_match(TXMP::TextPattern, $text) !== 1) {
 				throw new TInvalidDataValueException('fileinfo_text_invalid', $field);
 			}
 		}
-		$this->_fields[$field] = $value;
+		$this->_fields[$field] = is_array($value) ? array_values($value) : $value;
 	}
 
 	/**

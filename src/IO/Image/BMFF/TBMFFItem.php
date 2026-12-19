@@ -272,12 +272,18 @@ class TBMFFItem extends TComponent
 	}
 
 	/**
-	 * Returns how many bytes the item's extents hold together.
+	 * Returns how many bytes the item's extents hold together.  The lengths are numbers in
+	 * the file, each up to {@see MaxAddress}, and a few of them together are more than an
+	 * integer holds: the sum stops at the largest integer.
 	 * @return int The length in bytes; that of its one extent for most items.
 	 */
 	public function getDataLength(): int
 	{
-		return array_sum(array_column($this->getExtents(), 1));
+		$total = 0;
+		foreach ($this->getExtents() as [, $length]) {
+			$total = $length > PHP_INT_MAX - $total ? PHP_INT_MAX : $total + $length;
+		}
+		return $total;
 	}
 
 	/**

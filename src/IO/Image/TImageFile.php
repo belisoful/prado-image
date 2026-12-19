@@ -260,6 +260,13 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	private bool $_clearProfileHeader = false;
 
 	/**
+	 * @var array<int, int> The bytes held by each file being scrubbed or reported on, by
+	 *   the object: a file opened out of another, as a further image of a Multi-Picture
+	 *   file is, is held beside it ({@see holdInPass()}, {@see allowsPreviewCut()}).
+	 */
+	private static array $_heldInPass = [];
+
+	/**
 	 * @var array{0: ?string, 1: ?TXMP} The XMP packet last read ({@see readXmp()}): what
 	 *   tells its text apart -- the length and a digest, not the text, which would hold
 	 *   the packet once more -- and what it read as, null for text that is no packet.
@@ -682,6 +689,313 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
+	 * The key under which {@see findPreviewMetadata()} reports a preview it found
+	 * something of its own in and cannot take it out of within the memory budget, and
+	 * under which a carrier reports a preview it has no room to read to go through (the
+	 * base64 of an XMP thumbnail): one that is not a category, since the preview is
+	 * reported whole.  Beside its count and bytes it states the categories of what it
+	 * holds ({@see TPrivacyCategory::UnreadCarrier}, {@see TPrivacyCategory::UnknownBlock}, both for
+	 * one not read), and is reported under each and removed whole by a scrub of any: taken
+	 * out whole, it is taken out by the category asked for, and a scrub that left it would
+	 * find it again once the file it lies in had shrunk enough to make it again.
+	 */
+	public const PreviewNotCut = 0;
+
+	/**
+	 * @var int The bytes of the {@see getMemoryBudget() memory budget} that pay for one
+	 *   byte of a preview made again without what it holds of its own
+	 *   ({@see allowsPreviewCut()}): the preview made, and the one it replaces held until
+	 *   it is.
+	 */
+	public const BudgetBytesPerCutByte = 2;
+
+	/**
+	 * What a function that removes what a container does not read ({@see findUnreadData()})
+	 * answers where what it was to remove went with something removed before it, so that
+	 * it is counted once.  Any other answer, nothing included, counts a removal: a remover
+	 * written as an arrow function answers whatever the call it makes does.
+	 */
+	protected const RemovedAlready = "\0removed already";
+
+	/**
+	 * Finds what a preview holds of its own: a JPEG a carrier keeps as a picture of the
+	 * file -- the object preview of an IPTC record set, the thumbnail of a Photoshop
+	 * block, of an Exif block, of a JFXX segment or of an XMP packet -- is a JPEG like any
+	 * other, and can hold an Exif block with a place in it, a comment, a packet.  Nothing
+	 * here reads them, so a scrub by category cannot clean them: each carrier reports them
+	 * under {@see TPrivacyCategory::UnreadCarrier} as a preview holding metadata, and removes them
+	 * from the preview, which stays, when that is asked for.  The application segments
+	 * and comments before the scan are found, but for those that are the picture's, which
+	 * are held to the rules of the file's own segments without the preview being opened:
+	 * what a JPEG keeps as its own in a scrub ({@see TJPEG::isPictureSegment()}: Adobe's,
+	 * which says how the colors are stored, and the boxes of JPEG XT), the JFIF header --
+	 * a second is a copy no reader reads, and found -- the ICC profile, found where its
+	 * segments together do not read as a profile, and Photoshop's `Adobe_CM` segment,
+	 * which is its thumbnails' own.  What a segment of the picture holds past the length
+	 * its definition gives it ({@see TJPEG::definedLength()}; a JFIF header's fourteen bytes
+	 * and its thumbnail, `Adobe_CM`'s ten) is found as well, under
+	 * {@see TPrivacyCategory::UnknownBlock}, and is cut where the segment then states its new length.
+	 * The walk takes a step for each segment and ends at the first scan, or at what is no
+	 * segment: what follows the end of the picture is no concern of it, and a camera's
+	 * zeros after a thumbnail stay.  Nothing is kept for a segment: what is found is
+	 * counted by its kind, and a cut walks the preview again
+	 * ({@see stripPreviewMetadata()}), so the memory a walk takes does not grow with the
+	 * number of segments, which a preview of tiny ones makes as large as its length.
+	 *
+	 * Taking them out makes the preview again, and a preview can be as long as the file.
+	 * Where the {@see getMemoryBudget() memory budget} has no room for that beside what
+	 * the files being gone through hold ({@see allowsPreviewCut()}), what was found is
+	 * not taken out: the preview is reported whole under {@see PreviewNotCut}, with the
+	 * categories of what it holds, and removed whole when any of them is asked for.
+	 * @param string $jpeg The bytes the preview lies in.
+	 * @param int $types The {@see TPrivacyCategory} flags asked for: what neither of the two is
+	 *   not looked for.
+	 * @param int $from Where in them the preview begins: the bytes before it are another
+	 *   structure's, a header that is not the preview's own.
+	 * @return array<int, array{0: int, 1: int, 2?: int}> By the category, how many were
+	 *   found and their bytes, or the preview under {@see PreviewNotCut}, its length and the
+	 *   categories of what it holds, where any of them is asked for; none for bytes that
+	 *   are not a JPEG.
+	 */
+	public static function findPreviewMetadata(string $jpeg, int $types = TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock, int $from = 0): array
+	{
+		$found = static::walkPreview($jpeg, $types, null, $from)[0];
+		// Whether it is made again is judged by all it holds of its own, whichever of the
+		// two is asked for, so that what a report says goes is what a scrub removes.
+		$both = TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock;
+		$all = ($types & $both) === $both ? $found : static::walkPreview($jpeg, $both, null, $from)[0];
+		if ($all === [] || static::allowsPreviewCut(strlen($jpeg) - $from)) {
+			return $found;
+		}
+		$kinds = 0;
+		foreach (array_keys($all) as $category) {
+			$kinds |= $category;
+		}
+		return ($types & $kinds) ? [self::PreviewNotCut => [1, strlen($jpeg) - $from, $kinds]] : [];
+	}
+
+	/**
+	 * Indicates whether the {@see getMemoryBudget() memory budget} has room to make a
+	 * preview again without what it holds of its own: {@see BudgetBytesPerCutByte} for
+	 * each of its bytes, beside the bytes the files being gone through hold, or beside
+	 * the preview where it is longer ({@see allowsCost()}).
+	 * @param int $length The length of the preview.
+	 * @return bool Whether there is room.
+	 */
+	public static function allowsPreviewCut(int $length): bool
+	{
+		return self::allowsCost(static::BudgetBytesPerCutByte * $length, max(array_sum(self::$_heldInPass), $length));
+	}
+
+	/**
+	 * Removes from a preview what {@see findPreviewMetadata()} finds in it: a segment
+	 * whole, and a tail with the segment then stating its new length.  It is made again
+	 * as one string, with the bytes before it as they were.
+	 * @param string $jpeg The bytes the preview lies in.
+	 * @param int $types The {@see TPrivacyCategory} flags asked for.
+	 * @param int $from Where in them the preview begins.
+	 * @return string The bytes without it.
+	 */
+	public static function stripPreviewMetadata(string $jpeg, int $types = TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock, int $from = 0): string
+	{
+		[$found, $profileGoes] = static::walkPreview($jpeg, $types, null, $from);
+		return $found === [] ? $jpeg : static::walkPreview($jpeg, $types, $profileGoes, $from)[2];
+	}
+
+	/**
+	 * Walks the segments of a preview, to find what it holds of its own or to write it
+	 * without that ({@see findPreviewMetadata()}).  Only counts are kept as it goes, and
+	 * the parts of the color profile, joined by the place each segment states among them:
+	 * at most 256 strings, together no longer than the preview.
+	 * @param string $jpeg The bytes of the preview.
+	 * @param int $types The {@see TPrivacyCategory} flags asked for.
+	 * @param ?bool $profileGoes Null to find; otherwise to write the preview without what
+	 *   is found, its color-profile segments with it where this is true.
+	 * @param int $from Where in the bytes the preview begins.
+	 * @return array{0: array<int, array{0: int, 1: int}>, 1: bool, 2: string} What was
+	 *   found, by the category; whether the color-profile segments are among it; and the
+	 *   bytes written without it, when that was asked for.
+	 */
+	protected static function walkPreview(string $jpeg, int $types, ?bool $profileGoes, int $from): array
+	{
+		if (($types & (TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock)) === 0 || strlen($jpeg) < $from + 2 || substr_compare($jpeg, "\xFF\xD8", $from, 2) !== 0) {
+			return [[], false, $jpeg];
+		}
+		$found = [];
+		$profile = [0, 0];
+		$parts = [];
+		$readable = true;
+		$jfif = false;
+		$written = '';
+		$done = 0;
+		$length = strlen($jpeg);
+		for ($at = $from + 2; $at + 4 <= $length && $jpeg[$at] === "\xFF";) {
+			$marker = ord($jpeg[$at + 1]);
+			if ($marker === 0xFF) {
+				$at++;   // fill before a marker
+				continue;
+			}
+			$size = unpack('n', $jpeg, $at + 2)[1];
+			if (($marker >= 0xD0 && $marker <= 0xDA) || $marker === 0x01 || $size < 2 || $at + 2 + $size > $length) {
+				break;
+			}
+			$payload = substr($jpeg, $at + 4, $size - 2);
+			$defined = null;
+			$goes = false;
+			if ($marker === 0xE0 && str_starts_with($payload, "JFIF\0")) {
+				// Fourteen bytes, then the thumbnail of the width and height the last two
+				// state.  A second is a copy no reader reads, and one too short to state them
+				// is no header: neither is the picture's.
+				$goes = $jfif || $size < 16;
+				$defined = $goes ? null : 14 + 3 * ord($payload[12]) * ord($payload[13]);
+				$jfif = $jfif || !$goes;
+			} elseif ($marker === 0xE2 && str_starts_with($payload, "ICC_PROFILE\0")) {
+				$profile = [$profile[0] + 1, $profile[1] + 2 + $size];
+				if ($profileGoes === null && $size >= 16) {
+					$parts[ord($payload[12])] ??= '';
+					$parts[ord($payload[12])] .= substr($payload, 14);
+				}
+				$readable = $readable && $size >= 16;
+				$goes = (bool) $profileGoes;
+			} elseif ($marker === 0xED && str_starts_with($payload, 'Adobe_CM')) {
+				$defined = 10;   // its name and one number, as Photoshop writes it
+			} elseif ($marker === 0xFE || ($marker >= 0xE0 && $marker <= 0xEF)) {
+				$goes = !static::JpegClass::isPictureSegment($marker, $payload);
+				$defined = $goes ? null : static::JpegClass::definedLength($marker, $payload);
+			} else {
+				$defined = static::JpegClass::definedLength($marker, $payload);
+			}
+			$tail = $defined !== null && $defined < $size - 2 ? $size - 2 - $defined : 0;
+			if ($goes && ($types & TPrivacyCategory::UnreadCarrier)) {
+				if (!($marker === 0xE2 && str_starts_with($payload, "ICC_PROFILE\0"))) {
+					$found[TPrivacyCategory::UnreadCarrier] = [($found[TPrivacyCategory::UnreadCarrier][0] ?? 0) + 1, ($found[TPrivacyCategory::UnreadCarrier][1] ?? 0) + 2 + $size];
+				}
+				if ($profileGoes !== null) {
+					$written .= substr($jpeg, $done, $at - $done);
+					$done = $at + 2 + $size;
+				}
+			} elseif ($tail > 0 && ($types & TPrivacyCategory::UnknownBlock)) {
+				$found[TPrivacyCategory::UnknownBlock] = [($found[TPrivacyCategory::UnknownBlock][0] ?? 0) + 1, ($found[TPrivacyCategory::UnknownBlock][1] ?? 0) + $tail];
+				if ($profileGoes !== null) {
+					$written .= substr($jpeg, $done, $at + 2 - $done);
+					$written .= pack('n', $defined + 2);
+					$written .= substr($payload, 0, (int) $defined);
+					$done = $at + 2 + $size;
+				}
+			}
+			$at += 2 + $size;
+		}
+		if ($profileGoes === null && $profile[0] > 0 && ($types & TPrivacyCategory::UnreadCarrier)) {
+			ksort($parts);
+			$profileGoes = !$readable || static::IccClass::parse(implode('', $parts)) === null;
+		}
+		if ($profileGoes) {
+			$found[TPrivacyCategory::UnreadCarrier] = [($found[TPrivacyCategory::UnreadCarrier][0] ?? 0) + $profile[0], ($found[TPrivacyCategory::UnreadCarrier][1] ?? 0) + $profile[1]];
+		}
+		ksort($found);
+		if ($profileGoes !== null) {
+			$written .= substr($jpeg, $done);   // onto the string made, which is not copied again
+		}
+		return [$found, (bool) $profileGoes, $written];
+	}
+
+	/**
+	 * Removes from a preview what was found in it, and counts each kind of find once.
+	 * @param string $jpeg The bytes of the preview.
+	 * @param array<int, array{0: int, 1: int}> $found What
+	 *   {@see findPreviewMetadata()} found, by the category.
+	 * @param int $types The {@see TPrivacyCategory} flags asked for.
+	 * @param int $removed The count of removals, to which each kind found adds one.
+	 * @param int $from Where in the bytes the preview begins.
+	 * @return string The bytes without it.
+	 */
+	public static function cleanPreviewMetadata(string $jpeg, array $found, int $types, int &$removed, int $from = 0): string
+	{
+		$removed += count($found);
+		return static::stripPreviewMetadata($jpeg, $types, $from);
+	}
+
+	/**
+	 * Adds up what was found in several previews, kind by kind.
+	 * @param array<int|string, array<int, array{0: int, 1: int, 2?: int}>> $found What
+	 *   {@see findPreviewMetadata()} found in each.
+	 * @return array<int, array{0: int, 1: int, 2?: int}> By the category, how many and
+	 *   their bytes, and for previews not cut the categories of what they hold together.
+	 */
+	public static function addPreviewFindings(array $found): array
+	{
+		$sum = [];
+		foreach ($found as $kinds) {
+			foreach ($kinds as $category => $kind) {
+				$sum[$category] = [($sum[$category][0] ?? 0) + $kind[0], ($sum[$category][1] ?? 0) + $kind[1]] + (isset($kind[2]) ? [2 => ($sum[$category][2] ?? 0) | $kind[2]] : []);
+			}
+		}
+		ksort($sum);
+		return $sum;
+	}
+
+	/**
+	 * Names and describes what previews hold, one entry for each kind, as a report of
+	 * unread data does.
+	 * @param array<int, array{0: int, 1: int, 2?: int}> $found What was found, by the
+	 *   category ({@see findPreviewMetadata()}, {@see addPreviewFindings()}).
+	 * @param string $name What the carrier calls the preview.
+	 * @param string $what What the preview is, in a sentence.
+	 * @return array<string, array{0: int, 1: string}> By name, the category and the
+	 *   description; previews not cut are one entry under each category of what they hold.
+	 */
+	public static function describePreviewFindings(array $found, string $name, string $what): array
+	{
+		$described = [];
+		if (isset($found[self::PreviewNotCut])) {
+			[$count, $bytes, $kinds] = $found[self::PreviewNotCut] + [2 => TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock];
+			$held = [];
+			$where = [];
+			if ($kinds & TPrivacyCategory::UnreadCarrier) {
+				$held[] = 'segments of its own -- an Exif block, a packet, a comment --';
+				$where[] = 'unread carriers';
+			}
+			if ($kinds & TPrivacyCategory::UnknownBlock) {
+				$held[] = 'bytes past the length a segment is defined to have';
+				$where[] = 'unknown blocks';
+			}
+			$described["$name not cut"] = [$kinds, sprintf('%d preview%s, %d bytes: %s may hold %s, which the memory budget has no room to go through or take out, and is removed whole where %s are', $count, $count === 1 ? '' : 's', $bytes, $what, implode(' and ', $held), implode(' or ', $where))];
+		}
+		if (isset($found[TPrivacyCategory::UnreadCarrier])) {
+			$described["$name holding metadata"] = [TPrivacyCategory::UnreadCarrier, static::describePreviewMetadata($found[TPrivacyCategory::UnreadCarrier], $what)];
+		}
+		if (isset($found[TPrivacyCategory::UnknownBlock])) {
+			[$count, $bytes] = $found[TPrivacyCategory::UnknownBlock];
+			$described["$name holding bytes past the end of a segment"] = [TPrivacyCategory::UnknownBlock, sprintf('%d segment%s, %d bytes: what a segment of %s holds past the length its definition gives it, where no reader looks', $count, $count === 1 ? '' : 's', $bytes, $what)];
+		}
+		return $described;
+	}
+
+	/**
+	 * Reports what previews hold, as {@see getUnreadData()} does.
+	 * @param array<int, array{0: int, 1: int}> $found What was found, by the category.
+	 * @param string $name What the carrier calls the preview.
+	 * @param string $what What the preview is, in a sentence.
+	 * @return array<string, string> The descriptions, by name.
+	 */
+	public static function reportPreviewMetadata(array $found, string $name, string $what): array
+	{
+		return array_map(fn (array $kind): string => $kind[1], static::describePreviewFindings($found, $name, $what));
+	}
+
+	/**
+	 * Describes the metadata a preview holds, as a report of unread data names it.
+	 * @param array{0: int, 1: int} $segments How many segments were found, and their bytes.
+	 * @param string $what What the preview is.
+	 * @return string The description.
+	 */
+	public static function describePreviewMetadata(array $segments, string $what): string
+	{
+		[$count, $bytes] = $segments;
+		return sprintf('%d segment%s, %d bytes: %s is a JPEG with segments of its own -- an Exif block, a packet, a comment -- which are not read', $count, $count === 1 ? '' : 's', $bytes, $what);
+	}
+
+	/**
 	 * Refuses a structure holding more parts than the {@see getPartAllowance() allowance}
 	 * of data held at its length.  A parser calls this as it counts, before it records
 	 * the part.
@@ -859,6 +1173,23 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	protected function setICCProfileDirect(?string $value): void
 	{
 		$this->_iccProfile = $value;
+	}
+
+	/**
+	 * Returns what puts the container's own state back as it is now, for a container
+	 * that undoes a change refused part of the way through.  The IPTC record set is kept
+	 * as a copy, since a scrub cleans the set it holds in place.
+	 * @return \Closure What puts it back.
+	 */
+	protected function keptState(): \Closure
+	{
+		$state = get_object_vars($this);
+		$state['_iptc'] = $this->_iptc === null ? null : clone $this->_iptc;
+		return function () use ($state): void {
+			foreach ($state as $name => $value) {
+				$this->$name = $value;
+			}
+		};
 	}
 
 	/**
@@ -1300,6 +1631,28 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
+	 * Runs a scrub or a report with the bytes this file holds counted among those of the
+	 * files being gone through, which a preview is made again beside
+	 * ({@see allowsPreviewCut()}); a file already counted is not counted twice, and a
+	 * pass that ends in an exception lets go of its file as one that returns does.
+	 * @param \Closure $work The scrub or the report.
+	 * @return mixed What it answers.
+	 */
+	protected function holdInPass(\Closure $work): mixed
+	{
+		$id = spl_object_id($this);
+		if (isset(self::$_heldInPass[$id])) {
+			return $work();
+		}
+		self::$_heldInPass[$id] = $this->getHeldSize();
+		try {
+			return $work();
+		} finally {
+			unset(self::$_heldInPass[$id]);
+		}
+	}
+
+	/**
 	 * Removes identifying information from the whole file by category: every metadata
 	 * carrier this container holds — EXIF, XMP, IPTC, the Photoshop IRB, and, per format,
 	 * the Kodak Meta block, JFIF/JFXX thumbnails, comments, and text chunks — is scrubbed
@@ -1325,76 +1678,77 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
-		$removed = 0;
+		return $this->holdInPass(function () use ($types): int {
+			$removed = 0;
 
-		// What the container does not read goes first, while it is still what was found:
-		// once the first of two copies is cleaned away, the second is no longer a second.
-		foreach ($this->findUnreadPacket() + $this->findUnreadProfile() + $this->findUnreadData() as [$category, , $remove]) {
-			if ($types & $category) {
-				$remove();
-				$removed++;
+			// What the container does not read goes first, while it is still what was found:
+			// once the first of two copies is cleaned away, the second is no longer a second.
+			foreach ($this->findUnreadPacket() + $this->findUnreadProfile() + $this->findUnreadData() as [$category, , $remove]) {
+				if (($types & $category) && $remove($types) !== self::RemovedAlready) {
+					$removed++;
+				}
 			}
-		}
 
-		// The text a color profile holds beside its description and its copyright.
-		$removed += $this->clearProfilePrivateData($types);
+			// The text a color profile holds beside its description and its copyright.
+			$removed += $this->clearProfilePrivateData($types);
 
-		// A carrier beside the ones the accessors read is cleaned like them, and written
-		// back in the place it was found.
-		foreach ($this->findFurtherCarriers() as [, $carrier, $write]) {
-			$this->handProfileHeader($carrier);
-			$count = $carrier->clearPrivateData($types);
-			if ($count > 0) {
-				$write(match (true) {
-					$carrier instanceof TXMP => $carrier->toPacketText(false),
-					$carrier instanceof TIPTC => $carrier->toBinary(null, false),   // the datasets, with no resource block about them
-					default => $carrier->toBinary(),
-				});
-				$removed += $count;
-			}
-		}
-
-		// The carriers most containers share, reached through their own accessors so a
-		// container's overrides (PNG's 8BIM text chunk, WebP's RIFF chunk) are honored.
-		foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB'] as $carrier) {
-			$getter = 'get' . $carrier;
-			$setter = 'set' . $carrier;
-			if (!method_exists($this, $getter) || !method_exists($this, $setter)) {
-				continue;
-			}
-			$value = call_user_func([$this, $getter]);
-			if ($value instanceof IPrivacyScrubbable) {
-				$this->handProfileHeader($value);
-				$count = $value->clearPrivateData($types);
+			// A carrier beside the ones the accessors read is cleaned like them, and written
+			// back in the place it was found.
+			foreach ($this->findFurtherCarriers() as [, $carrier, $write]) {
+				$this->handProfileHeader($carrier);
+				$count = $carrier->clearPrivateData($types);
 				if ($count > 0) {
-					// A carrier that cannot be written back is not counted as cleaned: the
-					// refusal is the caller's to see, since the file still holds the data.
-					call_user_func([$this, $setter], $value);
+					$write(match (true) {
+						$carrier instanceof TXMP => $carrier->toPacketText(false),
+						$carrier instanceof TIPTC => $carrier->toBinary(null, false),   // the datasets, with no resource block about them
+						default => $carrier->toBinary(),
+					});
 					$removed += $count;
 				}
 			}
-		}
 
-		// The record of the file's own making, where the container has a place for one.
-		if (($types & TPrivacyCategory::ContentCredentials) && method_exists($this, 'getJumbfBoxes') && method_exists($this, 'setJumbfBoxes')) {
-			$boxes = count(call_user_func([$this, 'getJumbfBoxes']));
-			if ($boxes > 0) {
-				call_user_func([$this, 'setJumbfBoxes'], []);
-				$removed += $boxes;
+			// The carriers most containers share, reached through their own accessors so a
+			// container's overrides (PNG's 8BIM text chunk, WebP's RIFF chunk) are honored.
+			foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB'] as $carrier) {
+				$getter = 'get' . $carrier;
+				$setter = 'set' . $carrier;
+				if (!method_exists($this, $getter) || !method_exists($this, $setter)) {
+					continue;
+				}
+				$value = call_user_func([$this, $getter]);
+				if ($value instanceof IPrivacyScrubbable) {
+					$this->handProfileHeader($value);
+					$count = $value->clearPrivateData($types);
+					if ($count > 0) {
+						// A carrier that cannot be written back is not counted as cleaned: the
+						// refusal is the caller's to see, since the file still holds the data.
+						call_user_func([$this, $setter], $value);
+						$removed += $count;
+					}
+				}
 			}
-		}
 
-		// The IPTC record set, which every container answers (some through the IRB).
-		$iptc = $this->getIPTC();
-		if ($iptc !== null) {
-			$count = $iptc->clearPrivateData($types);
-			if ($count > 0) {
-				$this->setIPTC($iptc);
-				$removed += $count;
+			// The record of the file's own making, where the container has a place for one.
+			if (($types & TPrivacyCategory::ContentCredentials) && method_exists($this, 'getJumbfBoxes') && method_exists($this, 'setJumbfBoxes')) {
+				$boxes = count(call_user_func([$this, 'getJumbfBoxes']));
+				if ($boxes > 0) {
+					call_user_func([$this, 'setJumbfBoxes'], []);
+					$removed += $boxes;
+				}
 			}
-		}
 
-		return $removed + $this->clearFormatPrivateData($types);
+			// The IPTC record set, which every container answers (some through the IRB).
+			$iptc = $this->getIPTC();
+			if ($iptc !== null) {
+				$count = $iptc->clearPrivateData($types);
+				if ($count > 0) {
+					$this->setIPTC($iptc);
+					$removed += $count;
+				}
+			}
+
+			return $removed + $this->clearFormatPrivateData($types);
+		});
 	}
 
 	/**
@@ -1405,33 +1759,35 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
-		$unread = [];
-		foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB', 'IPTC'] as $carrier) {
-			$getter = 'get' . $carrier;
-			// The packet is only read here, and is read as it is kept rather than copied.
-			$value = match (true) {
-				$carrier === 'XMP' => $this->readXmp(),
-				method_exists($this, $getter) => call_user_func([$this, $getter]),
-				default => null,
-			};
-			if ($value instanceof IPrivacyScrubbable) {
-				foreach ($value->getUnreadData($types) as $name => $what) {
-					// The record set inside a resource block is the file's IPTC, under one name.
-					$unread[str_starts_with($name, 'IPTC ') ? $name : "$carrier $name"] = $what;
+		return $this->holdInPass(function () use ($types): array {
+			$unread = [];
+			foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB', 'IPTC'] as $carrier) {
+				$getter = 'get' . $carrier;
+				// The packet is only read here, and is read as it is kept rather than copied.
+				$value = match (true) {
+					$carrier === 'XMP' => $this->readXmp(),
+					method_exists($this, $getter) => call_user_func([$this, $getter]),
+					default => null,
+				};
+				if ($value instanceof IPrivacyScrubbable) {
+					foreach ($value->getUnreadData($types) as $name => $what) {
+						// The record set inside a resource block is the file's IPTC, under one name.
+						$unread[str_starts_with($name, 'IPTC ') ? $name : "$carrier $name"] = $what;
+					}
 				}
 			}
-		}
-		foreach ($this->findFurtherCarriers() as [$name, $carrier]) {
-			foreach ($carrier->getUnreadData($types) as $inner => $what) {
-				$unread["$name: $inner"] = $what;
+			foreach ($this->findFurtherCarriers() as [$name, $carrier]) {
+				foreach ($carrier->getUnreadData($types) as $inner => $what) {
+					$unread["$name: $inner"] = $what;
+				}
 			}
-		}
-		foreach ($this->findUnreadPacket() + $this->findUnreadProfile() + $this->findUnreadData() as $name => [$category, $what]) {
-			if ($types & $category) {
-				$unread[$name] = $what;
+			foreach ($this->findUnreadPacket() + $this->findUnreadProfile() + $this->findUnreadData() as $name => [$category, $what]) {
+				if ($types & $category) {
+					$unread[$name] = $what;
+				}
 			}
-		}
-		return $unread;
+			return $unread;
+		});
 	}
 
 	/**
@@ -1664,7 +2020,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * are of it, with the means of removing them all.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the
 	 *   {@see TPrivacyCategory::Unread} flag it falls under, what it is and how much, and
-	 *   a function that removes it.
+	 *   a function that removes it, given the flags of the scrub, which answers
+	 *   {@see RemovedAlready} where another has removed it already, and is then not
+	 *   counted.
 	 */
 	protected function findUnreadData(): array
 	{

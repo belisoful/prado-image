@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
@@ -162,6 +163,23 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		foreach ([0x03FA, 0x03FD, 0x0413] as $id) {
 			self::assertFalse(TOpenIRB::known($id));
 		}
+	}
+
+	public function testAResourceThatRepeatsAnIdIsJudgedAsTheResourceItIs()
+	{
+		// Reported only as a repeat, the second resource of an id the scrub of unknown
+		// blocks removed was left, and became the first of its id for the next scrub to
+		// remove: a scrub that removes something the second time is not the same scrub.
+		$resource = static fn (int $id, string $data): string => '8BIM' . pack('n', $id) . "\0\0" . pack('N', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+		$block = $resource(TPhotoshopResource::JpegQuality, 'SECRET-first') . $resource(TPhotoshopResource::JpegQuality, 'SECRET-second')
+			. $resource(0x2000, 'SECRET-third') . $resource(0x2000, 'SECRET-fourth') . $resource(TPhotoshopResource::Url, 'a') . $resource(TPhotoshopResource::Url, 'b');
+		$irb = TPhotoshopIRB::parse($block);
+		self::assertSame(['resources that repeat an id', 'resources with no known purpose', 'resources holding more than they are defined to'], array_keys($irb->getUnreadData()));
+		self::assertStringStartsWith('2 of them', $irb->getUnreadData()['resources holding more than they are defined to']);
+		self::assertSame(2, $irb->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertStringNotContainsString('SECRET', $irb->toBinary());
+		self::assertSame(0, $irb->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(['a', 'b'], array_map(static fn (TPhotoshopResource $each): string => $each->getData(), $irb->getResources()));
 	}
 
 	public function testTheCopyOfTheColorProfileLosesItsTextByCategory()
@@ -327,6 +345,21 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $file->getUnreadData());
 	}
 
+	public function testTheBytesBetweenRemovedResourcesAreGatheredOnce()
+	{
+		// Added to the bytes of the resource before them one removal at a time, they were
+		// copied for every removal: 12,000 resources with 700 bytes after each took four
+		// seconds to scrub.  The bytes of every resource removed are added once to each
+		// that takes any.
+		$resource = static fn (int $id, string $data): string => '8BIM' . pack('n', $id) . "\0\0" . pack('N', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+		$count = 6000;
+		$irb = TGapCountingIRB::parse('lead' . str_repeat($resource(0x2000, '') . str_repeat('g', 700), $count) . $resource(TPhotoshopResource::GlobalAngle, pack('N', 30)));
+		$irb->removeResource(0x2000);
+		self::assertSame([1, 4 + 700 * $count, 1], [$irb->gapWrites, $irb->getLooseLength(), count($irb)]);
+		$irb->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		self::assertSame([0, [TPhotoshopResource::GlobalAngle]], [$irb->getLooseLength(), array_map(static fn (TPhotoshopResource $kept): int => $kept->getId(), iterator_to_array($irb))]);
+	}
+
 	private function jpegBytes(int $w = 24, int $h = 16): string
 	{
 		$im = imagecreatetruecolor($w, $h);
@@ -409,6 +442,21 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		self::assertSame('', $resource->getName());
 		$this->expectException(\Prado\Exceptions\TInvalidDataValueException::class);
 		new TPhotoshopResource(0x0BB7, 'data', $name . 'n');
+	}
+
+	public function testAResourceIdPastSixteenBitsIsRefused()
+	{
+		// A block states an id in two bytes: one past them was cut to its last two and
+		// written as another resource, 0x10404 as the IPTC record set.
+		foreach ([0x10404, -1] as $id) {
+			try {
+				new TPhotoshopResource($id, 'x');
+				self::fail("$id is refused");
+			} catch (TInvalidDataValueException $refused) {
+				self::assertSame('photoshopresource_id_invalid', $refused->getErrorCode());
+			}
+		}
+		self::assertSame([0, TPhotoshopIRB::MaxResourceId], [(new TPhotoshopResource(0))->getId(), (new TPhotoshopResource(0xFFFF))->getId()]);
 	}
 
 	public function testGetIptcAnswersNullForAnUnparsableResource()
@@ -622,5 +670,17 @@ class TOpenIRB extends TPhotoshopIRB
 	{
 		$this->setResource(new TPhotoshopResource($id, $data));
 		return $this;
+	}
+}
+
+/** A resource block that counts how often the bytes no resource owns are added to. */
+class TGapCountingIRB extends TPhotoshopIRB
+{
+	public int $gapWrites = 0;
+
+	protected function appendGaps(?TPhotoshopResource $resource, array $gaps): void
+	{
+		$this->gapWrites++;
+		parent::appendGaps($resource, $gaps);
 	}
 }

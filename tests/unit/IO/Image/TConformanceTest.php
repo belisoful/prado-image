@@ -461,6 +461,30 @@ class TConformanceTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $jpeg->conform(TConformanceCategory::All), 'advice is not something to correct');
 	}
 
+	public function testTheDigestIsReportedOnlyWhileTheExtendedPacketIsWrittenAsRead()
+	{
+		// The advice is about the segments the packet is written in.  Once the packet is
+		// taken out or replaced, they are not written, and the report still named them.
+		$xmp = TXMP::blank();
+		$xmp->setProperty(TXMP::NS_DC, 'title', 'Extended');
+		$text = $xmp->toPacketText(false);
+		$main = TXMP::blank();
+		$main->setProperty(TXMP::NS_NOTE, 'HasExtendedXMP', str_repeat('A', 32));
+		$segment = static fn (string $payload): string => "\xFF\xE1" . pack('n', strlen($payload) + 2) . $payload;
+		$jpeg = $this->jpegBytes();
+		$file = substr($jpeg, 0, 2) . $segment(TJPEG::XMP_IDENTIFIER . $main->toPacketText(false))
+			. $segment(TJPEG::XMP_EXTENSION_IDENTIFIER . str_repeat('A', 32) . pack('N', strlen($text)) . pack('N', 0) . $text) . substr($jpeg, 2);
+		$reports = [];
+		foreach (['as read' => null, 'taken out' => '', 'replaced' => $text] as $what => $packet) {
+			$image = TJPEG::fromString($file);
+			if ($packet !== null) {
+				$image->setXmpText($packet === '' ? null : $packet);
+			}
+			$reports[$what] = array_keys($image->validate());
+		}
+		self::assertSame(['as read' => ['XMP xmpNote:HasExtendedXMP'], 'taken out' => [], 'replaced' => []], $reports);
+	}
+
 	// ---- an independent reading of the same specifications ----
 
 	/**

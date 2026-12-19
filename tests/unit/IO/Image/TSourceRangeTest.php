@@ -121,6 +121,17 @@ class TSourceRangeTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testRunsAddedLaterArePutAmongTheEarlierAsTheyWouldHaveBeenWhole()
+	{
+		// The runs are kept apart once given, so that a slice finds them by halving;
+		// what is kept of a run still goes by where the run began.  Put among them by where
+		// what was kept of them begins, a later run was written over an earlier one.
+		$range = new TSourceRange(TStream::fromString(str_repeat('.', 20)), 0, 20);
+		self::assertSame('AAAAABBBBBBBB.......', $range->withPatches([[0, 'AAAAA'], [3, 'BBBBBBBBBB']])->withPatches([[4, 'CCCCCC']])->read());
+		self::assertSame('AAAA' . str_repeat("\0", 15) . '.', $range->withPatches([[0, 'AAAA'], [-1, 20]])->read(), 'two that begin at one place, in the order given');
+		self::assertSame('AAABBBC...', $range->withPatches([[1, 'AAAAAAA'], [4, 'BBBBBBB']])->slice(5, 10)->withPatches([[3, 'CCCC']])->read(), 'and in a slice, as they began in it');
+	}
+
 	public function testASourceThatWasClosedIsRefusedAsOneThatCannotBeRead()
 	{
 		// A lazily opened file whose source was closed answers with the exception a file

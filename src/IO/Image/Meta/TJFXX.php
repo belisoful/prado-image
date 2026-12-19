@@ -177,11 +177,14 @@ class TJFXX extends TComponent
 	}
 
 	/**
-	 * Sets the thumbnail width.
+	 * Sets the thumbnail width.  A thumbnail held in the segment's own form states it in
+	 * one byte, which {@see toBinary()} holds it to; one stored as a JPEG states its own.
 	 * @param int $value The thumbnail width in pixels.
+	 * @throws TInvalidDataValueException When it is under zero: written, it was another width.
 	 */
 	public function setXThumbnail(int $value): void
 	{
+		self::assertSide('thumbnail width', $value);
 		$this->_xThumbnail = $value;
 	}
 
@@ -195,11 +198,26 @@ class TJFXX extends TComponent
 	}
 
 	/**
-	 * Sets the thumbnail height.
+	 * Refuses a side of a thumbnail under zero.
+	 * @param string $field Which side, for the message.
+	 * @param int $value The number of pixels.
+	 * @throws TInvalidDataValueException When it is under zero.
+	 */
+	private static function assertSide(string $field, int $value): void
+	{
+		if ($value < 0) {
+			throw new TInvalidDataValueException('jfxx_side_negative', $field, $value);
+		}
+	}
+
+	/**
+	 * Sets the thumbnail height, as {@see setXThumbnail()} the width.
 	 * @param int $value The thumbnail height in pixels.
+	 * @throws TInvalidDataValueException When it is under zero.
 	 */
 	public function setYThumbnail(int $value): void
 	{
+		self::assertSide('thumbnail height', $value);
 		$this->_yThumbnail = $value;
 	}
 
@@ -213,11 +231,17 @@ class TJFXX extends TComponent
 	}
 
 	/**
-	 * Sets the RGB palette of a palette thumbnail.
+	 * Sets the RGB palette of a palette thumbnail.  The segment holds 256 colors, and a
+	 * shorter palette is written with black after it.
 	 * @param ?string $value The palette bytes, or null.
+	 * @throws TInvalidDataValueException When it is longer than 256 colors: written, the
+	 *   bytes past them were read as the pixels.
 	 */
 	public function setPalette(?string $value): void
 	{
+		if ($value !== null && strlen($value) > self::PALETTE_SIZE) {
+			throw new TInvalidDataValueException('jfxx_palette_too_long', self::PALETTE_SIZE, strlen($value));
+		}
 		$this->_palette = $value;
 	}
 

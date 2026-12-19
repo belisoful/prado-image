@@ -264,11 +264,29 @@ class TTIFF extends TImageFile
 	 * pinned at its offset (a maker note) keeps its pin, so internal absolute pointers
 	 * that address it from the TIFF header stay valid.
 	 *
+	 * A TIFF made from a picture ({@see fromImage()}) and given no metadata yet takes the
+	 * byte order of the first EXIF it is given, since what it holds then is the given
+	 * fields and they are in that order -- text in UTF-16 and a maker note among them,
+	 * which written in the other read as other characters and as a note of nothing.  A
+	 * file that was read keeps its own order.
+	 *
 	 * Passing the live document ({@see getEXIF()}) changes nothing, since it was edited in
 	 * place; passing null leaves only the image tags and the resolution.
+	 *
+	 * A directory the given fields name more than once -- an Exif directory that is a GPS
+	 * directory as well -- is copied once, and the copies name the one copy.  The fields a
+	 * lazy read left in its source are held once they are copied, all of them: where they
+	 * are together longer than may be read whole ({@see TTIFFTag::fitsReadWhole()}), the
+	 * merge is refused before anything is changed.  Begun, it had removed the image's
+	 * fields when it came to one it could not read, and copies of values each within the
+	 * ceiling were held past the memory limit.  A TIFF opened lazily counts what its fields
+	 * hold ({@see TTIFFDocument::holdValue()}), and the copies are counted with what it
+	 * keeps: checked alone, they were held beside it whatever it held.
 	 * @param ?TEXIF $exif The EXIF metadata, or null to remove it.
 	 * @throws TIOException When the merged directory would hold more fields than a
-	 *   directory can ({@see TTIFFIfd::MaxEntries}), before anything is changed.
+	 *   directory can ({@see TTIFFIfd::MaxEntries}), or the values the copy would hold are
+	 *   with what the TIFF holds beside them more than may be read whole, before anything
+	 *   is changed.
 	 */
 	public function setEXIF(?TEXIF $exif): void
 	{
@@ -290,6 +308,15 @@ class TTIFF extends TImageFile
 			if (count(array_unique([...$merged, ...$given])) > $ifd0::MaxEntries) {
 				throw new TIOException('tiff_exif_too_many_fields', $ifd0::MaxEntries);
 			}
+			// A scanned file holds the copies beside what it keeps; another holds what the
+			// copies read out of a source.
+			$scanned = $target->getTiff()->getIsScanned();
+			$held = $scanned ? $target->getTiff()->getHeldWithout(array_diff_key($ifd0->getTags(), array_flip($kept))) : 0;
+			$unread = static::findUnreadField(array_diff_key($exif->getIfd0()->getTags(), array_flip(self::ImageTags)), $held, $scanned);
+			if ($unread !== null) {
+				[$tag, $before] = $unread;
+				throw new TIOException('tiff_exif_field_unread', $tag->getId(), $tag->getCount() * TTIFFDataType::getSize($tag->getType()), $before);
+			}
 		}
 		$this->_exif = $target;
 		foreach (array_keys($ifd0->getTags()) as $id) {
@@ -300,33 +327,83 @@ class TTIFF extends TImageFile
 		if ($exif === null) {
 			return;
 		}
+		$document = $target->getTiff();
+		if (!$document->getIsByteOrderFixed()) {
+			$document->setIsBigEndian($exif->getTiff()->getIsBigEndian());
+			$document->setIsByteOrderFixed(true);
+		}
+		$copies = [];
 		foreach ($exif->getIfd0()->getTags() as $id => $tag) {
 			if (!in_array($id, self::ImageTags, true)) {
-				$ifd0->setTag(self::copyTag($tag));
+				$ifd0->setTag(self::copyTag($tag, $copies));
 			}
 		}
+		$document->settleHeld();   // the directories of the fields that went, let go
 	}
 
 	/**
-	 * Copies a tag and, recursively, its sub-IFD, so the copy is laid out on its own and
-	 * an edit to it leaves the original unchanged.
+	 * Finds the field among those given, and those of the directories they name, at which
+	 * what a copy would hold comes, beside what the TIFF holds, to more than may be read
+	 * whole ({@see TTIFFTag::fitsReadWhole()}): the values a lazy read left in the source,
+	 * which a copy reads, and for a scanned TIFF, which counts what its fields hold, every
+	 * value the copies hold.  Each directory is gone through once, however many fields
+	 * name it, as it is copied once.
+	 * @param TTIFFTag[] $tags The fields.
+	 * @param int $held What the TIFF holds beside the copies.
+	 * @param bool $all Whether the values held are counted as well as those left in the source.
+	 * @return ?array{0: TTIFFTag, 1: int} The field and the bytes held beside it, or null
+	 *   where the copy may hold every one.
+	 */
+	protected static function findUnreadField(array $tags, int $held, bool $all): ?array
+	{
+		$seen = [];
+		$pending = [$tags];
+		while (($fields = array_pop($pending)) !== null) {
+			foreach ($fields as $tag) {
+				$length = $tag->getDeferredValue()?->getLength() ?? ($all ? $tag->getHeldBytes() : 0);
+				if (!static::TagClass::fitsReadWhole($held + $length)) {
+					return [$tag, $held];
+				}
+				$held += $length;
+				foreach ($tag->getNamedIfds() as $ifd) {
+					if (!isset($seen[spl_object_id($ifd)])) {
+						$seen[spl_object_id($ifd)] = true;
+						$pending[] = $ifd->getTags();
+					}
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Copies a tag and the directories it names, and theirs, so the copy is laid out on
+	 * its own and an edit to it leaves the original unchanged.  A directory is copied
+	 * once in a merge ({@see setEXIF()}): a field that names one already copied names the
+	 * copy, so a directory two fields share is shared by their copies, and none is lost
+	 * when the field that held it is not among them.
 	 * @param TTIFFTag $tag The tag.
+	 * @param array<int, TTIFFIfd> &$copies The directories copied so far in the merge, by
+	 *   the object id of the directory each was copied from.
 	 * @return TTIFFTag The copy.
 	 */
-	protected static function copyTag(TTIFFTag $tag): TTIFFTag
+	protected static function copyTag(TTIFFTag $tag, array &$copies): TTIFFTag
 	{
 		$copy = new (static::TagClass)($tag->getId(), $tag->getType(), $tag->getValues());
 		$copy->setOffset($tag->getOffset());
 		$copy->setPreserveOffset($tag->getPreserveOffset());
-		$children = [];
-		foreach ($tag->getSubIfds() as $sub) {
-			$ifd = new (static::IfdClass)();
-			foreach ($sub->getTags() as $subTag) {
-				$ifd->setTag(self::copyTag($subTag));
+		$named = [];
+		foreach ($tag->getNamedIfds() as $sub) {
+			$id = spl_object_id($sub);
+			if (!isset($copies[$id])) {
+				$copies[$id] = new (static::IfdClass)();
+				foreach ($sub->getTags() as $subTag) {
+					$copies[$id]->setTag(self::copyTag($subTag, $copies));
+				}
 			}
-			$children[] = $ifd;
+			$named[] = $copies[$id];
 		}
-		$copy->setSubIfds($children);
+		$copy->setSubIfds($named);
 		return $copy;
 	}
 
@@ -442,7 +519,7 @@ class TTIFF extends TImageFile
 		if ($this->_exif === null || $bytes === '' || $this->_exif->getTiff()->getDropsUnowned()) {
 			return null;   // bytes no field owns were asked to go, and the bytes as read hold them
 		}
-		return static::ExifClass::fromTiffString($bytes)->toBinary();
+		return static::ExifClass::fromTiffString($bytes, true)->toBinary();
 	}
 
 	/**
@@ -450,7 +527,7 @@ class TTIFF extends TImageFile
 	 */
 	protected function parse(): void
 	{
-		$this->_exif = static::ExifClass::fromTiffString($this->getBytesDirect());
+		$this->_exif = static::ExifClass::fromTiffString($this->getBytesDirect(), true);
 		$this->readMetadataFromExif();
 	}
 
@@ -475,7 +552,7 @@ class TTIFF extends TImageFile
 				$stream->seek(0);
 			}
 			$image = Prado::createComponent(static::class);
-			$image->_exif = static::ExifClass::scanStream($stream, true);   // capture strips as deferred ranges
+			$image->_exif = static::ExifClass::scanStream($stream, true, true);   // capture strips as deferred ranges
 			$image->readMetadataFromExif();
 			return $image;
 		});
@@ -495,7 +572,7 @@ class TTIFF extends TImageFile
 		$this->setIptcDirect($this->_exif->getIPTC() ?? $this->_exif->getIRB()?->getIPTC());
 		$this->_iptcBytes = $this->getIptcDirect()?->toBinary(null, false);
 		$icc = $ifd0->getTag(self::ICCTag);
-		if ($icc !== null && ($bytes = $icc->getBytes()) !== '') {
+		if ($icc !== null && $icc->canBeRead() && ($bytes = $icc->getBytes()) !== '') {
 			$this->setICCProfileDirect($bytes);   // a tag stored as rationals or floats holds no profile
 		}
 		$this->_iccBytes = $this->getICCProfileDirect();
@@ -547,6 +624,9 @@ class TTIFF extends TImageFile
 		$tiff->_exif = $exif;
 		$tiff->encodeImage($image, $compression);
 		$tiff->load($tiff->compose());
+		// What it holds is the picture, in 8-bit or 1-bit samples, which no byte order
+		// changes: the order is the first metadata's it is given ({@see setEXIF()}).
+		$tiff->_exif?->getTiff()->setIsByteOrderFixed(false);
 		return $tiff;
 	}
 
@@ -652,16 +732,19 @@ class TTIFF extends TImageFile
 			$ifd0->removeTag($id);
 		}
 
-		$x = $ifd0->getTag(282)?->getValues();
-		$y = $ifd0->getTag(283)?->getValues();
+		// A single axis stated is copied to the other as it is, in the type it is stored in:
+		// given to a field of another type, a resolution stored signed was refused when the
+		// raster had already been replaced.
+		$x = $ifd0->getTag(282);
+		$y = $ifd0->getTag(283);
 		if (($x ?? $y) === null) {
 			$ifd0->setTagValues(296, TTIFFDataType::UShort, [2]);   // inches
 		}
 		if ($x === null) {
-			$ifd0->setTagValues(282, TTIFFDataType::URational, $y ?? [[72, 1]]);
+			$ifd0->setTagValues(282, $y?->getType() ?? TTIFFDataType::URational, $y?->getValues() ?? [[72, 1]]);
 		}
 		if ($y === null) {
-			$ifd0->setTagValues(283, TTIFFDataType::URational, $x ?? [[72, 1]]);
+			$ifd0->setTagValues(283, $x?->getType() ?? TTIFFDataType::URational, $x?->getValues() ?? [[72, 1]]);
 		}
 	}
 
@@ -730,8 +813,9 @@ class TTIFF extends TImageFile
 	 * none with its bytes: a file may have a page for every few dozen of its bytes, and a
 	 * row and a copy for each cost many times the file.  The fields past those are
 	 * counted, reported and removed by {@see findUnreadData()} without a row for any.
-	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure}> The fields, as
-	 *   {@see TImageFile::findFurtherCopies()} gives them.
+	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure, 3: ?int}> The fields,
+	 *   as {@see TImageFile::findFurtherCopies()} gives them, and the length of one too
+	 *   long to be read whole ({@see TEXIF::getPageCarriers()}).
 	 */
 	protected function findFurtherCopies(): array
 	{
@@ -786,7 +870,7 @@ class TTIFF extends TImageFile
 		foreach ($this->_exif?->getProfileFields(static::MaxFurtherCopies) ?? [] as [$directory, $tag, $held, $read]) {
 			if (!$read) {
 				$past[] = [$directory, $tag];
-				$bytes += strlen($held);
+				$bytes += $tag->getCount() * TTIFFDataType::getSize($tag->getType());   // one too long to be read is held as none
 			}
 		}
 		if ($past !== []) {
@@ -835,6 +919,7 @@ class TTIFF extends TImageFile
 		$this->syncIcc();
 		$ifd0 = $exif->getIfd0();
 		$fields = [
+			'XMP field not read' => [TEXIF::XmpTag, static fn (): bool => $exif->getXmpText() === null],
 			'IPTC field not read' => [TEXIF::IptcTag, static fn (): bool => $exif->getIPTC() === null],
 			'Photoshop field not read' => [TEXIF::IrbTag, static fn (): bool => $exif->getIRB() === null],
 			'ICC profile field not read' => [self::ICCTag, fn (): bool => $this->getICCProfileDirect() === null],
@@ -845,7 +930,7 @@ class TTIFF extends TImageFile
 			if ($tag !== null && $unread()) {
 				$found[$name] = [
 					TPrivacyCategory::UnreadCarrier,
-					sprintf('%d bytes that do not read as what the field is for', $tag->getCount() * TTIFFDataType::getSize($tag->getType())),
+					sprintf($tag->canBeRead() ? '%d bytes that do not read as what the field is for' : '%d bytes, more than may be read whole', $tag->getCount() * TTIFFDataType::getSize($tag->getType())),
 					static fn () => $ifd0->removeTag($id),
 				];
 			}
@@ -863,9 +948,9 @@ class TTIFF extends TImageFile
 		}
 		$pages = [];
 		$read = $this->findReadCopies();
-		foreach ($this->findFurtherCopies() as $place => [$kind, $bytes, $write]) {
+		foreach ($this->findFurtherCopies() as $place => [$kind, $bytes, $write, $length]) {
 			if (!isset($read[$place])) {
-				$pages[$kind][] = [strlen($bytes()), $write];
+				$pages[$kind][] = [$length ?? strlen($bytes()), $write];
 			}
 		}
 		foreach ($pages as $kind => $unread) {
@@ -880,38 +965,52 @@ class TTIFF extends TImageFile
 			];
 		}
 		if ($this->_asked === null || ($this->_asked & TPrivacyCategory::UnknownBlock)) {
-			[$slack, $blocks, $bytes, $segments, $count, $length] = $this->measureImageData();
-			if ($slack !== []) {
-				$found['bytes after the image data'] = [
-					TPrivacyCategory::UnknownBlock,
-					self::describeUnread($blocks, 'block', $bytes, 'what a strip or a tile holds after the last byte its rows are decoded from'),
-					function () use ($slack): void {
-						foreach ($slack as [$tag, $lengths, $ifd]) {
-							$held = $tag->getExternalData();
-							foreach ($lengths as $index => $length) {
-								$held[$index] = static::RasterClass::cutBlock($ifd, $held[$index], $length);
-							}
-							$tag->setExternalData($held);
+			$found += $this->findImageDataFindings();
+		}
+		return $found;
+	}
+
+	/**
+	 * Measures the image data ({@see measureImageData()}) and says what of it is unread:
+	 * the bytes after the picture data of a strip or a tile, and the segments of a JPEG
+	 * stream that are not the picture's.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> What was found, by
+	 *   name, as {@see findUnreadData()} lists it.
+	 */
+	protected function findImageDataFindings(): array
+	{
+		$found = [];
+		[$slack, $blocks, $bytes, $segments, $count, $length] = $this->measureImageData();
+		if ($slack !== []) {
+			$found['bytes after the image data'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread($blocks, 'block', $bytes, 'what a strip or a tile holds after the last byte its rows are decoded from'),
+				function () use ($slack): void {
+					foreach ($slack as [$tag, $lengths, $ifd]) {
+						$held = $tag->getExternalData();
+						foreach ($lengths as $index => $length) {
+							$held[$index] = static::RasterClass::cutBlock($ifd, $held[$index], $length);
 						}
-					},
-				];
-			}
-			// Cut once the bytes past each stream are, which leaves every segment where it was found.
-			if ($segments !== []) {
-				$found['JPEG segments in image data'] = [
-					TPrivacyCategory::UnknownBlock,
-					self::describeUnread($count, 'segment', $length, 'application segments and comments a JPEG-coded strip or tile holds, which no reader of the picture reads'),
-					static function () use ($segments): void {
-						foreach ($segments as [$tag, $spans]) {
-							$held = $tag->getExternalData();
-							foreach ($spans as $index => $cuts) {
-								$held[$index] = static::RasterClass::cutSegments($held[$index], $cuts);
-							}
-							$tag->setExternalData($held);
+						$tag->setExternalData($held);
+					}
+				},
+			];
+		}
+		// Cut once the bytes past each stream are, which leaves every segment where it was found.
+		if ($segments !== []) {
+			$found['JPEG segments in image data'] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread($count, 'segment', $length, 'application segments and comments a JPEG-coded strip or tile holds, which no reader of the picture reads'),
+				static function () use ($segments): void {
+					foreach ($segments as [$tag, $spans]) {
+						$held = $tag->getExternalData();
+						foreach ($spans as $index => $cuts) {
+							$held[$index] = static::RasterClass::cutSegments($held[$index], $cuts);
 						}
-					},
-				];
-			}
+						$tag->setExternalData($held);
+					}
+				},
+			];
 		}
 		return $found;
 	}
@@ -985,14 +1084,67 @@ class TTIFF extends TImageFile
 	 * Removes identifying information from the whole file ({@see TImageFile::clearPrivateData()}).
 	 * The flags are noted for as long as the scrub lasts, so that it does only the work
 	 * they ask for: the image data is measured only for {@see TPrivacyCategory::UnknownBlock}.
+	 *
+	 * A scrub of a lazily read file that is refused part of the way through leaves the
+	 * file as it was ({@see TTIFFDocument::keepChanges()}): refused at the third page for a
+	 * packet it had no room to hold, it had cleaned the first two, and a file written
+	 * then held one author in four.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
+	 * @throws TIOException When the document has no room to hold what the
+	 *   scrub cleans, once the file is as it was.
 	 * @return int The number of fields, records, resources and directories removed.
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
+		return TTIFFDocument::keepChanges(function () use ($types): int {
+			if (TTIFFDocument::keeps($this)) {
+				TTIFFDocument::kept($this->keptState());
+			}
+			$this->_exif?->keepState();
+			return $this->clearFilePrivateData($types);
+		}, $this->_exif?->getTiff()->getIsScanned() === true);
+	}
+
+	/**
+	 * Returns what puts the file's own state back as it is now
+	 * ({@see TImageFile::keptState()}): the sets it was read with, what a scrub has noted.
+	 * @return \Closure What puts it back.
+	 */
+	protected function keptState(): \Closure
+	{
+		$parent = parent::keptState();
+		$state = get_object_vars($this);
+		return function () use ($parent, $state): void {
+			$parent();
+			foreach ($state as $name => $value) {
+				$this->$name = $value;
+			}
+		};
+	}
+
+	/**
+	 * Removes identifying information from the whole file ({@see clearPrivateData()}),
+	 * which undoes it where it throws.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @return int The number of fields, records, resources and directories removed.
+	 */
+	protected function clearFilePrivateData(int $types): int
+	{
 		$this->_asked = $types;
+		$this->takeUnmeasured();
 		try {
-			return parent::clearPrivateData($types);
+			$removed = parent::clearPrivateData($types);
+			// A field the scrub removed or corrected can be what kept a block from being
+			// measured -- a sample format in a type it does not take -- and the bytes after
+			// its picture data were then found by the next scrub: a block the measuring
+			// passed over is measured again, as the fields are now.
+			if (($types & TPrivacyCategory::UnknownBlock) && $this->takeUnmeasured()[0] > 0) {
+				foreach ($this->findImageDataFindings() as [, , $remove]) {
+					$remove();
+					$removed++;
+				}
+			}
+			return $removed;
 		} finally {
 			$this->_asked = null;
 		}

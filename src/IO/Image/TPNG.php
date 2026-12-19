@@ -165,8 +165,9 @@ class TPNG extends TImageFile
 	 * @var array<string, int> The most bytes each chunk that is kept as the picture's is
 	 *   defined to have.  What it holds up to there is numbers, and any number is one the
 	 *   picture may have; what it holds past there is defined by nobody, and a chunk is not
-	 *   kept whole for the sake of its type.  The palette and the three chunks that go by
-	 *   it have the lengths of the largest palette.
+	 *   kept whole for the sake of its type.  The palette, the three chunks that go by it
+	 *   and the significant bits have the lengths of the largest picture here: a file is
+	 *   held to the lengths its own header and palette give them ({@see lengthsOf()}).
 	 */
 	protected const ChunkLengths = [
 		TPNGChunkType::Header => 13, TPNGChunkType::End => 0, TPNGChunkType::Palette => 768,
@@ -343,6 +344,7 @@ class TPNG extends TImageFile
 	 *   chunks (PLTE, tRNS, bKGD, hIST, sBIT, sPLT), which belong to the old raster.
 	 */
 	public const CarriedChunks = [
+		TPNGChunkType::CodingIndependentCodePoints, TPNGChunkType::MasteringDisplayColorVolume, TPNGChunkType::ContentLightLevel,
 		TPNGChunkType::Chromaticities, TPNGChunkType::Gamma, TPNGChunkType::ICCProfile, TPNGChunkType::StandardRgb, TPNGChunkType::PhysicalDimensions, TPNGChunkType::ModificationTime, TPNGChunkType::Exif, TPNGChunkType::Text, TPNGChunkType::CompressedText, TPNGChunkType::InternationalText,
 	];
 
@@ -365,6 +367,17 @@ class TPNG extends TImageFile
 	private array $_facts = [];
 
 	/**
+	 * @var array<int, int> The length of the bytes held in {@see $_facts} for each chunk
+	 *   that holds any ({@see hold()}), kept beside them so that what is held is known
+	 *   without going through what is known of every chunk: gone through for each chunk
+	 *   decoded, a file of 24,000 small chunks held a report for ten seconds.
+	 */
+	private array $_holding = [];
+
+	/** @var int The bytes held in {@see $_facts} together: the sum of {@see $_holding}. */
+	private int $_heldValues = 0;
+
+	/**
 	 * @var ?array{0: array<int, mixed>, 1: array{0: array<int, int>, 1: ?string}} Where the
 	 *   image data ends, as it was last measured, with the chunks it was measured from.
 	 */
@@ -381,6 +394,13 @@ class TPNG extends TImageFile
 
 	/** @var bool Whether a scrub is in hand, whose carriers are written back where they lay. */
 	private bool $_cleaning = false;
+
+	/**
+	 * @var ?array{XMP: ?TImageChunk, Exif: ?TImageChunk} The chunks a scrub reads the packet
+	 *   and the Exif block from, decided once before the first carrier is written back
+	 *   ({@see findFurtherCarriers()}), or null outside a scrub.
+	 */
+	private ?array $_pinned = null;
 
 	/**
 	 * Returns the format name.
@@ -789,8 +809,7 @@ class TPNG extends TImageFile
 		$chunk = null;
 		if ($exif !== null) {
 			$exif->setSignature('');   // the chunk holds no segment signature
-			$data = $exif->toBinary();
-			$chunk = new (static::ChunkClass)(TPNGChunkType::Exif, strlen($data), 0, $data);
+			$chunk = $this->exifChunk($exif->toBinary());
 		}
 		if ($this->_cleaning && $chunk !== null) {
 			$place = $this->findPlaces()['Exif'];
@@ -962,21 +981,35 @@ class TPNG extends TImageFile
 	 * {@see IptcKeyword} block is dropped so the two cannot disagree, once the chunk that
 	 * takes its place is made: a write that is refused leaves both as they were.
 	 *
-	 * The set is written where it is read from.  In a file with no {@see IrbKeyword}
-	 * chunk, the {@see IptcKeyword} profile it was read from is written back in the form
-	 * it had: the resource block that holds the set, as ImageMagick and ExifTool write
-	 * one, or the set as it is.  A set with nothing in it, in a file with no resource
-	 * block to hold it, is removed as null is.
+	 * The set is written where it is read from.  Where the {@see IrbKeyword} chunk holds
+	 * no set -- or the file has none -- the {@see IptcKeyword} profile it was read from is
+	 * written back in the form it had: the resource block that holds the set, as
+	 * ImageMagick and ExifTool write one, or the set as it is.  ImageMagick writes a file
+	 * with both when it is given both profiles, and the set put into the block instead
+	 * left the profile it was read from as it was, in a scrub, which writes only that one
+	 * chunk.  A set with nothing in it, in a file with no resource block to hold it, is
+	 * removed as null is, and so is one read from a profile that holds a bare set.
 	 * @param ?TIPTC $iptc The IPTC record set, or null to drop it.
 	 * @throws TIOException When the chunk is to be deflated and ext-zlib is not loaded.
 	 */
 	public function setIPTC(?TIPTC $iptc): void
 	{
 		$first = $this->findFirst();
-		if ($iptc !== null && !isset($first[self::IrbKeyword]) && isset($first[self::IptcKeyword]) && $this->iptcKind($this->_chunks[$first[self::IptcKeyword]]) === 'IPTC') {
-			$bytes = $iptc->toBinary(null, false);   // the datasets, with no resource block about them
+		// Read from the profile wherever the resource block holds no set, as getIPTC() reads it.
+		$profile = isset($first[self::IptcKeyword]) && !$this->hasIptcInBlock($first) ? $this->_chunks[$first[self::IptcKeyword]] : null;
+		if ($profile !== null && $this->iptcKind($profile) === 'IPTC') {
+			$bytes = $iptc?->toBinary(null, false) ?? '';   // the datasets, with no resource block about them
 			if ($bytes !== '') {
 				$this->writeIptcProfile($bytes);
+				return;
+			}
+			if (isset($first[self::IrbKeyword])) {
+				// The block holds no set to remove, and stays as it is.
+				if ($this->_cleaning) {
+					$this->swapChunk($profile, null);
+				} else {
+					$this->removeTextChunk(self::IptcKeyword);
+				}
 				return;
 			}
 		}
@@ -1067,25 +1100,38 @@ class TPNG extends TImageFile
 	/**
 	 * Removes the raw profiles and the chunks of another tool's form that hold a kind of
 	 * carrier, so that a file whose carrier is written holds no other copy to disagree
-	 * with it.
+	 * with it.  Each chunk is asked what it holds: an `APP1` profile holds either kind, and
+	 * told by the first of its keyword, a packet written removed the Exif block that stood
+	 * in the profile after it, and the packet stayed that stood after an Exif block.  The
+	 * profiles are decoded to be told apart in the order they stand, up to one
+	 * {@see getMaxInflatedSize() inflation ceiling} for all of them; a profile past that,
+	 * of a kind not known by then, is left, a copy beside the carrier that a scrub
+	 * cleans where it lies.
 	 * @param string $kind `Exif` or `XMP`.
 	 */
 	protected function removeCarrierProfiles(string $kind): void
 	{
-		$first = $this->findFirst();
-		$keywords = [];
-		foreach (array_intersect_key($first, self::CarrierProfiles) as $keyword => $place) {
-			if ($this->profileKind($this->_chunks[$place]) === $kind) {
-				$keywords[] = $keyword;
+		$spent = 0;
+		$pool = static::getMaxInflatedSize();
+		$kept = [];
+		foreach ($this->_chunks as $chunk) {
+			$key = (string) self::carrierKey($chunk);
+			if (str_starts_with($key, "\0")) {
+				$held = self::OtherCarrierChunks[substr($key, 1)];
+			} elseif (!isset(self::CarrierProfiles[$key])) {
+				$held = null;
+			} elseif (isset($this->_facts[$this->touch($chunk)]['carrier'])) {
+				$held = $this->profileKind($chunk);
+			} elseif ($spent <= $pool) {
+				$held = $this->profileKind($chunk, false);
+				$spent += $this->_facts[spl_object_id($chunk)]['inflated'];
+			} else {
+				$held = null;   // not told apart within the ceiling
+			}
+			if ($held !== $kind) {
+				$kept[] = $chunk;
 			}
 		}
-		foreach ($keywords as $keyword) {
-			$this->removeTextChunk($keyword);
-		}
-		$kept = array_values(array_filter($this->_chunks, static function (TImageChunk $c) use ($kind): bool {
-			$key = (string) self::carrierKey($c);
-			return !str_starts_with($key, "\0") || self::OtherCarrierChunks[substr($key, 1)] !== $kind;
-		}));
 		if (count($kept) < count($this->_chunks)) {
 			$this->_chunks = $kept;
 			$this->forgetFacts();
@@ -1325,6 +1371,7 @@ class TPNG extends TImageFile
 		$id = spl_object_id($chunk);
 		$of = [$chunk->getType(), $chunk->getDeferredRange() ?? $chunk->getData(), static::getMaxInflatedSize()];
 		if (($this->_facts[$id]['of'] ?? null) !== $of) {
+			$this->letGo($id);
 			$this->_facts[$id] = ['of' => $of];
 		}
 		return $id;
@@ -1341,7 +1388,20 @@ class TPNG extends TImageFile
 				$live[spl_object_id($chunk)] = true;
 			}
 			$this->_facts = array_intersect_key($this->_facts, $live);
+			foreach (array_diff_key($this->_holding, $live) as $id => $length) {
+				$this->letGo($id);
+			}
 		}
+	}
+
+	/**
+	 * Takes the bytes held of a chunk out of the count of what is held.
+	 * @param int $id The key of the chunk in {@see $_facts}.
+	 */
+	private function letGo(int $id): void
+	{
+		$this->_heldValues -= $this->_holding[$id] ?? 0;
+		unset($this->_holding[$id], $this->_facts[$id]['value']);
 	}
 
 	/**
@@ -1356,19 +1416,18 @@ class TPNG extends TImageFile
 	 */
 	private function hold(int $id, string $value, bool $evict): void
 	{
-		$held = strlen($value);
-		foreach ($this->_facts as $facts) {
-			$held += strlen($facts['value'] ?? '');
-		}
-		if ($held > static::getMaxInflatedSize()) {
+		$this->letGo($id);
+		if ($this->_heldValues + strlen($value) > static::getMaxInflatedSize()) {
 			if (!$evict) {
 				return;
 			}
-			foreach (array_keys($this->_facts) as $other) {
-				unset($this->_facts[$other]['value']);
+			foreach (array_keys($this->_holding) as $other) {
+				$this->letGo($other);
 			}
 		}
 		$this->_facts[$id]['value'] = $value;
+		$this->_holding[$id] = strlen($value);
+		$this->_heldValues += strlen($value);
 	}
 
 	/**
@@ -1626,7 +1685,31 @@ class TPNG extends TImageFile
 				$exif ??= $place;
 			}
 		}
-		return ['first' => $first, 'XMP' => $xmp, 'Exif' => $exif];
+		$places = ['first' => $first, 'XMP' => $xmp, 'Exif' => $exif];
+		foreach ($this->_pinned ?? [] as $kind => $chunk) {
+			$place = $chunk === null ? false : array_search($chunk, $this->_chunks, true);
+			if ($place !== false) {
+				$places[$kind] = $place;
+			}
+		}
+		return $places;
+	}
+
+	/**
+	 * Decides, for the scrub in hand, which chunks the packet and the Exif block are read
+	 * from: the ones they are read from before any carrier is written back.  An `APP1`
+	 * profile holds either, and only the first of its keyword is read; written back as
+	 * the standard's chunk, the Exif block left a packet behind it the first, which the
+	 * scrub then took for the carrier, cleaned again, and the packet the file was read
+	 * with stayed as it was.  A chunk decided on is the one read for as long as the file
+	 * holds it ({@see findPlaces()}); one written back in its place takes it over
+	 * ({@see swapChunk()}).
+	 */
+	private function pinCarriers(): void
+	{
+		$places = $this->findPlaces();
+		$chunk = fn (?int $place): ?TImageChunk => $place === null ? null : $this->_chunks[$place];
+		$this->_pinned = ['XMP' => $chunk($places['XMP']), 'Exif' => $chunk($places['Exif'])];
 	}
 
 	//
@@ -1651,6 +1734,7 @@ class TPNG extends TImageFile
 		} finally {
 			$this->_asked = null;
 			$this->_cleaning = false;
+			$this->_pinned = null;
 		}
 	}
 
@@ -1817,9 +1901,20 @@ class TPNG extends TImageFile
 	 */
 	protected function findUnreadProfile(): array
 	{
+		$found = [];
+		foreach ($this->findTextProfiles() as $keyword => [$chunk, $parsed]) {
+			// Under the place of the profile, as a copy is reported; the chunk is written
+			// back in the form it had.
+			foreach ($this->findUnknownProfileData($parsed) as $name => [$category, $what]) {
+				$found["$keyword: $name"] = [$category, $what, function () use ($keyword, $chunk, $parsed): void {
+					$parsed->removeUnknownData();
+					$this->writeTextProfile($keyword, $chunk, $parsed);
+				}];
+			}
+		}
 		$chunk = $this->getChunk(TPNGChunkType::ICCProfile);
 		if ($chunk === null) {
-			return [];
+			return $found;
 		}
 		$parsed = $this->colorFacts($chunk)[3];
 		if ($parsed === null) {
@@ -1827,14 +1922,70 @@ class TPNG extends TImageFile
 				TPrivacyCategory::UnreadCarrier,
 				sprintf('%d bytes that do not inflate to a profile', $chunk->getHeldSize()),
 				fn () => $this->swapChunk($chunk, null),
-			]];
+			]] + $found;
 		}
-		$found = $this->findUnknownProfileData($parsed);
-		foreach (array_keys($found) as $name) {
-			$found[$name][2] = function () use ($chunk, $parsed): void {
+		foreach ($this->findUnknownProfileData($parsed) as $name => [$category, $what]) {
+			$found[$name] = [$category, $what, function () use ($chunk, $parsed): void {
 				$parsed->removeUnknownData();
 				$this->writeProfileChunk($chunk, $parsed);
-			};
+			}];
+		}
+		return $found;
+	}
+
+	/**
+	 * Finds the color profiles kept in text, as ImageMagick and ExifTool write one: the
+	 * first chunk of each of the {@see ColorProfileKeywords} that holds a profile that
+	 * reads.  Each is the picture's, as the `iCCP` chunk is, and is held to what a profile
+	 * is and cleaned by category like it, wherever it lies: left alone, the maker and the
+	 * serial number of the device a profile was made for stayed in a file a scrub had
+	 * reported clean.
+	 * @return array<string, array{0: TImageChunk, 1: TICCProfile}> By keyword, the chunk and
+	 *   the profile as it reads.
+	 */
+	private function findTextProfiles(): array
+	{
+		$found = [];
+		foreach (array_intersect_key($this->findFirst(), array_flip(self::ColorProfileKeywords)) as $keyword => $place) {
+			$chunk = $this->_chunks[$place];
+			$parsed = $this->colorFacts($chunk)[3];
+			if ($parsed !== null) {
+				$found[$keyword] = [$chunk, $parsed];
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Writes a color profile kept in text back into the place of the chunk it was read
+	 * from, under its keyword and deflated as it was.  A profile left with no tag
+	 * describes no color, and goes with its chunk.
+	 * @param string $keyword The keyword of the chunk.
+	 * @param TImageChunk $chunk The chunk.
+	 * @param TICCProfile $profile The profile.
+	 */
+	private function writeTextProfile(string $keyword, TImageChunk $chunk, TICCProfile $profile): void
+	{
+		$new = $profile->getTagSignatures() === [] ? null : $this->rawProfileChunk($keyword, self::ProfileNames[$keyword], $profile->toBinary(), $this->carrierFacts($chunk)[1]);
+		$this->swapChunk($chunk, $new);
+	}
+
+	/**
+	 * Reports what the fields of the header of the color profiles say
+	 * ({@see TImageFile::findProfileHeaderFields()}): of the `iCCP` chunk, as `ICC profile`,
+	 * and of each profile kept in text ({@see findTextProfiles()}), under its keyword.
+	 * @param int $types The {@see TPrivacyCategory} flags to report.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any, what each field says.
+	 */
+	protected function findProfileHeaderFields(int $types): array
+	{
+		$found = parent::findProfileHeaderFields($types);
+		foreach ($this->findTextProfiles() as $keyword => [, $parsed]) {
+			$fields = $parsed->getPrivateHeaderFields($types);
+			if ($fields !== []) {
+				$found[$keyword] = $fields;
+			}
 		}
 		return $found;
 	}
@@ -1850,13 +2001,21 @@ class TPNG extends TImageFile
 	 */
 	protected function clearProfilePrivateData(int $types): int
 	{
+		$removed = 0;
+		foreach ($this->findTextProfiles() as $keyword => [$chunk, $parsed]) {
+			$count = $parsed->removePrivateData($types, $this->getClearProfileHeader());
+			if ($count > 0) {
+				$this->writeTextProfile($keyword, $chunk, $parsed);
+				$removed += $count;
+			}
+		}
 		$chunk = $this->getChunk(TPNGChunkType::ICCProfile);
 		$parsed = $chunk === null ? null : $this->colorFacts($chunk)[3];
-		$removed = (int) $parsed?->removePrivateData($types, $this->getClearProfileHeader());
-		if ($removed > 0) {
+		$count = (int) $parsed?->removePrivateData($types, $this->getClearProfileHeader());
+		if ($count > 0) {
 			$this->writeProfileChunk($chunk, $parsed);
 		}
-		return $removed;
+		return $removed + $count;
 	}
 
 	/**
@@ -1982,7 +2141,10 @@ class TPNG extends TImageFile
 		$sorted = ['copies' => [], 'unread' => [], 'beside' => []];
 		$left = static::MaxFurtherCopies;
 		$seen = [];
-		$animated = $this->getIsAnimated();
+		$played = $this->getPlayedFrameCount();
+		$form = $this->getPictureForm();
+		$controls = 0;
+		$reached = false;
 		$sawImage = false;
 		$framed = false;
 		foreach ($this->_chunks as $place => $chunk) {
@@ -2001,6 +2163,10 @@ class TPNG extends TImageFile
 					// profile is the picture's, and is read once.
 					$after = $place > ($first[$keyword] ?? PHP_INT_MAX) && !in_array($keyword, self::ColorProfileKeywords, true);
 					$kind = $after && $left > 0 ? $this->copyKind($chunk, $keyword) : '';
+					// A copy tried and found to read as no carrier is counted as one read: it
+					// was inflated and parsed as much as one that reads, and left uncounted,
+					// every profile of a keyword that reads as neither of its carriers was.
+					$left -= $after && $kind === '' && $left > 0 ? 1 : 0;
 				} elseif ($keyword === self::IrbKeyword) {
 					$kind = $this->readsAsRead($chunk, 'Photoshop') ? null : '';
 				} elseif ($keyword === self::IptcKeyword) {
@@ -2056,20 +2222,23 @@ class TPNG extends TImageFile
 				$sawImage = $sawImage || $type === TPNGChunkType::ImageData;
 				if ($type === TPNGChunkType::FrameControl) {
 					$framed = $sawImage;
+					$reached = $controls++ < $played;
 				}
-				if (in_array($type, [TPNGChunkType::FrameControl, TPNGChunkType::FrameData], true) && (!$animated || ($type === TPNGChunkType::FrameData && !$framed))) {
+				if (in_array($type, [TPNGChunkType::FrameControl, TPNGChunkType::FrameData], true) && (!$reached || ($type === TPNGChunkType::FrameData && !$framed))) {
 					$sorted['unread'][$place] = ['animation chunks no frame reaches', TPrivacyCategory::UnknownBlock, 'frame data and frame controls that no animation a decoder plays holds'];
 					continue;
 				}
-				if (!self::isInForm($chunk)) {
-					$sorted['unread'][$place] = ['chunks not in the form of their type', TPrivacyCategory::UnknownBlock, 'a calibration, a scale or a suggested palette that holds something else'];
+				$lengths = self::lengthsOf($type, $form);
+				$held = $chunk->getHeldSize();
+				if (!self::isInForm($chunk) || $lengths === null || $held < $lengths[0] || ($held > $lengths[1] && !self::trimsPast($type, $form)) || !self::fitsPicture($chunk, $form)) {
+					$sorted['unread'][$place] = ['chunks not in the form of their type', TPrivacyCategory::UnknownBlock, 'a chunk of a length its type does not have in this picture, one this picture has no use for, a background of no color the palette has, or a calibration, a scale or a suggested palette that holds something else: no decoder reads it'];
 					continue;
 				}
 				if ($type === TPNGChunkType::ICCProfile) {
 					[$reads, $tail, $excess] = $this->colorFacts($chunk);
 					$slack = $reads ? $tail + $excess : 0;   // one that does not read is reported whole
 				} else {
-					$slack = max(0, $chunk->getHeldSize() - (self::ChunkLengths[$type] ?? PHP_INT_MAX));
+					$slack = max(0, $chunk->getHeldSize() - $lengths[1]);
 				}
 			}
 
@@ -2174,6 +2343,7 @@ class TPNG extends TImageFile
 	 */
 	private function tidyChunks(array $chunks): void
 	{
+		$form = $this->getPictureForm();   // once: it goes through the chunks
 		foreach ($this->placesOf($chunks) as $place) {
 			$chunk = $this->_chunks[$place];
 			$type = $chunk->getType();
@@ -2191,10 +2361,114 @@ class TPNG extends TImageFile
 				$profile = (string) $this->inflateProfile($chunk);
 				$chunk->setData(substr($data, 0, (int) strpos($data, "\0") + 2) . $this->deflate(substr($profile, 0, strlen($profile) - $this->colorFacts($chunk)[2])));
 			} else {
-				$chunk->setData(substr($data, 0, self::ChunkLengths[$type]));
+				$chunk->setData(substr($data, 0, (int) self::lengthsOf($type, $form)[1]));
 			}
 		}
 		$this->forgetFacts();
+	}
+
+	/**
+	 * Reads what the lengths of the chunks that go by the picture depend on: the color type
+	 * and the bit depth its header states, and how many colors its palette holds as it is
+	 * written -- none where it is one no decoder reads (in a gray picture, of no whole
+	 * colors, or in a truecolor picture of more than 256), and in a palette picture no
+	 * more than the bit depth gives indexes to, the rest being cut ({@see trimsPast()}).  What goes by the palette
+	 * is held to that, so that a scrub that cuts the palette finds the same as the next.
+	 * A header longer than its type is read by its first thirteen bytes, which are what a
+	 * scrub keeps of it.
+	 * @return ?array{0: int, 1: int, 2: ?int} The color type, the bit depth and the colors
+	 *   of the palette (null where there is none), or null where the file has no header as
+	 *   long as its type, which nothing is then held to.
+	 */
+	private function getPictureForm(): ?array
+	{
+		$header = $this->getChunk(TPNGChunkType::Header)?->getData();
+		if ($header === null || strlen($header) < self::ChunkLengths[TPNGChunkType::Header]) {
+			return null;
+		}
+		$color = ord($header[9]);
+		$depth = ord($header[8]);
+		$palette = $this->getChunk(TPNGChunkType::Palette)?->getHeldSize();
+		if ($palette === null || $color === 0 || $color === 4 || $palette < 3 || ($color !== 3 && $palette > self::ChunkLengths[TPNGChunkType::Palette]) || $palette % 3 !== 0) {
+			return [$color, $depth, null];   // no palette, or one no decoder reads
+		}
+		return [$color, $depth, $color === 3 ? min(intdiv($palette, 3), 1 << min($depth, 8)) : intdiv($palette, 3)];
+	}
+
+	/**
+	 * Tells whether the bytes a chunk holds past the most its type has in this picture
+	 * are ones a decoder passes over, so that cutting them leaves the picture as it is
+	 * shown.  They are for the entries of a palette past those the bit depth gives indexes
+	 * to, which a decoder drops, and for the end of the file, which ends it whatever it
+	 * holds; and they are left as they were cut for the header and a frame control, and in
+	 * a file with no header of its length, which no decoder shows.  Any other chunk longer
+	 * than its type is in this picture is passed over whole by a decoder: cut to its
+	 * length, a transparency, a background or a gamma no decoder had read would apply.
+	 * @param string $type The chunk type.
+	 * @param ?array{0: int, 1: int, 2: ?int} $form What {@see getPictureForm()} reads.
+	 * @return bool Whether what follows is cut rather than the chunk removed.
+	 */
+	private static function trimsPast(string $type, ?array $form): bool
+	{
+		return $form === null || in_array($type, [TPNGChunkType::Header, TPNGChunkType::End, TPNGChunkType::FrameControl], true) || ($type === TPNGChunkType::Palette && $form[0] === 3);
+	}
+
+	/**
+	 * Tells whether what a chunk holds is what a decoder takes from it in this picture,
+	 * beyond its length: a palette of whole colors, and in a palette picture a background
+	 * that is one of the palette's colors.
+	 * @param TImageChunk $chunk The chunk.
+	 * @param ?array{0: int, 1: int, 2: ?int} $form What {@see getPictureForm()} reads.
+	 * @return bool Whether it is.
+	 */
+	private static function fitsPicture(TImageChunk $chunk, ?array $form): bool
+	{
+		$type = $chunk->getType();
+		if ($type === TPNGChunkType::Palette) {
+			return $chunk->getHeldSize() % 3 === 0;
+		}
+		return $type !== TPNGChunkType::BackgroundColor || $form === null || $form[0] !== 3 || ord($chunk->getData()) < (int) $form[2];
+	}
+
+	/**
+	 * Tells the fewest and the most bytes a chunk of a type kept as the picture's has in
+	 * this picture.  A chunk of one length has it, and the palette and what goes by it
+	 * have the lengths the header gives them: the background a palette index, a gray level
+	 * or a color, the significant bits one for each channel, the transparency one gray
+	 * level, one color or no more alphas than the palette has colors, the histogram one
+	 * count for each color, the palette no more colors than the depth gives indexes, and a
+	 * gray picture neither a palette nor -- with an alpha channel -- a transparency.  A
+	 * chunk shorter than its type is read by no decoder; held to the longest form of its
+	 * type alone, the transparency of a gray picture kept 254 bytes no decoder reads.
+	 * @param string $type The chunk type.
+	 * @param ?array{0: int, 1: int, 2: ?int} $form What {@see getPictureForm()} reads, or
+	 *   null for a file with no header to hold a chunk to.
+	 * @return ?array{0: int, 1: int} The fewest and the most bytes, or null where the
+	 *   picture has no use for a chunk of the type.
+	 */
+	private static function lengthsOf(string $type, ?array $form): ?array
+	{
+		$most = self::ChunkLengths[$type] ?? PHP_INT_MAX;
+		$byPicture = in_array($type, [TPNGChunkType::Palette, TPNGChunkType::Transparency, TPNGChunkType::Histogram, TPNGChunkType::BackgroundColor, TPNGChunkType::SignificantBits], true);
+		if (!$byPicture && $most !== PHP_INT_MAX && !in_array($type, [TPNGChunkType::Header, TPNGChunkType::FrameControl], true)) {
+			return [$most, $most];   // every one of these is of one length
+		}
+		if ($form === null || !$byPicture) {
+			return [0, $most];   // a header or a frame control that is short is read as it is
+		}
+		[$color, $depth, $colors] = $form;
+		$indexed = $color === 3;
+		$alpha = $color === 4 || $color === 6;
+		$gray = $color === 0 || $color === 4;
+		$entries = $indexed ? min($colors ?? 0, 1 << min($depth, 8)) : 0;
+		$length = match ($type) {
+			TPNGChunkType::Palette => $gray ? null : [3, $indexed ? 3 << min($depth, 8) : $most],
+			TPNGChunkType::Transparency => $alpha || ($indexed && $entries === 0) ? null : ($indexed ? [1, $entries] : ($gray ? 2 : 6)),
+			TPNGChunkType::Histogram => $colors === null ? null : 2 * $colors,
+			TPNGChunkType::BackgroundColor => $indexed ? 1 : ($gray ? 2 : 6),
+			default => [0 => 1, 2 => 3, 3 => 3, 4 => 2, 6 => 4][$color] ?? null,   // the significant bits
+		};
+		return is_int($length) ? [$length, $length] : $length;
 	}
 
 	/**
@@ -2215,6 +2489,11 @@ class TPNG extends TImageFile
 			}
 		}
 		$this->_chunks = $chunks;
+		foreach ($this->_pinned ?? [] as $kind => $pinned) {
+			if ($pinned === $old) {
+				$this->_pinned[$kind] = $new;
+			}
+		}
 		$this->forgetFacts();
 	}
 
@@ -2236,7 +2515,7 @@ class TPNG extends TImageFile
 			} elseif (str_starts_with((string) self::carrierKey($chunk), "\0")) {
 				$new = $this->otherFormChunk($chunk, $bytes);
 			} elseif ($keyword === null) {
-				$new = new (static::ChunkClass)(TPNGChunkType::Exif, strlen($bytes), 0, $bytes);
+				$new = $this->exifChunk($bytes);
 			} else {
 				[, $compressed, , $identifier] = $this->carrierFacts($chunk);
 				$new = $keyword === self::XmpKeyword ? $this->packetChunk($bytes, $compressed) : $this->rawProfileChunk($keyword, self::ProfileNames[$keyword], $identifier . $bytes, $compressed);
@@ -2271,6 +2550,9 @@ class TPNG extends TImageFile
 	 */
 	protected function findFurtherCarriers(): \Generator
 	{
+		if ($this->_cleaning && $this->_pinned === null) {
+			$this->pinCarriers();   // the copies are written back first, and move nothing they are told from
+		}
 		foreach ($this->classifyChunks(false)['copies'] as $place => [$kind, $chunk]) {
 			$carrier = $this->readCopy($chunk, $kind);
 			if ($carrier !== null) {
@@ -2286,7 +2568,10 @@ class TPNG extends TImageFile
 	 * is inflated a step at a time with nothing kept -- chunks a lazy read left in its
 	 * source are read from there a piece at a time -- to at most
 	 * {@see MaxMeasuredImageData} bytes of picture in all.  A stream cut short has no end
-	 * to follow, and nothing is said of it.
+	 * to follow, and what it holds past the rows of the picture is not known to be
+	 * anybody's: it is reported as not measured, and kept.  Said of nothing, a stream
+	 * that never ended hid what followed its last byte.  The frame data of a frame no
+	 * decoder plays is not measured: it is no frame's ({@see getPlayedFrameCount()}).
 	 *
 	 * The chunks are gone through once for all of the streams, and what every stream is
 	 * measured by -- whether the file is one of Apple's optimized pictures -- is found in
@@ -2304,7 +2589,9 @@ class TPNG extends TImageFile
 		// read from and the bytes of each that are not the stream's: a sequence number.
 		$streams = [[]];
 		$key = [static::MaxMeasuredImageData];
-		$animated = $this->getIsAnimated();
+		$played = $this->getPlayedFrameCount();
+		$controls = 0;
+		$open = false;   // whether the frame data that follows is a frame's that is measured
 		$frame = 0;
 		// Apple's optimized pictures hold a stream with no zlib header about it.
 		$encoding = ZLIB_ENCODING_DEFLATE;
@@ -2312,9 +2599,14 @@ class TPNG extends TImageFile
 			$type = $chunk->getType();
 			if ($type === TPNGChunkType::ImageData) {
 				$streams[0][] = [$place, 0];
-			} elseif ($type === TPNGChunkType::FrameControl && $animated && $streams[0] !== []) {
-				$streams[++$frame] = [];
-			} elseif ($type === TPNGChunkType::FrameData && $frame > 0) {
+			} elseif ($type === TPNGChunkType::FrameControl) {
+				// A frame past those the animation plays is no frame a decoder reads: it is
+				// a block of no known purpose, and goes whole.
+				$open = $controls++ < $played && $streams[0] !== [];
+				if ($open) {
+					$streams[++$frame] = [];
+				}
+			} elseif ($type === TPNGChunkType::FrameData && $open) {
 				$streams[$frame][] = [$place, 4];
 			} elseif ($type === TPNGChunkType::AppleOptimized) {
 				$encoding = ZLIB_ENCODING_RAW;
@@ -2333,7 +2625,12 @@ class TPNG extends TImageFile
 		$unmeasured = null;
 		$left = static::MaxMeasuredImageData;
 		foreach ($streams as $stream) {
-			$end = $this->findStreamEnd($stream, $left, $encoding);
+			$end = $stream === [] ? null : $this->findStreamEnd($stream, $left, $encoding);
+			if ($end === null && $stream !== []) {
+				// What follows the last byte the stream was read to may be the picture's or
+				// anybody's: the stream does not say where it ends, so nothing does.
+				$end = 'the image data ends before the compressed stream it holds does, so where the picture ends in it is not known';
+			}
 			if (is_string($end)) {
 				$unmeasured = $end;
 				break;
@@ -2413,10 +2710,13 @@ class TPNG extends TImageFile
 	}
 
 	/**
-	 * Decodes the PNG image data into a graphics-library image.  A file that was opened
-	 * lazily is composed for it, which reads the image data it left in its source: where
-	 * that is more than may be read whole the picture cannot be had this way, and that is
-	 * said rather than answered as a picture that does not decode.
+	 * Decodes the PNG image data into a graphics-library image.  The file is composed for
+	 * it as it would be written: the bytes it was read from show the picture before any
+	 * edit since, of a palette set through {@see setChunk()} or of a chunk changed in
+	 * place.  A file that was opened lazily is composed the same way, which reads the
+	 * image data it left in its source: where that is more than may be read whole the
+	 * picture cannot be had this way, and that is said rather than answered as a picture
+	 * that does not decode.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to decode in; null for the default.
 	 * @throws TIOException When the file was opened lazily and its image data
 	 *   is longer than may be read whole.
@@ -2424,8 +2724,7 @@ class TPNG extends TImageFile
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
-		$bytes = $this->getBytesDirect();
-		return static::GraphicsClass::decode($bytes === '' ? $this->toBinary() : $bytes, $mode);
+		return static::GraphicsClass::decode($this->toBinary(), $mode);
 	}
 
 	/**
@@ -2434,7 +2733,9 @@ class TPNG extends TImageFile
 	 * not strip them.  The palette and the other pixel-dependent chunks belong to the old
 	 * raster and are not carried.  Every carried chunk is kept, in the order the file had
 	 * them, each where {@see ChunkOrder} puts its type; what the encoder wrote of a
-	 * carried type, or under a carried keyword, gives way to it.
+	 * carried type, or under a carried keyword, gives way to it.  An Exif block or a
+	 * packet the getters read from a chunk of a draft before the standard
+	 * ({@see OtherCarrierChunks}) is carried as the standard's chunk.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @throws TIOException When the image's graphics library cannot write PNG.
 	 */
@@ -2447,8 +2748,10 @@ class TPNG extends TImageFile
 		$key = static fn (TImageChunk $chunk): string => in_array($chunk->getType(), self::TextChunks, true) ? "\0" . self::keywordOf($chunk) : $chunk->getType();
 		$carried = [];
 		$replaced = [];   // the types and the keywords the carried chunks take the place of
-		foreach ($this->_chunks as $chunk) {
-			if (in_array($chunk->getType(), self::CarriedChunks, true)) {
+		$drafts = $this->draftCarriers();
+		foreach ($this->_chunks as $place => $chunk) {
+			$chunk = $drafts[$place] ?? ($chunk->getType() === TPNGChunkType::Exif ? $this->exifChunk($chunk->getData()) : $chunk);
+			if ($chunk !== null && in_array($chunk->getType(), self::CarriedChunks, true)) {
 				$carried[] = $chunk;
 				$replaced[$key($chunk)] = true;
 			}
@@ -2488,6 +2791,49 @@ class TPNG extends TImageFile
 	}
 
 	/**
+	 * Builds the `eXIf` chunk of an Exif block, without the signature of a JPEG segment
+	 * a writer may have put before it: the chunk holds the TIFF structure alone, and every
+	 * write of the carrier -- set, cleaned where it lies, or carried into a new picture --
+	 * writes it so.  Carried as it was read, ExifTool called the block improper.  Where
+	 * nothing is left -- a chunk that held no more than the signature, or nothing -- there
+	 * is no block to write, and no chunk is: written empty, it was a chunk no report named.
+	 * @param string $bytes The Exif block, with or without the signature.
+	 * @return ?TImageChunk The chunk, or null where there is no block.
+	 */
+	private function exifChunk(string $bytes): ?TImageChunk
+	{
+		if (str_starts_with($bytes, static::ExifClass::ExifSignature)) {
+			$bytes = substr($bytes, strlen(static::ExifClass::ExifSignature));
+		}
+		return $bytes === '' ? null : new (static::ChunkClass)(TPNGChunkType::Exif, strlen($bytes), 0, $bytes);
+	}
+
+	/**
+	 * Finds the carriers {@see getEXIF()} and {@see getXmpText()} read from a chunk of a
+	 * draft before the standard ({@see OtherCarrierChunks}), and builds the standard's
+	 * chunk of each: a chunk of a type the specification does not order has no place
+	 * among the chunks of a new picture, and left out, the Exif block and the packet the
+	 * getters gave were gone after the picture was set.
+	 * @throws TIOException When a packet is to be deflated and ext-zlib is not loaded.
+	 * @return array<int, TImageChunk> By the place of the chunk each is read from, the
+	 *   chunk that carries it in the standard's form.
+	 */
+	private function draftCarriers(): array
+	{
+		$places = $this->findPlaces();
+		$drafts = [];
+		foreach (['Exif', 'XMP'] as $kind) {
+			$place = $places[$kind];
+			$chunk = $place === null ? null : $this->_chunks[$place];
+			$bytes = $chunk === null || !str_starts_with((string) self::carrierKey($chunk), "\0") ? null : $this->carrierBytes($chunk);
+			if ($bytes !== null) {
+				$drafts[$place] = $kind === 'XMP' ? $this->packetChunk($bytes, false) : $this->exifChunk($bytes);
+			}
+		}
+		return $drafts;
+	}
+
+	/**
 	 * Creates a PNG from a graphics-library image.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @throws TIOException When the image's graphics library cannot write PNG.
@@ -2513,6 +2859,31 @@ class TPNG extends TImageFile
 	public function getIsAnimated(): bool
 	{
 		return $this->getChunk(TPNGChunkType::AnimationControl) !== null;
+	}
+
+	/**
+	 * Tells how many frames a decoder plays: the count the `acTL` chunk states, where it
+	 * is of its length and stands before the image data.  An animation control after the
+	 * image data, or one that states no frame, makes no animation, and a decoder shows the
+	 * still picture; frame controls past the count are read by no decoder either.  What
+	 * of the animation no decoder plays is a block of no known purpose
+	 * ({@see classifyChunks()}): whole pictures there were kept through a scrub and never
+	 * reported.
+	 * @return int The frames played, or 0 where the file is no animation a decoder plays.
+	 */
+	private function getPlayedFrameCount(): int
+	{
+		foreach ($this->_chunks as $chunk) {
+			$type = $chunk->getType();
+			if ($type === TPNGChunkType::AnimationControl) {
+				$data = $chunk->getData();
+				return strlen($data) === self::ChunkLengths[TPNGChunkType::AnimationControl] ? (int) unpack('N', $data)[1] : 0;
+			}
+			if ($type === TPNGChunkType::ImageData) {
+				break;
+			}
+		}
+		return 0;
 	}
 
 	/**
@@ -2649,11 +3020,17 @@ class TPNG extends TImageFile
 	 *
 	 * In a still picture, and in an animation whose default image is its first frame, the
 	 * first frame given becomes the default image (its data the `IDAT`), and the header
-	 * dimensions become the canvas the frame offsets sit on.  An animation that keeps a
+	 * dimensions become the canvas the frame offsets sit on.  That frame is the whole
+	 * canvas, at no offset, and every other frame lies within it: a frame that reaches
+	 * past it is refused, since the data of the default image decodes only at the size
+	 * the header states, and a header made larger than the frame left a file whose
+	 * picture no decoder showed.  An animation that keeps a
 	 * default image apart from its frames ({@see getHasSeparateDefaultImage()}) keeps it:
 	 * the image data and the canvas stay as they are, since the canvas is that image's
 	 * size and its data would no longer decode under another, and every frame given is
-	 * written as frame data after it.
+	 * written as frame data after it.  The data a frame holds is written as it is given:
+	 * it is decoded by the file's header, and in a palette picture by the file's palette
+	 * and transparency, which is the form {@see addApngFrame()} encodes it in.
 	 * @param array<int, TAPNGFrame> $frames The frames; the first is the default image
 	 *   unless the animation keeps one of its own.
 	 * @param int $playCount The number of plays (0 loops forever), up to
@@ -2662,8 +3039,9 @@ class TPNG extends TImageFile
 	 * @throws TInvalidDataTypeException When a value is not a {@see TAPNGFrame}; nothing
 	 *   is changed.
 	 * @throws TInvalidDataValueException When the play count or the canvas the frames
-	 *   reach is past what a PNG's four bytes hold, or when the animation keeps a default
-	 *   image of its own and a frame does not lie within it; nothing is changed.
+	 *   reach is past what a PNG's four bytes hold, or when a frame does not lie within
+	 *   the default image -- the one the animation keeps of its own, or the first frame;
+	 *   nothing is changed.
 	 */
 	public function setApngFrames(array $frames, int $playCount = 0): void
 	{
@@ -2698,6 +3076,12 @@ class TPNG extends TImageFile
 				}
 			}
 		} else {
+			// The first frame is the default image, whose data is the image data: a decoder
+			// reads that at the size the header states, and the header states the canvas.
+			$first = $frames[0];
+			if ($first->getXOffset() !== 0 || $first->getYOffset() !== 0 || $first->getWidth() !== $canvasWidth || $first->getHeight() !== $canvasHeight) {
+				throw new TInvalidDataValueException('png_first_frame_not_canvas', $canvasWidth, $canvasHeight, $first->getWidth(), $first->getHeight(), $first->getXOffset(), $first->getYOffset());
+			}
 			$this->setIhdrSize($canvasWidth, $canvasHeight);
 			$this->setWidthDirect($canvasWidth);
 			$this->setHeightDirect($canvasHeight);
@@ -2737,8 +3121,12 @@ class TPNG extends TImageFile
 	 * @param int $disposeOp A {@see TAPNGFrame} `Dispose*` constant. Default DisposeNone.
 	 * @param int $blendOp A {@see TAPNGFrame} `Blend*` constant. Default BlendSource.
 	 * @throws TIOException When the graphics library cannot write PNG.
-	 * @throws TInvalidDataValueException When the delay is not a finite number; nothing is
-	 *   changed.
+	 * @throws TInvalidDataValueException When the delay is not a finite number, or when the
+	 *   image encodes in a form other than the file's: another bit depth, color type or
+	 *   compression, filter or interlace method, or in a palette picture another palette
+	 *   or transparency.  The suggested palette and the transparent color of a truecolor
+	 *   or gray file are not compared, since its frames' samples are their own colors.
+	 *   Nothing is changed.
 	 */
 	public function addApngFrame(\GdImage|\Imagick $image, float $delaySeconds = 0.1, int $disposeOp = TAPNGFrame::DisposeNone, int $blendOp = TAPNGFrame::BlendSource): void
 	{
@@ -2764,8 +3152,11 @@ class TPNG extends TImageFile
 	 *   {@see TAPNGFrame::MaxFourByte}. Default 0.
 	 * @throws TIOException When the image list is empty or PNG cannot be written.
 	 * @throws TInvalidDataTypeException When a value is not an image of a graphics library.
-	 * @throws TInvalidDataValueException When the delay is not a finite number, or the play
-	 *   count is past what its four bytes hold.
+	 * @throws TInvalidDataValueException When the delay is not a finite number, the play
+	 *   count is past what its four bytes hold, or an image encodes in a form other than
+	 *   the first one's: another bit depth, color type or compression, filter or interlace
+	 *   method, or in a palette picture another palette or transparency.  The suggested
+	 *   palette and the transparent color of a truecolor or gray picture are not compared.
 	 * @return static The animated PNG.
 	 */
 	public static function fromApngImages(array $images, float $delaySeconds = 0.1, int $playCount = 0): static
@@ -2797,9 +3188,19 @@ class TPNG extends TImageFile
 
 	/**
 	 * Encodes an image and returns the joined `IDAT` payload — the frame data an `fdAT`
-	 * or the default `IDAT` carries.
+	 * or the default `IDAT` carries.  Every frame of an animation is decoded by the one
+	 * header and the one palette of the file, so the encoding has to be in the form those
+	 * give: the same bit depth, color type, compression, filter and interlace methods, and
+	 * in a palette picture the same `PLTE` and `tRNS` ({@see formDifferences()}).  One in
+	 * another form is refused, as no decoder could show it: the data of a truecolor frame
+	 * taken into a palette file was read as palette indexes, and a frame with an alpha
+	 * channel as one without.  The suggested palette and the transparent color of a
+	 * truecolor or gray file are not compared, since the samples of its frames are their
+	 * own colors.  A file with no header yet takes any form.
 	 * @param \GdImage|\Imagick $image The image.
 	 * @throws TIOException When the graphics library cannot write PNG.
+	 * @throws TInvalidDataValueException When the image encodes in a form other than the
+	 *   file's.
 	 * @return string The joined image data.
 	 */
 	protected function encodeFrameData(\GdImage|\Imagick $image): string
@@ -2808,13 +3209,48 @@ class TPNG extends TImageFile
 		if ($bytes === false) {
 			throw new TIOException('png_encode_unavailable', static::GraphicsClass::getModeOf($image));
 		}
+		$encoded = static::fromString($bytes);
+		$differs = $this->getChunk(TPNGChunkType::Header) === null ? [] : $this->formDifferences($encoded);
+		if ($differs !== []) {
+			throw new TInvalidDataValueException('png_frame_form_mismatch', implode(', ', $differs));
+		}
 		$data = '';
-		foreach (static::fromString($bytes)->getChunks() as $chunk) {
+		foreach ($encoded->getChunks() as $chunk) {
 			if ($chunk->getType() === TPNGChunkType::ImageData) {
 				$data .= $chunk->getData();
 			}
 		}
 		return $data;
+	}
+
+	/**
+	 * Tells how a picture encoded for a frame differs from the animation in what decides
+	 * how the data of a frame is decoded: the bit depth, the color type, the compression,
+	 * filter and interlace methods of the header, and in a palette picture the palette and
+	 * the transparency, which give the indexes their colors.  The suggested palette and
+	 * the transparent color of a truecolor or gray picture are not among them: its data is
+	 * the samples themselves.
+	 * @param TPNG $encoded The picture encoded for the frame.
+	 * @return string[] What differs, each as a phrase; empty where nothing does.
+	 */
+	private function formDifferences(TPNG $encoded): array
+	{
+		$own = (string) $this->getChunk(TPNGChunkType::Header)?->getData();
+		$theirs = (string) $encoded->getChunk(TPNGChunkType::Header)?->getData();
+		$differs = [];
+		foreach ([8 => 'bit depth', 9 => 'color type', 10 => 'compression method', 11 => 'filter method', 12 => 'interlace method'] as $at => $field) {
+			if (($theirs[$at] ?? '') !== ($own[$at] ?? '')) {
+				$differs[] = sprintf('%s is %d, the animation\'s %d', $field, ord($theirs[$at] ?? "\0"), ord($own[$at] ?? "\0"));
+			}
+		}
+		if ($differs === [] && ord($own[9] ?? "\0") === 3) {
+			foreach ([TPNGChunkType::Palette => 'palette', TPNGChunkType::Transparency => 'transparency'] as $type => $name) {
+				if ($encoded->getChunk($type)?->getData() !== $this->getChunk($type)?->getData()) {
+					$differs[] = $name . ' is not the animation\'s';
+				}
+			}
+		}
+		return $differs;
 	}
 
 	/**
@@ -2894,6 +3330,8 @@ class TPNG extends TImageFile
 		$this->_chunks = [];
 		$this->_damaged = [];
 		$this->_facts = [];
+		$this->_holding = [];
+		$this->_heldValues = 0;
 		$i = 8;
 		while ($i + 8 <= $len) {
 			$size = (int) unpack('N', substr($bytes, $i, 4))[1];
@@ -3018,6 +3456,8 @@ class TPNG extends TImageFile
 		$this->_chunks = [];
 		$this->_damaged = [];
 		$this->_facts = [];
+		$this->_holding = [];
+		$this->_heldValues = 0;
 		$held = 0;
 		$at = $origin + 8;
 		while ($at + 8 <= $end) {

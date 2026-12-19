@@ -327,6 +327,65 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $exif->clearPrivateData(TPrivacyCategory::Thumbnail));
 	}
 
+	public function testAReducedPictureUnderSubIfdsGoesWithTheThumbnails()
+	{
+		// A reduced copy of the picture under SubIFDs is a thumbnail as a page that says so
+		// is: it stayed through a scrub of the thumbnails, not being in the chain.
+		$picture = static function (string $strip, array $extra = []): TTIFFIfd {
+			$ifd = new TTIFFIfd();
+			foreach ([[256, 1], [257, 1], [258, 8], [259, 1], [262, 1], ...$extra] as [$id, $value]) {
+				$ifd->setTagValues($id, TTIFFDataType::ULong, [$value]);
+			}
+			$ifd->setTagValues(273, TTIFFDataType::ULong, [0])->setExternalData([$strip]);
+			return $ifd;
+		};
+		$document = new TTIFFDocument();
+		$page = $picture('A');
+		$page->setTagValues(TTIFFDocument::SubIfdsTag, TTIFFDataType::Ifd, [0, 0])->setSubIfds([
+			$picture('S', [[TEXIF::NewSubfileTypeTag, 1]]),
+			$picture('F'),
+		]);
+		$document->addIfd($page);
+		$tiff = TTIFF::fromString($document->toBinary());
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail));
+		$under = TTIFF::fromString($tiff->toBinary())->getEXIF()->getIfd0()->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds();
+		self::assertSame([['F']], array_map(static fn (TTIFFIfd $ifd): array => $ifd->getTag(273)->getExternalData(), $under));
+
+		// One that is all there is under a page goes with its field.
+		$document->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->setSubIfds([$picture('S', [[TEXIF::SubfileTypeTag, 2]])]);
+		$tiff = TTIFF::fromString($document->toBinary());
+		self::assertSame(1, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail));
+		self::assertNull($tiff->getEXIF()->getIfd0()->getTag(TTIFFDocument::SubIfdsTag));
+		self::assertSame(0, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail));
+	}
+
+	public function testTheJpegStreamOfASecondPageIsThatPagesAndNoThumbnail()
+	{
+		// Read as the thumbnail of an Exif block, it was kept and written again after the
+		// scrub had removed the field that named it, and the next scrub found it.
+		$preview = "\xFF\xD8\xFF\xFE\0\x10SECRET-preview\xFF\xD9";
+		$document = new TTIFFDocument();
+		foreach ([false, true] as $second) {
+			$page = new TTIFFIfd();
+			$page->setTagValues(256, TTIFFDataType::ULong, [1]);
+			$page->setTagValues(257, TTIFFDataType::ULong, [1]);
+			if ($second) {
+				$page->setTagValues(TEXIF::ThumbnailOffsetTag, TTIFFDataType::ULong, [0])->setExternalData([$preview]);
+			}
+			$document->addIfd($page);
+		}
+		$tiff = TTIFF::fromString($document->toBinary());
+		self::assertSame($preview, $tiff->getEXIF()->getThumbnail());
+		self::assertSame(2, $tiff->clearPrivateData(TPrivacyCategory::Thumbnail), 'the offset and the length');
+		$written = $tiff->toBinary();
+		self::assertStringNotContainsString('SECRET', $written);
+		self::assertSame(0, TTIFF::fromString($written)->clearPrivateData());
+
+		// Read lazily, it is carried as the strips are, and read when it is asked for.
+		$lazy = TTIFF::fromStreamLazy(TestIOHelper::dataResource($document->toBinary()));
+		self::assertSame($preview, $lazy->getEXIF()->getThumbnail());
+	}
+
 	public function testEveryKnownFieldIsOneOfTheThreeThingsAScrubKnows()
 	{
 		// A field describes the picture and is kept, or identifies someone or something
@@ -359,7 +418,11 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		// What stores the raster of a TIFF file is the picture, and each field kept as the
 		// picture's stays with it when the file's EXIF is replaced.
 		self::assertSame([], array_values(array_diff(TOpenEXIF::PictureTags, TTIFF::ImageTags)));
-		foreach ([...TTIFF::ImageTags, ...TTIFF::ResolutionTags, ...TOpenEXIF::PictureTags] as $id) {
+		// But for the free space a TIFF file names, which stays with the file's own fields
+		// and is the file's bytes, and which no reader of the picture reads.
+		$free = [288, 289];
+		self::assertSame($free, array_values(array_intersect(TOpenEXIF::UnvouchedTags, TTIFF::ImageTags)));
+		foreach (array_diff([...TTIFF::ImageTags, ...TTIFF::ResolutionTags, ...TOpenEXIF::PictureTags], $free) as $id) {
 			self::assertSame(0, TOpenEXIF::category(TOpenEXIF::MainSpace, $id), "field $id");
 		}
 		self::assertSame(TPrivacyCategory::UnknownBlock, TOpenEXIF::category(TOpenEXIF::MainSpace, 0x7777));
@@ -686,6 +749,56 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame([256], array_keys($exif->getIfd0()->getTags()), 'the fields are as they were');
 	}
 
+	public function testStripsInAnExifBlockOutsideItsThumbnailAreOfUnknownPurpose()
+	{
+		// Strips in the first directory of a block are bytes of the block no reader of the
+		// picture reads, and they were kept by a full scrub and not reported.
+		$block = 'II*' . "\0" . pack('V', 8) . pack('v', 2) . pack('vvVV', 273, 4, 1, 38) . pack('vvVV', 279, 4, 1, 12) . pack('V', 0) . 'SECRET-strip';
+		$exif = TEXIF::fromSegment(TEXIF::ExifSignature . $block);
+		self::assertSame(['fields of unknown purpose'], array_keys($exif->getUnreadData()));
+		self::assertSame(2, $exif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertStringNotContainsString('SECRET', $exif->toBinary());
+
+		// In the directory of its thumbnail they are the thumbnail, and in a TIFF file a page.
+		$thumbnail = 'II*' . "\0" . pack('V', 8) . pack('v', 0) . pack('V', 14)
+			. pack('v', 2) . pack('vvVV', 273, 4, 1, 44) . pack('vvVV', 279, 4, 1, 12) . pack('V', 0) . 'SECRET-strip';
+		self::assertSame([], TEXIF::fromSegment(TEXIF::ExifSignature . $thumbnail)->getUnreadData());
+		self::assertSame(0, TTIFF::fromString($block)->clearPrivateData(TPrivacyCategory::UnknownBlock));
+	}
+
+	public function testFreeSpaceIsOfUnknownPurposeAndGoesWithItsBytes()
+	{
+		// FreeOffsets and FreeByteCounts were kept as the picture's, and the bytes they
+		// name with them: what the file does not use, and anything may be left in.
+		$block = 'II*' . "\0" . pack('V', 8) . pack('v', 2) . pack('vvVV', 288, 4, 1, 38) . pack('vvVV', 289, 4, 1, 11) . pack('V', 0) . 'SECRET-free';
+		foreach ([TEXIF::fromSegment(TEXIF::ExifSignature . $block), TTIFF::fromString($block)] as $read) {
+			self::assertSame(['2 fields, 8 bytes: not a field this library knows'], array_values($read->getUnreadData()));
+			self::assertSame(2, $read->clearPrivateData(TPrivacyCategory::UnknownBlock));
+			self::assertStringNotContainsString('SECRET', $read->toBinary());
+		}
+	}
+
+	public function testAPointerThatLeadsToNoDirectoryGoesWithItsUnknownBlocks()
+	{
+		// An Exif pointer of zero was kept through a full scrub, which other readers refuse
+		// the file for; and one held as text or bytes that names no directory made the
+		// whole file unreadable, its zeros given as numbers to a field of text.
+		$tiff = static fn (int $type, int $count, string $field): string => 'II*' . "\0" . pack('V', 8) . pack('v', 4)
+			. pack('vvVV', 256, 4, 1, 1) . pack('vvVV', 257, 4, 1, 1) . pack('vvVV', 271, 2, 4, 0x6E6F6341)
+			. pack('vvV', 34665, $type, $count) . $field . pack('V', 0);
+		$results = [];
+		foreach ([[4, 1, pack('V', 0)], [7, 4, "\xF0\0\0\0"], [2, 2, "\xF0\0\0\0"], [4, 1, pack('V', 4000)]] as [$type, $count, $field]) {
+			$bytes = $tiff($type, $count, $field);
+			foreach ([TEXIF::fromSegment(TEXIF::ExifSignature . $bytes), TTIFF::fromString($bytes)] as $read) {
+				$unread = $read->getUnreadData();
+				$read->clearPrivateData();
+				$again = $read instanceof TEXIF ? TEXIF::fromSegment($read->toBinary()) : TTIFF::fromString($read->toBinary())->getEXIF();
+				$results[] = [preg_replace('/^EXIF /', '', array_keys($unread)), $again->getIfd0()->getTag(34665), $again->getIfd0()->getTagValue(256)];
+			}
+		}
+		self::assertSame(array_fill(0, 8, [['fields holding other than they are defined to'], null, 1]), $results);
+	}
+
 	public function testAThumbnailOwnsItsBytesWhereTheyAreAllThere()
 	{
 		// An empty first directory, then the thumbnail's: where it lies and how long it is.
@@ -924,5 +1037,87 @@ class TEXIFPrivacyTest extends PHPUnit\Framework\TestCase
 			self::assertSame([TEXIFTags::TIFF, $id], TEXIFTags::findByName($name), $name);
 			self::assertSame($name, TEXIFTags::nameOf(TEXIFTags::TIFF, $id), "$id");
 		}
+	}
+
+	public function testAPictureThatNamesTheDirectoryOfARemovedThumbnailKeepsIt()
+	{
+		// A reduced picture under SubIFDs held the Exif directory the full picture named as
+		// well: the thumbnails removed, the directory went with it, and the full picture
+		// lost its Exif.
+		$bytes = ContainerFixtures::tiff([
+			'P' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, ['@', 'R', 'F']]]],
+			'R' => ['ifd', [[254, 4, pack('V', 1)], [256, 4, pack('V', 1)], [34665, 4, ['@', 'E']]]],
+			'F' => ['ifd', [[254, 4, pack('V', 0)], [256, 4, pack('V', 2)], [34665, 4, ['@', 'E']]]],
+			'E' => ['ifd', [[33434, 5, pack('VV', 1, 250)]]],
+		]);
+		$tiff = TTIFF::fromString($bytes);
+		$removed = $tiff->clearPrivateData(TPrivacyCategory::Thumbnail);
+		$again = TTIFF::fromString($tiff->toBinary())->getEXIF();
+		$pictures = $again->getIfd0()->getTag(330)->getNamedIfds();
+		self::assertSame([1, 1, 2, [1, 250]], [$removed, count($pictures), $pictures[0]->getTagValue(256), $pictures[0]->getTag(34665)?->getSubIfd()?->getTag(33434)?->getValues()[0]]);
+	}
+
+	public function testADirectoryTwoPagesNameIsJudgedAndCleanedOnce()
+	{
+		$bytes = ContainerFixtures::tiff([
+			'P0' => ['ifd', [[256, 4, pack('V', 1)], [34665, 4, ['@', 'E']]], 'P1'],
+			'P1' => ['ifd', [[256, 4, pack('V', 2)], [34665, 4, ['@', 'E']]]],
+			'E' => ['ifd', [[36867, 2, "2020:01:02 03:04:05\0"], [0xC7FF, 4, pack('V', 7)]]],
+		]);
+		$tiff = TTIFF::fromString($bytes);
+		$unread = $tiff->getEXIF()->getUnreadData();
+		$removed = $tiff->clearPrivateData(TPrivacyCategory::Timestamp | TPrivacyCategory::UnknownBlock);
+		$again = TTIFF::fromString($tiff->toBinary())->getEXIF()->getTiff();
+		// Emptied, the directory goes with the fields that name it.
+		self::assertSame([['fields of unknown purpose' => '1 field, 4 bytes: not a field this library knows'], 2, [null, null]], [$unread, $removed, [$again->getIfd(0)->getTag(34665), $again->getIfd(1)->getTag(34665)]]);
+	}
+
+	public function testAFieldOfADirectoryNamedInTwoRolesIsUnknownOnlyWhereNeitherDefinesIt()
+	{
+		// Judged as the GPS directory, the Exif fields of a directory that is both were of
+		// no known purpose, and as the Exif directory, the position was: a scrub of the
+		// unknown blocks emptied it.
+		$exif = TEXIF::fromTiffString(ContainerFixtures::tiff([
+			'P' => ['ifd', [[271, 2, "Canon\0"], [34665, 4, ['@', 'E']], [34853, 4, ['@', 'E']]]],
+			'E' => ['ifd', [[1, 2, "N\0"], [2, 5, pack('V*', 51, 1, 30, 1, 0, 1)], [33434, 5, pack('VV', 1, 250)], [0xC7FF, 4, pack('V', 7)]]],
+		]));
+		$unread = $exif->getUnreadData();
+		$removed = $exif->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		self::assertSame([['fields of unknown purpose' => '1 field, 4 bytes: not a field this library knows'], 1, [1, 2, 33434]], [$unread, $removed, array_keys($exif->getExifIfd()->getTags())]);
+		// The GPS pointer goes, and the position with it; the directory stays as the Exif one.
+		self::assertSame([3, [33434], null], [$exif->clearPrivateData(TPrivacyCategory::Location), array_keys($exif->getExifIfd()->getTags()), $exif->getGpsIfd()]);
+	}
+
+	public function testAGpsPointerFirstComeToInAnotherRoleStillTakesThePositionWithIt()
+	{
+		// The second page is the Interoperability directory of the first page's Exif
+		// directory as well, and is come to that way first; its GPS pointer names a picture
+		// under the first page.  Taken as a field of the Interoperability directory, the
+		// pointer went with the places and the position stayed in the picture, to be
+		// removed by the next scrub as fields of no known purpose.
+		$tiff = TTIFF::fromString(ContainerFixtures::tiff([
+			'P0' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, ['@', 'G']], [34665, 4, ['@', 'E']]], 'P1'],
+			'E' => ['ifd', [[33434, 5, pack('VV', 1, 250)], [40965, 4, ['@', 'P1']]]],
+			'P1' => ['ifd', [[256, 4, pack('V', 2)], [34853, 4, ['@', 'G']]]],
+			'G' => ['ifd', [[1, 2, "N\0"], [2, 5, pack('V*', 51, 1, 30, 1, 0, 1)], [256, 4, pack('V', 3)]]],
+		]));
+		$removed = $tiff->clearPrivateData(TPrivacyCategory::Location);
+		$again = TTIFF::fromString($tiff->toBinary());
+		self::assertSame([3, [256], 0], [$removed, array_keys($again->getEXIF()->getIfd0()->getTag(330)->getSubIfd()->getTags()), $again->clearPrivateData(TPrivacyCategory::Location | TPrivacyCategory::UnknownBlock)]);
+	}
+
+	public function testADirectoryThatIsBothTheGpsAndTheInteroperabilityDirectoryLosesThePositionWithTheGpsPointer()
+	{
+		// Judged only as the Interoperability directory it was read as, the position stayed
+		// through a scrub of the places once the GPS pointer was gone.
+		$bytes = ContainerFixtures::tiff([
+			'P' => ['ifd', [[271, 2, "Canon\0"], [34665, 4, ['@', 'E']], [34853, 4, ['@', 'G']]]],
+			'E' => ['ifd', [[33434, 5, pack('VV', 1, 250)], [40965, 4, ['@', 'G']]]],
+			'G' => ['ifd', [[0, 1, "\2\3\0\0"], [1, 2, "N\0"], [2, 5, pack('V*', 51, 1, 30, 1, 0, 1)]]],
+		]);
+		$exif = TEXIF::fromTiffString($bytes);
+		$removed = $exif->clearPrivateData(TPrivacyCategory::Location);
+		$again = TEXIF::fromTiffString($exif->getTiff()->toBinary());
+		self::assertSame([4, null, null, 0, [1, 250]], [$removed, $again->getGpsIfd(), $again->getInteropIfd(), $again->clearPrivateData(TPrivacyCategory::Location), $again->getExifIfd()->getTag(33434)->getValues()[0]]);
 	}
 }

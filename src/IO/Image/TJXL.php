@@ -271,8 +271,8 @@ class TJXL extends TImageFile
 	/** @var ?TSourceRange A bare codestream that a lazy read left in its source; null for one that is held, and for a container. */
 	private ?TSourceRange $_bare = null;
 
-	/** @var ?int How many bytes a lazy read holds of its source; null for a file read whole. */
-	private ?int $_held = null;
+	/** @var int How many bytes of the file are held: what a lazy read holds of its source, or all of a file read whole. */
+	private int $_held = 0;
 
 	/**
 	 * @var ?array{0: array<int, array{0: TBMFFBox, 1: string}>, 1: int|string, 2: array<int, array{0: bool, 1: ?string, 2: int}>}
@@ -772,10 +772,11 @@ class TJXL extends TImageFile
 	public function getEXIF(): ?TEXIF
 	{
 		$payload = $this->getMetaBox(self::ExifBox);
-		if ($payload === null || strlen($payload) < 4) {
+		if ($payload === null || strlen($payload) < 4 || !$this->allowsOpeningBox(strlen($payload))) {
 			return null;
 		}
 		$tiff = substr($payload, 4 + (int) unpack('N', substr($payload, 0, 4))[1]);
+		unset($payload);
 		if ($tiff === '') {
 			return null;
 		}
@@ -787,6 +788,23 @@ class TJXL extends TImageFile
 		$exif->setSignature('');
 		$exif->setIsTiffFile(false);   // a block inside the file, whatever its first directory holds
 		return $exif;
+	}
+
+	/**
+	 * Tells whether the {@see TImageFile::getMemoryBudget() memory budget} has room to open a
+	 * metadata box, clean it and write it back, beside the bytes the file holds
+	 * ({@see TImageFile::allowsCost()}).  The block is parsed and written as new bytes in a
+	 * box of its own, while the old is held: an Exif block of 15 MB in a file of its
+	 * length, read with the packet it holds inside a Photoshop block inside it, ran out of
+	 * memory.  It is paid for as the file's own bytes are, at
+	 * {@see TImageFile::BudgetBytesPerFileByte} a byte; one that does not fit reads as
+	 * absent, and is reported as an unread carrier, which a scrub of those removes whole.
+	 * @param int $length The length of what the box holds.
+	 * @return bool Whether there is room.
+	 */
+	protected function allowsOpeningBox(int $length): bool
+	{
+		return TImageFile::allowsCost($length * TImageFile::BudgetBytesPerFileByte, $this->getHeldSize());
 	}
 
 	/**
@@ -1017,7 +1035,7 @@ class TJXL extends TImageFile
 	 */
 	protected function getHeldSize(): int
 	{
-		return $this->_held ?? parent::getHeldSize();
+		return $this->_held;
 	}
 
 	/**
@@ -1087,6 +1105,11 @@ class TJXL extends TImageFile
 	protected function parse(): void
 	{
 		$bytes = $this->getBytesDirect();
+		// The boxes, or the codestream, hold what they were read from, and the file is not
+		// held twice: kept beside them, it was one more copy of every byte through every
+		// edit and write.
+		$this->_held = strlen($bytes);
+		$this->setBytesDirect('');
 		if (str_starts_with($bytes, self::CodestreamSignature)) {
 			$this->_isBareCodestream = true;
 			$this->_codestream = $bytes;
@@ -1106,6 +1129,19 @@ class TJXL extends TImageFile
 			$this->_remainder = '';
 		}
 		$this->readDimensions();
+	}
+
+	/**
+	 * Returns the bytes of the file.  The bytes a file read whole was read from are not
+	 * kept beside its boxes, which hold them ({@see parse()}), so for such a file these
+	 * are the file as it would be written now ({@see toBinary()}), with any change made
+	 * since it was read: the same bytes until then.  A file read lazily is not held, and
+	 * its media data is not read for this: nothing is returned for it, as before.
+	 * @return string The bytes; an empty string for a file read lazily.
+	 */
+	public function getBytes(): string
+	{
+		return $this->getSource() !== null ? parent::getBytes() : $this->toBinary();
 	}
 
 	/**
@@ -1472,7 +1508,9 @@ class TJXL extends TImageFile
 					break;
 				}
 				$read = function () use ($box, $type): string {
+					// One the budget has no room to clean is not read, and is an unread carrier.
 					$payload = (string) $this->openBox($box)[1];
+					$payload = $this->allowsOpeningBox(strlen($payload)) ? $payload : '';
 					// An Exif box opens with the four-byte offset of its TIFF header.
 					$skip = $type === self::ExifBox ? 4 + (int) (unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]) : 0;
 					return substr($payload, $skip);

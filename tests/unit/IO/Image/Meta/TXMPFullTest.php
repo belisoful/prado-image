@@ -59,9 +59,16 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 	/** @var ?string The memory limit a test changed, to be put back. */
 	private ?string $_memoryLimit = null;
 
+	/** @var false|string The nesting Xdebug allowed before a test raised it, to be put back. */
+	private false|string $_nesting = false;
+
 	protected function tearDown(): void
 	{
 		TMisreadXMP::$mode = '';
+		if ($this->_nesting !== false) {
+			ini_set('xdebug.max_nesting_level', $this->_nesting);
+			$this->_nesting = false;
+		}
 		if ($this->_memoryLimit !== null) {
 			TImageFile::setMemoryBudget(null);
 			TImageFile::setMaxParts(null);
@@ -448,10 +455,17 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame('Alt', $reparsed->getArrayType(TXMP::NS_XMP, 'Thumbnails'));
 		self::assertSame(['x-default' => 'first', 1 => 'second'], $reparsed->getLangAlt(TXMP::NS_XMP, 'Thumbnails'));
 
-		// A field prefix that resolves to no namespace stays in the structure's own.
-		$xmp->setProperty(TXMP::NS_MM, 'DerivedFrom', ['zz:instanceID' => 'xmp.iid:7']);
-		self::assertStringContainsString('xmpMM:instanceID', $xmp->toXml());
-		self::assertSame(['instanceID' => 'xmp.iid:7'], TXMP::parse($xmp->toXml())->getProperty(TXMP::NS_MM, 'DerivedFrom'));
+		// A field prefix that resolves to no namespace is refused, and nothing is written:
+		// put in the structure's own namespace, it was another schema's field.
+		$xmp->setProperty(TXMP::NS_MM, 'DerivedFrom', ['stRef:instanceID' => 'xmp.iid:6']);
+		try {
+			$xmp->setProperty(TXMP::NS_MM, 'DerivedFrom', ['zz:instanceID' => 'xmp.iid:7']);
+			self::fail('a prefix that names nothing is refused');
+		} catch (TInvalidDataValueException $e) {
+			self::assertSame('xmp_prefix_unregistered', $e->getErrorCode());
+		}
+		self::assertSame(['instanceID' => 'xmp.iid:6'], TXMP::parse($xmp->toXml())->getProperty(TXMP::NS_MM, 'DerivedFrom'));
+		self::assertStringContainsString('xmlns:stRef="http://ns.adobe.com/xap/1.0/sType/ResourceRef#">xmp.iid:6</stRef:instanceID>', $xmp->toXml());
 	}
 
 	public function testLanguageAlternativesFromListValues()
@@ -1264,6 +1278,28 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		], $forms->validate());
 	}
 
+	public function testAPacketOfMorePropertiesThanAreListedIsNoPacket()
+	{
+		// Properties are listed by their names, which a file chooses, and names that PHP
+		// hashes alike made the listing cost the square of their number.  A packet of more
+		// than a packet is given, in its descriptions or in one structure, reads as absent.
+		// Shown with a ceiling of eight, as a subclass names it.
+		$most = TFewPropertiesXMP::MaxProperties;
+		$names = static fn (int $count, string $prefix): string => implode('', array_map(static fn (int $i): string => "<$prefix:p$i/>", range(1, $count)));
+		$top = '<rdf:Description rdf:about="" xmlns:a="urn:a">' . $names($most, 'a') . '</rdf:Description>';
+		$field = '<rdf:Description rdf:about="" xmlns:a="urn:a" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:source rdf:parseType="Resource">' . $names($most + 1, 'a') . '</dc:source></rdf:Description>';
+		$rdf = static fn (string $descriptions): string => '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' . $descriptions . '</rdf:RDF>';
+		self::assertSame([true, false, false], [
+			TFewPropertiesXMP::parse($rdf($top)) instanceof TXMP,
+			TFewPropertiesXMP::parse($rdf($top . '<rdf:Description rdf:about="" xmlns:b="urn:b" b:one="1"/>')),
+			TFewPropertiesXMP::parse($rdf($field)),
+		]);
+		// The items of a list are numbered, and as many as the packet holds are read.
+		$items = '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:subject><rdf:Bag>' . str_repeat('<rdf:li>k</rdf:li>', $most + 1) . '</rdf:Bag></dc:subject></rdf:Description>';
+		self::assertCount($most + 1, TFewPropertiesXMP::parse($rdf($items))->getKeywords());
+		self::assertGreaterThanOrEqual(2 * TXMP::MaxAttributes, TXMP::MaxProperties, 'two descriptions full of attributes are read');
+	}
+
 	public function testTheNamespacesAndNamesXmlKeepsForItselfAreRefusedBeforeAnythingIsChanged()
 	{
 		// The asserts let through what the XML library then refused, with an exception of
@@ -1468,6 +1504,45 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, $xmp->clearPrivateData());
 		self::assertSame(0, $xmp->getPacketPadding());
 		self::assertSame('28/10', $xmp->getProperty(TXMP::NS_EXIF, 'FNumber'));
+	}
+
+	public function testAPacketOfManyNamespacesIsWrittenAfreshInTimeToTheirNumber()
+	{
+		// Written afresh, each namespace with no prefix of its own was numbered by
+		// searching the prefixes taken, and all were declared on one element that the XML
+		// library then searched for each element written under it: 8,000 took a second.
+		// Past the first few, a namespace is declared on the element that uses it, and the
+		// prefixes taken are a set.
+		$fields = implode('', array_map(static fn (int $i): string => "<a:a xmlns:a=\"urn:$i\"/>", range(1, 12)));
+		$packet = self::packetHolding('<dc:title><rdf:Description>' . $fields . '</rdf:Description></dc:title>', ' xmlns:zz="urn:zz"');
+		$written = static function (TFewSharedXMP $xmp): array {
+			$xmp->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::Description);
+			$text = $xmp->toPacketText();
+			preg_match_all('/<(?![\/?!])([^\s>]+)[^>]*>/', $text, $tags, PREG_SET_ORDER);
+			$declared = [];
+			foreach ($tags as [$tag, $name]) {
+				preg_match_all('/xmlns:([^=]+)="([^"]*)"/', $tag, $pairs);
+				$declared[] = [$name, array_combine($pairs[1], $pairs[2])];
+			}
+			return $declared;
+		};
+		$declared = $written(TFewSharedXMP::parse($packet));
+		$rdf = array_values(array_filter($declared, static fn (array $tag): bool => $tag[0] === 'rdf:RDF'))[0][1];
+		$others = array_filter($declared, static fn (array $tag): bool => $tag[0] !== 'rdf:RDF');
+		// rdf:RDF declares the namespaces this class knows and four numbered ones; the
+		// wrapper declares its own, and each of the other eight is declared where it is used.
+		self::assertSame(
+			[['rdf' => TXMP::NS_RDF, 'dc' => TXMP::NS_DC], 4, 1, 9],
+			[array_diff($rdf, array_map(static fn (int $i): string => "urn:$i", range(1, 12))), count($rdf) - 2, max(array_map(static fn (array $tag): int => count($tag[1]), $others)), count(array_filter($others, static fn (array $tag): bool => $tag[1] !== []))]
+		);
+
+		// The prefixes a caller registered are taken, and the numbering goes on past them.
+		$xmp = TFewSharedXMP::parse($packet);
+		foreach (range(1, 50) as $i) {
+			$xmp->registerNamespace("urn:registered:$i", "ns$i");
+		}
+		$prefixes = array_merge(...array_map(static fn (array $tag): array => array_keys($tag[1]), $written($xmp)));
+		self::assertSame(array_map(static fn (int $i): string => "ns$i", range(51, 62)), array_values(preg_grep('/^ns\d+$/', $prefixes)));
 	}
 
 	/** Returns a packet of an exact length in bytes, as it is stored: a prefix, then text that begins with the bytes given. */
@@ -1709,14 +1784,36 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 				self::assertSame('xmp_packet_unreadable', $e->getErrorCode());
 			}
 		}
-		// Text that cannot be gone through is no text at all, which nothing reads.
+		// The text is gone through by its ends and not by a pattern, so no limit a pattern
+		// library sets on its work stops it: under one, the packet that read was no text.
 		$limit = [ini_set('pcre.jit', '0'), ini_set('pcre.backtrack_limit', '1')];
 		$escaped = TOpenXMP::escaped('<a:p xmlns:a="urn:<x>"><!-- a < b --></a:p>');
 		ini_set('pcre.backtrack_limit', (string) $limit[1]);
 		if ($limit[0] !== false) {
 			ini_set('pcre.jit', (string) $limit[0]);
 		}
-		self::assertSame(['', false, '<a:p xmlns:a="urn:&lt;x>"><!-- a < b --></a:p>'], [$escaped, TOpenXMP::readable($escaped), TOpenXMP::escaped('<a:p xmlns:a="urn:<x>"><!-- a < b --></a:p>')]);
+		self::assertSame(['<a:p xmlns:a="urn:&lt;x>"><!-- a < b --></a:p>', true], [$escaped, TOpenXMP::readable($escaped)]);
+	}
+
+
+	public function testALongCommentDoesNotStopTheEscapingOfTheDeclarations()
+	{
+		// The declarations were found with one expression that went through a comment a
+		// character at a time, and gave up at PHP's backtracking limit: a packet with a
+		// comment of a million bytes, a namespace holding '<' and a place could not be
+		// written once the place was scrubbed.
+		$text = self::packetHolding('<!--' . str_repeat('a', 1100000) . '--><a:p>kept</a:p>', ' xmlns:a="urn:&lt;x&gt;" exif:GPSLatitude="59,54N"');
+		$xmp = TXMP::parse($text);
+		self::assertSame(1, $xmp->clearPrivateData(TPrivacyCategory::Location));
+		$round = TXMP::parse($xmp->toPacketText());
+		self::assertSame(['kept', null], [$round->getProperty('urn:<x>', 'p'), $round->getProperty(TXMP::NS_EXIF, 'GPSLatitude')]);
+		// Only the values in a start tag are escaped: a section, an instruction, an
+		// unended comment and a tag that is not ended are written as they were.
+		foreach (['<a b="<"/>', '<![CDATA[ xmlns:a="<" ]]>', '<?p xmlns:a="<"?>', '<!-- xmlns:a="<"', '<a xmlns:b="<', '<a xmlns:b=\'<\'>', '<a/>', '<a xmlns:b="<" <c>'] as $xml) {
+			$escaped[] = TOpenXMP::escaped($xml);
+		}
+		self::assertSame(['<a b="&lt;"/>', '<![CDATA[ xmlns:a="<" ]]>', '<?p xmlns:a="<"?>', '<!-- xmlns:a="<"', '<a xmlns:b="<', '<a xmlns:b=\'&lt;\'>', '<a/>', '<a xmlns:b="<" <c>'], $escaped);
+		self::assertFalse(TOpenXMP::readable(''), 'no text at all is not XML');
 	}
 
 	public function testAFieldOfAStructureIsRemovedByItsOwnCategoryWhereverItLies()
@@ -1901,6 +1998,137 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		$xmp->setLangAlt(TXMP::NS_DC, 'title', ['plain']);
 		self::assertSame(['1.5', 'plain'], [$xmp->getProperty(TXMP::NS_XMP, 'Rating'), $xmp->getTitle()]);
 	}
+
+	public function testAListIsWrittenAsItsValuesWhateverItIsKeyedBy()
+	{
+		// A list keyed by numbers that do not begin at zero was taken for a structure,
+		// whose fields cannot be named by a number: the old keywords stayed and the new
+		// ones were lost.  A structure with a field of no name is refused.
+		$xmp = TXMP::parse(self::packetHolding('<dc:subject><rdf:Bag><rdf:li>old</rdf:li></rdf:Bag></dc:subject>'));
+		$xmp->setProperty(TXMP::NS_DC, 'subject', [3 => 'new', 1 => 'newer']);
+		self::assertSame(['new', 'newer'], TXMP::parse($xmp->toPacketText())->getKeywords());
+		$before = $xmp->toPacketText();
+		try {
+			$xmp->setProperty(TXMP::NS_DC, 'source', ['field' => 'x', 7 => 'y']);
+			self::fail('a field of no name was written');
+		} catch (TInvalidDataValueException $refused) {
+			self::assertSame('xmp_field_unnamed', $refused->getErrorCode());
+		}
+		self::assertSame($before, $xmp->toPacketText());
+	}
+
+	public function testAValueNestedDeeperThanAPacketIsReadToIsRefused()
+	{
+		// The XML library reads no deeper than 256 elements: a value nested past that was
+		// written and the packet never read again.  A field of a structure is one element
+		// inside what holds it and an item of a list two, the list and the item.  A value
+		// that deep is written and read by calls nested deeper than the 512 Xdebug's
+		// develop mode stops at, which is no limit of the library's.
+		// Put back by tearDown(), which runs whether the test passed or not.
+		$this->_nesting = ini_get('xdebug.max_nesting_level');
+		if ($this->_nesting !== false) {
+			ini_set('xdebug.max_nesting_level', '2048');
+		}
+		$nest = static function (int $levels, bool $list): mixed {
+			$value = 'leaf';
+			for ($level = 0; $level < $levels; $level++) {
+				$value = $list ? [$value] : ['s' => $value];
+			}
+			return $value;
+		};
+		$xmp = TXMP::blank();
+		$xmp->setProperty(TXMP::NS_DC, 'source', 'kept');
+		$refused = [];
+		foreach ([[TXMP::MaxValueDepth + 1, false], [intdiv(TXMP::MaxValueDepth, 2) + 1, true]] as [$levels, $list]) {
+			try {
+				$xmp->setProperty(TXMP::NS_DC, 'source', $nest($levels, $list));
+			} catch (TInvalidDataValueException $refusal) {
+				$refused[] = $refusal->getMessage();
+			}
+		}
+		self::assertSame(array_fill(0, 2, 'An XMP value lies at most ' . TXMP::MaxValueDepth . ' elements inside its property.'), $refused);
+		self::assertSame('kept', $xmp->getProperty(TXMP::NS_DC, 'source'));
+
+		// As deep as a packet that reads holds a value, it is taken and read back.
+		$read = [];
+		foreach ([[TXMP::MaxValueDepth, false], [intdiv(TXMP::MaxValueDepth, 2), true]] as [$levels, $list]) {
+			$xmp->setProperty(TXMP::NS_DC, 'source', $nest($levels, $list));
+			$read[] = TXMP::parse($xmp->toPacketText())->getProperty(TXMP::NS_DC, 'source') === $nest($levels, $list) ? 'read back' : 'lost';
+		}
+		self::assertSame(['read back', 'read back'], $read);
+	}
+
+	public function testTheStandardStructuresNeedNoNamespaceRegistered()
+	{
+		// The fields of the structures the XMP specification and the Metadata Working Group
+		// define are named by the prefixes those standards give them, in a packet that has
+		// never declared them: refused as prefixes of no namespace, MWG keywords and
+		// regions, thumbnails, fonts, colorants and manifests needed registering first.
+		$xmp = TXMP::blank();
+		$xmp->setProperty(TXMP::NS_MWG_KW, 'Keywords', ['mwg-kw:Hierarchy' => [['mwg-kw:Keyword' => 'Places', 'mwg-kw:Applied' => 'True']]]);
+		$xmp->setProperty(TXMP::NS_MWG_RS, 'Regions', ['mwg-rs:RegionList' => [['mwg-rs:Name' => 'Face', 'mwg-rs:Area' => ['stArea:x' => '0.5', 'stArea:unit' => 'normalized']]]]);
+		$xmp->setProperty(TXMP::NS_XMP, 'Thumbnails', [['xmpGImg:format' => 'JPEG', 'xmpGImg:width' => '160']]);
+		$xmp->setProperty(TXMP::NS_TPG, 'Fonts', [['stFnt:fontName' => 'Serif']]);
+		$xmp->setProperty(TXMP::NS_TPG, 'Colorants', [['xmpG:swatchName' => 'Red', 'xmpG:mode' => 'RGB']]);
+		$xmp->setProperty(TXMP::NS_MM, 'Manifest', [['stMfs:linkForm' => 'EmbedByReference']]);
+		$xmp->setProperty(TXMP::NS_MWG_COLL, 'Collections', [['mwg-coll:CollectionName' => 'Trip']]);
+		$xmp->setProperty(TXMP::NS_XMP, 'Identifier', [['xmpidq:Scheme' => 'ISBN']]);
+		$read = TXMP::parse($xmp->toPacketText());
+		$found = [];
+		foreach (['mwg-kw' => 'Keyword', 'stArea' => 'x', 'xmpGImg' => 'format', 'stFnt' => 'fontName', 'xmpG' => 'swatchName', 'stMfs' => 'linkForm', 'mwg-coll' => 'CollectionName', 'xmpidq' => 'Scheme'] as $prefix => $field) {
+			$namespace = (string) $read->namespaceFor($prefix);
+			$found[$prefix] = [array_search($prefix, TXMP::Prefixes, true) === $namespace, $read->getDom()->getElementsByTagNameNS($namespace, $field)->length];
+		}
+		self::assertSame(array_fill_keys(array_keys($found), [true, 1]), $found);
+	}
+
+	public function testTheMwgKeywordsAndCollectionsGoWithTheDescription()
+	{
+		// They say what the picture is of, as dc:subject does: reported as properties of
+		// unknown purpose, they were left by a scrub of the description.
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:mwg-kw="http://www.metadataworkinggroup.com/schemas/keywords/" xmlns:mwg-coll="http://www.metadataworkinggroup.com/schemas/collections/">'
+			. '<mwg-kw:Keywords rdf:parseType="Resource"><mwg-kw:Hierarchy><rdf:Bag><rdf:li rdf:parseType="Resource"><mwg-kw:Keyword>SECRET-place</mwg-kw:Keyword>'
+			. '<mwg-kw:Applied>True</mwg-kw:Applied><mwg-kw:Children><rdf:Bag><rdf:li rdf:parseType="Resource"><mwg-kw:Keyword>SECRET-child</mwg-kw:Keyword></rdf:li></rdf:Bag></mwg-kw:Children>'
+			. '</rdf:li></rdf:Bag></mwg-kw:Hierarchy></mwg-kw:Keywords><mwg-coll:Collections><rdf:Bag><rdf:li rdf:parseType="Resource">'
+			. '<mwg-coll:CollectionName>SECRET-trip</mwg-coll:CollectionName><mwg-coll:CollectionURI>urn:trip</mwg-coll:CollectionURI></rdf:li></rdf:Bag></mwg-coll:Collections>'
+			. '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$found = [TXMP::parse($packet)->getUnreadData()];
+		foreach ([TPrivacyCategory::All & ~TPrivacyCategory::Description, TPrivacyCategory::Description] as $types) {
+			$xmp = TXMP::parse($packet);
+			$found[] = [$xmp->clearPrivateData($types), substr_count($xmp->toPacketText(), 'SECRET-')];
+		}
+		self::assertSame([[], [0, 3], [2, 0]], $found);
+	}
+
+	public function testAValueReadFromAPacketCanBeSetBack()
+	{
+		// A structure two hundred deep reads; refused when it was set back, a value counted
+		// as arrays in arrays took a packet as read for one that could not be written.
+		$open = $close = '';
+		for ($level = 0; $level < 200; $level++) {
+			$open .= '<dc:s rdf:parseType="Resource">';
+			$close = '</dc:s>' . $close;
+		}
+		$xmp = TXMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:source rdf:parseType="Resource">'
+			. $open . '<dc:leaf>deep</dc:leaf>' . $close . '</dc:source></rdf:Description></rdf:RDF></x:xmpmeta>');
+		$value = $xmp->getProperty(TXMP::NS_DC, 'source');
+		$xmp->setProperty(TXMP::NS_DC, 'source', $value);
+		self::assertSame($value, TXMP::parse($xmp->toPacketText())->getProperty(TXMP::NS_DC, 'source'));
+	}
+}
+
+/** A packet written afresh that declares no more than four numbered namespaces on its root. */
+class TFewSharedXMP extends TXMP
+{
+	public const MaxSharedDeclarations = 4;
+}
+
+/** A packet that reads no more than eight properties. */
+class TFewPropertiesXMP extends TXMP
+{
+	public const MaxProperties = 8;
 }
 
 /** A packet that reads no tag with more than seven attributes. */

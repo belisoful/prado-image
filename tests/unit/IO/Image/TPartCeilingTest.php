@@ -1227,7 +1227,7 @@ class TPartCeilingTest extends PHPUnit\Framework\TestCase
 
 		// The segments between the scans are counted with the boxes that were read, and
 		// without them once the boxes are the caller's.
-		$between = "\xFF\xD8" . $fragment(1) . $frame . $scan . str_repeat("\xFF\xDD\x00\x04\x00\x04", 12) . $scan . "\xFF\xD9";
+		$between = "\xFF\xD8" . $fragment(1) . $frame . $scan . str_repeat("\xFF\xDC\x00\x04\x00\x10", 12) . $scan . "\xFF\xD9";
 		foreach ($readers as $how => $read) {
 			TImageFile::setMaxParts(2 + 32 + 10 - intdiv(strlen($between), TImageFile::BytesPerExtraPart));
 			$jpeg = $read($between);

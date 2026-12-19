@@ -203,6 +203,11 @@ thumbnail without ever reading the pixel data, so the metadata of a multi-gigaby
 in kilobytes. Of a file that could be read whole it reads what a whole read reads, warning for
 warning; of a longer one it leaves out, with a warning, a value that would pass the file
 ceiling, and it throws for a thumbnail longer than that ceiling.
+A TIFF opened with `TTIFF::fromStreamLazy()` is a file to be written again, and is read
+otherwise: a value that would pass the ceiling is left in the source as the strips are,
+written from there and read whole only when it is asked for — a carrier that long reads as
+absent and is reported as unread — and a read that fails inside the source throws rather
+than being taken for the end of the data.
 
 ```php
 $exif = TEXIF::scanFile('500MB-scan.tif');   // seeks; never loads the pixels
@@ -362,6 +367,10 @@ $jpeg->setIPTC($iptc);
 $jpeg->save('photo-out.jpg');    // image data unchanged, metadata rewritten
 ```
 
+A value is checked as it is set, before anything changes: a dataset IIM does not define, a
+list for a dataset of one value, a value that is neither text nor a number and a number its
+field cannot hold are refused with `TInvalidDataValueException`.
+
 ### JFIF density and thumbnails
 
 ```php
@@ -471,6 +480,10 @@ $document->removeUnplacedBlocks();           // write the file without those blo
 In an Exif block inside another format such a field is left out of a fresh layout, and a block
 that was only read is still written as it was read. A strip or tile that runs past the end of
 the file is what the file holds of it, with a warning.
+A layout past 4 GiB, which four-byte offsets cannot address, is refused before anything is
+written. A file read in one byte order is written in it, since its text, its maker notes and
+its IPTC set are in that order: `TTIFFDocument::setIsBigEndian()` of the other throws
+`TInvalidOperationException`.
 
 ### Privacy: clearing identifying information
 
@@ -536,10 +549,13 @@ for what it is defined to hold: an Exif field stored in a type, at a length or i
 its tag does not have (text where it takes a number; `fields holding other than they are
 defined to`), an XMP
 property holding more than its definition has a place for, a Photoshop resource of a length
-or form its number does not have, a PNG chunk longer than its type, a JPEG segment longer
-than its definition or a table the picture does not use (a table no scan selects or takes up
-among them; a JPEG whose table use cannot be told — lossless, hierarchical, of several frames
-or none before its scan — is not judged), image data after the end of a GIF
+or form its number does not have, a PNG chunk of a length its type does not have in this
+picture or that this picture has no use for (removed whole, since a decoder passes over such a
+chunk and, cut, it would apply), the frames of an animated PNG that no decoder plays, a JPEG
+segment longer than its definition or a table the picture does not use (a table no scan selects
+or takes up among them, and a restart interval defined again before a scan uses it; a JPEG
+whose table use cannot be told — lossless, hierarchical, of several frames or none before its
+scan — is not judged), image data after the end of a GIF
 frame or a PNG's compressed stream, the colors of a GIF's table that no pixel uses
 (`colors no pixel uses`, zeroed where they lie), what a TIFF strip or tile holds after its
 picture data, in uncompressed, LZW, PackBits, Deflate, fax-coded and JPEG data (`bytes after
@@ -568,7 +584,7 @@ call leaves nothing in the file unexamined but what [the end of this section](#w
 | Flag | What it is | For example |
 |---|---|---|
 | `TrailingData` | What follows the end of the picture, where a decoder of it does not look | A motion photo's video, the images of a Multi-Picture JPEG whose index does not account for them, the bytes after a PNG's last chunk, a RIFF file's stated size or the last box of a HEIF, a movie or a JPEG XL file, anything appended |
-| `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, a Brotli-compressed JPEG XL box where `ext-brotli` is not loaded, a movie's metadata in a form that is not Apple's keyed list |
+| `UnreadCarrier` | A metadata carrier the library recognizes and did not read | An Exif chunk that does not parse, a Brotli-compressed JPEG XL box where `ext-brotli` is not loaded, a movie's metadata in a form that is not Apple's keyed list, the segments of a preview — an Exif, XMP or JFXX thumbnail, a Photoshop or IPTC preview — that are not its picture's (cut from it, and the preview kept) |
 | `UnknownBlock` | A block whose purpose it does not know | A vendor's application segment, a private PNG chunk, an IPTC dataset with no definition |
 
 A scrub of fewer categories leaves all of that alone — asking for `Location` does not cost a
@@ -591,6 +607,11 @@ length, and in AVI the place is left as padding. If a carrier is cleaned and the
 then cannot write it back, `clearPrivateData()` throws rather than report a removal the file
 does not show.
 
+A scrub of a TIFF opened with `fromStreamLazy()` that is refused part of the way through — a
+value it cleans that the file has no room to hold, a carrier it cannot write back, more
+records of what it changed than the part ceiling leaves room for — puts the file back as it
+was before it throws: a file is never left with some pages cleaned and the rest not.
+
 The `AVIX` chunks a movie longer than its first RIFF chunk continues in are the movie, and
 not trailing data: `TAVI::getHasMovieSegments()` says a file has them. They are kept by every
 write and every scrub, and since an index addresses them by where they lie, a write that
@@ -602,7 +623,8 @@ Seven things are left by decision, and a scrub of everything does not take them:
 
 - **The text inside an ICC profile** — its description and copyright — which software tells
   profiles apart by. Its other text goes by category, wherever the profile lies and in the
-  Photoshop block's copy of it: the device's maker and model and the profiles it was made
+  Photoshop block's copy of it, an IPTC record set's (3:66) and a PNG's `Raw profile type
+  icc` or `icm` chunk: the device's maker and model and the profiles it was made
   from with `CameraModel`, viewing and screening conditions, the measured target and the
   metadata dictionary with `Description`, the calibration date with `Timestamp`, and Apple's
   display serial with `SerialNumber` (`TICCProfile::PrivacyTags`), in the profiles a TIFF
@@ -627,7 +649,7 @@ Seven things are left by decision, and a scrub of everything does not take them:
   An entry that says its media is in this file holds nothing by definition, and what one
   holds is zeroed by a scrub of everything.
 - **A `PLTE` chunk in a truecolor PNG**, which is the suggested palette the PNG specification
-  defines, and is kept as it is.
+  defines, and is kept as it is where it holds whole colors and no more than 256 of them.
 - **Fax-coded TIFF data past what one file has measured.** Where the picture data of a
   fax-coded strip or tile ends is found by passing over its rows, which takes longer than
   any other coding does. A block is counted as its bytes and its rows together, and one
@@ -704,9 +726,19 @@ the file ceiling, the others being read one at a time to be measured; and the
 frames of a GIF past what one file has measured
 (`setMaxLzwWork()`). A movie track whose samples the tables do not locate — in
 fragments, in another file, or behind a table cut short — is kept whole the same way and
-reported as `tracks whose samples are not located`. So is the ICC profile of a JPEG XL
-codestream, reported as `ICC profile in the codestream`, an unread carrier: it is coded with
-the picture and cannot be taken out without encoding the picture again.
+reported as `tracks whose samples are not located`. So is the sound of an Exif WAVE file kept
+in a wave list (`LIST wavl`) that a lazy read left in its source
+(`TRIFF::fromStreamLazy()`), reported as `sound not looked into`: what it holds
+besides the sound is not looked for. So is the ICC profile of a JPEG XL codestream, reported
+as `ICC profile in the codestream`, an unread carrier: it is coded with the picture and cannot
+be taken out without encoding the picture again.
+The data a second movie box, or a `meta` box of items in a movie, locates stays where the
+tables do not say where all of it lies: the box goes, and the data is reported as
+`data of boxes not read that is not located`. An item of a HEIF stored in more extents than
+the part ceiling leaves room for is reported as
+`items whose extents are past the part ceiling`, an unread carrier; a scrub of those takes it
+out of a still whose other items are all located, and otherwise refuses with `TIOException`
+before anything is changed.
 
 Bytes of a TIFF file or an Exif block that no directory, value, strip or tile accounts for —
 what a vendor's private pointer leads to, or what an editor left when it removed a field by
@@ -814,6 +846,13 @@ $webp->setXMP($xmp);                                       // WebP XMP chunk (ad
 `getXMP()` hands each caller a copy of the packet of its own: a change to it is in the file
 once it is given to `setXMP()`, and not before. The text is parsed once until it changes, so
 asking again costs a copy and not a parse.
+
+A field of a structure is named by a prefix the packet knows — one `TXMP::Prefixes` lists, the
+structure namespaces of XMP Part 2 and of the MWG among them, one `registerNamespace()` was
+given, or one the packet declares — and a value is refused with `TInvalidDataValueException`,
+before anything changes, where a prefix names no namespace, a structure names a field by a
+number, or the value lies more than `TXMP::MaxValueDepth` (253) elements inside its property.
+A list is written as its values, whatever it is keyed by.
 
 ### File Info: one edit, three stores
 

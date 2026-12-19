@@ -300,6 +300,52 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testEveryProfileTriedCountsAgainstTheCopiesThatAreRead()
+	{
+		TestExtensions::requireZlib();
+		// A profile after the first of its keyword that decodes to neither carrier was
+		// inflated and parsed and not counted: every one of them was, at 3.3 seconds a
+		// megabyte of the file.  Each one tried counts.
+		$copies = str_repeat(self::ztxt(TPNG::IptcKeyword, self::profile('iptc', 'SECRET-neither')), 3 * TPNG::MaxFurtherCopies);
+		$counting = TPngCounting::fromString(self::png(self::text(TPNG::IptcKeyword, self::profile('iptc', self::records('KEEP-byline'))) . $copies));
+		self::assertStringStartsWith(sprintf('%d chunks, ', 3 * TPNG::MaxFurtherCopies), $counting->getUnreadData()['metadata chunks not read']);
+		self::assertSame(TPNG::MaxFurtherCopies, $counting->inflated);
+	}
+
+	public function testWhatIsHeldOfTheChunksIsKeptCountAsItChanges()
+	{
+		// What the chunks decode to is held within one ceiling, and the bytes held were
+		// added up again for every chunk held, by going through the facts of every chunk:
+		// the square of the chunks, and 8,000 raw profiles held a report for nine seconds.
+		// The count is kept as values are held and let go, and is always what is held.
+		$held = static function (TPNG $file): array {
+			$facts = (new \ReflectionProperty(TPNG::class, '_facts'))->getValue($file);
+			$bytes = 0;
+			foreach ($facts as $fact) {
+				$bytes += strlen($fact['value'] ?? '');
+			}
+			return [(new \ReflectionProperty(TPNG::class, '_heldValues'))->getValue($file), $bytes];
+		};
+		$copies = str_repeat(self::text(TPNG::IptcKeyword, self::profile('iptc', self::records('SECRET-byline'))), 40);
+		$file = TPNG::fromString(self::png(self::text(TPNG::IptcKeyword, self::profile('iptc', self::records('KEEP-byline'))) . $copies));
+		$file->getUnreadData();
+		[$count, $bytes] = $held($file);
+		self::assertGreaterThan(0, $bytes);
+		self::assertSame($bytes, $count, 'held after a report');
+		$file->clearPrivateData(TPrivacyCategory::Author);
+		$file->getUnreadData();
+		[$count, $bytes] = $held($file);
+		self::assertGreaterThan(0, $bytes);
+		self::assertSame($bytes, $count, 'held once the chunks changed');
+		// Past the ceiling what is held is let go, and the count with it.
+		TPNG::setMaxInflatedSize(100);
+		$file = TPNG::fromString(self::png(self::text(TPNG::IptcKeyword, self::profile('iptc', self::records('KEEP-byline'))) . $copies));
+		$file->getUnreadData();
+		[$count, $bytes] = $held($file);
+		self::assertSame($bytes, $count, 'held within a ceiling');
+		self::assertLessThanOrEqual(100, $count);
+	}
+
 	// ─── The chunk a carrier is read from ────────────────────────────────────
 
 	public function testAChunkThatDoesNotDecodeIsNotTheOneThatIsRead()
@@ -525,6 +571,37 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $file->getUnreadData());
 		self::assertGreaterThan(0, $file->clearPrivateData(TPrivacyCategory::Author));
 		self::assertSame([], self::markers($file->toBinary()));
+	}
+
+	public function testARecordSetIsWrittenBackToTheProfileItWasReadFrom()
+	{
+		// ImageMagick writes a resource block that holds no record set beside the record
+		// set's own profile.  The set is read from the profile, and was written into the
+		// block: the scrub, which writes back only the chunk a set was read from, left the
+		// profile as it was and reported the file clean.
+		$own = self::text(TPNG::IrbKeyword, self::profile('8bim', self::block()));
+		$bare = self::text(TPNG::IptcKeyword, self::profile('iptc', self::records('SECRET-byline')));
+		$file = TPNG::fromString(self::png($own . $bare));
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame([], self::markers($file->toBinary()));
+		self::assertSame($own, substr($file->toBinary(), 33, strlen($own)), 'the block is as it was');
+		self::assertSame(0, TPNG::fromString($file->toBinary())->clearPrivateData(), 'a second scrub finds nothing');
+		// Set outside a scrub, it goes to the profile too, and an empty set takes the profile away.
+		$file = TPNG::fromString(self::png($own . $bare));
+		$iptc = $file->getIPTC();
+		$iptc['2#080'] = ['KEEP-other'];
+		$file->setIPTC($iptc);
+		self::assertSame(['KEEP-other'], TPNG::fromString($file->toBinary())->getIPTC()->itemAt('2#080'));
+		self::assertSame(['IHDR', 'tEXt', 'tEXt', 'IDAT', 'IEND'], self::types($file));
+		$file->setIPTC(null);
+		self::assertSame(['IHDR', 'tEXt', 'IDAT', 'IEND'], self::types($file));
+		self::assertNotNull($file->getPhotoshopIRB());
+		// A set a scrub leaves with nothing in it goes with its profile.
+		$byline = "\x1C\x02\x50\x00\x0DSECRET-byline";
+		$file = TPNG::fromString(self::png($own . self::text(TPNG::IptcKeyword, self::profile('iptc', $byline))));
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::Author));
+		self::assertSame(['IHDR', 'tEXt', 'IDAT', 'IEND'], self::types($file));
+		self::assertSame(substr($own, 8, -4), $file->getChunks()[1]->getData());
 	}
 
 	public function testAResourceBlockIsWrittenInThePlaceAndTheFormOfTheOneItReplaces()
@@ -891,6 +968,61 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testAColorProfileKeptInATextChunkIsCleanedByCategory()
+	{
+		// ImageMagick and ExifTool keep a color profile in text, and it is the picture's as
+		// an iCCP chunk is: a scrub that left it kept the maker and the serial number of the
+		// device it was made for, and the text and bytes no tag defines.
+		$profile = ICCProfileBuilder::build([
+			'desc' => ICCProfileBuilder::descTag('KEEP-description'),
+			'wtpt' => ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249),
+			'dmnd' => ICCProfileBuilder::descTag('SECRET-maker'),
+			'mmod' => 'mmod' . "\0\0\0\0" . str_pad('SECRET-serial', 32, "\0"),
+			'zzzz' => ICCProfileBuilder::textTag('SECRET-unknown'),
+		], ['manufacturer' => 'SECM', 'model' => 'SECR']);
+		foreach (['Raw profile type icc' => 'icc', 'Raw profile type icm' => 'icm'] as $keyword => $name) {
+			$png = self::png(self::text($keyword, self::profile($name, $profile)));
+			$file = TPNG::fromString($png);
+			self::assertSame(["$keyword: ICC profile data of unknown purpose"], array_keys($file->getUnreadData()));
+			self::assertSame([$keyword], array_keys($file->getProfileHeaderFields()));
+			self::assertSame(0, $file->clearPrivateData(TPrivacyCategory::Location));
+			self::assertSame($png, $file->toBinary());
+			self::assertSame(2, $file->clearPrivateData(TPrivacyCategory::CameraModel | TPrivacyCategory::SerialNumber));
+			$file->setClearProfileHeader(true);
+			self::assertGreaterThan(1, $file->clearPrivateData());
+			$round = TPNG::fromString($file->toBinary());
+			self::assertSame(['KEEP-description'], self::markers($round->toBinary()));
+			self::assertSame([], $round->getUnreadData());
+			self::assertSame([], $round->getProfileHeaderFields());
+			self::assertSame(0, $round->clearPrivateData());
+			self::assertSame(['IHDR', 'tEXt', 'IDAT', 'IEND'], self::types($round));
+		}
+		// A profile left with no tag describes no color, and goes with its chunk.
+		$file = TPNG::fromString(self::png(self::text('Raw profile type icc', self::profile('icc', ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')])))));
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::CameraModel));
+		self::assertSame(['IHDR', 'IDAT', 'IEND'], self::types($file));
+	}
+
+	public function testACarrierIsCleanedInTheChunkItWasReadFromWhateverTheScrubMoves()
+	{
+		// An Exif block and a packet each in an APP1 profile, and the file's packet in the
+		// xmp profile after them.  The Exif block, cleaned, is written as an eXIf chunk: the
+		// APP1 packet was then the first of its keyword, taken for the carrier and cleaned
+		// a second time, and the packet the file was read with stayed as it was.
+		$app1 = static fn (string $bytes): string => self::text('Raw profile type APP1', self::profile('APP1', $bytes));
+		$png = self::png(
+			$app1(TEXIF::ExifSignature . self::exif('SECRET-artist'))
+			. $app1(\Prado\IO\Image\TJPEG::XMP_IDENTIFIER . self::packet('SECRET-copy'))
+			. self::text('Raw profile type xmp', self::profile('xmp', self::packet('SECRET-creator'))),
+		);
+		$file = TPNG::fromString($png);
+		self::assertStringContainsString('SECRET-creator', $file->getXmpText());
+		self::assertSame(3, $file->clearPrivateData(TPrivacyCategory::Author));
+		$round = TPNG::fromString($file->toBinary());
+		self::assertSame([], self::markers($round->toBinary()));
+		self::assertSame(0, $round->clearPrivateData(TPrivacyCategory::Author), 'a second scrub finds nothing');
+	}
+
 	public function testSettingAColorProfileLeavesNoOtherToDisagreeWithIt()
 	{
 		TestExtensions::requireZlib();
@@ -931,7 +1063,9 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 
 	public function testAChunkKeptAsThePicturesIsHeldToItsDefinition()
 	{
-		// Bytes past the length a chunk is defined to have, and a payload on the end marker.
+		// A chunk longer than its type is passed over whole by a decoder, so it goes whole:
+		// cut to the length of its type, a gamma or a scale no decoder had read would apply.
+		// The end marker ends the file whatever it holds, and what it holds is cut.
 		$png = self::png(
 			self::chunk('gAMA', pack('N', 45455) . 'SECRET-gamma')
 			. self::chunk('pHYs', pack('NNC', 2835, 2835, 1) . 'SECRET-phys')
@@ -940,10 +1074,11 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		);
 		$png = substr($png, 0, -12) . self::chunk('IEND', 'SECRET-end');
 		$file = TPNG::fromString($png);
-		self::assertStringStartsWith('5 chunks, ', $file->getUnreadData()['bytes a chunk has no place for']);
-		$round = $this->assertHidden($png, ['bytes a chunk has no place for' => TPrivacyCategory::UnknownBlock]);
-		self::assertSame(['IHDR', 'gAMA', 'pHYs', 'oFFs', 'sTER', 'IDAT', 'IEND'], self::types($round));
-		self::assertSame(pack('N', 45455), $round->getChunk('gAMA')->getData());
+		self::assertStringStartsWith('4 chunks, ', $file->getUnreadData()['chunks not in the form of their type']);
+		self::assertStringStartsWith('1 chunk, ', $file->getUnreadData()['bytes a chunk has no place for']);
+		$round = $this->assertHidden($png, ['chunks not in the form of their type' => TPrivacyCategory::UnknownBlock, 'bytes a chunk has no place for' => TPrivacyCategory::UnknownBlock]);
+		self::assertSame(['IHDR', 'IDAT', 'IEND'], self::types($round));
+		self::assertSame('', $round->getChunk('IEND')->getData());
 
 		// A calibration, a scale and a suggested palette hold what their types define.
 		$sound = self::chunk('pCAL', "KEEP-cal\0" . pack('NNCC', 0, 255, 0, 2) . "mm\0" . "0\0" . '1.5e3')
@@ -971,6 +1106,89 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		$this->assertHidden(self::png(self::chunk('PRIV', 'SECRET-critical') . self::chunk('prIv', 'SECRET-ancillary')), ['chunks of unknown purpose' => TPrivacyCategory::UnknownBlock]);
 		$round = $this->assertHidden(self::png(self::chunk('gAMA', pack('N', 45455)) . self::chunk('gAMA', 'SECRET-second')), ['chunks a file holds one of' => TPrivacyCategory::UnknownBlock]);
 		self::assertSame(pack('N', 45455), $round->getChunk('gAMA')->getData());
+	}
+
+	public function testAChunkIsHeldToTheFormThisPictureGivesIt()
+	{
+		// Held to the longest form of its type alone, the transparency of a gray picture kept
+		// 254 bytes no decoder reads, a palette of one bit 762, and a chunk shorter than its
+		// type -- read by no decoder -- was kept whole.
+		$picture = static fn (int $depth, int $color, string $chunks): string => "\x89PNG\r\n\x1A\n" . self::chunk('IHDR', pack('NNCCCCC', 1, 1, $depth, $color, 0, 0, 0))
+			. $chunks . self::chunk('IDAT', self::Idat) . self::chunk('IEND', '');
+		$black = "\0\0\0\xFF\xFF\xFF";
+		TestErrors::throwOnWarnings();
+		try {
+			// The colors of a palette past those its bit depth gives indexes to are dropped
+			// by a decoder, and cut; what goes by the palette is held to the palette as it is
+			// written, so that the next scrub finds what this one did.
+			$name = 'bytes a chunk has no place for';
+			$round = $this->assertHidden($picture(1, 3, self::chunk('PLTE', $black . 'SECRET-onebit..')), [$name => TPrivacyCategory::UnknownBlock]);
+			self::assertSame($black, $round->getChunk('PLTE')->getData());
+			$round = $this->assertHidden($picture(1, 3, self::chunk('PLTE', $black . 'SECRET-onebit..') . self::chunk('tRNS', "\0\xFF") . self::chunk('bKGD', "\1") . self::chunk('hIST', "\0\1\0\2")), [$name => TPrivacyCategory::UnknownBlock]);
+			self::assertSame(['IHDR', 'PLTE', 'tRNS', 'bKGD', 'hIST', 'IDAT', 'IEND'], self::types($round));
+			self::assertSame("\0\1\0\2", $round->getChunk('hIST')->getData());
+			// A palette of more than 256 colors is cut to them, and what fits them stays.
+			$round = $this->assertHidden($picture(8, 3, self::chunk('PLTE', str_repeat("\1\2\3", 256) . 'SECRET-25') . self::chunk('tRNS', "\0\x80") . self::chunk('bKGD', "\2")), [$name => TPrivacyCategory::UnknownBlock]);
+			self::assertSame(['IHDR', 'PLTE', 'tRNS', 'bKGD', 'IDAT', 'IEND'], self::types($round));
+			self::assertSame(768, strlen($round->getChunk('PLTE')->getData()));
+			// A histogram of the palette as it was read has a count too many for it as it is written.
+			$round = $this->assertHidden($picture(1, 3, self::chunk('PLTE', $black . 'SECRET-onebit..') . self::chunk('hIST', str_repeat("\0\1", 7))), ['chunks not in the form of their type' => TPrivacyCategory::UnknownBlock, $name => TPrivacyCategory::UnknownBlock]);
+			self::assertSame(['IHDR', 'PLTE', 'IDAT', 'IEND'], self::types($round));
+
+			// Any other chunk of a length its type does not have in this picture is passed
+			// over whole by a decoder, and goes whole: cut to a length the picture gives it,
+			// a transparency no decoder had read made the picture transparent.  So does one
+			// this picture has no use for, and a background that is no color of the palette.
+			$name = 'chunks not in the form of their type';
+			foreach ([
+				[8, 0, self::chunk('tRNS', "\0\1" . 'SECRET-gray')],
+				[8, 0, self::chunk('tRNS', "\0\x10\0\x10\0\x10")],
+				[8, 0, self::chunk('bKGD', "\0\1" . 'SECRET-gray')],
+				[8, 0, self::chunk('sBIT', "\x08" . 'SECRET-gray')],
+				[8, 0, self::chunk('gAMA', pack('N', 45455) . 'SECRET-gamma')],
+				[1, 3, self::chunk('PLTE', $black) . self::chunk('tRNS', "\0\0\0")],
+				[1, 3, self::chunk('PLTE', $black) . self::chunk('tRNS', "\0\xFF" . 'SECRET-alphas')],
+				[1, 3, self::chunk('PLTE', $black) . self::chunk('hIST', "\0\1\0\2" . 'SECRET-counts')],
+				[1, 3, self::chunk('PLTE', $black) . self::chunk('bKGD', "\1" . 'SECRET-index')],
+				[1, 3, self::chunk('PLTE', $black) . self::chunk('bKGD', "\2")],
+				[8, 0, self::chunk('PLTE', str_repeat("\1\2\3", 4)) . self::chunk('hIST', str_repeat("\0\1", 5))],
+				[8, 2, self::chunk('PLTE', str_repeat("\1\2\3", 260)) . self::chunk('hIST', str_repeat("\0\1", 260))],
+				[8, 2, self::chunk('PLTE', str_repeat("\1\2\3", 4) . 'SECRET-part')],
+				[8, 0, self::chunk('cHRM', 'SECRET-short')],
+				[8, 0, self::chunk('gAMA', 'abc')],
+				[8, 0, self::chunk('PLTE', "\0\0\0" . 'SECRET-graypalette')],
+				[8, 4, self::chunk('tRNS', "\0\1")],
+				[8, 6, self::chunk('tRNS', 'SECRET-alpha')],
+				[8, 2, self::chunk('hIST', "\0\1")],
+				[1, 3, self::chunk('PLTE', $black) . self::chunk('hIST', "\0")],
+				[8, 2, self::chunk('acTL', "\0\0\0\1")],
+			] as [$depth, $color, $chunks]) {
+				$round = $this->assertHidden($picture($depth, $color, $chunks), [$name => TPrivacyCategory::UnknownBlock]);
+				self::assertSame(['IHDR', 'IDAT', 'IEND'], array_values(array_diff(self::types($round), ['PLTE'])));
+			}
+		} finally {
+			TestErrors::restore();
+		}
+		// What the header says it may have, it keeps: a palette, its alphas and a background.
+		$sound = $picture(8, 3, self::chunk('PLTE', "\0\0\0\xFF\xFF\xFF") . self::chunk('tRNS', "\0") . self::chunk('bKGD', "\1") . self::chunk('sBIT', "\x08\x08\x08"));
+		self::assertSame([], TPNG::fromString($sound)->getUnreadData());
+		$sound = $picture(16, 6, self::chunk('PLTE', str_repeat("\1", 768)) . self::chunk('bKGD', str_repeat("\1", 6)) . self::chunk('sBIT', "\x10\x10\x10\x10"));
+		self::assertSame([], TPNG::fromString($sound)->getUnreadData());
+	}
+
+	public function testTheFormOfThePictureIsReadOnceForTheChunksAScrubCuts()
+	{
+		// What the picture's header and palette give is found by going through the chunks,
+		// and was found again for every chunk a scrub cut: 8,000 frame controls past their
+		// length held a scrub for ten seconds.
+		$controls = '';
+		for ($i = 0; $i < 200; $i++) {
+			$controls .= self::chunk('fcTL', pack('NNNNNnnCC', $i, 1, 1, 0, 0, 1, 10, 0, 0) . 'x');
+		}
+		$file = TPngCountingLookups::fromString(self::png(self::chunk('acTL', pack('NN', 200, 0)) . $controls));
+		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertLessThan(100, $file->lookups);
+		self::assertSame([26], array_values(array_unique(array_map(static fn ($chunk): int => strlen($chunk->getData()), array_filter($file->getChunks(), static fn ($chunk): bool => $chunk->getType() === 'fcTL')))));
 	}
 
 	public function testTheUnitOfACalibrationGoesWithItsName()
@@ -1064,9 +1282,11 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, $file->clearPrivateData(TPrivacyCategory::UnknownBlock));
 		self::assertSame(self::png('', '', self::chunk('IDAT', substr(self::Idat, 0, 4)) . self::chunk('IDAT', substr(self::Idat, 4))), $file->toBinary());
 
-		// A picture cut short has no end for anything to follow.
+		// A picture cut short has no end for anything to follow, and what it holds is not
+		// known to be the picture's: it is reported, and kept.
 		$file = TPNG::fromString(self::png('', '', self::chunk('IDAT', substr(self::Idat, 0, 6))));
-		self::assertSame([], $file->getUnreadData());
+		self::assertSame(['image data not measured'], array_keys($file->getUnreadData()));
+		self::assertSame(0, $file->clearPrivateData());
 		// Nothing is measured for a scrub or a report that did not ask.
 		$file = TPNG::fromString(self::png('', '', self::chunk('IDAT', self::Idat . 'SECRET-tail')));
 		self::assertSame([], $file->getUnreadData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::TrailingData));
@@ -1123,6 +1343,36 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		$this->assertHidden(self::png($control(0), $control(1) . $data(2, 'SECRET-still')), [$name => TPrivacyCategory::UnknownBlock]);
 		$frames = TPNG::fromString(self::png($animation . $control(0), $data(1, 'SECRET-orphan') . $control(2) . $data(3, self::Idat)))->getApngFrames();
 		self::assertSame([self::Idat, self::Idat], [$frames[0]->getData(), $frames[1]->getData()], 'frame data no frame control introduces is no frame\'s');
+	}
+
+	public function testFramesNoDecoderPlaysAreReported()
+	{
+		TestExtensions::requireZlib();
+		// A decoder plays as many frames as the animation control states, and none where it
+		// states none or stands after the image data: the frames past those were whole
+		// pictures a scrub kept and never reported.
+		$control = static fn (int $sequence): string => self::chunk('fcTL', pack('NNNNNnnCC', $sequence, 1, 1, 0, 0, 1, 10, 0, 0));
+		$data = static fn (int $sequence, string $bytes): string => self::chunk('fdAT', pack('N', $sequence) . $bytes);
+		$name = 'animation chunks no frame reaches';
+		$frames = $control(1) . $data(2, self::Idat . 'SECRET-frame');
+		$round = $this->assertHidden(self::png(self::chunk('acTL', pack('NN', 1, 0)) . $control(0), $frames), [$name => TPrivacyCategory::UnknownBlock]);
+		self::assertSame(['IHDR', 'acTL', 'fcTL', 'IDAT', 'IEND'], self::types($round));
+		$this->assertHidden(self::png(self::chunk('acTL', pack('NN', 0, 0)) . $control(0), $frames), [$name => TPrivacyCategory::UnknownBlock]);
+		$late = self::png($control(0), self::chunk('acTL', pack('NN', 2, 0)) . $frames);
+		self::assertArrayHasKey($name, TPNG::fromString($late)->getUnreadData());
+	}
+
+	public function testImageDataWhoseStreamDoesNotEndIsReportedAndKept()
+	{
+		TestExtensions::requireZlib();
+		// A stream that runs out before its end says nothing of where the picture ends, so
+		// nothing is known of what it holds past the rows: it was neither cut nor reported.
+		$stream = gzcompress(str_repeat("\0\1", 400), 0);
+		$png = self::png('', '', self::chunk('IDAT', substr($stream, 0, 40) . 'SECRET-noend'));
+		$file = TPNG::fromString($png);
+		self::assertSame(['image data not measured'], array_keys($file->getUnreadData(TPrivacyCategory::UnknownBlock)));
+		self::assertSame(0, $file->clearPrivateData());
+		self::assertSame($png, $file->toBinary(), 'the picture is not the scrub\'s to remove');
 	}
 
 	public function testTheFramesOfAnAnimationAreMeasuredInOnePassOverTheChunks()

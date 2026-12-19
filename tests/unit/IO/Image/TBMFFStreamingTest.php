@@ -583,6 +583,85 @@ class TBMFFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame('more than it had', $cut->getPayload());
 		fclose($source);
 	}
+
+	public function testAnItemOfManyExtentsIsWrittenOverEachBoxOnce(): void
+	{
+		// Written an extent at a time, the runs already held over a payload left in its
+		// source were gone through again for each: an item of ten thousand extents held a
+		// scrub for half a minute.
+		$tiff = $this->exif('SECRET-artist');
+		$ftyp = $this->box('ftyp', 'heic' . pack('N', 0) . 'mif1heic');
+		$meta = fn (int $at): string => $this->fullBox('meta', $this->box('hdlr', str_repeat("\0", 8) . 'pict' . str_repeat("\0", 12))
+			. $this->fullBox('iinf', pack('n', 2) . $this->fullBox('infe', pack('nn', 1, 0) . "hvc1\0", 2) . $this->fullBox('infe', pack('nn', 2, 0) . "Exif\0", 2))
+			. $this->fullBox('iloc', "\x44\x40" . pack('n', 2) . pack('nnNnNN', 1, 0, $at, 1, 0, 8) . pack('nnNn', 2, 0, $at + 8, strlen($tiff))
+				. implode('', array_map(static fn (int $i): string => pack('NN', $i, 1), range(0, strlen($tiff) - 1))))
+			. $this->fullBox('pitm', pack('n', 1)));
+		$bytes = $ftyp . $meta(strlen($ftyp) + strlen($meta(0)) + 8) . $this->box('mdat', 'PICTURE!' . $tiff);
+		$file = TPatchCountingBMFF::fromStreamLazy($this->source($bytes));
+		TPatchCountingBox::$patches = 0;
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$exif->setValueByName('Artist', 'B. Other');
+		$file->setEXIF($exif);
+		self::assertSame(1, TPatchCountingBox::$patches);
+		$out = $this->streamed($file);
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertSame('B. Other', TBMFF::fromString($out)->getEXIF()?->getValueByName('Artist'));
+	}
+
+	public function testZerosManyItemsNameAreReadOnce(): void
+	{
+		// Each item of no known purpose is looked through for anything but zeros: items
+		// that name the same bytes had them read again for each.
+		$ftyp = $this->box('ftyp', 'heic' . pack('N', 0) . 'mif1heic');
+		$count = 20;
+		$entries = $this->fullBox('infe', pack('nn', 1, 0) . "hvc1\0", 2);
+		for ($id = 2; $id <= $count + 1; $id++) {
+			$entries .= $this->fullBox('infe', pack('nn', $id, 0) . "abcd\0", 2);
+		}
+		$meta = function (int $at) use ($entries, $count): string {
+			$rows = pack('nnNnNN', 1, 0, $at, 1, 0, 8);
+			for ($id = 2; $id <= $count + 1; $id++) {
+				$rows .= pack('nnNnNN', $id, 0, $at + 8, 1, 0, 4096);
+			}
+			return $this->fullBox('meta', $this->box('hdlr', str_repeat("\0", 8) . 'pict' . str_repeat("\0", 12))
+				. $this->fullBox('iinf', pack('n', $count + 1) . $entries) . $this->fullBox('iloc', "\x44\x40" . pack('n', $count + 1) . $rows) . $this->fullBox('pitm', pack('n', 1)));
+		};
+		$bytes = $ftyp . $meta(strlen($ftyp) + strlen($meta(0)) + 8) . $this->box('mdat', 'PICTURE!' . str_repeat("\0", 4096));
+		$source = new TReadCountingStream($bytes);
+		$file = TBMFF::fromStreamLazy($source);
+		$source->read = 0;
+		self::assertSame([], $file->getUnreadData());
+		self::assertLessThan(4 * strlen($bytes), $source->read);
+	}
+
+	public function testBytesWrittenOverTheSourceArePaidForBesideIt(): void
+	{
+		// What is written over media data left in the source is held beside it until the
+		// file is written: six copies of a block of 13 MB were each within the ceiling, and
+		// together ran out of memory.
+		$bytes = $this->still();
+		$exif = $this->exif();
+		$file = TBMFF::fromStreamLazy($this->source($bytes));
+		$media = 40 + strlen($exif) + strlen($this->packet()) + strlen('SECRET-thumbnail') + strlen('SECRET-unnamed');
+		TImageFile::setMaxFileSize(strlen($bytes) - $media + strlen($exif) + 8);
+		$item = $file->getItem(TBMFFItem::ExifType);
+		$file->setItemData($item, $this->exif('B. Other'));
+		// Written again over its own bytes, it takes the place of what was written there,
+		// and is not paid for again: counted each time, the fifty-ninth of two hundred
+		// writes of one block was refused.
+		for ($write = 0; $write < 4; $write++) {
+			$file->setItemData($item, $this->exif('C. Other'));
+		}
+		try {
+			$file->setItemData($file->getItem(TBMFFItem::MimeType), $this->packet());
+			self::fail('the bytes written over the source were not paid for');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('read whole', $e->getMessage());
+		}
+		TImageFile::setMaxFileSize(null);
+		self::assertSame('C. Other', TBMFF::fromString($this->streamed($file))->getEXIF()?->getValueByName('Artist'));
+	}
 }
 
 /** A stream that states more bytes than it holds, and can be made shorter. */
@@ -602,5 +681,36 @@ class TBMFFOverstatedStream extends TestWindowStream
 	{
 		$this->_data = substr($this->_data, 0, $length);
 		$this->more = 0;
+	}
+}
+
+/** A box that counts the runs written over it, one count a call. */
+class TPatchCountingBox extends TBMFFFileBox
+{
+	public static int $patches = 0;
+
+	public function patchPayload(array $runs): void
+	{
+		self::$patches++;
+		parent::patchPayload($runs);
+	}
+}
+
+/** A file of {@see TPatchCountingBox}es. */
+class TPatchCountingBMFF extends TBMFF
+{
+	public const BoxClass = TPatchCountingBox::class;
+}
+
+/** A stream that counts the bytes read from it. */
+class TReadCountingStream extends TestPsr7Stream
+{
+	public int $read = 0;
+
+	public function read(int $length): string
+	{
+		$bytes = parent::read($length);
+		$this->read += strlen($bytes);
+		return $bytes;
 	}
 }

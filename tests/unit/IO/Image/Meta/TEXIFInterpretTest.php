@@ -218,6 +218,23 @@ class TEXIFInterpretTest extends PHPUnit\Framework\TestCase
 		self::assertSame(' pixels', TEXIFTags::textValue($empty, TEXIFTags::TIFF));
 	}
 
+	public function testTheTextOfAFieldOfManyValuesSpellsOutTheFirstAndCountsTheRest()
+	{
+		// The text was made a string for each value: a field of a few hundred thousand
+		// numbers, five kilobytes in a compressed chunk, was a fatal memory error.
+		$many = TEXIFTags::MaxTextValues + 6;
+		$iso = new TTIFFTag(34855, TTIFFDataType::UShort, range(1, $many));
+		$orientation = new TTIFFTag(274, TTIFFDataType::UShort, array_fill(0, $many, 1));
+		$components = new TTIFFTag(37121, TTIFFDataType::Undefined, str_repeat("\1\2\3\0", $many >> 2) . "\1\2");
+		$texts = [
+			TEXIFTags::textValue($iso, TEXIFTags::EXIF),
+			TEXIFTags::textValue($orientation, TEXIFTags::TIFF),
+			TEXIFTags::textValue($components, TEXIFTags::EXIF),
+		];
+		self::assertSame([', 1024, ... (6 more)', ', ... (6 more)', 'Y Cb Cr - ... (6 more)'], [substr($texts[0], -20), substr($texts[1], -14), substr($texts[2], -22)]);
+		self::assertSame([1024, 1024, 256], [substr_count($texts[0], ','), substr_count($texts[1], 'No Rotation'), substr_count($texts[2], 'Cb')]);
+	}
+
 	public function testCfaPatternGridShorterThanItsDimensions()
 	{
 		// 4x4 declared but only one colour byte present: no partial grid is invented.

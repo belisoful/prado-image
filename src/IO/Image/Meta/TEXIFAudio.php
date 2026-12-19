@@ -54,17 +54,20 @@ use Psr\Http\Message\StreamInterface;
  * A WAVE file is scrubbed like any container ({@see clearPrivateData()}): the fields of the
  * `exif` list and the tags of the `LIST INFO` list by category, as an AVI's are
  * ({@see TRIFFTags}), and the XMP packet of the `_PMX` chunk Adobe's XMP specification gives
- * RIFF files ({@see getXMP()}).  The sound and what says how it is played -- `fmt `, `data`,
- * `fact`, the cue points and the sampler and instrument chunks -- stay, each held to the
- * length its format gives it.  The broadcast extension (`bext`), the `iXML`, `axml`, `cart`
+ * RIFF files ({@see getXMP()}).  The sound and what says how it is played -- `fmt `, `data`
+ * or the wave list that holds it in its place, `fact`, the cue points, the sampler and
+ * instrument chunks and the channel allocation (`chna`) -- stay, each held to the length
+ * its format gives it, and the first of the format, the sound, its length and the size
+ * table of a 64-bit file is the one a reader takes: another is a second copy of no known
+ * purpose.  The broadcast extension (`bext`), the `iXML`, `axml`, `cart`
  * and ID3 chunks are read by their published layouts ({@see TWAVEMetadata}) and cleaned by
  * category where they lie, every copy of each, and so are the labels and notes of an
  * `adtl` list; a picture an ID3 tag holds is cleaned as the image it is, with the same
  * flags, and written back into its frame.  What this class does not read is reported ({@see getUnreadData()}) and
  * removed whole only when its own flag is asked for: one of those chunks that does not read
  * as its layout, and what one holds of no known purpose; a second `INFO` list, `exif` list
- * or packet; chunks and lists of no known purpose; padding that holds data; and what
- * follows the container.  A WAVE file has no place for a TIFF Exif block, an IPTC record set
+ * or packet; a second copy of a chunk of the sound; chunks and lists of no known purpose;
+ * padding that holds data; and what follows the container.  A WAVE file has no place for a TIFF Exif block, an IPTC record set
  * or an ICC profile: their setters refuse one rather than accept what they would drop.  A
  * WAVE file is sound and no picture, so {@see \Prado\IO\Image\TImageFile} does not open one.
  *
@@ -110,8 +113,75 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 */
 	public const MetadataClass = TWAVEMetadata::class;
 
-	/** The chunks that are the sound and say how it is played: kept by a scrub, each held to its length. */
-	public const AudioChunks = ['fmt ', TRIFFChunkType::WaveData, 'fact', 'cue ', 'smpl', 'inst'];
+	/**
+	 * The chunks that are the sound and say how it is played: kept by a scrub, each held to
+	 * its length ({@see definedLength()}).  The channel allocation (`chna`) ties the tracks
+	 * to the audio definition an `axml` document holds, each entry in the form its fields
+	 * are defined to have ({@see ChannelEntryForm}).
+	 */
+	public const AudioChunks = ['fmt ', TRIFFChunkType::WaveData, 'fact', 'cue ', 'smpl', 'inst', 'chna'];
+
+	/**
+	 * The chunks of the sound that a reader takes the first of and no other: the format,
+	 * the sound, the length of the sound, and the size table of a 64-bit file.  Another
+	 * after the first is a second copy of unknown purpose.  The sound is the first `data`
+	 * chunk, or where there is none, the first wave list that holds sound or silence
+	 * ({@see findSound()}).
+	 */
+	public const SoundOnceChunks = ['fmt ', TRIFFChunkType::WaveData, 'fact', TRIFFChunkType::DataSize64];
+
+	/**
+	 * The list type of a wave list, which holds the sound as `data` chunks and runs of
+	 * silence (`slnt`, the four-byte count of the samples it stands for) in turn, in the
+	 * place of the one `data` chunk.  A `data` chunk is what every reader plays, so a file
+	 * that has one has its sound there, and a wave list beside it is of unknown purpose.
+	 */
+	public const WaveListType = 'wavl';
+
+	/** The chunks a wave list holds. */
+	public const WaveListChunks = [TRIFFChunkType::WaveData, 'slnt'];
+
+	/**
+	 * The name under which a chunk of {@see CarrierChunks} is reported that a scrub could
+	 * not write cleaned, as XML that reads ({@see clearCarrier()}): it keeps what it held,
+	 * the fields of the categories asked for among it, and is from then on an unread
+	 * carrier, which a scrub of {@see TPrivacyCategory::UnreadCarrier} removes whole.
+	 */
+	public const UnwritableCarrier = 'metadata chunks that cannot be written cleaned';
+
+	/**
+	 * The name under which a wave list that is the sound and that a lazy read left in its
+	 * source ({@see TRIFF::fromStreamLazy()}) is reported ({@see getUnreadData()}),
+	 * as image data a format does not measure is: it is kept whole by every scrub, with
+	 * whatever it holds besides the sound, which is not looked for.
+	 */
+	public const UnmeasuredWaveList = 'sound not looked into';
+
+	/**
+	 * The form of an entry of a channel allocation (ITU-R BS.2088): the index of a track,
+	 * in two bytes, then the ids of the audio definition the track carries -- of its
+	 * object, in twelve characters; of its track format, in fourteen, or of the channel
+	 * format a track may name in its place (BS.2076-2), which is eleven characters with the
+	 * three after them either `_` and two digits or padding; and of its pack format, in
+	 * eleven -- and a byte of padding.  A reference may be left empty, as padding of zeros
+	 * or spaces, and so may the byte at the end hold a space.  An entry of zeros is one
+	 * not used.  An entry is judged to be of no known purpose only where a field holds
+	 * what no id is: zeroing an id the standard allows would lose the layout of the sound.
+	 */
+	public const ChannelEntryForm = '/\A.{2}ATU_[0-9A-Fa-f]{8}(?:AT_[0-9A-Fa-f]{8}_[0-9A-Fa-f]{2}|AC_[0-9A-Fa-f]{8}(?:_[0-9A-Fa-f]{2}|[\0 ]{3})|[\0 ]{14})(?:AP_[0-9A-Fa-f]{8}|[\0 ]{11})[\0 ]\z/s';
+
+	/**
+	 * The codings of a wave format whose sound is samples, of whole numbers (1) or of
+	 * floating point (3), for which the length of the sound (`fact`) is four bytes and no
+	 * more: an extensible format (0xFFFE) is the coding its sub-format names.
+	 */
+	public const SampleFormatTags = [1, 3];
+
+	/** The coding that says the format is extensible, naming its coding in a sub-format. */
+	public const ExtensibleFormatTag = 0xFFFE;
+
+	/** The length of an entry of a channel allocation. */
+	public const ChannelEntryLength = 40;
 
 	/** The chunks that are padding, which holds nothing where it is zeros. */
 	public const PaddingChunks = [TRIFFChunkType::Junk, 'junk', 'PAD ', 'pad ', 'FLLR'];
@@ -172,10 +242,26 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	private array $_packet = [null, null];
 
 	/**
-	 * @var \WeakMap<TImageChunk, array{0: string, 1: ?TWAVEMetadata}> Each chunk of
-	 *   {@see CarrierChunks} read, with the bytes it was read from and what they read as.
+	 * @var \WeakMap<TImageChunk, array{0: string, 1: array<int, ?int>, 2: bool, 3: array<string, array{0: int, 1: int, 2: int, 3: string}>, 4: array<string, array{0: int, 1: string[]}>}>
+	 *   Each chunk of {@see CarrierChunks} judged, with the bytes it was judged from, the
+	 *   ceilings it was judged within ({@see TWAVEMetadata::getCeilings()}), whether they
+	 *   read, and what they hold unread ({@see judgeCarrier()}).
 	 */
 	private \WeakMap $_carriers;
+
+	/**
+	 * @var ?array{0: TImageChunk, 1: string, 2: array<int, ?int>, 3: TWAVEMetadata} The one
+	 *   chunk of {@see CarrierChunks} whose reading is held: the chunk, the bytes it was
+	 *   read from, the ceilings it was read within, and what they read as ({@see readCarrier()}).
+	 */
+	private ?array $_open = null;
+
+	/**
+	 * @var \WeakMap<TImageChunk, string> Each chunk of {@see CarrierChunks} that a scrub could
+	 *   not write as XML that reads, with the bytes it holds ({@see clearCarrier()}): an
+	 *   unread carrier while it holds them ({@see UnwritableCarrier}).
+	 */
+	private \WeakMap $_unwritable;
 
 	/**
 	 * Constructs an Exif audio over a RIFF container (an empty WAVE by default).
@@ -189,6 +275,7 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 		}
 		$this->_riff = $riff;
 		$this->_carriers = new \WeakMap();
+		$this->_unwritable = new \WeakMap();
 		$this->readAttributes();
 		parent::__construct();
 	}
@@ -803,9 +890,9 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = 0;
+		$carriers = $this->findCarrierChunks();
 		foreach ($this->findUnreadData() as [$category, , $remove]) {
-			if ($types & $category) {
-				$remove();
+			if (($types & $category) && $remove() !== false) {
 				$removed++;
 			}
 		}
@@ -815,9 +902,24 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 		foreach ($this->findCarrierChunks() as $chunk) {
 			$removed += $this->clearCarrier($chunk, $types & ~TPrivacyCategory::Unread);
 		}
-		foreach ($this->findLabelLists() as $list) {
-			$removed += $this->cutList($list, static fn (TImageChunk $label): ?int => (static::MetadataClass::labelCategory($label) & $types & ~TPrivacyCategory::Unread) !== 0 ? 0 : null);
+		// A document found in this call to be one that cannot be written cleaned, by the
+		// removal of what it holds unread or by the scrub of its fields, is an unread
+		// carrier from now on ({@see UnwritableCarrier}): it is removed whole in this same
+		// call where unread carriers are asked for, counted once as the kind is.
+		if (($types & TPrivacyCategory::UnreadCarrier) !== 0) {
+			$present = array_flip(array_map('spl_object_id', $this->_riff->getChunks()));
+			$unwritable = [];
+			foreach ($carriers as $chunk) {
+				if (isset($present[spl_object_id($chunk)]) && $this->isUnwritable($chunk)) {
+					$unwritable[spl_object_id($chunk)] = [$chunk, null];
+				}
+			}
+			if ($unwritable !== []) {
+				$this->cutChunks($unwritable);
+				$removed++;
+			}
 		}
+		$removed += $this->cutLists($this->findLabelLists(), static fn (TImageChunk $label): ?int => (static::MetadataClass::labelCategory($label) & $types & ~TPrivacyCategory::Unread) !== 0 ? 0 : null);
 		$xmp = $this->getXMP();
 		if ($xmp !== null) {
 			$count = $xmp->clearPrivateData($types);
@@ -851,14 +953,15 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 
 	/**
 	 * Finds what the file holds that this class does not read, each kind once with the
-	 * means of removing all of it: the chunks {@see classifyChunks()} names, the tags of
+	 * means of removing all of it: the chunks {@see classifyChunks()} names, what the wave
+	 * list of the sound holds besides it ({@see findWaveListParts()}), the tags of
 	 * the two lists of tags that are of no known purpose or hold other than they are
 	 * defined to, the bytes a list of tags ends with that are no chunk, a packet that does
 	 * not read, and what follows the container.  Nothing a WAVE file holds is addressed by
 	 * where it lies, so a chunk removed leaves the file.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the
 	 *   {@see TPrivacyCategory::Unread} flag, what it is and how much, and a function that
-	 *   removes it.
+	 *   removes it, which answers false where it could remove none of it.
 	 */
 	protected function findUnreadData(): array
 	{
@@ -872,15 +975,16 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 		}
 		$chunks = $this->_riff->getChunks();
 		$kinds = [];
-		foreach ($this->classifyChunks() as $index => [$name, $category, $what, $kept]) {
+		foreach ($this->classifyChunks() as $index => [$name, $category, $what, $kept, $bytes]) {
 			$kinds[$name] ??= [$category, $what, 0, 0, []];
 			$kinds[$name][2]++;
-			$kinds[$name][3] += $chunks[$index]->getHeldSize() - (int) $kept;
+			$kinds[$name][3] += $bytes;
 			$kinds[$name][4][spl_object_id($chunks[$index])] = [$chunks[$index], $kept];
 		}
 		foreach ($kinds as $name => [$category, $what, $count, $bytes, $held]) {
 			$found[$name] = [$category, sprintf('%d chunk%s, %d bytes: %s', $count, $count === 1 ? '' : 's', $bytes, $what), fn () => $this->cutChunks($held)];
 		}
+		$found += $this->findWaveListParts();
 		foreach (array_keys(static::TagsClass::TagLists) as $listType) {
 			$list = $this->_riff->getList($listType);
 			$tags = $list?->getChunks() ?? [];
@@ -925,44 +1029,62 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 * Says which chunks of the file a scrub should know of.  An `INFO` list, an `exif`
 	 * list or an XMP chunk after the first is an unread carrier, since only the first of
 	 * each is read, and so is a chunk of {@see CarrierChunks} that does not read as its
-	 * layout ({@see readCarrier()}).  A chunk that is not one of
-	 * those, the sound ({@see AudioChunks}) or padding is of unknown purpose, as is any
-	 * other list and padding that holds data; the size table of a 64-bit container is
-	 * known in one and in no other file.  A chunk of the sound that holds more than its
-	 * format gives it ({@see definedLength()}) holds bytes of unknown purpose after it.
-	 * @return array<int, array{0: string, 1: int, 2: string, 3: ?int}> By the chunk's place
-	 *   in the file: the name of its kind, the {@see TPrivacyCategory::Unread} flag, what it
-	 *   is, and how many of its bytes stay when it is removed: null for one that goes whole.
+	 * layout ({@see judgeCarrier()}).  A chunk that is not one of those, the sound
+	 * ({@see AudioChunks}, and the wave list that holds it, {@see findSound()}) or padding
+	 * is of unknown purpose, as is any other list -- a wave list beside a `data` chunk
+	 * among them -- and padding that holds data; the size table of a 64-bit container is
+	 * known in one and in no other file.  A chunk of {@see SoundOnceChunks} after the first
+	 * of its kind is a second copy, which no reader takes, of unknown purpose too.  A chunk
+	 * of the sound that holds more than it is defined to ({@see definedLength()}) holds
+	 * bytes of unknown purpose after it, and an entry of a channel allocation not in its
+	 * form ({@see ChannelEntryForm}) is one of unknown purpose, made zeros where it lies.
+	 * @return array<int, array{0: string, 1: int, 2: string, 3: ?string, 4: int}> By the
+	 *   chunk's place in the file: the name of its kind, the {@see TPrivacyCategory::Unread}
+	 *   flag, what it is, the bytes it holds once what is reported is removed (null for a
+	 *   chunk that goes whole), and how many bytes are reported.
 	 */
 	protected function classifyChunks(): array
 	{
 		$unread = [];
 		$seen = [];
-		$known = $this->_riff->getIsSize64() ? [...self::AudioChunks, TRIFFChunkType::DataSize64] : self::AudioChunks;
+		$sound = $this->findSound();
+		$format = $this->findFormatTag();
+		$size64 = $this->_riff->getIsSize64();
+		$known = $size64 ? [...self::AudioChunks, TRIFFChunkType::DataSize64] : self::AudioChunks;
 		foreach ($this->_riff->getChunks() as $index => $chunk) {
 			$type = $chunk->getType();
 			$key = $chunk instanceof TRIFFList ? $type . ':' . $chunk->getListType() : $type;
+			if ($chunk === $sound && $type === TRIFFChunkType::RiffList) {
+				// A wave list that is the sound is kept as it is; one that is not is a list
+				// of unknown purpose.  The data chunk that is the sound is the first, and
+				// held to its length below; one after it is a second copy.
+				$seen[$key] = true;
+				continue;
+			}
 			if (in_array($key, self::ReadOnceChunks, true)) {
 				if (isset($seen[$key])) {
-					$unread[$index] = ['metadata chunks not read', TPrivacyCategory::UnreadCarrier, 'a second copy, where only the first is read', null];
+					$unread[$index] = ['metadata chunks not read', TPrivacyCategory::UnreadCarrier, 'a second copy, where only the first is read', null, $chunk->getHeldSize()];
 				}
 			} elseif (in_array($key, self::CarrierChunks, true)) {
-				if (!$chunk instanceof TRIFFList && $this->readCarrier($chunk) === null) {
-					$unread[$index] = ['metadata chunks that do not read', TPrivacyCategory::UnreadCarrier, 'not the layout their kind is defined to have', null];
+				if ($this->isUnwritable($chunk)) {
+					$unread[$index] = [static::UnwritableCarrier, TPrivacyCategory::UnreadCarrier, 'a document a scrub could not write as XML that reads, kept with every field it held', null, $chunk->getHeldSize()];
+				} elseif (!$chunk instanceof TRIFFList && !$this->judgeCarrier($chunk)[0]) {
+					$unread[$index] = ['metadata chunks that do not read', TPrivacyCategory::UnreadCarrier, 'not the layout their kind is defined to have', null, $chunk->getHeldSize()];
 				}
+			} elseif (in_array($key, self::SoundOnceChunks, true) && in_array($key, $known, true) && isset($seen[$key])) {
+				$unread[$index] = ['second copies of the sound\'s chunks', TPrivacyCategory::UnknownBlock, 'a chunk of the sound after the first of its kind, which no reader takes', null, $chunk->getHeldSize()];
 			} elseif ($type === TRIFFChunkType::RiffList) {
-				$unread[$index] = ['lists of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a list this library knows', null];
+				$unread[$index] = ['lists of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a list this library knows', null, $chunk->getHeldSize()];
 			} elseif (in_array($type, self::PaddingChunks, true)) {
 				if (trim($chunk->getData(), "\0") !== '') {
-					$unread[$index] = ['padding that holds data', TPrivacyCategory::UnknownBlock, 'bytes left where padding is declared', null];
+					$unread[$index] = ['padding that holds data', TPrivacyCategory::UnknownBlock, 'bytes left where padding is declared', null, $chunk->getHeldSize()];
 				}
 			} elseif (!in_array($type, $known, true)) {
-				$unread[$index] = ['chunks of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a chunk this library knows', null];
+				$unread[$index] = ['chunks of unknown purpose', TPrivacyCategory::UnknownBlock, 'not a chunk this library knows', null, $chunk->getHeldSize()];
 			} else {
-				$data = $chunk->getData();
-				$defined = static::definedLength($type, $data);
-				if (trim(substr($data, $defined), "\0") !== '') {
-					$unread[$index] = ['bytes after the end of a chunk', TPrivacyCategory::UnknownBlock, 'past what the chunk is defined to hold', $defined];
+				$held = static::holdToDefinition($type, $chunk->getData(), $format);
+				if ($held !== null) {
+					$unread[$index] = $held;
 				}
 			}
 			$seen[$key] = true;
@@ -971,25 +1093,75 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	}
 
 	/**
+	 * Holds a chunk of the sound to what it is defined to hold: the bytes after its
+	 * defined length ({@see definedLength()}) are of unknown purpose where they are not
+	 * zeros, and so is an entry of a channel allocation that is neither zeros nor in its
+	 * form ({@see ChannelEntryForm}).  The sampler chunk keeps its loops and loses the data
+	 * of its sampler, and the length of that data with it.
+	 * @param string $type The chunk id, one of {@see AudioChunks} or the size table.
+	 * @param string $data The bytes the chunk holds.
+	 * @param ?int $format The coding of the sound ({@see findFormatTag()}), null for none.
+	 * @return ?array{0: string, 1: int, 2: string, 3: string, 4: int} The kind, as
+	 *   {@see classifyChunks()} gives it, or null where the chunk holds what it is defined to.
+	 */
+	protected static function holdToDefinition(string $type, string $data, ?int $format = null): ?array
+	{
+		$defined = static::definedLength($type, $data, $format);
+		$excess = trim(substr($data, $defined), "\0") === '' ? 0 : strlen($data) - $defined;
+		$kept = $excess === 0 ? $data : substr($data, 0, $defined);
+		if ($type === 'smpl' && $excess > 0) {   // past its 36 bytes, or it would hold no more than it is defined to
+			$kept = substr_replace($kept, "\0\0\0\0", 32, 4);
+		}
+		$wrong = 0;
+		if ($type === 'chna') {
+			// Built an entry at a time, each step taking forty bytes of the chunk.
+			$entries = substr($kept, 0, 4);
+			$blank = str_repeat("\0", self::ChannelEntryLength);
+			for ($at = 4; $at < $defined; $at += self::ChannelEntryLength) {
+				$entry = substr($kept, $at, self::ChannelEntryLength);
+				$right = $entry === substr($blank, 0, strlen($entry)) || preg_match(self::ChannelEntryForm, $entry) === 1;
+				$wrong += $right ? 0 : 1;
+				$entries .= $right ? $entry : substr($blank, 0, strlen($entry));
+			}
+			$kept = $entries . substr($kept, $defined);
+		}
+		return match (true) {
+			$wrong > 0 => ['chna entries of unknown purpose', TPrivacyCategory::UnknownBlock, 'not in the form the entry is defined to have', $kept, $wrong * self::ChannelEntryLength + $excess],
+			$excess > 0 => ['bytes after the end of a chunk', TPrivacyCategory::UnknownBlock, 'past what the chunk is defined to hold', $kept, $excess],
+			default => null,
+		};
+	}
+
+	/**
 	 * Says how many bytes a chunk of the sound is defined to hold.  The format is a wave
 	 * format, whose eighteen bytes end with the length of what the format adds to them, or
-	 * the sixteen or fourteen of the older forms; the cue points are a count and that many
-	 * points of twenty-four bytes; the sampler chunk is nine numbers, that many loops of
-	 * twenty-four bytes and the sampler's own data of the length it states; and the
-	 * instrument chunk is seven bytes.  The sound and the length of the sound are what they hold.
-	 * @param string $type The chunk id, one of {@see AudioChunks}.
+	 * the sixteen or fourteen of the older forms; the length of the sound is four bytes
+	 * where the sound is samples of whole numbers or of floating point
+	 * ({@see SampleFormatTags}), and in any other coding is followed by what that coding
+	 * adds, which is the coding's and so kept;
+	 * the cue points are a count and that many points of twenty-four bytes; the sampler
+	 * chunk is nine numbers and that many loops of twenty-four bytes, the data of the
+	 * sampler that may follow them being the maker's and of no known purpose; the
+	 * instrument chunk is seven bytes; the size table of a 64-bit file is three sizes of
+	 * eight bytes, a count, and that many entries of twelve; and the channel allocation is
+	 * two counts and as many entries as the second says.  The sound is what it holds.
+	 * @param string $type The chunk id, one of {@see AudioChunks} or the size table.
 	 * @param string $data The bytes the chunk holds.
+	 * @param ?int $format The coding of the sound ({@see findFormatTag()}), null for none.
 	 * @return int The length, at most that of the data.
 	 */
-	protected static function definedLength(string $type, string $data): int
+	protected static function definedLength(string $type, string $data, ?int $format = null): int
 	{
 		$length = strlen($data);
 		$number = static fn (int $at): int => $length < $at + 4 ? 0 : (int) unpack('V', $data, $at)[1];
 		return min($length, match ($type) {
 			'fmt ' => $length < 18 ? $length : 18 + (int) unpack('v', $data, 16)[1],
+			'fact' => in_array($format, self::SampleFormatTags, true) ? 4 : $length,
 			'cue ' => 4 + 24 * $number(0),
-			'smpl' => 36 + 24 * $number(28) + $number(32),
+			'smpl' => 36 + 24 * $number(28),
 			'inst' => 7,
+			'chna' => $length < 4 ? $length : 4 + self::ChannelEntryLength * (int) unpack('v', $data, 2)[1],
+			TRIFFChunkType::DataSize64 => 28 + 12 * $number(24),
 			default => $length,
 		});
 	}
@@ -997,22 +1169,188 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	/**
 	 * Cuts chunks of the file to the bytes of each that stay, and removes the ones of
 	 * which none do: these chunks, wherever they now lie among the others.
-	 * @param array<int, array{0: TImageChunk, 1: ?int}> $held The chunks, each by its object
-	 *   id, with how many of its bytes stay: null for none.
+	 * @param array<int, array{0: TImageChunk, 1: ?string}> $held The chunks, each by its
+	 *   object id, with the bytes it holds once what is reported is removed: null for none.
 	 */
 	protected function cutChunks(array $held): void
 	{
 		$chunks = [];
 		foreach ($this->_riff->getChunks() as $chunk) {
-			[, $kept] = $held[spl_object_id($chunk)] ?? [null, -1];
-			if ($kept === -1) {
+			if (!array_key_exists(spl_object_id($chunk), $held)) {
 				$chunks[] = $chunk;
-			} elseif ($kept !== null) {
-				$chunks[] = new (static::ChunkClass)($chunk->getType(), $kept, 0, substr($chunk->getData(), 0, $kept));
+			} elseif (($kept = $held[spl_object_id($chunk)][1]) !== null) {
+				$chunks[] = new (static::ChunkClass)($chunk->getType(), strlen($kept), 0, $kept);
 			}
 		}
 		$this->_riff->setChunks($chunks);
 		$this->readAttributes();
+	}
+
+	/**
+	 * Finds the sound of the file: the first `data` chunk, which is what every reader
+	 * plays, or where the file has none, the first wave list ({@see WaveListType}) that
+	 * holds a `data` chunk or a run of silence.  A wave list that holds neither is no sound.
+	 * One a lazy read left in its source ({@see TRIFF::fromStreamLazy()}) is the
+	 * sound as it stands, kept whole and not looked into, as media left there is.
+	 * @return ?TImageChunk The chunk or the list, or null where the file has no sound.
+	 */
+	protected function findSound(): ?TImageChunk
+	{
+		$lists = [];
+		foreach ($this->_riff->getChunks() as $chunk) {
+			if ($chunk->getType() === TRIFFChunkType::WaveData) {
+				return $chunk;
+			}
+			if ($chunk->getType() === TRIFFChunkType::RiffList && $this->listTypeOf($chunk) === self::WaveListType) {
+				$lists[] = $chunk;
+			}
+		}
+		foreach ($lists as $list) {
+			if (!$list instanceof TRIFFList) {
+				return $list;
+			}
+			foreach ($this->walkList($list, $list->getData()) as [$type]) {
+				if (in_array($type, self::WaveListChunks, true)) {
+					return $list;
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Tells the list type of a chunk of type `LIST`: the list's, or, of one a lazy read
+	 * left in its source ({@see TRIFF::fromStreamLazy()}), the four bytes that
+	 * open it, read from there and nothing more.
+	 * @param TImageChunk $chunk The chunk.
+	 * @return ?string The list type, or null where the chunk holds fewer than four bytes.
+	 */
+	protected function listTypeOf(TImageChunk $chunk): ?string
+	{
+		if ($chunk instanceof TRIFFList) {
+			return $chunk->getListType();
+		}
+		$range = $chunk->getDeferredRange();
+		return $range !== null && $chunk->getHeldSize() >= 4 ? $range->slice(8, 4)->read() : null;
+	}
+
+	/**
+	 * Goes through the chunks of a list by their headers, as the container's walk does
+	 * ({@see TRIFF::parseChunks()}), making nothing: a wave list is never read into
+	 * chunks, which would count each against the part allowance the file's chunks share,
+	 * so that a list of more runs of silence than the allowance, or one read beside a list
+	 * of tags that then no longer fit, made every report and scrub throw.  Each step passes
+	 * a header's eight bytes and hands back places, not bytes, so that going through a list
+	 * of a million chunks keeps nothing.
+	 * @param TRIFFList $list The list.
+	 * @param string $payload The list's payload, its list type first, as
+	 *   {@see TRIFFList::getData()} gives it.
+	 * @return \Generator<int, array{0: string, 1: int, 2: int, 3: string}, mixed, int>
+	 *   Each chunk: its type, where its header lies in the payload, how many bytes it
+	 *   holds, and the byte that pads it (empty where none does).  Where the bytes after
+	 *   the last whole header begin is handed back as the generator's return.
+	 */
+	protected function walkList(TRIFFList $list, string $payload): \Generator
+	{
+		$end = strlen($payload);
+		$at = 4;
+		while ($at + 8 <= $end) {
+			$size = static::RiffClass::unpackSize(substr($payload, $at + 4, 4), $list->getIsBigEndian());
+			$next = $at + 8 + $size;
+			yield [substr($payload, $at, 4), $at, min($size, $end - $at - 8), ($size & 1) === 1 && $next < $end ? $payload[$next] : ''];
+			$at = $next + ($size & 1);
+		}
+		return min($at, $end);
+	}
+
+	/**
+	 * Finds the coding of the sound, as the first `fmt ` chunk states it: its format tag,
+	 * or where that says the format is extensible, the first number of the sub-format,
+	 * which for the codings of {@see SampleFormatTags} is their tag.
+	 * @return ?int The coding, or null where the file states none.
+	 */
+	protected function findFormatTag(): ?int
+	{
+		$format = $this->_riff->getChunk('fmt ')?->getData() ?? '';
+		$tag = strlen($format) < 2 ? null : (int) unpack('v', $format)[1];
+		return $tag === self::ExtensibleFormatTag ? (strlen($format) < 28 ? null : (int) unpack('V', $format, 24)[1]) : $tag;
+	}
+
+	/**
+	 * Finds what the wave list that holds the sound ({@see findSound()}) holds besides it:
+	 * a chunk that is not one of {@see WaveListChunks}, a run of silence that holds more
+	 * than its count, a pad byte that is not zero, and bytes after the last chunk that are
+	 * not zeros.  Any other wave list is of unknown purpose ({@see classifyChunks()}).  The
+	 * list is gone through by its headers and cut where it lies ({@see cutWaveList()}).
+	 * One a lazy read left in its source is not looked into: it is reported as such
+	 * ({@see UnmeasuredWaveList}) and kept, its remover removing nothing.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> In the form {@see findUnreadData()} gives.
+	 */
+	protected function findWaveListParts(): array
+	{
+		$list = $this->findSound();
+		if ($list !== null && $list->getType() === TRIFFChunkType::RiffList && !$list instanceof TRIFFList) {
+			return [static::UnmeasuredWaveList => [TPrivacyCategory::UnknownBlock, sprintf('1 list, %d bytes: the sound, left in its source by a lazy read; kept whole, with whatever it holds besides the sound', $list->getHeldSize()), static fn (): bool => false]];
+		}
+		if (!$list instanceof TRIFFList) {
+			return [];
+		}
+		[$count, $bytes] = $this->cutWaveList($list, false);
+		if ($count === 0 && $bytes === 0) {
+			return [];
+		}
+		return ['wave list parts of unknown purpose' => [TPrivacyCategory::UnknownBlock, sprintf('%d chunk%s, %d bytes: not the sound or a run of silence', $count, $count === 1 ? '' : 's', $bytes), fn () => $this->cutWaveList($list, true)]];
+	}
+
+	/**
+	 * Measures, and where asked cuts, what a wave list holds besides the sound
+	 * ({@see findWaveListParts()}), going through it by its headers ({@see walkList()}): a
+	 * chunk not of {@see WaveListChunks} goes, a run of silence is cut to its count, a pad
+	 * byte is written as zero and what follows the last chunk goes.  Measuring keeps
+	 * nothing; a cut writes the list anew as the runs of it that stay, each copied once
+	 * with what replaces the chunks between them, each chunk that stays with the header it
+	 * had, so that it costs one copy of the list.  It is never read into chunks.
+	 * @param TRIFFList $list The list.
+	 * @param bool $cut Whether to cut, or only to measure.
+	 * @return array{0: int, 1: int} How many chunks go or are cut, and how many bytes.
+	 */
+	protected function cutWaveList(TRIFFList $list, bool $cut): array
+	{
+		$payload = $list->getData();
+		$bigEndian = $list->getIsBigEndian();
+		$count = 0;
+		$bytes = 0;
+		$written = '';
+		$from = 0;
+		$chunks = $this->walkList($list, $payload);
+		foreach ($chunks as [$type, $at, $held, $pad]) {
+			if (!in_array($type, self::WaveListChunks, true)) {
+				$count++;
+				$bytes += $held;
+				$kept = '';
+			} elseif ($type === 'slnt' && $held > 4 && strspn($payload, "\0", $at + 12, $held - 4) < $held - 4) {
+				$count++;
+				$bytes += $held - 4;
+				$kept = $type . static::RiffClass::packSize(4, $bigEndian) . substr($payload, $at + 8, 4);
+			} elseif ($pad !== '' && $pad !== "\0") {
+				$bytes++;
+				$kept = $cut ? substr($payload, $at, 8 + $held) . "\0" : '';
+			} else {
+				continue;
+			}
+			if ($cut) {
+				$written .= substr($payload, $from, $at - $from) . $kept;
+			}
+			$from = $at + 8 + $held + strlen($pad);
+		}
+		$loose = $chunks->getReturn();
+		$bytes += strspn($payload, "\0", $loose) < strlen($payload) - $loose ? strlen($payload) - $loose : 0;
+		if ($cut) {
+			$written .= substr($payload, $from, $loose - $from);
+			unset($payload);
+			$list->setData($written);
+		}
+		return [$count, $bytes];
 	}
 
 	/**
@@ -1027,42 +1365,52 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	protected function cutTags(string $listType, callable $keep): int
 	{
 		$list = $this->_riff->getList($listType);
-		return $list === null ? 0 : $this->cutList($list, $keep);
+		return $list === null ? 0 : $this->cutLists([$list], $keep);
 	}
 
 	/**
-	 * Cuts chunks of a list to the bytes of each that are kept, and removes the ones of
-	 * which none are, leaving the others the chunks they are.  A list left with no chunk
-	 * leaves the file.
-	 * @param TRIFFList $list The list, one of the file's.
+	 * Cuts chunks of lists to the bytes of each that are kept, and removes the ones of
+	 * which none are, leaving the others the chunks they are.  The lists left with no
+	 * chunk leave the file together, in one pass over its chunks however many there are.
+	 * @param TRIFFList[] $lists The lists, of the file's.
 	 * @param callable(TImageChunk): ?int $keep Says of a chunk how many of its bytes stay:
 	 *   null for all of them, zero for none.
 	 * @return int The number of chunks cut or removed.
 	 */
-	protected function cutList(TRIFFList $list, callable $keep): int
+	protected function cutLists(array $lists, callable $keep): int
 	{
-		$kept = [];
 		$changed = 0;
-		foreach ($list->getChunks() as $tag) {
-			$length = $keep($tag);
-			if ($length === null) {
-				$kept[] = $tag;
+		$emptied = [];
+		foreach ($lists as $list) {
+			$kept = [];
+			$cut = 0;
+			foreach ($list->getChunks() as $chunk) {
+				$length = $keep($chunk);
+				if ($length === null) {
+					$kept[] = $chunk;
+					continue;
+				}
+				$cut++;
+				if ($length > 0) {
+					$kept[] = new (static::ChunkClass)($chunk->getType(), $length, 0, substr($chunk->getData(), 0, $length));
+				}
+			}
+			if ($cut === 0) {
 				continue;
 			}
-			$changed++;
-			if ($length > 0) {
-				$kept[] = new (static::ChunkClass)($tag->getType(), $length, 0, substr($tag->getData(), 0, $length));
+			$changed += $cut;
+			if ($kept === []) {
+				$emptied[spl_object_id($list)] = true;
+			} else {
+				$list->setChunks($kept);
 			}
 		}
-		if ($changed === 0) {
-			return 0;
+		if ($emptied !== []) {
+			$this->_riff->setChunks(array_values(array_filter($this->_riff->getChunks(), static fn (TImageChunk $chunk): bool => !isset($emptied[spl_object_id($chunk)]))));
 		}
-		if ($kept === []) {
-			$this->_riff->setChunks(array_values(array_filter($this->_riff->getChunks(), static fn (TImageChunk $chunk): bool => $chunk !== $list)));
-		} else {
-			$list->setChunks($kept);
+		if ($changed > 0) {
+			$this->readAttributes();
 		}
-		$this->readAttributes();
 		return $changed;
 	}
 
@@ -1073,7 +1421,18 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 */
 	protected function findCarrierChunks(): array
 	{
-		return array_values(array_filter($this->_riff->getChunks(), static fn (TImageChunk $chunk): bool => !$chunk instanceof TRIFFList && static::MetadataClass::isReadType($chunk->getType())));
+		return array_values(array_filter($this->_riff->getChunks(), fn (TImageChunk $chunk): bool => !$chunk instanceof TRIFFList && static::MetadataClass::isReadType($chunk->getType()) && !$this->isUnwritable($chunk)));
+	}
+
+	/**
+	 * Tells whether a chunk is one a scrub could not write cleaned ({@see clearCarrier()})
+	 * and still holds the bytes it held then.
+	 * @param TImageChunk $chunk The chunk.
+	 * @return bool Whether it is an unread carrier for that reason ({@see UnwritableCarrier}).
+	 */
+	protected function isUnwritable(TImageChunk $chunk): bool
+	{
+		return ($this->_unwritable[$chunk] ?? null) === $chunk->getData();
 	}
 
 	/**
@@ -1086,25 +1445,60 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	}
 
 	/**
-	 * Reads a chunk of {@see CarrierChunks} by its layout.  It is read once and what it read
-	 * as kept until its bytes change, so that a report and a scrub open it once between them.
+	 * Reads a chunk of {@see CarrierChunks} by its layout, against a part allowance of its
+	 * own, so that a chunk reads the same whatever was done to the others.  What it reads
+	 * as is held until another chunk is read: the documents and tags of a file are held
+	 * one at a time, each let go before the next is read, and a report followed by a scrub
+	 * of one chunk reads it once.
 	 * @param TImageChunk $chunk The chunk.
 	 * @return ?TWAVEMetadata What it holds, or null where it does not read.
 	 */
 	protected function readCarrier(TImageChunk $chunk): ?TWAVEMetadata
 	{
 		$data = $chunk->getData();
-		[$read, $metadata] = $this->_carriers[$chunk] ?? [null, null];
-		if ($read !== $data) {
-			$metadata = static::MetadataClass::read($chunk->getType(), $data, $this->_held, $this->_riff->getIsBigEndian());
-			$this->_carriers[$chunk] = [$data, $metadata];
+		$ceilings = static::MetadataClass::getCeilings($this->_held);
+		if ($this->_open !== null && $this->_open[0] === $chunk && $this->_open[1] === $data && $this->_open[2] === $ceilings) {
+			return $this->_open[3];
 		}
+		$this->_open = null;
+		$metadata = static::MetadataClass::read($chunk->getType(), $data, $this->_held, $this->_riff->getIsBigEndian());
+		$this->_open = $metadata === null ? null : [$chunk, $data, $ceilings, $metadata];
 		return $metadata;
 	}
 
 	/**
+	 * Judges a chunk of {@see CarrierChunks}: whether it reads as its layout, and what it
+	 * holds that is not read, its attached pictures' included ({@see readCarrier()}).  The
+	 * judgement is kept until its bytes or the ceilings it was made within change
+	 * ({@see TWAVEMetadata::getCeilings()}), so that a report and a scrub judge it once
+	 * between them, and a chunk that did not read is read again once a ceiling is raised.
+	 * @param TImageChunk $chunk The chunk.
+	 * @return array{0: bool, 1: array<string, array{0: int, 1: int, 2: int, 3: string}>, 2: array<string, array{0: int, 1: string[]}>}
+	 *   Whether it reads, what it holds unread ({@see TWAVEMetadata::getUnread()}), and what
+	 *   its pictures do ({@see TWAVEMetadata::getPictureUnread()}).
+	 */
+	protected function judgeCarrier(TImageChunk $chunk): array
+	{
+		$data = $chunk->getData();
+		$ceilings = static::MetadataClass::getCeilings($this->_held);
+		[$judged, $within, $reads, $unread, $pictures] = $this->_carriers[$chunk] ?? [null, null, false, [], []];
+		if ($judged !== $data || $within !== $ceilings) {
+			$metadata = $this->readCarrier($chunk);
+			[$reads, [$unread, $pictures]] = [$metadata !== null, $metadata?->getUnreadWithPictures() ?? [[], []]];
+			$this->_carriers[$chunk] = [$data, $ceilings, $reads, $unread, $pictures];
+		}
+		return [$reads, $unread, $pictures];
+	}
+
+	/**
 	 * Removes fields of a chunk of {@see CarrierChunks} where it lies, and writes the chunk
-	 * with what is left.
+	 * with what is left ({@see readCarrier()}); one judged not to read is not read again.
+	 * A document that would not be written as XML that reads is kept as it was read, and
+	 * nothing is counted removed from it: written, the next reading found a chunk that
+	 * did not read, and a full scrub removed it with every field it keeps.  Kept, it holds
+	 * the fields of the categories asked for, so it is from then on an unread carrier
+	 * ({@see UnwritableCarrier}), reported and removed whole by a scrub of
+	 * {@see TPrivacyCategory::UnreadCarrier}, and not read for its fields again.
 	 * @param TImageChunk $chunk The chunk.
 	 * @param int $types The {@see TPrivacyCategory} flags.
 	 * @param ?string $name The name of the parts to remove, as {@see TWAVEMetadata::getUnread()}
@@ -1113,13 +1507,19 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 */
 	protected function clearCarrier(TImageChunk $chunk, int $types, ?string $name = null): int
 	{
-		$metadata = $this->readCarrier($chunk);
+		$metadata = $this->judgeCarrier($chunk)[0] ? $this->readCarrier($chunk) : null;
 		$count = $metadata?->clear($types, $name) ?? 0;
-		if ($metadata !== null && $count > 0) {
-			$data = $metadata->toBinary();
-			$chunk->setData($data);
-			$this->_carriers[$chunk] = [$data, $metadata];
+		if ($metadata === null || $count === 0) {
+			return $count;
 		}
+		$data = $metadata->toBinary();
+		if ($data === null) {
+			$this->_open = null;
+			$this->_unwritable[$chunk] = $chunk->getData();
+			return 0;
+		}
+		$chunk->setData($data);
+		$this->_open = [$chunk, $data, static::MetadataClass::getCeilings($this->_held), $metadata];
 		return $count;
 	}
 
@@ -1129,12 +1529,16 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 * @param int $flag The {@see TPrivacyCategory::Unread} flag of the parts.
 	 * @param string $name Their name, as {@see TWAVEMetadata::getUnread()} or
 	 *   {@see TWAVEMetadata::getPictureUnread()} gives it.
+	 * @return bool Whether any were removed: none are from a chunk kept as it was read
+	 *   ({@see clearCarrier()}).
 	 */
-	protected function clearCarriers(array $chunks, int $flag, string $name): void
+	protected function clearCarriers(array $chunks, int $flag, string $name): bool
 	{
+		$removed = 0;
 		foreach ($chunks as $chunk) {
-			$this->clearCarrier($chunk, $flag, $name);
+			$removed += $this->clearCarrier($chunk, $flag, $name);
 		}
+		return $removed > 0;
 	}
 
 	/**
@@ -1149,14 +1553,14 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 		$kinds = [];
 		$pictures = [];
 		foreach ($this->findCarrierChunks() as $chunk) {
-			$metadata = $this->readCarrier($chunk);
-			foreach ($metadata?->getUnread() ?? [] as $name => [$flag, $count, $bytes, $what]) {
+			[, $unread, $held] = $this->judgeCarrier($chunk);
+			foreach ($unread as $name => [$flag, $count, $bytes, $what]) {
 				$kinds[$name] ??= [$flag, $what, 0, 0, []];
 				$kinds[$name][2] += $count;
 				$kinds[$name][3] += $bytes;
 				$kinds[$name][4][] = $chunk;
 			}
-			foreach ($metadata?->getPictureUnread() ?? [] as $name => [$flag, $what]) {
+			foreach ($held as $name => [$flag, $what]) {
 				$pictures[$name] ??= [$flag, [], []];
 				array_push($pictures[$name][1], ...$what);
 				$pictures[$name][2][] = $chunk;
@@ -1198,9 +1602,7 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 		foreach ($labels as $flag => [$count, $bytes, $lists]) {
 			$name = $flag === TPrivacyCategory::UnknownBlock ? 'adtl chunks of unknown purpose' : 'adtl files not read';
 			$found[$name] = [$flag, sprintf('%d chunk%s, %d bytes: %s', $count, $count === 1 ? '' : 's', $bytes, $flag === TPrivacyCategory::UnknownBlock ? 'not a chunk this library knows' : 'a file kept beside a cue point, whose metadata is not read'), function () use ($lists, $flag): void {
-				foreach ($lists as $list) {
-					$this->cutList($list, static fn (TImageChunk $label): ?int => static::MetadataClass::labelCategory($label) === $flag ? 0 : null);
-				}
+				$this->cutLists(array_values($lists), static fn (TImageChunk $label): ?int => static::MetadataClass::labelCategory($label) === $flag ? 0 : null);
 			}];
 		}
 		return $found;

@@ -189,4 +189,56 @@ class ContainerFixtures
 			. implode('', $extra)
 			. self::box('jxlc', (string) hex2bin('ff0acb060013880200f000b5'));
 	}
+
+	/**
+	 * A little-endian TIFF laid out from named parts, in the order given after the header,
+	 * the first part being the first directory.  A directory is `['ifd', fields, next]`,
+	 * each field `[tag, type, value]`: the value is its bytes, or `['@', name, ...]` for
+	 * the places of other parts, four bytes each; a value of more than four bytes follows
+	 * its directory.  `next` names the directory the chain goes on to, where there is one.
+	 * Raw bytes are `['raw', bytes]`.  Every part begins on an even offset, and
+	 * the last ends where it ends.
+	 * @param array<string, array> $parts
+	 */
+	public static function tiff(array $parts): string
+	{
+		$sizes = [1 => 1, 2 => 1, 3 => 2, 4 => 4, 5 => 8, 6 => 1, 7 => 1, 8 => 2, 9 => 4, 10 => 8, 11 => 4, 12 => 8, 13 => 4];
+		$length = static fn (array|string $value): int => is_array($value) ? 4 * (count($value) - 1) : strlen($value);
+		$places = [];
+		$at = 8;
+		foreach ($parts as $name => $part) {
+			$places[$name] = $at;
+			if ($part[0] === 'raw') {
+				$at += strlen($part[1]);
+			} else {
+				$at += 6 + 12 * count($part[1]);
+				foreach ($part[1] as [, , $value]) {
+					$at += $length($value) > 4 ? $length($value) + ($length($value) & 1) : 0;
+				}
+			}
+			$at += $at & 1;
+		}
+		$bytes = "II*\0" . pack('V', $places[array_key_first($parts)]);
+		foreach ($parts as $name => $part) {
+			$out = $part[1];
+			if ($part[0] === 'ifd') {
+				$out = pack('v', count($part[1]));
+				$values = '';
+				$valueAt = $places[$name] + 6 + 12 * count($part[1]);
+				foreach ($part[1] as [$tag, $type, $value]) {
+					$data = is_array($value) ? implode('', array_map(static fn (string $to): string => pack('V', $places[$to]), array_slice($value, 1))) : $value;
+					$out .= pack('vvV', $tag, $type, intdiv(strlen($data), $sizes[$type]));
+					if (strlen($data) > 4) {
+						$out .= pack('V', $valueAt + strlen($values));
+						$values .= $data . (strlen($data) & 1 ? "\0" : '');
+					} else {
+						$out .= str_pad($data, 4, "\0");
+					}
+				}
+				$out .= pack('V', isset($part[2]) ? $places[$part[2]] : 0) . $values;
+			}
+			$bytes .= $out . (strlen($out) & 1 && $name !== array_key_last($parts) ? "\0" : '');
+		}
+		return $bytes;
+	}
 }

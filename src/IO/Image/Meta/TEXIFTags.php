@@ -58,6 +58,14 @@ class TEXIFTags
 	public const KodakBorders = 'KodakBorders';
 
 	/**
+	 * @var int The most values of a field that are spelled out in its text.  A field of
+	 *   more is shown as that many and the count of the rest: the text of each value is a
+	 *   string of its own, and a field of a few megabytes -- some kilobytes in a PNG --
+	 *   was hundreds of megabytes of them.
+	 */
+	public const MaxTextValues = 1024;
+
+	/**
 	 * @var array<int, string> The `LearningOptOutIn` usage values (Exif 3.1): what the
 	 *   copyright holder's intention applies to.
 	 */
@@ -1411,7 +1419,8 @@ class TEXIFTags
 	/**
 	 * Renders a tag's value human-readably: enumerations through their lookup tables,
 	 * numerics with units and simplified rationals, strings trimmed, and the special
-	 * encodings through their decoders.
+	 * encodings through their decoders.  A field of more than {@see MaxTextValues} values
+	 * is spelled to that many, and ends by saying how many more it holds.
 	 * @param TTIFFTag $tag The tag.
 	 * @param string $group The tag group.
 	 * @param ?bool $bigEndian The byte order of the surrounding block, for the special
@@ -1425,7 +1434,7 @@ class TEXIFTags
 		switch ($type) {
 			case 'Lookup':
 				$parts = [];
-				foreach ((array) $tag->getValues() as $value) {
+				foreach (self::shownValues($tag) as $value) {
 					if (!is_int($value) && !is_string($value)) {
 						// A rational or a float cannot key an enumeration: the field was
 						// stored in a type its tag does not take, so show what is stored.
@@ -1433,14 +1442,14 @@ class TEXIFTags
 					}
 					$parts[] = $def['lookup'][$value] ?? "Unknown ($value)";
 				}
-				return implode(', ', $parts);
+				return implode(', ', $parts) . self::moreValues($tag, ', ');
 			case 'String':
 				$text = $tag->getValues();
 				if (is_array($text)) {
 					if (is_array(reset($text))) {
 						return self::numericText($tag);   // rationals spell no text
 					}
-					$text = implode('', array_map(self::numberText(...), $text));   // a numeric type: the values join
+					$text = implode('', array_map(self::numberText(...), self::shownValues($tag))) . self::moreValues($tag, ' ');   // a numeric type: the values join
 				}
 				return trim(rtrim($text, "\0"));
 			case 'CodedString':
@@ -1492,7 +1501,7 @@ class TEXIFTags
 			return $values === '' ? '' : implode(' ', array_map('ord', str_split($values)));
 		}
 		$parts = [];
-		foreach ($values as $i => $value) {
+		foreach (self::shownValues($tag) as $i => $value) {
 			if (is_array($value)) {
 				$quotient = $tag->getRational($i);
 				if ($quotient === null) {
@@ -1508,7 +1517,33 @@ class TEXIFTags
 				$parts[] = self::numberText($value);
 			}
 		}
-		return implode(', ', $parts);
+		return implode(', ', $parts) . self::moreValues($tag, ', ');
+	}
+
+	/**
+	 * Returns the values of a field that its text spells out: the first
+	 * {@see MaxTextValues} of them, under their places in the field.
+	 * @param TTIFFTag $tag The field.
+	 * @return array The values; for a field held as its bytes, the bytes as one.
+	 */
+	protected static function shownValues(TTIFFTag $tag): array
+	{
+		$values = $tag->getValues();
+		return is_array($values) ? array_slice($values, 0, static::MaxTextValues, true) : [$values];
+	}
+
+	/**
+	 * Returns what the text of a field says of the values it does not spell out.
+	 * @param TTIFFTag $tag The field.
+	 * @param string $separator What stands between two values in the text.
+	 * @return string The count of those values, after the separator; nothing for a field
+	 *   whose values are all spelled out.
+	 */
+	protected static function moreValues(TTIFFTag $tag, string $separator): string
+	{
+		$values = $tag->getValues();
+		$more = is_array($values) ? count($values) - static::MaxTextValues : 0;
+		return $more > 0 ? sprintf('%s... (%d more)', $separator, $more) : '';
 	}
 
 	/**
@@ -1723,7 +1758,15 @@ class TEXIFTags
 		switch ($decoder) {
 			case 'ComponentsConfiguration':
 				$names = [0 => '-', 1 => 'Y', 2 => 'Cb', 3 => 'Cr', 4 => 'R', 5 => 'G', 6 => 'B'];
-				return implode(' ', array_map(fn ($v) => $names[$v] ?? "?$v", $tag->getIntegers()));
+				// A field held as its bytes is read for no more of them than are spelled out.
+				if (is_string($values) && TTIFFDataType::getSize($tag->getType()) === 1) {
+					$shown = unpack('C*', substr($values, 0, static::MaxTextValues));
+					$more = strlen($values) > static::MaxTextValues ? sprintf(' ... (%d more)', strlen($values) - static::MaxTextValues) : '';
+				} else {
+					$shown = array_slice($tag->getIntegers(), 0, static::MaxTextValues);
+					$more = self::moreValues($tag, ' ');
+				}
+				return implode(' ', array_map(fn ($v) => $names[$v] ?? "?$v", $shown)) . $more;
 			case 'YCbCrSubSampling':
 				$pair = is_array($values) ? $tag->getIntegers() : [];
 				$known = ['1,1' => 'YCbCr 4:4:4', '2,1' => 'YCbCr 4:2:2', '2,2' => 'YCbCr 4:2:0', '4,1' => 'YCbCr 4:1:1', '4,2' => 'YCbCr 4:1:0'];

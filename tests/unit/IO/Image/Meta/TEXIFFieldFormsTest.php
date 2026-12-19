@@ -168,12 +168,26 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $again->clearPrivateData(TPrivacyCategory::Location));
 		self::assertSame([7, 7], $again->getIfd0()->getTag(259)->getValues());
 
-		// A field in a type its tag does not take is no value of it: the picture is judged
-		// as if it were absent, and a scrub removes it -- and, once more, nothing.
+		// A whole number stored in a byte is the number, as other readers take it: what it
+		// rules is judged by it, and a scrub writes it as a SHORT -- and, once more, nothing.
+		// Removed, a BitsPerSample stored so left the picture read as one bit a sample.
 		$byte = $this->block([[259, TTIFFDataType::UByte, [7]], [347, TTIFFDataType::Undefined, $tables]], true);
-		self::assertSame([259 => 'misheld', 347 => 'misheld'], array_map(static fn (array $is): string => $is[0] === 0 ? 'kept' : ($is[1] ? 'misheld' : 'unknown'), $byte->classified()));
-		self::assertSame(2, $byte->clearPrivateData());
+		self::assertSame([259 => 'misheld', 347 => 'kept'], array_map(static fn (array $is): string => $is[0] === 0 ? 'kept' : ($is[1] ? 'misheld' : 'unknown'), $byte->classified()));
+		self::assertSame(1, $byte->clearPrivateData());
+		$compression = $byte->getIfd0()->getTag(259);
+		self::assertSame([TTIFFDataType::UShort, [7], $tables], [$compression->getType(), $compression->getValues(), $byte->getIfd0()->getTagValue(347)]);
 		self::assertSame(0, $byte->clearPrivateData());
+		$depths = $this->block([[258, TTIFFDataType::UByte, [8, 8, 8]], [277, TTIFFDataType::UByte, [3]]], true);
+		self::assertSame(2, $depths->clearPrivateData());
+		$fields = array_map(static fn ($tag): array => [$tag->getType(), $tag->getValues()], $depths->getIfd0()->getTags());
+		self::assertSame([258 => [TTIFFDataType::UShort, [8, 8, 8]], 277 => [TTIFFDataType::UShort, [3]]], $fields);
+		self::assertSame(0, $depths->clearPrivateData());
+		// A signed byte is written as a signed SHORT; a field of fewer values than its tag
+		// takes is no value of it at any length, and goes whole.
+		$signed = $this->block([[274, TTIFFDataType::SByte, [1]], [530, TTIFFDataType::UShort, [2]]], true);
+		self::assertSame(2, $signed->clearPrivateData());
+		$fields = array_map(static fn ($tag): array => [$tag->getType(), $tag->getValues()], $signed->getIfd0()->getTags());
+		self::assertSame([274 => [TTIFFDataType::SShort, [1]]], $fields);
 	}
 
 	public function testAFieldWithALayoutOfItsOwnIsHeldToThatLayout()
@@ -250,11 +264,52 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $wrong);
 	}
 
+	public function testJpegTablesAreKeptWithTheSegmentsADecoderReadsAndCutToThem()
+	{
+		// Tables beside Adobe's segment were removed whole, and with them the picture: the
+		// strips name no tables of their own.  That segment is the picture's, and anything
+		// else -- a comment, another application's segment, what follows the end -- is cut
+		// away from the tables, which stay.
+		$u = TTIFFDataType::Undefined;
+		$dqt = "\xFF\xDB\x00\x04ab";
+		$dht = "\xFF\xC4\x00\x03c";
+		$adobe = "\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00\x01";
+		$tables = "\xFF\xD8" . $dqt . $adobe . $dht . "\xFF\xD9";
+		$kept = $this->block([[259, TTIFFDataType::UShort, [7]], [347, $u, $tables]], true);
+		self::assertSame([0, $tables], [$kept->clearPrivateData(), $kept->getIfd0()->getTagValue(347)]);
+
+		$cases = [
+			'a comment among them' => "\xFF\xD8" . $dqt . "\xFF\xFE\x00\x08SECRET" . $adobe . $dht . "\xFF\xD9",
+			'another application segment' => "\xFF\xD8\xFF\xE1\x00\x08SECRET" . $dqt . $adobe . $dht . "\xFF\xD9",
+			'zeros after the end' => $tables . str_repeat("\0", 6),
+			'fill before a marker' => "\xFF\xD8" . $dqt . "\xFF" . $adobe . $dht . "\xFF\xD9",
+			'a frame after them' => "\xFF\xD8" . $dqt . $adobe . $dht . "\xFF\xC0\x00\x0BSECRET!!!\xFF\xD9",
+		];
+		$wrong = [];
+		foreach ($cases as $name => $bytes) {
+			$exif = $this->block([[259, TTIFFDataType::UShort, [7]], [347, $u, $bytes]], true);
+			$state = [$exif->clearPrivateData(), $exif->getIfd0()->getTagValue(347), $exif->clearPrivateData()];
+			if ($state !== [1, $tables, 0]) {
+				$wrong[$name] = $state;
+			}
+		}
+		self::assertSame([], $wrong);
+
+		// A bare JFIF header is the picture's as Adobe's segment is; bytes that begin no
+		// JPEG stream are no tables, and go whole.
+		$jfif = "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x02\x00\x00\x48\x00\x48\x00\x00" . $dqt . $dht . "\xFF\xD9";
+		$kept = $this->block([[259, TTIFFDataType::UShort, [7]], [347, $u, $jfif]], true);
+		self::assertSame([0, $jfif], [$kept->clearPrivateData(), $kept->getIfd0()->getTagValue(347)]);
+		$none = $this->block([[259, TTIFFDataType::UShort, [7]], [347, $u, 'SECRET-no-tables']], true);
+		self::assertSame([1, null], [$none->clearPrivateData(), $none->getIfd0()->getTag(347)]);
+	}
+
 	public function testIntentionsAreCountedInTheByteOrderOfTheBlock()
 	{
 		$exif = new TFormsEXIF();
 		$exif->getIfd0()->setTagValues(37511, TTIFFDataType::Undefined, "\2\0\0\1\0\1\0\2\0\1");
 		$little = TFormsEXIF::fromSegment($exif->toBinary());
+		$little->getTiff()->setIsByteOrderFixed(false);   // the field is judged in the order it is told
 		$little->getTiff()->setIsBigEndian(false);
 		self::assertSame(0, $little->classified()[37511][0]);
 		$little->getTiff()->setIsBigEndian(true);
@@ -302,15 +357,16 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 		self::assertSame([256], array_keys($exif->getIfd0()->getTags()));
 	}
 
-	public function testAPointerIsKeptAsTheDirectoriesItLeadsToOrAsOneWholeNumber()
+	public function testAPointerIsKeptAsTheDirectoriesItLeadsTo()
 	{
 		$exif = new TFormsEXIF();
 		$exif->getIfd0()->setTagValues(256, TTIFFDataType::UShort, [640]);
 		$exif->getExifIfd(true)->setTagValues(33437, TTIFFDataType::URational, [[28, 10]]);
 		$read = TFormsEXIF::fromSegment($exif->toBinary());
 		self::assertSame([0, false], $read->classified()[TTIFFDocument::ExifIfdTag], 'a pointer whose directory was read');
-		// One whose directory was not is the number it holds, and held to being one.
-		self::assertSame('kept', $this->verdict([[TTIFFDocument::ExifIfdTag, TTIFFDataType::ULong, [4000]]], TTIFFDocument::ExifIfdTag));
+		// One that leads to no directory says nothing of the picture, and written back it
+		// names a place in a file that holds something else there.
+		self::assertSame('misheld', $this->verdict([[TTIFFDocument::ExifIfdTag, TTIFFDataType::ULong, [4000]]], TTIFFDocument::ExifIfdTag));
 		self::assertSame('misheld', $this->verdict([[TTIFFDocument::ExifIfdTag, TTIFFDataType::Ascii, "SECRET\0"]], TTIFFDocument::ExifIfdTag));
 	}
 

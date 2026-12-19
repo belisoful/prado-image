@@ -336,7 +336,6 @@ class TFormatEdgeTest extends PHPUnit\Framework\TestCase
 		$density = $jpeg->getJFIF()->getXDensity();
 
 		$info = new TPictureInfo();
-		$info->setHeader('Type=');
 		$info->setText("Type=jpeg\nCamera=X100\nSerial=12345\nTimeDate=1044582000\n");
 		$jpeg->setPictureInfo($info);
 

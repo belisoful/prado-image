@@ -438,18 +438,20 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 	public function testAScrubHoldsTheSoundToWhatItsChunksAreDefinedToHold()
 	{
 		// The sound and what says how it is played stay, cut to the length each is defined
-		// to: the cue points to their count, the sampler chunk to its loops and its own
-		// data, the instrument chunk to its seven bytes, and a format of the older forms to
-		// what it holds.  A file with none of the carriers has nothing more to report.
+		// to: the cue points to their count, the sampler chunk to its loops (the data of
+		// the sampler is the maker's, and goes with the length that states it), the
+		// instrument chunk to its seven bytes, and a format of the older forms to what it
+		// holds.  A file with none of the carriers has nothing more to report.
 		$chunk = [ContainerFixtures::class, 'chunk'];
 		$cue = pack('V', 1) . str_repeat("\x01", 24);
 		$smpl = pack('V9', 0, 0, 0, 0, 0, 0, 0, 1, 2) . str_repeat("\x02", 24) . "\x03\x03";
 		$inst = "\x3C\x00\x00\x00\x7F\x01\x7F";
 		$wave = ContainerFixtures::wave($chunk('cue ', $cue . 'SECRET-cue'), $chunk('smpl', $smpl . 'SECRET-smpl'), $chunk('inst', $inst . 'SECRET-inst'), $chunk('fact', pack('V', 16)));
 		$audio = TEXIFAudio::fromString($wave);
-		self::assertSame(['bytes after the end of a chunk' => '3 chunks, 32 bytes: past what the chunk is defined to hold'], $audio->getUnreadData());
+		self::assertSame(['bytes after the end of a chunk' => '3 chunks, 34 bytes: past what the chunk is defined to hold'], $audio->getUnreadData());
 		self::assertSame(1, $audio->clearPrivateData());
-		self::assertSame(ContainerFixtures::wave($chunk('cue ', $cue), $chunk('smpl', $smpl), $chunk('inst', $inst), $chunk('fact', pack('V', 16))), $audio->toBinary());
+		$loops = pack('V9', 0, 0, 0, 0, 0, 0, 0, 1, 0) . str_repeat("\x02", 24);
+		self::assertSame(ContainerFixtures::wave($chunk('cue ', $cue), $chunk('smpl', $loops), $chunk('inst', $inst), $chunk('fact', pack('V', 16))), $audio->toBinary());
 		self::assertSame([], $audio->getUnreadData());
 		self::assertSame(0, $audio->clearPrivateData());
 
@@ -461,6 +463,264 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $audio->getUnreadData());
 		self::assertSame(0, $audio->clearPrivateData());
 		self::assertSame($plain, $audio->toBinary());
+	}
+
+	public function testTheChunksOfTheSoundAreTakenOnceAndHeldToTheirLengths()
+	{
+		// The length of the sound, the size table of a 64-bit file and the sampler chunk
+		// were held to no length, and a second format, sound, length or size table, which
+		// no reader takes, was kept as the sound.  Each is held to its length, and the
+		// second of a kind is of no known purpose.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$format = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 16000, 2, 16));
+		$sound = $chunk('data', str_repeat("\x11", 32));
+		$body = $format . $chunk('fact', pack('V', 16) . 'SECRET-fact') . $chunk('smpl', pack('V9', 0, 0, 0, 60, 0, 0, 0, 0, 12) . 'SECRET-smpl.')
+			. $sound . $chunk('fmt ', 'SECRET-format') . $chunk('fact', 'SECRET-fact2') . $chunk('data', 'SECRET-data');
+		$wave = 'RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body;
+		$audio = TEXIFAudio::fromString($wave);
+		$reported = $audio->getUnreadData();
+		$removed = $audio->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		$kept = $format . $chunk('fact', pack('V', 16)) . $chunk('smpl', pack('V9', 0, 0, 0, 60, 0, 0, 0, 0, 0)) . $sound;
+		self::assertSame([[
+			'bytes after the end of a chunk' => '2 chunks, 23 bytes: past what the chunk is defined to hold',
+			'second copies of the sound\'s chunks' => '3 chunks, 36 bytes: a chunk of the sound after the first of its kind, which no reader takes',
+		], 2, 'RIFF' . pack('V', 4 + strlen($kept)) . 'WAVE' . $kept, []], [$reported, $removed, $audio->toBinary(), $audio->getUnreadData()]);
+
+		// In a 64-bit file, the size table holds its sizes and its table and no more, and a
+		// second one is no table.
+		$rest = $format . $sound;
+		$table = pack('PPPV', 0, 32, 8, 1) . 'abcd' . pack('P', 32);
+		$wide = static fn (string $table, string $more = ''): string => 'RF64' . pack('V', 0xFFFFFFFF) . 'WAVE' . $chunk('ds64', $table) . $rest . $more;
+		$audio = TEXIFAudio::fromString($wide($table . 'SECRET-table', $chunk('ds64', 'SECRET-ds64')));
+		$reported = $audio->getUnreadData();
+		$audio->clearPrivateData();
+		$out = $audio->toBinary();
+		self::assertSame([[
+			'bytes after the end of a chunk' => '1 chunk, 12 bytes: past what the chunk is defined to hold',
+			'second copies of the sound\'s chunks' => '1 chunk, 11 bytes: a chunk of the sound after the first of its kind, which no reader takes',
+		], false, [], substr($table, 8)], [$reported, str_contains($out, 'SECRET'), TEXIFAudio::fromString($out)->getUnreadData(), substr(TEXIFAudio::fromString($out)->getRiff()->getChunk('ds64')->getData(), 8)]);
+	}
+
+	public function testWhatFollowsTheLengthOfACodedSoundIsKept()
+	{
+		// The length of the sound was held to four bytes in any coding; a coding other than
+		// samples adds fields of its own after them.  Only where the sound is samples, of
+		// whole numbers or of floating point, plainly or in an extensible format, does what
+		// follows the four bytes go.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$fact = $chunk('fact', pack('VV', 16, 7));
+		$extensible = static fn (int $coding): string => $chunk('fmt ', pack('vvVVvvvvV', 0xFFFE, 1, 8000, 16000, 2, 16, 22, 16, 4) . pack('V', $coding) . "\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71");
+		$outcomes = [];
+		foreach ([
+			'pcm' => $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 16000, 2, 16)),
+			'float' => $chunk('fmt ', pack('vvVVvv', 3, 1, 8000, 32000, 4, 32)),
+			'adpcm' => $chunk('fmt ', pack('vvVVvvv', 2, 1, 8000, 4096, 256, 4, 0)),
+			'extensible pcm' => $extensible(1),
+			'extensible other' => $extensible(0x55),
+			'extensible cut short' => $chunk('fmt ', pack('vvVVvvv', 0xFFFE, 1, 8000, 16000, 2, 16, 0)),
+			'no format' => '',
+		] as $case => $format) {
+			$body = $format . $fact . $chunk('data', str_repeat("\x11", 32));
+			$audio = TEXIFAudio::fromString('RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body);
+			$audio->clearPrivateData();
+			$outcomes[$case] = $audio->getRiff()->getChunk('fact')?->getData();
+		}
+		self::assertSame(['pcm' => pack('V', 16), 'float' => pack('V', 16), 'adpcm' => pack('VV', 16, 7), 'extensible pcm' => pack('V', 16), 'extensible other' => pack('VV', 16, 7), 'extensible cut short' => pack('VV', 16, 7), 'no format' => pack('VV', 16, 7)], $outcomes);
+	}
+
+	public function testASoundInAWaveListIsKept()
+	{
+		// The sound may lie in a wave list, its data chunks between runs of silence; it was
+		// removed as a list of unknown purpose.  It is the sound, held to the chunks a wave
+		// list holds, and a data chunk after it is a second copy.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$format = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 16000, 2, 16));
+		$list = 'wavl' . $chunk('data', str_repeat("\x11", 32)) . $chunk('slnt', pack('V', 100)) . $chunk('data', str_repeat("\x22", 32));
+		$body = $format . $chunk('fact', pack('V', 116)) . $chunk('LIST', $list);
+		$wave = 'RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body;
+		$audio = TEXIFAudio::fromString($wave);
+		self::assertSame([[], 0, $wave], [$audio->getUnreadData(), $audio->clearPrivateData(), $audio->toBinary()]);
+		$body = $format . $chunk('LIST', $list . $chunk('zzzz', 'SECRET-z'));
+		self::assertSame(
+			['wave list parts of unknown purpose' => '1 chunk, 8 bytes: not the sound or a run of silence'],
+			TEXIFAudio::fromString('RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body)->getUnreadData(),
+		);
+
+		$held = 'wavl' . $chunk('data', str_repeat("\x11", 32)) . $chunk('slnt', pack('V', 100) . 'SECRET-slnt') . $chunk('zzzz', 'SECRET-zz') . 'SECRET';
+		$body = $format . $chunk('LIST', $held) . $chunk('LIST', 'wavl' . $chunk('data', 'SECRET-second'));
+		$audio = TEXIFAudio::fromString('RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body);
+		$reported = $audio->getUnreadData();
+		$audio->clearPrivateData();
+		$body = $format . $chunk('LIST', 'wavl' . $chunk('data', str_repeat("\x11", 32)) . $chunk('slnt', pack('V', 100)));
+		self::assertSame([[
+			'lists of unknown purpose' => '1 chunk, 26 bytes: not a list this library knows',
+			'wave list parts of unknown purpose' => '2 chunks, 26 bytes: not the sound or a run of silence',
+		], 'RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body], [$reported, $audio->toBinary()]);
+	}
+
+	public function testTheDataChunkIsTheSoundBesideAWaveList()
+	{
+		// Where a wave list stood before the data chunk, the list was taken for the sound
+		// and the data chunk for a second copy, which a scrub removed: a list that held no
+		// sound left the file with none.  A data chunk is what every reader plays, so it is
+		// the sound wherever it stands, and a wave list beside it is of unknown purpose; a
+		// wave list that holds no sound or silence is none.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$format = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 16000, 2, 16));
+		$sound = $chunk('data', str_repeat("\x11", 32));
+		$wave = static fn (string $body): string => 'RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body;
+		$outcomes = [];
+		foreach ([
+			'wave list first' => $chunk('LIST', 'wavl' . $chunk('data', 'SECRET-list')) . $sound,
+			'empty wave list first' => $chunk('LIST', 'wavl' . $chunk('junk', 'SECRET')) . $sound,
+			'wave list after' => $sound . $chunk('LIST', 'wavl' . $chunk('slnt', pack('V', 9)) . 'SECRET'),
+			'no sound' => $chunk('LIST', 'wavl' . $chunk('junk', 'SECRET')),
+		] as $case => $body) {
+			$audio = TEXIFAudio::fromString($wave($format . $body));
+			$audio->clearPrivateData();
+			$outcomes[$case] = $audio->toBinary();
+		}
+		self::assertSame([
+			'wave list first' => $wave($format . $sound),
+			'empty wave list first' => $wave($format . $sound),
+			'wave list after' => $wave($format . $sound),
+			'no sound' => $wave($format),
+		], $outcomes);
+	}
+
+	public function testAWaveListALazyReadLeavesInItsSourceIsTheSoundKeptWhole()
+	{
+		// A wave list a lazy read left in its source was not seen to be the sound, and a
+		// scrub of unknown blocks removed it whole as a list of unknown purpose, the sound
+		// with it.  It is told by the four bytes that open it, and kept whole and not looked
+		// into, as media left in the source is, and reported as not looked into, kept by
+		// every scrub; a list too short to hold a list type, left there or not, is none.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$list = $chunk('LIST', 'wavl' . $chunk('slnt', pack('V', 100)) . $chunk('data', str_repeat("\x11", 16)) . $chunk('zzzz', 'unlooked'));
+		$body = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 16000, 2, 16)) . $list . $chunk('LIST', 'INFO' . $chunk('IART', "SECRET\0")) . $chunk('LIST', 'ab');
+		$wave = 'RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body;
+		$outcomes = [];
+		foreach (['wave list' => ['LIST:wavl'], 'every list' => ['LIST']] as $name => $defer) {
+			$source = fopen('php://memory', 'w+b');
+			fwrite($source, $wave);
+			rewind($source);
+			$audio = new TEXIFAudio(TRIFF::fromStreamLazy($source, $defer));
+			$report = $audio->getUnreadData();
+			$removed = $audio->clearPrivateData();
+			$target = fopen('php://memory', 'w+b');
+			$audio->getRiff()->streamTo($target);
+			rewind($target);
+			$written = stream_get_contents($target);
+			$outcomes[$name] = [array_keys($report), $removed, str_contains($written, $list), str_contains($written, 'SECRET'), array_keys($audio->getUnreadData())];
+		}
+		$unmeasured = [TEXIFAudio::UnmeasuredWaveList => '1 list, ' . (strlen($list) - 8) . ' bytes: the sound, left in its source by a lazy read; kept whole, with whatever it holds besides the sound'];
+		self::assertSame($unmeasured, array_intersect_key($report, $unmeasured));
+		self::assertSame([
+			'wave list' => [['lists of unknown purpose', TEXIFAudio::UnmeasuredWaveList], 2, true, false, [TEXIFAudio::UnmeasuredWaveList]],
+			'every list' => [['lists of unknown purpose', TEXIFAudio::UnmeasuredWaveList], 1, true, false, [TEXIFAudio::UnmeasuredWaveList]],
+		], $outcomes);
+	}
+
+	public function testAWaveListIsMeasuredKeepingNothingAndCutInOneCopy()
+	{
+		// What a wave list holds besides the sound was measured by gathering the header, the
+		// bytes and the pad of every chunk, whether it was cut or not, and every report
+		// measures: a list of a million runs of silence, in a file within the file ceiling,
+		// took more memory than the limit the ceiling was sized from.  Measuring keeps
+		// nothing, and a cut costs one copy of the list.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$list = $chunk('LIST', 'wavl' . str_repeat($chunk('slnt', pack('V', 100)), 50000) . $chunk('zzzz', 'unlooked'));
+		$body = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 16000, 2, 16)) . $list;
+		$audio = TEXIFAudio::fromString('RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body);
+		unset($body);
+		$costs = [];
+		foreach (['report' => static fn () => $audio->getUnreadData(), 'scrub' => static fn () => $audio->clearPrivateData(TPrivacyCategory::UnknownBlock)] as $name => $operation) {
+			$held = memory_get_usage();
+			memory_reset_peak_usage();
+			$outcome = $operation();
+			$costs[$name] = [is_array($outcome) ? count($outcome) : $outcome, (memory_get_peak_usage() - $held) / strlen($list)];
+		}
+		self::assertSame([['report' => 1, 'scrub' => 1], false], [array_map(static fn (array $cost) => $cost[0], $costs), str_contains($audio->toBinary(), 'unlooked')]);
+		self::assertLessThan(0.5, $costs['report'][1], 'a report keeps nothing of the list');
+		self::assertLessThan(2.5, $costs['scrub'][1], 'a cut costs one copy of the list');
+	}
+
+	public function testAWaveListIsGoneThroughByItsHeadersAndNeverReadIntoChunks()
+	{
+		// A wave list was read into its chunks, each counted against the part allowance the
+		// file's chunks share: one of more chunks than the allowance threw at every scrub, and
+		// one that fitted beside the chunks then held left too little for the list of tags
+		// read after it, so that a report and every scrub threw, in either order of the
+		// lists, with a segment after the container, and after an earlier scrub.  It is gone
+		// through by its headers and cut where it lies, the sound and its silence kept, and
+		// a byte that pads a chunk of the sound written as zero.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$info = $chunk('LIST', 'INFO' . $chunk('IART', "SECRET\0") . str_repeat($chunk('ICMT', "x\0"), 19));
+		$outcomes = [];
+		TImageFile::setMaxParts(50);
+		try {
+			foreach ([30, 300] as $runs) {
+				$list = $chunk('LIST', 'wavl' . str_repeat($chunk('slnt', pack('V', 100)), $runs) . $chunk('data', 'abc') . 'data' . pack('V', 3) . 'defP' . $chunk('zzzz', 'unlooked'));
+				foreach (['wave list first' => [$list, $info], 'tags first' => [$info, $list]] as $order => $lists) {
+					$body = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 16000, 2, 16)) . implode('', $lists);
+					$wave = 'RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body . 'RIFF' . pack('V', 4) . 'WAVE';
+					$audio = TEXIFAudio::fromString($wave);
+					$report = $audio->getUnreadData();
+					$removed = [$audio->clearPrivateData(TPrivacyCategory::Author), $audio->clearPrivateData(TPrivacyCategory::Location), $audio->clearPrivateData(), $audio->clearPrivateData()];
+					$written = $audio->toBinary();
+					$outcomes["$runs $order"] = [$report['wave list parts of unknown purpose'] ?? null, $removed, str_contains($written, 'SECRET'), str_contains($written, 'unlooked'), substr_count($written, 'slnt' . pack('V', 4)), str_contains($written, "abc\0data" . pack('V', 3) . "def\0")];
+				}
+			}
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		$expected = static fn (int $runs) => ['1 chunk, 9 bytes: not the sound or a run of silence', [1, 0, 21, 0], false, false, $runs, true];
+		self::assertSame([
+			'30 wave list first' => $expected(30),
+			'30 tags first' => $expected(30),
+			'300 wave list first' => $expected(300),
+			'300 tags first' => $expected(300),
+		], $outcomes);
+	}
+
+	public function testAChannelAllocationIsKeptAndHeldToItsEntries()
+	{
+		// The channel allocation ties the tracks to the audio definition an axml document
+		// holds, and was removed as a chunk of unknown purpose while the definition stayed.
+		// It is kept; an entry that is not in the form of one is made zeros, and what
+		// follows its entries is of no known purpose.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$entry = pack('v', 1) . 'ATU_00000001AT_00031001_01AP_00031001' . "\0";
+		$wrong = pack('v', 2) . 'SECRET-entry' . str_repeat('.', 26);
+		$axml = $chunk('axml', '<ebuCoreMain><coreMetadata><format><audioFormatExtended><audioTrackUID UID="ATU_00000001"/></audioFormatExtended></format></coreMetadata></ebuCoreMain>');
+		$wave = ContainerFixtures::wave($chunk('chna', pack('vv', 1, 2) . $entry . str_repeat("\0", 40)), $axml);
+		$audio = TEXIFAudio::fromString($wave);
+		self::assertSame([[], 0, $wave], [$audio->getUnreadData(), $audio->clearPrivateData(), $audio->toBinary()]);
+		self::assertSame([], TEXIFAudio::fromString(ContainerFixtures::wave($chunk('chna', "\x01\x00")))->getUnreadData(), 'too short to state its entries');
+
+		$audio = TEXIFAudio::fromString(ContainerFixtures::wave($chunk('chna', pack('vv', 2, 2) . $entry . $wrong . 'SECRET-after'), $axml));
+		$reported = $audio->getUnreadData();
+		$audio->clearPrivateData();
+		self::assertSame([
+			['chna entries of unknown purpose' => '1 chunk, 52 bytes: not in the form the entry is defined to have'],
+			pack('vv', 2, 2) . $entry . str_repeat("\0", 40),
+			[],
+		], [$reported, $audio->getRiff()->getChunk('chna')->getData(), $audio->getUnreadData()]);
+	}
+
+	public function testAChannelAllocationOfChannelFormatsIsKept()
+	{
+		// An entry whose track names a channel format (BS.2076-2), or that leaves a
+		// reference empty, was made zeros as an entry of no known purpose.  Every form the
+		// standards give an entry is kept.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$entries = '';
+		foreach (['AT_00010001_01', 'AC_00010001_00', "AC_00010001\0\0\0", 'AC_00010001   ', str_repeat("\0", 14)] as $index => $track) {
+			$entries .= pack('v', $index + 1) . 'ATU_0000000' . ($index + 1) . $track . ($index === 4 ? str_repeat(' ', 11) : 'AP_00010001') . ($index === 3 ? ' ' : "\0");
+		}
+		$wave = ContainerFixtures::wave($chunk('chna', pack('vv', 5, 5) . $entries));
+		$audio = TEXIFAudio::fromString($wave);
+		self::assertSame([[], 0, $wave], [$audio->getUnreadData(), $audio->clearPrivateData(), $audio->toBinary()]);
 	}
 
 	public function testAScrubOfA64BitWaveKeepsItsSizeTable()
@@ -674,6 +934,263 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		$out = $audio->getRiff()->getChunk('axml')->getData();
 		self::assertSame([false, true, true, true], [str_contains($out, 'SECRET'), str_contains($out, 'audioChannelFormatName="RoomCentricLeft"'), str_contains($out, '<speakerLabel>M+030</speakerLabel>'), str_contains($out, 'audioProgrammeID="APR_1001"')]);
 		self::assertSame([], TEXIFAudio::fromString($audio->toBinary())->getUnreadData());
+	}
+
+	public function testTheFormsOfAFieldDoNotGoBackOverItsSpaces()
+	{
+		// Two of the forms a field of iXML or aXML is held to went back over the spaces
+		// around the value for every place they could begin: 161 KB of spaces took seventeen
+		// seconds to report.  Each form takes the spaces once.
+		$forms = [TWAVEMetadata::NumberForm, TWAVEMetadata::RateForm, TWAVEMetadata::WordForm, TWAVEMetadata::VersionForm, TWAVEMetadata::LanguageForm, TWAVEMetadata::AdmValueForm, TWAVEMetadata::IxmlFields['BWFXML/SPEED/TIMECODE_FLAG']];
+		// Counted, not timed: PCRE is given two steps of backtracking for each space, which
+		// a form that goes back over them runs out of (PREG_BACKTRACK_LIMIT_ERROR).
+		$spaces = str_repeat(' ', 50000);
+		$limit = ini_get('pcre.backtrack_limit');
+		ini_set('pcre.backtrack_limit', (string) (2 * strlen($spaces)));
+		$took = [];
+		try {
+			foreach ($forms as $form) {
+				$took[] = [preg_match($form, $spaces . '!'), preg_last_error()];
+			}
+		} finally {
+			ini_set('pcre.backtrack_limit', (string) $limit);
+		}
+		self::assertSame(array_fill(0, count($forms), [0, PREG_NO_ERROR]), $took);
+	}
+
+	public function testANamespaceDeclarationNothingUsesIsRemoved()
+	{
+		// A document may declare namespaces nothing in it uses, and the prefix and the name
+		// of each are text of the writer's choosing: they stayed through every scrub.  Each
+		// is of no known purpose, and one that named only what a scrub removed goes with it.
+		$ixml = '<BWFXML xmlns:unused="urn:SECRET-uri" xmlns:SECRET-prefix="urn:x" xmlns:n="urn:SECRET-n"><IXML_VERSION>2.10</IXML_VERSION>'
+			. '<n:EXTRA xmlns="urn:SECRET-default">1</n:EXTRA><NOTE>SECRET-note</NOTE></BWFXML>';
+		$outcomes = [];
+		foreach ([TEXIFAudio::class, TWaveNoSimpleXmlAudio::class] as $class) {
+			$audio = $class::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('iXML', $ixml)));
+			$reported = $audio->getUnreadData();
+			$audio->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$unknown = $audio->getRiff()->getChunk('iXML')->getData();
+			$audio->clearPrivateData(TPrivacyCategory::Description);
+			$outcomes[$class] = [$reported, preg_match('/SECRET-(?!note)/', $unknown), $audio->getRiff()->getChunk('iXML')->getData(), $audio->getUnreadData()];
+		}
+		self::assertSame(array_fill_keys([TEXIFAudio::class, TWaveNoSimpleXmlAudio::class], [
+			['iXML fields of unknown purpose' => '4 parts, ' . (strlen(' xmlns:unused="urn:SECRET-uri"') + strlen(' xmlns:SECRET-prefix="urn:x"') + strlen('<n:EXTRA xmlns="urn:SECRET-default">1</n:EXTRA>') + strlen(' xmlns="urn:SECRET-default"')) . ' bytes: not a field this library knows'],
+			0,
+			'<?xml version="1.0" encoding="UTF-8"?>' . "\n" . '<BWFXML><IXML_VERSION>2.10</IXML_VERSION></BWFXML>' . "\n",
+			[],
+		]), $outcomes);
+	}
+
+	public function testADeclarationIsFoundUnderAnyLocale()
+	{
+		// The start tags were read with a class of spaces, which depends on the locale:
+		// under a UTF-8 one on macOS it takes in byte A0, the second byte of `à` and of
+		// `Р`, so a declaration whose prefix holds one was not found, reported removed and
+		// written back, at every scrub.  The spaces are XML's four, spelled out.
+		$previous = setlocale(LC_CTYPE, '0');
+		$locale = setlocale(LC_CTYPE, 'en_US.UTF-8', 'en_US.utf8', 'C.UTF-8', 'C.utf8', 'de_DE.UTF-8');
+		if ($locale === false) {
+			self::markTestSkipped('No UTF-8 locale is installed.');
+		}
+		$ixml = "<BWFXML xmlns:\u{E0}=\"urn:SECRET-a\" xmlns:\u{420}=\"urn:SECRET-b\"><NOTE xmlns:x\u{E0}=\"urn:SECRET-c\">n</NOTE></BWFXML>";
+		$outcomes = [];
+		try {
+			foreach ([TEXIFAudio::class, TWaveNoSimpleXmlAudio::class] as $class) {
+				$audio = $class::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('iXML', $ixml)));
+				$reported = $audio->getUnreadData();
+				$audio->clearPrivateData(TPrivacyCategory::UnknownBlock);
+				$again = $class::fromString($audio->toBinary());
+				$outcomes[$class] = [count($reported), str_contains($audio->toBinary(), 'SECRET'), $again->getUnreadData(), $again->clearPrivateData(TPrivacyCategory::UnknownBlock)];
+			}
+		} finally {
+			setlocale(LC_CTYPE, $previous);
+		}
+		self::assertSame(array_fill_keys([TEXIFAudio::class, TWaveNoSimpleXmlAudio::class], [1, false, [], 0]), $outcomes);
+	}
+
+	public function testANamespaceThatHoldsALessThanSignIsWrittenSoItReads()
+	{
+		// libxml writes a namespace as it holds it, so one declared with `&lt;` was written
+		// with a `<`: the document no longer read, and a full scrub of the file after that
+		// removed the chunk with every field it keeps.  It is written escaped, and a tab,
+		// a line feed or a carriage return as a reference, since written as itself it is
+		// read back as a space and the namespace is another.
+		$outcomes = [];
+		foreach ([
+			'unused prefix' => ['<BWFXML xmlns="u:x&lt;y" xmlns:b="u:SECRET"><NOTE>n</NOTE><IXML_VERSION>2.10</IXML_VERSION></BWFXML>', TPrivacyCategory::UnknownBlock],
+			'full scrub' => ['<BWFXML xmlns="u:x&lt;y"><NOTE>n</NOTE><IXML_VERSION>2.10</IXML_VERSION></BWFXML>', TPrivacyCategory::All],
+			'tab' => ['<BWFXML xmlns="u:x&#9;y&#10;z&#13;" xmlns:b="u:SECRET"><NOTE>n</NOTE></BWFXML>', TPrivacyCategory::UnknownBlock],
+		] as $case => [$ixml, $types]) {
+			$audio = TEXIFAudio::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('iXML', $ixml)));
+			$removed = $audio->clearPrivateData($types);
+			$again = TEXIFAudio::fromString($audio->toBinary());
+			$read = new \DOMDocument();
+			$errors = libxml_use_internal_errors(true);
+			$read->loadXML($again->getRiff()->getChunk('iXML')->getData());
+			libxml_clear_errors();
+			libxml_use_internal_errors($errors);
+			$outcomes[$case] = [$removed > 0, str_contains($audio->toBinary(), 'SECRET'), $again->getUnreadData(), $read->documentElement->namespaceURI, $again->clearPrivateData()];
+		}
+		self::assertSame([
+			'unused prefix' => [true, false, [], 'u:x<y', 1],
+			'full scrub' => [true, false, [], 'u:x<y', 0],
+			'tab' => [true, false, [], "u:x\ty\nz\r", 1],
+		], $outcomes);
+	}
+
+	public function testADocumentThatWouldNotBeWrittenAsXmlIsKeptAsItWasRead()
+	{
+		// A document that would be written as text that does not read is not written: the
+		// chunk is kept as it was read, and nothing is counted removed from it.  It keeps
+		// the fields of the categories asked for, so it is from then on an unread carrier,
+		// reported, and removed whole by a scrub of unread carriers.
+		$ixml = '<BWFXML xmlns:b="u:SECRET"><NOTE>SECRET-note</NOTE></BWFXML>';
+		$wave = ContainerFixtures::wave(ContainerFixtures::chunk('iXML', $ixml));
+		$audio = TUnwritableXmlAudio::fromString($wave);
+		$reported = $audio->getUnreadData();
+		$outcomes = [$reported, $audio->clearPrivateData(TPrivacyCategory::Description), $audio->toBinary(), $audio->getUnreadData(), $audio->clearPrivateData(TPrivacyCategory::Description)];
+		$outcomes[] = $audio->clearPrivateData();
+		$outcomes[] = str_contains($audio->toBinary(), 'SECRET');
+		$outcomes[] = $audio->getUnreadData();
+		// One full scrub of a file just opened is enough: the document is found unwritable
+		// in that call and removed whole in it, counted once, and a second finds nothing.
+		$fresh = TUnwritableXmlAudio::fromString($wave);
+		$outcomes[] = [$fresh->clearPrivateData(), str_contains($fresh->toBinary(), 'SECRET'), $fresh->getUnreadData(), $fresh->clearPrivateData()];
+		self::assertSame([
+			['iXML fields of unknown purpose' => '1 part, 19 bytes: not a field this library knows'],
+			0,
+			$wave,
+			[TEXIFAudio::UnwritableCarrier => '1 chunk, ' . strlen($ixml) . ' bytes: a document a scrub could not write as XML that reads, kept with every field it held'],
+			0,
+			1,
+			false,
+			[],
+			[1, false, [], 0],
+		], $outcomes);
+	}
+
+	public function testTheDeclarationsOfADocumentAreReadFromItsText()
+	{
+		// Without SimpleXML an element's declarations were read from the namespace axis of
+		// a copy of it, which costs the square of what it declares.  They are read from
+		// the start tags of the document as libxml writes it, past its comments,
+		// instructions, character data and end tags, a namespace in either quotes.
+		$text = '<?xml version="1.0"?><?first <a xmlns:x="1">?><!-- <b xmlns:y="2"> --><R xmlns:a="urn:a&amp;1" xmlns:b=\'urn:b"\' xmlns:c="urn:c&quot;\'" xmlns="urn:d&amp;2">'
+			. '<![CDATA[<c xmlns:z="3">]]><!-- <d> --><?second <e xmlns:w="4"?><a:S xmlns:e="urn:e"/><T xmlns:a="urn:other"></T></R>';
+		$document = new \DOMDocument();
+		$document->loadXML($text, LIBXML_NOWARNING | LIBXML_NOERROR);
+		$read = [];
+		foreach ([\Prado\IO\Image\Meta\TXMP::class, TWaveNoSimpleXmlXmp::class] as $class) {
+			[$declared, $used] = $class::readNamespaceUse($document->documentElement);
+			$read[$class] = [array_map(static fn (array $declaration): string => $declaration[0]->localName . ' ' . $declaration[1] . ' ' . $declaration[2], $declared), array_keys($used)];
+		}
+		self::assertSame(array_fill_keys([\Prado\IO\Image\Meta\TXMP::class, TWaveNoSimpleXmlXmp::class], [
+			['R a urn:a&#38;1', 'R b urn:b"', 'R c urn:c"\'', 'R  urn:d&#38;2', 'S e urn:e', 'T a urn:other'],
+			[' urn:d&#38;2', 'a urn:a&#38;1'],
+		]), $read);
+	}
+
+	public function testAChunkIsGoneThroughOnceToReportWhatItAndItsPicturesHoldUnread()
+	{
+		// What a chunk holds unread and what its pictures hold were found by two walks of
+		// the chunk, one for each report, and a walk of a long document is most of the cost
+		// of a report.  One walk gives both.
+		$ixml = '<BWFXML><NOTE>a note</NOTE><ZZZZ>unknown</ZZZZ></BWFXML>';
+		$audio = TPartsCountingAudio::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('iXML', $ixml)));
+		TPartsCountingMetadata::$walks = 0;
+		$report = $audio->getUnreadData();
+		$metadata = TWAVEMetadata::read('iXML', $ixml);
+		self::assertSame([
+			['iXML fields of unknown purpose' => '1 part, 20 bytes: not a field this library knows'],
+			1,
+			[$metadata->getUnread(), $metadata->getPictureUnread()],
+		], [$report, TPartsCountingMetadata::$walks, $metadata->getUnreadWithPictures()]);
+	}
+
+	public function testManyNamespaceDeclarationsAreRemovedInTheTimeTheyAreLong()
+	{
+		// Each unused declaration was removed from the tree on its own, and PHP 8.2 keeps
+		// a removed declaration in a list of the document's that each removal goes through
+		// to its end: 112,000 took twenty-four seconds to remove, where reading them took
+		// one.  The document is written without them, in one pass over the text: ten times
+		// as many declarations take the same calls, the start tags are gone through a
+		// constant number of times for each element, and no declaration is removed from
+		// the tree.  Counted, not timed.
+		$counts = [];
+		foreach ([true, false] as $simpleXml) {
+			foreach ([200, 2000] as $many) {
+				$declarations = '';
+				for ($i = 0; $i < $many / 20; $i++) {
+					$declarations .= " xmlns:p$i=\"urn:$i\"";
+				}
+				$wave = ContainerFixtures::wave(ContainerFixtures::chunk('iXML', '<BWFXML>' . str_repeat("<NOTE$declarations>a</NOTE>", 20) . '</BWFXML>'));
+				TNamespaceCountingXmp::$simpleXml = $simpleXml;
+				TNamespaceCountingXmp::$calls = ['readNamespaceUse' => 0, 'writeWithoutDeclarations' => 0, 'removeAttributeNS' => 0];
+				TNamespaceCountingXmp::$tags = 0;
+				$audio = TNamespaceCountingAudio::fromString($wave);
+				$reported = $audio->getUnreadData();
+				$removed = $audio->clearPrivateData(TPrivacyCategory::UnknownBlock);
+				$written = $audio->toBinary();
+				$counts[$simpleXml ? 'SimpleXML' : 'start tags'][$many] = [
+					$reported === ['iXML fields of unknown purpose' => "$many parts, " . (strlen($declarations) * 20) . ' bytes: not a field this library knows'],
+					$removed > 0 && substr_count($written, 'xmlns') === 0,
+					TNamespaceCountingXmp::$calls,
+					TNamespaceCountingXmp::$tags,
+				];
+			}
+		}
+		// Twenty-one elements, each start tag gone through by every reading of the
+		// declarations a report and a scrub make, and by the one writing.
+		$expected = [];
+		foreach ($counts as $way => $at) {
+			$expected[$way] = array_fill_keys([200, 2000], [true, true, array_replace($at[200][2], ['removeAttributeNS' => 0]), min($at[200][3], 10 * 21)]);
+		}
+		self::assertSame($expected, $counts);
+	}
+
+	public function testAChunkThatDidNotReadUnderALowerCeilingIsReadAgain()
+	{
+		// A chunk judged not to read was judged so for as long as its bytes stayed, and a
+		// caller that raised the ceiling it did not read under had a scrub of the category
+		// that names its fields remove nothing.  The judgement is kept with the ceilings it
+		// was made within.
+		$ixml = '<BWFXML>' . str_repeat('<NOTE>a</NOTE>', 40) . '<PROJECT>SECRET</PROJECT></BWFXML>';
+		$wave = ContainerFixtures::wave(ContainerFixtures::chunk('iXML', $ixml));
+		$audio = TEXIFAudio::fromString($wave);
+		TImageFile::setMaxParts(4 - intdiv(strlen($wave), TImageFile::BytesPerExtraPart));
+		try {
+			$low = array_keys($audio->getUnreadData());
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		self::assertSame([['metadata chunks that do not read'], [], true, false], [$low, $audio->getUnreadData(), $audio->clearPrivateData(TPrivacyCategory::Description) > 0, str_contains($audio->toBinary(), 'SECRET')]);
+	}
+
+	public function testTheDocumentsOfAFileAreReadOneAtATime()
+	{
+		// Each document was read and held for as long as the file was: 110 documents each
+		// within the part allowance took 437 MB.  Each is read within an allowance of its
+		// own and let go before the next is read, so that what one reads as does not
+		// depend on the others, and a scrub of the same flags a second time finds nothing.
+		$text = static fn (string $mark): string => '<BWFXML>' . str_repeat('<NOTE>a</NOTE>', 10) . "<PROJECT>$mark</PROJECT></BWFXML>";
+		$document = static fn (string $mark): string => ContainerFixtures::chunk('iXML', $text($mark));
+		$long = '<BWFXML>' . str_repeat('<NOTE>a</NOTE>', 20) . '<PROJECT>SECRET-four</PROJECT></BWFXML>';
+		$wave = ContainerFixtures::wave($document('SECRET-one'), $document('SECRET-two'), $document('SECRET-three'), ContainerFixtures::chunk('iXML', $long));
+		TDocumentCountingMetadata::$open = [];
+		TDocumentCountingMetadata::$most = 0;
+		try {
+			TImageFile::setMaxParts(16 - intdiv(strlen($wave), TImageFile::BytesPerExtraPart));
+			$audio = TDocumentCountingAudio::fromString($wave);
+			$reported = $audio->getUnreadData();
+			$removed = $audio->clearPrivateData(TPrivacyCategory::Description);
+			$most = TDocumentCountingMetadata::$most;
+			$again = TEXIFAudio::fromString($audio->toBinary());
+			$outcomes = [$reported, $removed, $again->getUnreadData(), $again->clearPrivateData(TPrivacyCategory::Description), substr_count($again->toBinary(), 'SECRET'), $most];
+		} finally {
+			TImageFile::setMaxParts(null);
+		}
+		self::assertSame([['metadata chunks that do not read' => '1 chunk, ' . strlen($long) . ' bytes: not the layout their kind is defined to have'], 33, $reported, 0, 1, 1], $outcomes);
 	}
 
 	/**
@@ -919,6 +1436,179 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		], $left);
 	}
 
+	public function testAFrameOfNumbersOfAnyLengthIsReadWithoutAFault()
+	{
+		// An empty `EQU2` frame was a ValueError in every report and scrub: the zero that
+		// ends its identification was looked for past its end.  Every frame of numbers and
+		// every kept text frame, at every length from none to one past a frame that holds
+		// its layout, in every version, reads, is reported or kept, and a full scrub leaves
+		// nothing a second one finds.
+		$n = static fn (int ...$values): string => pack('n*', ...$values);
+		$whole = [
+			'RVA2' => "a\0\x01" . $n(0x0200) . "\x10\x7F\xFF", 'EQU2' => "\x00a\0" . $n(1000, 0), 'RVAD' => "\x03\x10" . $n(1, 2, 3, 4),
+			'EQUA' => "\x10" . $n(0x8000 | 1000, 5), 'RVRB' => str_repeat("\x01", 12), 'MLLT' => $n(1) . "\0\0\x10\0\0\x1A\x04\x04\x01\x02",
+			'SYTC' => "\x02\x78" . pack('N', 0) . "\xFF\x01" . pack('N', 1000), 'ETCO' => "\x02\x01" . pack('N', 0), 'SEEK' => pack('N', 100),
+			'ASPI' => pack('NN', 0, 1000) . $n(2) . "\x08\x10\x20", 'POSS' => "\x02" . pack('N', 1234), 'RBUF' => "\x00\x10\x00\x01" . pack('N', 0),
+			'TBPM' => "\x00" . '120', 'TKEY' => "\x00" . 'Ebm', 'TLAN' => "\x00" . 'eng', 'TLEN' => "\x01\xFF\xFE1\x000\x00",
+		];
+		$short = ['RVAD' => 'RVA', 'EQUA' => 'EQU', 'RVRB' => 'REV', 'MLLT' => 'MLL', 'SYTC' => 'STC', 'ETCO' => 'ETC', 'RBUF' => 'BUF', 'TBPM' => 'TBP', 'TKEY' => 'TKE', 'TLAN' => 'TLA', 'TLEN' => 'TLE'];
+		$outcomes = [];
+		TestErrors::throwOnWarnings();
+		try {
+			foreach ([2, 3, 4] as $version) {
+				$frames = '';
+				foreach ($whole as $id => $payload) {
+					for ($length = 0; $length <= strlen($payload) + 1; $length++) {
+						$held = substr($payload . "\x01", 0, $length);
+						$frames .= match ($version) {
+							2 => isset($short[$id]) ? $this->frame22($short[$id], $held) : '',
+							3 => $this->frame($id, $held),
+							default => $this->frame($id, $held, 0, true),
+						};
+					}
+				}
+				$audio = TEXIFAudio::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $this->id3($version, $frames, 16))));
+				$reported = $audio->getUnreadData();
+				$audio->clearPrivateData();
+				$again = TEXIFAudio::fromString($audio->toBinary());
+				$outcomes[$version] = [isset($reported['ID3 fields holding other than they are defined to']), $again->getUnreadData(), $again->clearPrivateData()];
+			}
+		} finally {
+			TestErrors::restore();
+		}
+		self::assertSame([2 => [true, [], 0], 3 => [true, [], 0], 4 => [true, [], 0]], $outcomes);
+	}
+
+	public function testATextFrameInUtf16IsReadForItsText()
+	{
+		// A kept text frame in UTF-16 was held to its form as the bytes it is, and a tempo
+		// and a key written by an editor that writes UTF-16 went as malformed.  The text is
+		// read by its encoding first: with the mark of its order, or big-endian without one.
+		$frames = [
+			'kept' => $this->frame('TBPM', "\x01\xFF\xFE1\x002\x000\x00\x00\x00") . $this->frame('TKEY', "\x01\xFE\xFF\x00A\x00m") . $this->frame('TLAN', "\x02\x00e\x00n\x00g")
+				. $this->frame('TLEN', "\x03" . '1000'),
+			'other' => $this->frame('TBPM', "\x011\x002\x00") . $this->frame('TKEY', "\x01\xFF\xFEA\x00m") . $this->frame('TLAN', "\x01\xFF\xFE\xE9\x00")
+				. $this->frame('TLEN', "\x04" . '1000') . $this->frame('TBPM', "\x01\xFF\xFE1\x00SECRET"),
+		];
+		$wave = ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $this->id3(3, $frames['kept'] . $frames['other'])));
+		$audio = TEXIFAudio::fromString($wave);
+		$reported = $audio->getUnreadData();
+		$audio->clearPrivateData();
+		self::assertSame(
+			[['ID3 fields holding other than they are defined to' => '5 parts, ' . strlen($frames['other']) . ' bytes: past what the field is defined to hold'], $this->id3(3, $frames['kept'], strlen($frames['other']))],
+			[$reported, $audio->getRiff()->getChunk('id3 ')->getData()],
+		);
+	}
+
+	public function testTheZerosAfterAFrameCutShortDoNotCompleteIt()
+	{
+		// A tag rebuilt kept its length by padding what it held with zeros, and a frame cut
+		// short by the end of the tag was made whole by them: what was bytes of no known
+		// purpose was read as a frame the next time, and the first full scrub left its text.
+		// The padding goes before what is no frame, in every version, made safe from
+		// synchronization or not, and a frame cut inside its header is no frame either.
+		$outcomes = [];
+		$unsync = static fn (string $bytes): string => (string) preg_replace('/\xFF(?=[\x00\xE0-\xFF]|\z)/', "\xFF\x00", $bytes);
+		foreach ([2, 3, 4] as $version) {
+			$frame = fn (string $payload): string => match ($version) {
+				2 => $this->frame22('TT2', $payload),
+				3 => $this->frame('TIT2', $payload),
+				default => $this->frame('TIT2', $payload, 0, true),
+			};
+			foreach (['payload' => -7, 'header' => -(strlen($frame("\x00SECRET-delay")) - 4)] as $where => $cut) {
+				foreach ([0, 0x80] as $flags) {
+					$frames = $frame("\x00SECRET-\xFF\xF0title") . substr($frame("\x00SECRET-delay"), 0, $cut);
+					$tag = $this->id3($version, $flags === 0 ? $frames : $unsync($frames), 0, $flags);
+					$wave = ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $tag));
+					$described = TEXIFAudio::fromString($wave);
+					$described->clearPrivateData(TPrivacyCategory::Description);
+					$audio = TEXIFAudio::fromString($wave);
+					$audio->clearPrivateData();
+					$out = $audio->toBinary();
+					$outcomes["$version $where $flags"] = [array_keys(TEXIFAudio::fromString($described->toBinary())->getUnreadData()), str_contains($out, 'SECRET'), TEXIFAudio::fromString($out)->clearPrivateData()];
+				}
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($outcomes), [['ID3 fields of unknown purpose'], false, 0]), $outcomes);
+	}
+
+	public function testWhatAnExtendedHeaderOrAFooterHoldsPastItsFieldsIsReported()
+	{
+		// The extended header was stepped over and the footer taken on trust, so what either
+		// held past what ID3 defines stayed through every scrub.  They are bytes of no known
+		// purpose, and the tag is written without them.
+		$tbpm = $this->frame('TBPM', "\x00" . '120');
+		$tags = [
+			'v2.3 header' => $this->id3(3, "\x00\x00\x00\x0C\x00\x00\x00\x00\x00\x00SECRET" . $tbpm, 0, 0x40),
+			'v2.4 header' => $this->id3(4, "\x00\x00\x00\x0C\x01\x00SECRET" . $tbpm, 0, 0x40),
+			'v2.4 flag' => $this->id3(4, "\x00\x00\x00\x0C\x01\x01SECRET" . $tbpm, 0, 0x40),
+			'v2.4 data' => $this->id3(4, "\x00\x00\x00\x0D\x01\x10\x02SECRET" . $tbpm, 0, 0x40),
+			'v2.4 footer' => $this->id3(4, $tbpm, 0, 0x10) . 'SECRET-foo',
+		];
+		// What ID3 defines there is kept: a checksum, an update, the restrictions.
+		$defined = [
+			'v2.3 checksum' => $this->id3(3, "\x00\x00\x00\x0A\x80\x00\x00\x00\x00\x00\x12\x34\x56\x78" . $tbpm, 0, 0x40),
+			'v2.4 flags' => $this->id3(4, "\x00\x00\x00\x0F\x01\x70\x00\x05\x01\x02\x03\x04\x05\x01\x00" . $tbpm, 0, 0x40),
+		];
+		$tag = $this->id3(4, $tbpm, 0, 0x10);
+		$defined['v2.4 footer'] = $tag . '3DI' . substr($tag, 3, 7);
+		$outcomes = [];
+		foreach ($tags + $defined as $name => $each) {
+			$audio = TEXIFAudio::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $each)));
+			$reported = $audio->getUnreadData();
+			$audio->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$outcomes[$name] = [$reported['ID3 fields of unknown purpose'] ?? null, str_contains($audio->toBinary(), 'SECRET'), $audio->getUnreadData()];
+		}
+		self::assertSame([
+			'v2.3 header' => ['1 part, 6 bytes: not a field this library knows', false, []],
+			'v2.4 header' => ['1 part, 6 bytes: not a field this library knows', false, []],
+			'v2.4 flag' => ['1 part, 8 bytes: not a field this library knows', false, []],
+			'v2.4 data' => ['1 part, 7 bytes: not a field this library knows', false, []],
+			'v2.4 footer' => ['1 part, 10 bytes: not a field this library knows', false, []],
+			'v2.3 checksum' => [null, false, []],
+			'v2.4 flags' => [null, false, []],
+		], $outcomes);
+	}
+
+	public function testAFrameOfID3v24IsReadAsItIsStored()
+	{
+		// A frame of ID3v2.4 may be made safe from synchronization -- by its own flag, or by
+		// the tag's, which stands for every frame -- and may state the length of what it
+		// holds.  Each was read as it is stored, so the picture of a tag whose flag alone said
+		// so was read as bytes it is not, and an Author scrub left its Artist.  Each is read
+		// as it was, and a picture cleaned is written back in the form it was stored in.
+		$unsync = static fn (string $bytes): string => (string) preg_replace('/\xFF(?=[\x00\xE0-\xFF]|\z)/', "\xFF\x00", $bytes);
+		$apic = "\x00image/jpeg\x00\x03\x00" . $this->picture();
+		$length = static fn (string $bytes): string => pack('C4', strlen($bytes) >> 21 & 0x7F, strlen($bytes) >> 14 & 0x7F, strlen($bytes) >> 7 & 0x7F, strlen($bytes) & 0x7F);
+		$tbpm = "\x00" . '120';
+		$tags = [
+			'as it is' => $this->id3(4, $this->frame('APIC', $apic, 0, true) . $this->frame('TBPM', $tbpm), 8),
+			'by the tag' => $this->id3(4, $this->frame('APIC', $unsync($apic), 0, true) . $this->frame('TBPM', $tbpm), 8, 0x80),
+			'by the frame' => $this->id3(4, $this->frame('APIC', $unsync($apic), 0x02, true) . $this->frame('TBPM', $tbpm, 0x02), 8),
+			'with its length' => $this->id3(4, $this->frame('APIC', $length($apic) . $unsync($apic), 0x03, true) . $this->frame('TBPM', $length($tbpm) . $tbpm, 0x01), 8),
+		];
+		$outcomes = [];
+		foreach ($tags as $name => $tag) {
+			$audio = TEXIFAudio::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $tag)));
+			$reported = $audio->getUnreadData();
+			$audio->clearPrivateData(TPrivacyCategory::Author);
+			$data = $audio->getRiff()->getChunk('id3 ')->getData();
+			$again = TEXIFAudio::fromString($audio->toBinary());
+			$outcomes[$name] = [$reported, str_contains($data, 'SECRET-artist'), $name !== 'as it is' && preg_match('/\xFF[\xE0-\xFF]/', $data) === 1, $again->getUnreadData(), $again->clearPrivateData(TPrivacyCategory::Author)];
+		}
+		self::assertSame(array_fill_keys(array_keys($tags), $outcomes['as it is']), $outcomes);
+		self::assertSame([false, 0], [$outcomes['as it is'][1], $outcomes['as it is'][4]]);
+
+		// A length that is not that of what the frame holds, a frame compressed, encrypted
+		// or grouped, and a flag ID3v2.4 does not define, are not where the layout has them.
+		$wrong = $this->frame('TBPM', "\x00\x00\x00\x09" . $tbpm, 0x01) . $this->frame('TBPM', $tbpm, 0x08) . $this->frame('TBPM', $tbpm, 0x04)
+			. $this->frame('TBPM', $tbpm, 0x40) . $this->frame('TBPM', $tbpm, 0x80) . $this->frame('TBPM', "\x00\x00", 0x01);
+		self::assertSame(
+			['ID3 fields holding other than they are defined to' => '6 parts, ' . strlen($wrong) . ' bytes: past what the field is defined to hold'],
+			TEXIFAudio::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $this->id3(4, $wrong))))->getUnreadData(),
+		);
+	}
+
 	public function testAnId3v1TagIsReadByItsFields()
 	{
 		// An ID3v1 tag alone did not read and went whole, and one after an ID3v2 tag was
@@ -1087,6 +1777,21 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testThePicturesOfATagAreOpenedOneAtATime()
+	{
+		// The pictures of a tag were opened together, each within a part allowance of its
+		// own, and held at once: sixteen pictures of many boxes were a fatal memory error.
+		// Each is opened, judged and let go before the next, in a report and in a scrub.
+		$frame = $this->frame('APIC', "\x00image/jpeg\x00\x03\x00" . $this->picture());
+		$wave = ContainerFixtures::wave(ContainerFixtures::chunk('id3 ', $this->id3(3, str_repeat($frame, 4))));
+		TPictureCountingMetadata::$open = [];
+		TPictureCountingMetadata::$most = 0;
+		$audio = TPictureCountingAudio::fromString($wave);
+		$reported = count($audio->getUnreadData());
+		$audio->clearPrivateData();
+		self::assertSame([2, 0, false], [$reported, TPictureCountingMetadata::$most, str_contains($audio->toBinary(), 'SECRET')]);
+	}
+
 	public function testAPictureOrATagThatCannotBeWrittenBackIsRefused()
 	{
 		// A picture a scrub leaves longer than its frame, or a tag longer than its header,
@@ -1127,6 +1832,22 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		$audio = TEXIFAudio::fromString($wave);
 		self::assertSame(7, $audio->clearPrivateData());
 		self::assertSame(ContainerFixtures::wave(), $audio->toBinary(), 'the lists go with their last chunk');
+	}
+
+	public function testManyLabelListsAreCutInOnePass()
+	{
+		// Each list a scrub emptied was taken out of the file by a pass over every chunk of
+		// it: 289 KB of lists took six seconds.  The lists a scrub empties leave the file in
+		// one pass.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$lists = '';
+		for ($i = 0; $i < 200; $i++) {
+			$lists .= $chunk('LIST', 'adtl' . $chunk('labl', pack('V', $i) . "SECRET-label\0"));
+		}
+		$audio = TChunkCountingAudio::fromString(ContainerFixtures::wave($lists));
+		TChunkCountingRiff::$set = 0;
+		$removed = $audio->clearPrivateData(TPrivacyCategory::Description);
+		self::assertSame([200, 1, ContainerFixtures::wave()], [$removed, TChunkCountingRiff::$set, $audio->toBinary()]);
 	}
 
 	public function testThePacketIsParsedOnceUntilItChanges()
@@ -1234,4 +1955,183 @@ class TParseCountingAudio extends TEXIFAudio
 	public const XmpClass = TParseCountingXmp::class;
 
 	public const MetadataClass = TParseCountingMetadata::class;
+}
+
+class TWaveNoSimpleXmlXmp extends \Prado\IO\Image\Meta\TXMP
+{
+	protected static function hasSimpleXml(): bool
+	{
+		return false;
+	}
+}
+
+class TWaveNoSimpleXmlMetadata extends \Prado\IO\Image\Meta\TWAVEMetadata
+{
+	public const XmpClass = TWaveNoSimpleXmlXmp::class;
+}
+
+class TWaveNoSimpleXmlAudio extends TEXIFAudio
+{
+	public const MetadataClass = TWaveNoSimpleXmlMetadata::class;
+}
+
+class TNamespaceCountingElement extends \DOMElement
+{
+	public function removeAttributeNS(?string $namespace, string $localName): void
+	{
+		TNamespaceCountingXmp::$calls['removeAttributeNS']++;
+		parent::removeAttributeNS($namespace, $localName);
+	}
+}
+
+class TNamespaceCountingXmp extends \Prado\IO\Image\Meta\TXMP
+{
+	public static bool $simpleXml = true;
+	public static array $calls = [];
+	public static int $tags = 0;
+
+	protected static function hasSimpleXml(): bool
+	{
+		return self::$simpleXml && parent::hasSimpleXml();
+	}
+
+	public static function readDocument(string $xml, ?int $held = null): ?array
+	{
+		$read = parent::readDocument($xml, $held);
+		if ($read !== null) {
+			$read[0]->registerNodeClass(\DOMElement::class, TNamespaceCountingElement::class);
+		}
+		return $read;
+	}
+
+	public static function readNamespaceUse(\DOMElement $root): array
+	{
+		self::$calls['readNamespaceUse']++;
+		return parent::readNamespaceUse($root);
+	}
+
+	public static function writeWithoutDeclarations(\DOMDocument $document, array $declarations): ?string
+	{
+		self::$calls['writeWithoutDeclarations']++;
+		return parent::writeWithoutDeclarations($document, $declarations);
+	}
+
+	protected static function readStartTags(string $xml): \Generator
+	{
+		foreach (parent::readStartTags($xml) as $tag) {
+			self::$tags++;
+			yield $tag;
+		}
+	}
+}
+
+class TNamespaceCountingMetadata extends \Prado\IO\Image\Meta\TWAVEMetadata
+{
+	public const XmpClass = TNamespaceCountingXmp::class;
+}
+
+class TNamespaceCountingAudio extends TEXIFAudio
+{
+	public const MetadataClass = TNamespaceCountingMetadata::class;
+}
+
+class TUnwritableXmlXmp extends \Prado\IO\Image\Meta\TXMP
+{
+	protected static function isReadable(string $xml): bool
+	{
+		return false;
+	}
+}
+
+class TUnwritableXmlMetadata extends \Prado\IO\Image\Meta\TWAVEMetadata
+{
+	public const XmpClass = TUnwritableXmlXmp::class;
+}
+
+class TUnwritableXmlAudio extends TEXIFAudio
+{
+	public const MetadataClass = TUnwritableXmlMetadata::class;
+}
+
+class TChunkCountingRiff extends TRIFF
+{
+	public static int $set = 0;
+
+	public function setChunks(array $value): void
+	{
+		self::$set++;
+		parent::setChunks($value);
+	}
+}
+
+class TChunkCountingAudio extends TEXIFAudio
+{
+	public const RiffClass = TChunkCountingRiff::class;
+}
+
+class TPictureCountingMetadata extends \Prado\IO\Image\Meta\TWAVEMetadata
+{
+	/** @var WeakReference[] The pictures opened. */
+	public static array $open = [];
+
+	/** @var int The most pictures still held when another was opened. */
+	public static int $most = 0;
+
+	protected function openPicture(string $bytes, int $beside): ?TImageFile
+	{
+		gc_collect_cycles();
+		self::$most = max(self::$most, count(array_filter(self::$open, static fn (WeakReference $picture): bool => $picture->get() !== null)));
+		$picture = parent::openPicture($bytes, $beside);
+		if ($picture !== null) {
+			self::$open[] = WeakReference::create($picture);
+		}
+		return $picture;
+	}
+}
+
+class TDocumentCountingMetadata extends \Prado\IO\Image\Meta\TWAVEMetadata
+{
+	/** @var WeakReference[] The documents and tags read. */
+	public static array $open = [];
+
+	/** @var int The most of them held at once. */
+	public static int $most = 0;
+
+	public static function read(string $type, string $data, ?int $held = null, bool $bigEndian = false): ?static
+	{
+		gc_collect_cycles();
+		$metadata = parent::read($type, $data, $held, $bigEndian);
+		if ($metadata !== null) {
+			self::$open[] = WeakReference::create($metadata);
+		}
+		self::$most = max(self::$most, count(array_filter(self::$open, static fn (WeakReference $read): bool => $read->get() !== null)));
+		return $metadata;
+	}
+}
+
+class TDocumentCountingAudio extends TEXIFAudio
+{
+	public const MetadataClass = TDocumentCountingMetadata::class;
+}
+
+class TPictureCountingAudio extends TEXIFAudio
+{
+	public const MetadataClass = TPictureCountingMetadata::class;
+}
+
+class TPartsCountingMetadata extends \Prado\IO\Image\Meta\TWAVEMetadata
+{
+	/** @var int How many times a chunk was gone through for its parts. */
+	public static int $walks = 0;
+
+	protected function findParts(): array
+	{
+		self::$walks++;
+		return parent::findParts();
+	}
+}
+
+class TPartsCountingAudio extends TEXIFAudio
+{
+	public const MetadataClass = TPartsCountingMetadata::class;
 }

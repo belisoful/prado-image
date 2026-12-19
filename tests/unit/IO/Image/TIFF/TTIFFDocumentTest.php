@@ -1,6 +1,7 @@
 <?php
 
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TInvalidOperationException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFDocument;
@@ -9,6 +10,7 @@ use Prado\IO\Image\TIFF\TTIFFTag;
 use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TJPEG;
 use Prado\IO\TStream;
+use Prado\Util\TBehavior;
 
 class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 {
@@ -209,6 +211,23 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0x200, $reTag->getOffset());
 	}
 
+	public function testACopyOfADirectoryOrAFieldHasBehaviorsOfItsOwn()
+	{
+		// A directory and a field are components, and a copy of either is the framework's
+		// copy of a component: a behavior of its own, attached to the copy.  Copied as
+		// they were, the copy shared the original's, and detaching it from the copy threw.
+		$ifd = new TTIFFIfd();
+		$tag = new TTIFFTag(270, TTIFFDataType::Ascii, "x\0");
+		$owners = [];
+		foreach ([$ifd, $tag] as $original) {
+			$original->attachBehavior('note', new TBehavior());
+			$copy = clone $original;
+			$copy->detachBehavior('note');
+			$owners[] = [$original->asa('note')?->getOwner() === $original, $copy->asa('note')];
+		}
+		self::assertSame([[true, null], [true, null]], $owners);
+	}
+
 	public function testInlineValuesStayInline()
 	{
 		$tiff = new TTIFFDocument();
@@ -341,14 +360,20 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 			fclose($target);
 		}
 
-		// One directory is read once, however many offsets lead to it, and an offset that
-		// leads to none is left out: the field keeps the directories that were read.
+		// One directory is read once, however many offsets lead to it, and held by the
+		// first; the second names it, and is given its place when a write moves it, so
+		// that it names no place the directory no longer has.  An offset that leads to
+		// none is left out.
 		$at = strpos($bytes, pack('nnN', TTIFFDocument::SubIfdsTag, TTIFFDataType::Ifd, 2));
 		$offsets = unpack('N', substr($bytes, $at + 8, 4))[1];
 		$same = substr_replace($bytes, substr($bytes, $offsets, 4), $offsets + 4, 4);
 		$read = TTIFFDocument::fromString($same);
-		self::assertCount(1, $read->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds());
-		self::assertStringContainsString('already read', implode(' ', $read->getWarnings()));
+		$field = $read->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag);
+		self::assertSame([1, true, []], [count($field->getSubIfds()), $field->getIfdLinks() === $field->getSubIfds(), $read->getWarnings()]);
+		$read->getIfd(0)->setTagValues(270, TTIFFDataType::Ascii, str_repeat('moved ', 20) . "\0");
+		$written = $read->toBinary();
+		$again = TTIFFDocument::fromString($written)->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag);
+		self::assertSame([1, ['FULL-PICTURE']], [substr_count($written, 'FULL-PICTURE'), $again->getIfdLinks()[0]->getTag(273)->getExternalData()]);
 		$none = substr_replace($bytes, pack('N', strlen($bytes) + 100), $offsets + 4, 4);
 		self::assertCount(1, TTIFFDocument::fromString($none)->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds());
 
@@ -433,6 +458,263 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertSame([0, TTIFFDataType::UShort, [640], null], [$taken, $tag->getType(), $tag->getValues(), $ifd->getTag(315)]);
 	}
 
+	public function testAFieldRefusesANumberItsTypeCannotHold()
+	{
+		// 65,544 given to a SHORT was held, read back as itself, and written as 8: packed to
+		// two bytes, it lost what did not fit.  A number past its type is refused, and bytes
+		// that are not a whole number of its values.
+		$refused = [
+			[TTIFFDataType::UShort, [65536]],
+			[TTIFFDataType::UByte, [-1]],
+			[TTIFFDataType::SShort, [-32769]],
+			[TTIFFDataType::ULong, [0x100000000]],
+			[TTIFFDataType::SRational, [[1, 0x80000000]]],
+			[TTIFFDataType::UShort, "\1\2\3"],
+		];
+		$accepted = [];
+		foreach ($refused as [$type, $values]) {
+			try {
+				new TTIFFTag(274, $type, $values);
+				$accepted[] = $type;
+			} catch (TInvalidDataValueException) {
+			}
+		}
+		self::assertSame([], $accepted);
+		$edges = [
+			new TTIFFTag(274, TTIFFDataType::UShort, [0, 65535]),
+			new TTIFFTag(37377, TTIFFDataType::SRational, [[-0x80000000, 0x7FFFFFFF]]),
+			new TTIFFTag(33723, TTIFFDataType::ULong, "\1\2\3\4\5\6\7\x8"),
+		];
+		// A field of numbers wider than a byte, given its bytes, holds them as they are: it
+		// states as many values as they make, and has no numbers to give.
+		self::assertSame([[0, 65535], [[-0x80000000, 0x7FFFFFFF]], 2, []], [$edges[0]->getValues(), $edges[1]->getValues(), $edges[2]->getCount(), $edges[2]->getIntegers()]);
+	}
+
+	public function testRemovingAnIndexNoDirectoryHasChangesNothing()
+	{
+		// removeIfd(-1) answered null and took the last page with it.
+		$tiff = $this->sampleDocument(true);
+		$tiff->addIfd(new TTIFFIfd());
+		self::assertSame([null, null, 2], [$tiff->removeIfd(-1), $tiff->removeIfd(2), count($tiff->getIfds())]);
+	}
+
+	public function testALayoutPastWhatFourBytesAddressIsRefused()
+	{
+		// Past 4 GiB the offsets were packed less 4 GiB, and the file was written without a
+		// word, the strip of a second page named as lying near the start of the file.  Here
+		// the bytes that are addressed are 38, and a document of 38 is written.
+		$fits = "MM\0*" . pack('N', 8) . pack('n', 2) . pack('nnNN', 256, 4, 1, 16) . pack('nnNN', 257, 4, 1, 16) . pack('N', 0);
+		self::assertSame($fits, TSmallAddressDocument::fromString($fits)->toBinary());
+		$document = TSmallAddressDocument::fromString($fits);
+		$document->getIfd(0)->setTagValues(258, TTIFFDataType::UShort, [8]);
+		try {
+			$document->toBinary();
+			self::fail('a document longer than its offsets address is not written');
+		} catch (TIOException $e) {
+			self::assertSame('A TIFF file names its places in four bytes, which address 38 bytes; this one would be 50 bytes long, and is not written.', $e->getMessage());
+		}
+	}
+
+	public function testADocumentReadInOneByteOrderIsNotWrittenInTheOther()
+	{
+		// Composed in the other order, the bytes of a value read in the first -- an IPTC set
+		// held as LONG, text in UTF-16 -- were written as they were and read as others.
+		$read = TTIFFDocument::fromString($this->sampleDocument(false)->toBinary());
+		$read->setIsBigEndian(false);   // its own order is no change
+		try {
+			$read->setIsBigEndian(true);
+			self::fail('a document read little-endian is not made big-endian');
+		} catch (TInvalidOperationException $e) {
+			self::assertStringContainsString('it is II', $e->getMessage());
+		}
+		self::assertSame([true, 'II'], [$read->getIsByteOrderFixed(), $read->getByteOrder()]);
+		// One that was built is the caller's to order, and so is one the caller frees.
+		$built = $this->sampleDocument(true);
+		$built->setIsBigEndian(false);
+		$read->setIsByteOrderFixed(false);
+		$read->setIsBigEndian(true);
+		self::assertSame([false, 'II', 'MM'], [$built->getIsByteOrderFixed(), $built->getByteOrder(), $read->getByteOrder()]);
+	}
+
+	public function testTheTablesOfAnOlderJpegAreCarriedThroughAWrite()
+	{
+		// They name a table each and state no lengths, and were left naming the places they
+		// had: the first field that moved moved them, and the picture no longer decoded.
+		$q = str_repeat("\x10", 64);
+		$dc = "\0\1" . str_repeat("\0", 14) . "\x05";
+		$ac = "\0\2" . str_repeat("\0", 14) . "\x01\x02";
+		$bytes = "MM\0*" . pack('N', 8) . pack('n', 4) . pack('nnNN', 259, 3, 1, 6 << 16)
+			. pack('nnNN', 519, 4, 1, 62) . pack('nnNN', 520, 4, 1, 126) . pack('nnNN', 521, 4, 1, 143) . pack('N', 0)
+			. $q . $dc . $ac;
+		$tables = static function (string $file): array {
+			$ifd = TTIFFDocument::fromString($file)->getIfd(0);
+			return [
+				substr($file, $ifd->getTagValue(519), 64),
+				substr($file, $ifd->getTagValue(520), 17),
+				substr($file, $ifd->getTagValue(521), 18),
+			];
+		};
+		$read = TTIFFDocument::fromString($bytes);
+		self::assertSame([[$q], [$dc], [$ac]], [$read->getIfd(0)->getTag(519)->getExternalData(), $read->getIfd(0)->getTag(520)->getExternalData(), $read->getIfd(0)->getTag(521)->getExternalData()]);
+		$read->getIfd(0)->setTagValues(270, TTIFFDataType::Ascii, str_repeat('moved ', 20) . "\0");
+		$written = $read->toBinary();
+		self::assertSame([$q, $dc, $ac], $tables($written));
+
+		// Read without them, they are carried all the same.
+		$scanned = TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes), null, null, true);
+		$scanned->getIfd(0)->setTagValues(270, TTIFFDataType::Ascii, str_repeat('moved ', 20) . "\0");
+		$target = TestIOHelper::memoryResource();
+		$scanned->streamTo($target);
+		rewind($target);
+		self::assertSame($written, stream_get_contents($target));
+		fclose($target);
+
+		// Tables that would claim more than the data gives are left as they were read, and
+		// the file is opened: what one field holds is no reason to refuse it.
+		$long = str_repeat("\x0C", 16) . str_repeat("\1", 192);
+		$greedy = "MM\0*" . pack('N', 8) . pack('n', 2) . pack('nnNN', 259, 3, 1, 6 << 16) . pack('nnNN', 520, 4, 3, 38) . pack('N', 0)
+			. pack('NNN', 50, 50, 50) . $long;
+		$past = "MM\0*" . pack('N', 8) . pack('n', 2) . pack('nnNN', 259, 3, 1, 6 << 16) . pack('nnNN', 520, 4, 1, 26) . pack('N', 0)
+			. str_repeat("\x0C", 16) . 'short';
+		self::assertSame([null, [26]], [TTIFFDocument::fromString($past)->getIfd(0)->getTag(520)->getExternalData(), TTIFFDocument::fromString($past)->getIfd(0)->getTag(520)->getValues()]);
+		$far = substr_replace($past, pack('N', 1000), 30, 4);
+		self::assertSame([null, [1000]], [TTIFFDocument::fromString($far)->getIfd(0)->getTag(520)->getExternalData(), TTIFFDocument::fromString($far)->getIfd(0)->getTag(520)->getValues()]);
+		$read = TTIFFDocument::fromString($greedy);
+		self::assertSame([null, [50, 50, 50], ['tag 520 tables claim more bytes than the data holds']], [$read->getIfd(0)->getTag(520)->getExternalData(), $read->getIfd(0)->getTag(520)->getValues(), $read->getWarnings()]);
+	}
+
+	public function testTheTablesOfAFieldThatNamesOnePlaceOverAndOverCostNoMoreThanTheData()
+	{
+		// A record was made for every place the field names before what they claim was
+		// looked at: 600,000 names of one table were a fatal error at 128 MiB.  The claim is
+		// counted as the places are gone through, and one place is read once.
+		$count = 200000;
+		$table = str_repeat("\x01", 16) . str_repeat("\0", 16);
+		$bytes = "II*\0" . pack('V', 8) . pack('v', 2) . pack('vvVV', 259, 3, 1, 6) . pack('vvVV', 520, 4, $count, 38) . pack('V', 0)
+			. str_repeat(pack('V', 38 + 4 * $count), $count) . $table;
+		$results = [];
+		foreach (['read' => static fn (): TTIFFDocument => TTIFFDocument::fromString($bytes), 'scanned' => static fn (): TTIFFDocument => TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes), null, null, true)] as $how => $reader) {
+			$held = memory_get_usage();
+			memory_reset_peak_usage();
+			$tiff = $reader();
+			$results[$how] = [memory_get_peak_usage() - $held < (16 << 20), $tiff->getIfd(0)->getTag(520)->getExternalData(), $tiff->getWarnings()];
+			unset($tiff);
+		}
+		$expected = [true, null, ['tag 520 tables claim more bytes than the data holds']];
+		self::assertSame(['read' => $expected, 'scanned' => $expected], $results);
+	}
+
+	public function testADirectoryManyFieldsNameIsWrittenOnce()
+	{
+		// Each name of one directory was given a copy of it, strips and all: a hundred names
+		// wrote a file of one megabyte as twelve.  It is written once, wherever it is held,
+		// and every name is given its place.
+		$strip = str_repeat("\x40", 4096);
+		$names = 100;
+		$at = 8 + 2 + 12 + 4;
+		$directory = $at + 4 * $names;
+		$bytes = "II*\0" . pack('V', 8) . pack('v', 1) . pack('vvVV', TTIFFDocument::SubIfdsTag, 4, $names, $at) . pack('V', 0)
+			. str_repeat(pack('V', $directory), $names)
+			. pack('v', 2) . pack('vvVV', 273, 4, 1, $directory + 2 + 24 + 4) . pack('vvVV', 279, 4, 1, strlen($strip)) . pack('V', 0) . $strip;
+		$read = TTIFFDocument::fromString($bytes);
+		$target = TestIOHelper::memoryResource();
+		TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes), null, null, true)->streamTo($target);
+		rewind($target);
+		self::assertSame([$bytes, $bytes], [$read->toBinary(), stream_get_contents($target)]);
+		fclose($target);
+		$read->getIfd(0)->setTagValues(270, TTIFFDataType::Ascii, str_repeat('moved ', 20) . "\0");
+		$again = TTIFFDocument::fromString($read->toBinary());
+		$field = $again->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag);
+		self::assertSame([1, $names - 1, [$strip]], [count($field->getSubIfds()), count($field->getIfdLinks()), $field->getIfdLinks()[0]->getTag(273)->getExternalData()]);
+	}
+
+	public function testAPointerOfZeroNamesNoDirectory()
+	{
+		// The header was read as a directory, and written as one the file never had.
+		$bytes = "MM\0*" . pack('N', 8) . pack('n', 2) . pack('nnNN', 256, 4, 1, 16) . pack('nnNN', 0x8825, 4, 1, 0) . pack('N', 0);
+		$tiff = TTIFFDocument::fromString($bytes);
+		$pointer = $tiff->getIfd(0)->getTag(0x8825);
+		self::assertSame([[], [0], [], $bytes], [$pointer->getSubIfds(), $pointer->getValues(), $tiff->getWarnings(), $tiff->toBinary()]);
+	}
+
+	public function testTwoPagesThatNameOneDirectoryEachKeepIt()
+	{
+		// The second page's pointer was not followed and was written with the number it had,
+		// which named nothing in the new layout.  Each page is given the directory.
+		$bytes = "II*\0" . pack('V', 8)
+			. pack('v', 1) . pack('vvVV', 0x8769, 4, 1, 44) . pack('V', 26)
+			. pack('v', 1) . pack('vvVV', 0x8769, 4, 1, 44) . pack('V', 0)
+			. pack('v', 1) . pack('vvVV', 0x9209, 3, 1, 16) . pack('V', 0);
+		$tiff = TTIFFDocument::fromString($bytes);
+		$first = $tiff->getIfd(0)->getTag(0x8769)->getSubIfd();
+		self::assertSame([[$first], [16], []], [$tiff->getIfd(1)->getTag(0x8769)->getIfdLinks(), $first->getTag(0x9209)->getValues(), $tiff->getWarnings()]);
+		$tiff->getIfd(0)->setTagValues(270, TTIFFDataType::Ascii, str_repeat('moved ', 20) . "\0");
+		$again = TTIFFDocument::fromString($tiff->toBinary());
+		self::assertSame([16, [$again->getIfd(0)->getTag(0x8769)->getSubIfd()]], [$again->getIfd(0)->getTag(0x8769)->getSubIfd()->getTagValue(0x9209), $again->getIfd(1)->getTag(0x8769)->getIfdLinks()]);
+
+		// The field that held it gone, the next that names it holds it: the directory goes
+		// only when no field names it.  It went with the first page's field, and the second
+		// page lost its Exif directory.
+		$tiff->getIfd(0)->removeTag(0x8769);
+		$alone = TTIFFDocument::fromString($tiff->toBinary());
+		self::assertSame([null, 16, []], [$alone->getIfd(0)->getTag(0x8769), $alone->getIfd(1)->getTag(0x8769)?->getSubIfd()?->getTagValue(0x9209), $alone->getWarnings()]);
+		$tiff->getIfd(1)->removeTag(0x8769);
+		self::assertSame([2, []], [count(TTIFFDocument::fromString($tiff->toBinary())->getAllIfds()), $tiff->getIfd(1)->getTags()]);
+	}
+
+	public function testEntriesTheParseDoesNotTakeAreBytesNoFieldOwns()
+	{
+		// A field of a type there is no such thing as, and the first of two fields of one
+		// number, were passed over and counted as read: written as read, they stayed.
+		$bytes = "II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvVV', 274, 2, 16, 50) . pack('vvvv', 274, 3, 1, 0) . pack('vv', 1, 0)
+			. pack('vv', 40000, 99) . 'SECRET!!' . pack('V', 0)
+			. "SECRET-the-first";
+		$tiff = TTIFFDocument::fromString($bytes);
+		self::assertSame([1], $tiff->getIfd(0)->getTag(274)->getValues());
+		self::assertSame([[10, 12], [34, 12], [50, 16]], $tiff->getUnownedRanges());
+
+		// The value of the field that was replaced is no field's only where no other field
+		// names it; and runs that meet are one.
+		$shared = "II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvVV', 274, 2, 16, 50) . pack('vvvv', 274, 3, 1, 0) . pack('vv', 1, 0)
+			. pack('vvVV', 305, 2, 16, 50) . pack('V', 0)
+			. "SECRET-the-first";
+		self::assertSame([[10, 12]], TTIFFDocument::fromString($shared)->getUnownedRanges());
+		$part = "II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvVV', 274, 2, 16, 50) . pack('vvvv', 274, 3, 1, 0) . pack('vv', 1, 0)
+			. pack('vvVV', 305, 2, 6, 54) . pack('V', 0)
+			. "SECRET-the-first";
+		self::assertSame([[10, 12], [50, 4], [60, 6]], TTIFFDocument::fromString($part)->getUnownedRanges());
+		$twice = "II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vv', 40000, 99) . 'SECRET!!' . pack('vv', 40001, 99) . 'SECRET!!' . pack('vvvv', 274, 3, 1, 0) . pack('vv', 1, 0) . pack('V', 0);
+		self::assertSame([[10, 24]], TTIFFDocument::fromString($twice)->getUnownedRanges());
+
+		// A directory read out of another field's value lies in bytes that are that field's:
+		// the entries it did not take are no more nobody's than the rest of the value.
+		$inside = "II*\0" . pack('V', 8) . pack('v', 2)
+			. pack('vvVV', 34665, 4, 1, 38) . pack('vvVV', 40000, 7, 18, 38) . pack('V', 0)
+			. pack('v', 1) . pack('vv', 40001, 99) . 'SECRET!!' . pack('V', 0);
+		self::assertSame([], TTIFFDocument::fromString($inside)->getUnownedRanges());
+	}
+
+	public function testTheOffsetsOfDirectoriesAreKeptUnderKeysTheFileDoesNotChoose()
+	{
+		// Offsets that differ only in their high bits all fell in one slot of the record of
+		// what was read, each compared with every one before it: six thousand SubIFDs took
+		// half a minute.  No two offsets share a key, and the keys spread over the slots.
+		// Spread as numbers drawn at random are, some 2,590 slots of 4,096, whatever the
+		// pattern and in every process: a multiplier left one in twenty with a few dozen.
+		$spread = [];
+		foreach ([16, 12, 0] as $shift) {
+			$keys = TKeyedDocument::keysOf(array_map(static fn (int $i): int => $i << $shift, range(1, 4096)));
+			$spread[] = [count(array_unique($keys)), count(array_unique(array_map(static fn (int $key): int => $key & 0xFFF, $keys))) > 2300];
+		}
+		self::assertSame([[4096, true], [4096, true], [4096, true]], $spread);
+		// A number no offset is, read from a signed field, is a key no offset has.
+		self::assertSame([-8, -1], TKeyedDocument::keysOf([-8, -1]));
+	}
+
 	public function testParseWarnsOnALoopingIfdChain()
 	{
 		// IFD0 at 8 chains to IFD1 at 26, whose next pointer loops back to IFD0.
@@ -472,24 +754,29 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 	public function testASubIfdPointerBackAtAnIfdAlreadyReadIsNotFollowed()
 	{
 		// Two pointers back at their own IFD used to double the work at each of 64 levels.
+		// The directory is read once, and each pointer names it where it stands.
 		$tiff = TTIFFDocument::fromString($this->selfPointingTiff(2));
 
 		self::assertCount(1, $tiff->getIfds());
-		self::assertNull($tiff->getIfd(0)->getTag(0x8769)->getSubIfd(), 'IFD0 is not read again as its own sub-IFD');
-		self::assertCount(2, array_filter($tiff->getWarnings(), fn ($w) => str_contains($w, 'tag 34665 points at the IFD at offset 8, which was already read')));
+		self::assertSame([$tiff->getIfd(0), [0], []], [$tiff->getIfd(0)->getTag(0x8769)->getSubIfd(), $tiff->getIfd(0)->getTag(0x8769)->getLinkedPlaces(), $tiff->getWarnings()]);
 	}
 
 	public function testEachIfdIsReadOnceHoweverManyPointersLeadToIt()
 	{
 		$tiff = TTIFFDocument::fromString($this->twicePointingTiff(40));
 
+		// The second pointer at a level names what the first holds, and is given its place
+		// when the file is written: nothing is read or copied for it.
 		$depth = 0;
+		$named = 0;
 		for ($ifd = $tiff->getIfd(0); $ifd !== null; $ifd = $ifd->getTag(0x8769)?->getSubIfd()) {
 			$depth++;
-			self::assertNull($ifd->getTag(0x8825)?->getSubIfd(), 'the second pointer to the same IFD is not followed');
+			$gps = $ifd->getTag(0x8825);
+			$named += $gps !== null && $gps->getSubIfds() === [] && $gps->getIfdLinks() === [$ifd->getTag(0x8769)->getSubIfd()] ? 1 : 0;
 		}
-		self::assertSame(40, $depth, 'the first pointer at every level is');
-		self::assertCount(39, array_filter($tiff->getWarnings(), fn ($w) => str_contains($w, 'which was already read')));
+		self::assertSame([40, 39, []], [$depth, $named, $tiff->getWarnings()]);
+		$written = $tiff->toBinary();
+		self::assertSame([8 + 40 * 30 - 24, 39], [strlen($written), count(TTIFFDocument::fromString($written)->getIfds()[0]->getTag(0x8825)->getIfdLinks()) * 39]);
 	}
 
 	public function testADocumentOverThePartCeilingIsRefused()
@@ -556,8 +843,9 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 				$small = $this->fanOutTiff(30, $distinct);
 				$read = [TTIFFDocument::fromString($small), TTIFFDocument::scanStream(TestIOHelper::dataResource($small))];
 				foreach ($read as $tiff) {
-					self::assertCount($distinct ? 30 : 1, $tiff->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag)->getSubIfds(), $which);
-					self::assertCount($distinct ? 0 : 29, $tiff->getWarnings(), $which);
+					// A repeated one is held once and named by the rest: thirty either way.
+					$field = $tiff->getIfd(0)->getTag(TTIFFDocument::SubIfdsTag);
+					self::assertSame($distinct ? [30, 0, []] : [1, 29, []], [count($field->getSubIfds()), count($field->getIfdLinks()), $tiff->getWarnings()], $which);
 				}
 				$large = $this->fanOutTiff(60, $distinct);
 				$readers = [
@@ -1176,6 +1464,159 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		rewind($target);
 		self::assertSame($written, stream_get_contents($target));
 	}
+
+	public function testAFieldKeepsTheOrderOfTheDirectoriesItNames()
+	{
+		// A SubIFDs field that named a directory another field held, then one of its own,
+		// was written naming its own first: the pictures changed places.
+		$picture = static fn (string $name): array => ['ifd', [[256, 4, pack('V', 1)], [305, 2, str_pad($name, 8, "\0")]]];
+		$bytes = ContainerFixtures::tiff([
+			'P0' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, ['@', 'A']]], 'P1'],
+			'A' => $picture('A'),
+			'P1' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, ['@', 'A', 'B']]]],
+			'B' => $picture('B'),
+		]);
+		$tiff = TTIFFDocument::fromString($bytes);
+		$names = array_map(static fn (TTIFFIfd $ifd): string => (string) $ifd->getTagValue(305), $tiff->getIfd(1)->getTag(330)->getNamedIfds());
+		self::assertSame([['A', 'B'], [0], $bytes], [$names, $tiff->getIfd(1)->getTag(330)->getLinkedPlaces(), $tiff->toBinary()]);
+	}
+
+	public function testAPageReadUnderAFieldOfAnEarlierPageIsKeptWithThePagesAfterIt()
+	{
+		// A chain that came to a directory read under a SubIFDs field stopped there, as
+		// if it looped, and the pages after it were lost.
+		$page = static fn (string $name, ?string $next, array $more = []): array => ['ifd', [[256, 4, pack('V', 1)], [305, 2, str_pad($name, 8, "\0")], ...$more], $next];
+		$bytes = ContainerFixtures::tiff([
+			'P0' => $page('P0', 'D', [[330, 4, ['@', 'D']]]),
+			'D' => $page('D', 'P2'),
+			'P2' => $page('P2', null),
+		]);
+		$tiff = TTIFFDocument::fromString($bytes);
+		$again = TTIFFDocument::fromString($tiff->toBinary());
+		$pages = static fn (TTIFFDocument $document): array => array_map(static fn (TTIFFIfd $ifd): string => (string) $ifd->getTagValue(305), $document->getIfds());
+		self::assertSame([['P0', 'D', 'P2'], [], ['P0', 'D', 'P2'], 3, $bytes], [$pages($tiff), $tiff->getWarnings(), $pages($again), count($again->getAllIfds()), $tiff->toBinary()]);
+		$lazy = TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes));
+		self::assertSame([['P0', 'D', 'P2'], []], [$pages($lazy), $lazy->getWarnings()]);
+		// Removed as a page, it stays the picture the field names.
+		$tiff->removeIfd(1);
+		$again = TTIFFDocument::fromString($tiff->toBinary());
+		self::assertSame([['P0', 'P2'], 'D'], [$pages($again), $again->getIfd(0)->getTag(330)->getSubIfd()?->getTagValue(305)]);
+	}
+
+	public function testAPointerBackAtAPageStillBeingReadNamesIt()
+	{
+		// Closed while the page it names was still being read, the loop was written as a
+		// pointer at nothing; closed after it, as one at the page.
+		$page = static fn (string $name, ?string $next, array $more = []): array => ['ifd', [[256, 4, pack('V', 1)], [305, 2, str_pad($name, 8, "\0")], ...$more], $next];
+		$bytes = ContainerFixtures::tiff([
+			'P0' => $page('P0', 'P1', [[330, 4, ['@', 'P1']]]),
+			'P1' => $page('P1', null, [[330, 4, ['@', 'P0']]]),
+		]);
+		$read = static fn (TTIFFDocument $document): array => [
+			array_map(static fn (TTIFFIfd $ifd): string => (string) $ifd->getTagValue(305), $document->getIfds()),
+			array_map(static fn (TTIFFIfd $ifd): string => (string) $ifd->getTagValue(305), $document->getIfd(1)->getTag(330)->getNamedIfds()),
+			$document->getWarnings(),
+		];
+		$tiff = TTIFFDocument::fromString($bytes);
+		$lazy = TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes));
+		self::assertSame([[['P0', 'P1'], ['P0'], []], [['P0', 'P1'], ['P0'], []], $bytes], [$read($tiff), $read($lazy), $tiff->toBinary()]);
+	}
+
+	public function testAChangeThatThrowsIsPutBackAsItWasAndOneInsideItOnItsOwn()
+	{
+		// A change undone puts back each field and directory as the change found it, a
+		// field changed in place too, and one made inside another is undone on its own.
+		$ifd = new TTIFFIfd();
+		$ifd->setTagValues(270, TTIFFDataType::Ascii, 'first');
+		$field = $ifd->getTag(270);
+		$seen = [];
+		try {
+			TTIFFDocument::keepChanges(function () use ($ifd, $field, &$seen): void {
+				$field->setValues('second');
+				$ifd->setTagValues(305, TTIFFDataType::Ascii, 'kept');
+				try {
+					TTIFFDocument::keepChanges(function () use ($ifd, $field): void {
+						$field->setValues('third');
+						$ifd->removeTag(305);
+						throw new \LogicException('inner');
+					});
+				} catch (\LogicException $e) {
+					$seen[] = [$e->getMessage(), $field->getValue(), array_keys($ifd->getTags())];
+				}
+				$field->setValues('fourth');
+				throw new \LogicException('outer');
+			});
+		} catch (\LogicException $e) {
+			$seen[] = [$e->getMessage(), $field->getValue(), array_keys($ifd->getTags())];
+		}
+		$field->setValues('fifth');   // with no change in progress, nothing is kept
+		self::assertSame([['inner', 'second', [270, 305]], ['outer', 'first', [270]], 'fifth'], [...$seen, $field->getValue()]);
+	}
+
+	public function testTheDirectoriesAFieldWaitedForArePlacedInOnePass()
+	{
+		// Each directory a field waited for was put in its place on its own, moving every
+		// directory after it and every place of a linked one: 28,000 offsets that named
+		// the page they were in took nine seconds to read.  Every one of them, each
+		// between two that name a picture read before it, is placed once, together.
+		$targets = ['@'];
+		for ($i = 0; $i < 200; $i++) {
+			$targets[] = $i % 2 ? 'P0' : 'A';
+		}
+		$bytes = ContainerFixtures::tiff([
+			'P0' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, $targets]], null],
+			'A' => ['ifd', [[256, 4, pack('V', 2)]], null],
+		]);
+		$found = [];
+		foreach ([static fn () => TCountedWaitDocument::fromString($bytes), static fn () => TCountedWaitDocument::scanStream(TestIOHelper::dataResource($bytes))] as $read) {
+			TCountedWaitDocument::$calls = [];
+			$field = $read()->getIfd(0)->getTag(330);
+			$found[] = [
+				TCountedWaitDocument::$calls,
+				implode('', array_map(static fn (TTIFFIfd $ifd): string => (string) $ifd->getTagValue(256), $field->getNamedIfds())),
+				$field->getLinkedPlaces() === range(1, 199),
+			];
+		}
+		$expected = [[[100, 100]], str_repeat('21', 100), true];
+		self::assertSame([$expected, $expected], $found);
+	}
+
+	public function testAPointerPastTheDepthThatIsReadNamesOnlyWhatIsReadElsewhere()
+	{
+		// Past the depth, a pointer was kept as it was read: written into a file laid out
+		// afresh, it named whatever came to lie at the old place.  It names a page read
+		// after it -- which it holds, coming to it first -- and nothing it alone leads to.
+		$bytes = ContainerFixtures::tiff([
+			'P0' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, ['@', 'A']]], 'P1'],
+			'A' => ['ifd', [[256, 4, pack('V', 2)], [330, 4, ['@', 'B']]], null],
+			'B' => ['ifd', [[256, 4, pack('V', 3)], [330, 4, ['@', 'C', 'P1']], [34665, 4, ['@', 'C']]], null],
+			'C' => ['ifd', [[256, 4, pack('V', 4)]], null],
+			'P1' => ['ifd', [[256, 4, pack('V', 5)]], null],
+		]);
+		$deepest = static fn (TTIFFDocument $document): TTIFFIfd => $document->getIfd(0)->getTag(330)->getSubIfd()->getTag(330)->getSubIfd();
+		foreach ([TShallowDocument::fromString($bytes), TShallowDocument::scanStream(TestIOHelper::dataResource($bytes))] as $tiff) {
+			$again = TShallowDocument::fromString($tiff->toBinary());
+			$found[] = [
+				array_map(static fn (TTIFFIfd $ifd): mixed => $ifd->getTagValue(256), $deepest($tiff)->getTag(330)->getNamedIfds()),
+				$deepest($tiff)->getTag(330)->getLinkedPlaces(),
+				$deepest($again)->getTag(330)->getSubIfd() === $again->getIfd(1),
+				$deepest($again)->getTag(34665)->getValues(),
+			];
+		}
+		self::assertSame([[[5], [], true, [0]], [[5], [], true, [0]]], $found);
+	}
+
+	public function testAPointerAtADirectoryThatCouldNotBeReadNamesNothing()
+	{
+		// Two pointers at a place past the data: the first is read as nothing, and the
+		// second is told it was read already.
+		$bytes = ContainerFixtures::tiff(['P0' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, pack('V*', 9999, 9999)]], null]]);
+		foreach ([TTIFFDocument::fromString($bytes), TTIFFDocument::scanStream(TestIOHelper::dataResource($bytes))] as $tiff) {
+			$found[] = [$tiff->getIfd(0)->getTag(330)->getNamedIfds(), $tiff->getIfd(0)->getTag(330)->getValues(), $tiff->getWarnings()];
+		}
+		$expected = [[], [0, 0], ['IFD offset 9999 is outside the data', 'tag 330 points at the IFD at offset 9999, which was already read']];
+		self::assertSame([$expected, $expected], $found);
+	}
 }
 
 /**
@@ -1185,4 +1626,40 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 class TSmallGapDocument extends TTIFFDocument
 {
 	protected const GapPiece = 7;
+}
+
+class TSmallAddressDocument extends TTIFFDocument
+{
+	protected const MaxAddressable = 38;
+}
+
+class TKeyedDocument extends TTIFFDocument
+{
+	public static function keysOf(array $offsets): array
+	{
+		$document = new static();
+		return array_map($document->ifdKey(...), $offsets);
+	}
+}
+
+/**
+ * A document that reads directories under directories two deep, so a pointer past that
+ * depth is met without a file of sixty-five of them.
+ */
+class TShallowDocument extends TTIFFDocument
+{
+	protected const MaxIfds = 2;
+}
+
+/** A document that counts the passes it places the directories a field waited for in. */
+class TCountedWaitDocument extends TTIFFDocument
+{
+	/** @var array<int, array{0: int, 1: int}> For each pass, how many directories the field named and how many it waited for. */
+	public static array $calls = [];
+
+	protected static function placeWaiting(array $named, array $linked, array $placed): array
+	{
+		static::$calls[] = [count($named), count($placed)];
+		return parent::placeWaiting($named, $linked, $placed);
+	}
 }

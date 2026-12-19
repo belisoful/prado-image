@@ -160,6 +160,23 @@ class TPNGWritingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['IHDR', 'IDAT', 'IEND'], self::types($png));
 	}
 
+	public function testAChunkTypeIsFourBytes()
+	{
+		// A type of three bytes or five was written as it was, and every byte after it read
+		// as other chunks: the picture did not decode.
+		$png = TPNG::fromString(self::png());
+		$refused = 0;
+		foreach (['abc', 'abcde', ''] as $type) {
+			try {
+				$png->setChunk(new TImageChunk($type, 4, 0, 'data'));
+			} catch (TInvalidDataValueException) {
+				$refused++;
+			}
+		}
+		self::assertSame(3, $refused);
+		self::assertSame(self::png(), $png->toBinary());
+	}
+
 	// ─── The form a carrier is written in ────────────────────────────────────
 
 	public function testSettingAnExifBlockLeavesNoSecondOne()
@@ -181,6 +198,43 @@ class TPNGWritingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['IHDR', 'eXIf', 'eXIf', 'IDAT', 'IEND'], self::types($png));
 		self::assertStringNotContainsString('SECRET-', $png->toBinary());
 		self::assertSame(0, $png->clearPrivateData(TPrivacyCategory::Author));
+	}
+
+	public function testAProfileIsRemovedForWhatItHoldsAndNotForTheFirstOfItsKeyword()
+	{
+		// An APP1 profile holds either carrier.  Judged by the first of the keyword, writing
+		// a packet removed the Exif block in the profile after it, and the packet stayed
+		// that stood after an Exif block.
+		$app1 = static fn (string $bytes): string => self::text('Raw profile type APP1', self::profile('APP1', $bytes));
+		$exif = $app1(TEXIF::ExifSignature . self::exif('KEEP-artist'));
+		$packet = $app1(\Prado\IO\Image\TJPEG::XMP_IDENTIFIER . self::packet('SECRET-creator'));
+		$png = TPNG::fromString(self::png($packet . $exif));
+		$png->setXMP(new TXMP());
+		self::assertSame('KEEP-artist', TPNG::fromString($png->toBinary())->getEXIF()->getValueByName('Artist'));
+		self::assertStringNotContainsString('SECRET-', $png->toBinary());
+		$png = TPNG::fromString(self::png($exif . $packet));
+		$png->setXMP(null);
+		self::assertStringNotContainsString('SECRET-', $png->toBinary());
+		self::assertSame('KEEP-artist', TPNG::fromString($png->toBinary())->getEXIF()->getValueByName('Artist'));
+		$png->setEXIF(null);
+		self::assertSame(['IHDR', 'IDAT', 'IEND'], self::types($png));
+	}
+
+	public function testTheProfilesTakenApartAreDecodedUpToOneInflationCeiling()
+	{
+		TestExtensions::requireZlib();
+		// Each APP1 profile is decoded to know what it holds, in the order they stand, and
+		// all of them together inflate to no more than the ceiling: a profile past it is not
+		// known to hold the packet and stays, a copy a scrub cleans where it lies.
+		$app1 = static fn (string $bytes): string => self::chunk('zTXt', "Raw profile type APP1\0\0" . gzcompress(self::profile('APP1', $bytes)));
+		$packet = $app1(\Prado\IO\Image\TJPEG::XMP_IDENTIFIER . self::packet('SECRET-creator'));
+		TPNG::setMaxInflatedSize(strlen(self::profile('APP1', \Prado\IO\Image\TJPEG::XMP_IDENTIFIER . self::packet('SECRET-creator'))));
+		$png = TPNG::fromString(self::png($app1(TEXIF::ExifSignature . self::exif('KEEP-artist')) . $packet . $packet . $packet));
+		$png->setXMP(null);
+		self::assertSame(['IHDR', 'zTXt', 'zTXt', 'IDAT', 'IEND'], self::types($png));
+		self::assertSame(2, $png->clearPrivateData(TPrivacyCategory::Author), 'the artist, and the creator in the copy');
+		$texts = array_map(static fn (TImageChunk $chunk): string => (string) @gzuncompress(substr($chunk->getData(), 23)), $png->getChunks());
+		self::assertStringNotContainsString('SECRET-', implode('', $texts));
 	}
 
 	public function testACompressedPacketIsWrittenBackCompressed()
@@ -284,6 +338,77 @@ class TPNGWritingTest extends PHPUnit\Framework\TestCase
 		self::assertSame('IEND', end($types));
 		self::assertLessThan(array_search('IDAT', $types, true), array_search('eXIf', $types, true));
 		self::assertNotFalse($round->getImage());
+	}
+
+	public function testReEncodingThePictureKeepsACarrierReadFromADraftChunk()
+	{
+		TestGraphics::requireGd();
+		// The Exif block and the packet the getters read from the chunks of the drafts
+		// before the standard are carried as the standard's chunks; they were dropped, and
+		// so were the chunks that say how the colors of a picture are coded.
+		$png = TPNG::fromString(self::png(
+			self::chunk('cICP', "\x09\x10\x00\x01") . self::chunk('exIf', self::exif('KEEP-artist')) . self::chunk('tXMP', self::packet('KEEP-creator')),
+		));
+		$png->setImage(imagecreatetruecolor(3, 2));
+		$round = TPNG::fromString($png->toBinary());
+		self::assertSame('KEEP-artist', $round->getEXIF()?->getValueByName('Artist'));
+		self::assertStringContainsString('KEEP-creator', (string) $round->getXmpText());
+		self::assertSame("\x09\x10\x00\x01", $round->getChunk('cICP')?->getData());
+		self::assertSame([], array_intersect(['exIf', 'tXMP'], self::types($round)));
+	}
+
+	public function testAnExifChunkIsWrittenWithoutTheSignatureOfAJpegSegment()
+	{
+		TestGraphics::requireGd();
+		// An `eXIf` chunk is read past the signature of a JPEG segment some writers put
+		// before the block, and is written without it: carried into a new picture as it
+		// was read, the block kept it, and ExifTool called it improper.  So is a copy a
+		// scrub cleans where it lies.
+		$signed = static fn (string $artist): string => self::chunk('eXIf', "Exif\0\0" . self::exif($artist));
+		$png = TPNG::fromString(self::png($signed('KEEP-artist')));
+		$png->setImage(imagecreatetruecolor(3, 2));
+		$round = TPNG::fromString($png->toBinary());
+		self::assertSame(self::exif('KEEP-artist'), $round->getChunk('eXIf')?->getData());
+		self::assertSame('KEEP-artist', $round->getEXIF()?->getValueByName('Artist'));
+		$png = TPNG::fromString(self::png($signed('SECRET-artist') . $signed('SECRET-copy')));
+		self::assertSame(2, $png->clearPrivateData(TPrivacyCategory::Author));
+		$written = $png->toBinary();
+		self::assertStringNotContainsString('SECRET', $written);
+		self::assertStringNotContainsString("eXIfExif\0\0", $written);
+		// A chunk that held the signature and nothing else, or nothing, holds no block, and
+		// is not carried into a new picture: written empty, it was a chunk no report named.
+		foreach (["Exif\0\0", ''] as $data) {
+			$png = TPNG::fromString(self::png(self::chunk('eXIf', $data)));
+			$png->setImage(imagecreatetruecolor(3, 2));
+			self::assertNotContains('eXIf', self::types(TPNG::fromString($png->toBinary())));
+		}
+		// ExifTool, where it is installed, reads the chunk without a warning.
+		$exiftool = trim((string) shell_exec('command -v exiftool 2>/dev/null'));
+		if ($exiftool !== '') {
+			$path = tempnam(sys_get_temp_dir(), 'png') . '.png';
+			try {
+				file_put_contents($path, $round->toBinary());
+				self::assertStringNotContainsString('Improper', (string) shell_exec(escapeshellarg($exiftool) . ' -validate -warning -a ' . escapeshellarg($path) . ' 2>&1'));
+			} finally {
+				@unlink($path);
+				@unlink(substr($path, 0, -4));
+			}
+		}
+	}
+
+	public function testThePictureIsTheOneTheFileWouldBeWrittenWith()
+	{
+		TestExtensions::requireZlib();
+		TestGraphics::requireGd();
+		// The picture was decoded from the bytes the file was read from, before any edit
+		// since: a palette set through setChunk() was not in it.
+		$indexes = gzcompress(str_repeat("\0\0\1", 2));
+		$png = TPNG::fromString("\x89PNG\r\n\x1A\n" . self::chunk('IHDR', pack('NNCCCCC', 2, 2, 8, 3, 0, 0, 0))
+			. self::chunk('PLTE', "\xFF\0\0\0\0\xFF") . self::chunk('IDAT', $indexes) . self::chunk('IEND', ''));
+		$png->setChunk(new TImageChunk('PLTE', 6, 0, "\0\xFF\0\xFF\xFF\xFF"));
+		$image = $png->getImage();
+		self::assertInstanceOf(\GdImage::class, $image);
+		self::assertSame([0, 255, 0], array_values(array_slice(imagecolorsforindex($image, imagecolorat($image, 0, 0)), 0, 3)));
 	}
 
 	// ─── The animation that is rebuilt ───────────────────────────────────────

@@ -10,6 +10,7 @@
 
 namespace Prado\IO\Image\Meta\JUMBF;
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\TComponent;
 
 /**
@@ -74,25 +75,90 @@ class TJUMBFDescription extends TComponent
 	private ?string $_signature;
 
 	/**
-	 * Constructs a description.
+	 * Constructs a description.  What the box cannot hold is refused, never masked: a
+	 * label is written up to the zero byte that ends it, an id in four bytes and a
+	 * signature in thirty-two, and a toggle that says one of them is there when it is not
+	 * had a reader take what follows for it.
 	 * @param string $uuid The 16-byte content-type UUID.
 	 * @param ?string $label The label, or null for none.
 	 * @param ?int $toggles The toggles byte; null derives it from the other arguments
-	 *   (requestable, plus label/id/signature when given).
+	 *   (requestable, plus label/id/signature when given).  A field given whose bit it
+	 *   does not set is not written.
 	 * @param ?int $id The four-byte id, or null for none.
 	 * @param ?string $signature The 32-byte signature, or null for none.
+	 * @throws TInvalidDataValueException When the label holds a zero byte, the id is outside
+	 *   four bytes, the signature is not 32 bytes, or the toggles are no byte or say a
+	 *   label, an id or a signature is there that is not.
 	 */
 	final public function __construct(string $uuid, ?string $label = null, ?int $toggles = null, ?int $id = null, ?string $signature = null)
 	{
+		self::assertLabel($label);
+		self::assertId($id);
+		self::assertSignature($signature);
+		$toggles ??= self::RequestableToggle
+			| ($label !== null ? self::LabelToggle : 0)
+			| ($id !== null ? self::IdToggle : 0)
+			| ($signature !== null ? self::SignatureToggle : 0);
+		self::assertToggles($toggles, $label, $id, $signature);
 		$this->_uuid = substr(str_pad($uuid, 16, "\0"), 0, 16);
 		$this->_label = $label;
 		$this->_id = $id;
 		$this->_signature = $signature;
-		$this->_toggles = $toggles ?? (self::RequestableToggle
-			| ($label !== null ? self::LabelToggle : 0)
-			| ($id !== null ? self::IdToggle : 0)
-			| ($signature !== null ? self::SignatureToggle : 0));
+		$this->_toggles = $toggles;
 		parent::__construct();
+	}
+
+	/**
+	 * Refuses a label the box cannot hold: one with a zero byte, which ends it.
+	 * @param ?string $label The label, or null for none.
+	 * @throws TInvalidDataValueException When the label holds a zero byte.
+	 */
+	private static function assertLabel(?string $label): void
+	{
+		if ($label !== null && str_contains($label, "\0")) {
+			throw new TInvalidDataValueException('jumbf_label_zero');
+		}
+	}
+
+	/**
+	 * Refuses an id the box cannot hold: it is four bytes.
+	 * @param ?int $id The id, or null for none.
+	 * @throws TInvalidDataValueException When the id is outside 0 to 4,294,967,295.
+	 */
+	private static function assertId(?int $id): void
+	{
+		if ($id !== null && ($id < 0 || $id > 0xFFFFFFFF)) {
+			throw new TInvalidDataValueException('jumbf_id_out_of_range', $id, 0xFFFFFFFF);
+		}
+	}
+
+	/**
+	 * Refuses a signature the box cannot hold: it is 32 bytes.
+	 * @param ?string $signature The signature, or null for none.
+	 * @throws TInvalidDataValueException When the signature is not 32 bytes long.
+	 */
+	private static function assertSignature(?string $signature): void
+	{
+		if ($signature !== null && strlen($signature) !== 32) {
+			throw new TInvalidDataValueException('jumbf_signature_length', strlen($signature));
+		}
+	}
+
+	/**
+	 * Refuses toggles the box cannot hold: a number that is no byte, or bits that say a
+	 * label, an id or a signature follows that is not there.
+	 * @param int $toggles The toggles.
+	 * @param ?string $label The label, or null for none.
+	 * @param ?int $id The id, or null for none.
+	 * @param ?string $signature The signature, or null for none.
+	 * @throws TInvalidDataValueException When the toggles are refused.
+	 */
+	private static function assertToggles(int $toggles, ?string $label, ?int $id, ?string $signature): void
+	{
+		$absent = ($label === null ? self::LabelToggle : 0) | ($id === null ? self::IdToggle : 0) | ($signature === null ? self::SignatureToggle : 0);
+		if ($toggles < 0 || $toggles > 0xFF || ($toggles & $absent) !== 0) {
+			throw new TInvalidDataValueException('jumbf_toggles_invalid', $toggles);
+		}
 	}
 
 	/**
@@ -133,7 +199,11 @@ class TJUMBFDescription extends TComponent
 		if (($toggles & self::SignatureToggle) && strlen($payload) >= $pos + 32) {
 			$signature = substr($payload, $pos, 32);
 		}
-		return new static($uuid, $label, $toggles, $id, $signature);
+		// The toggles as read, which may say a field is there that the payload had no room
+		// for: written back, they are the bytes the payload was.
+		$description = new static($uuid, $label, null, $id, $signature);
+		$description->_toggles = $toggles;
+		return $description;
 	}
 
 	/**
@@ -173,12 +243,16 @@ class TJUMBFDescription extends TComponent
 	}
 
 	/**
-	 * Sets the toggles byte.
+	 * Sets the toggles byte.  A field the description holds whose bit it does not set is
+	 * not written.
 	 * @param int $value The toggles.
+	 * @throws TInvalidDataValueException When the value is no byte, or marks a label, an
+	 *   id or a signature the description does not hold.
 	 */
 	public function setToggles(int $value): void
 	{
-		$this->_toggles = $value & 0xFF;
+		self::assertToggles($value, $this->_label, $this->_id, $this->_signature);
+		$this->_toggles = $value;
 	}
 
 	/**
@@ -193,9 +267,11 @@ class TJUMBFDescription extends TComponent
 	/**
 	 * Sets (or removes, when null) the content label, updating the toggles.
 	 * @param ?string $value The label, or null.
+	 * @throws TInvalidDataValueException When the label holds a zero byte.
 	 */
 	public function setLabel(?string $value): void
 	{
+		self::assertLabel($value);
 		$this->_label = $value;
 		$this->_toggles = $value === null
 			? $this->_toggles & ~self::LabelToggle
@@ -214,9 +290,11 @@ class TJUMBFDescription extends TComponent
 	/**
 	 * Sets (or removes, when null) the four-byte id, updating the toggles.
 	 * @param ?int $value The id, or null.
+	 * @throws TInvalidDataValueException When the id is outside four bytes.
 	 */
 	public function setId(?int $value): void
 	{
+		self::assertId($value);
 		$this->_id = $value;
 		$this->_toggles = $value === null
 			? $this->_toggles & ~self::IdToggle
@@ -235,9 +313,11 @@ class TJUMBFDescription extends TComponent
 	/**
 	 * Sets (or removes, when null) the 32-byte signature, updating the toggles.
 	 * @param ?string $value The signature, or null.
+	 * @throws TInvalidDataValueException When the signature is not 32 bytes long.
 	 */
 	public function setSignature(?string $value): void
 	{
+		self::assertSignature($value);
 		$this->_signature = $value;
 		$this->_toggles = $value === null
 			? $this->_toggles & ~self::SignatureToggle
@@ -258,7 +338,7 @@ class TJUMBFDescription extends TComponent
 			$out .= pack('N', $this->_id);
 		}
 		if (($this->_toggles & self::SignatureToggle) && $this->_signature !== null) {
-			$out .= substr(str_pad($this->_signature, 32, "\0"), 0, 32);
+			$out .= $this->_signature;
 		}
 		return $out;
 	}

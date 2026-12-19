@@ -105,22 +105,22 @@ class TWAVEMetadata extends TComponent
 	public const CartLength = 2048;
 
 	/** A number, as text: what a numeric field of an XML document holds. */
-	public const NumberForm = '/\A\s*[-+]?[0-9]{1,20}(?:\.[0-9]{1,20})?\s*\z/';
+	public const NumberForm = '/\A[ \t\r\n]*+[-+]?[0-9]{1,20}+(?:\.[0-9]{1,20}+)?[ \t\r\n]*+\z/';
 
 	/** A rate, as a number or a fraction of two (`24000/1001`). */
-	public const RateForm = '/\A\s*[0-9]{1,10}(?:\.[0-9]{1,10})?(?:\s*\/\s*[0-9]{1,10})?\s*\z/';
+	public const RateForm = '/\A[ \t\r\n]*+[0-9]{1,10}+(?:\.[0-9]{1,10}+)?(?:[ \t\r\n]*+\/[ \t\r\n]*+[0-9]{1,10}+)?[ \t\r\n]*+\z/';
 
 	/** A word of the vocabulary a field takes: a function, a type, an index. */
-	public const WordForm = '/\A\s*[A-Za-z0-9_+\-.]{0,32}\s*\z/';
+	public const WordForm = '/\A[ \t\r\n]*+[A-Za-z0-9_+\-.]{0,32}+[ \t\r\n]*+\z/';
 
 	/** The version of a format, as digits and points. */
-	public const VersionForm = '/\A\s*[0-9]{1,4}(?:\.[0-9]{1,4}){0,3}\s*\z/';
+	public const VersionForm = '/\A[ \t\r\n]*+[0-9]{1,4}+(?:\.[0-9]{1,4}+){0,3}+[ \t\r\n]*+\z/';
 
 	/** A place of a schema, as the attributes that name one give it. */
 	public const SchemaForm = '/\A[A-Za-z0-9_.:\/\-#?=& ]{0,512}\z/';
 
 	/** The language of the content, as a tag of letters and digits. */
-	public const LanguageForm = '/\A\s*[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8}){0,3}\s*\z/';
+	public const LanguageForm = '/\A[ \t\r\n]*+[A-Za-z]{2,8}+(?:[-_][A-Za-z0-9]{1,8}+){0,3}+[ \t\r\n]*+\z/';
 
 	/**
 	 * What a field of the Audio Definition Model that is kept holds: an id, a reference to
@@ -128,7 +128,7 @@ class TWAVEMetadata extends TComponent
 	 * flag, a coordinate, or the name of a format or a speaker, in a short run of letters,
 	 * digits and the marks those use.
 	 */
-	public const AdmValueForm = '/\A\s*[A-Za-z0-9_.:+\-\/ ]{0,64}\s*\z/';
+	public const AdmValueForm = '/\A[ \t\r\n]*+[A-Za-z0-9_.:+\-\/ ]{0,64}+[ \t\r\n]*+\z/';
 
 	/**
 	 * @var string[] The fields of the Audio Definition Model that are text a person gives:
@@ -242,7 +242,7 @@ class TWAVEMetadata extends TComponent
 		'BWFXML/SPEED/MASTER_SPEED' => self::RateForm,
 		'BWFXML/SPEED/CURRENT_SPEED' => self::RateForm,
 		'BWFXML/SPEED/TIMECODE_RATE' => self::RateForm,
-		'BWFXML/SPEED/TIMECODE_FLAG' => '/\A\s*N?DF\s*\z/',
+		'BWFXML/SPEED/TIMECODE_FLAG' => '/\A[ \t\r\n]*+N?DF[ \t\r\n]*+\z/',
 		'BWFXML/SPEED/FILE_SAMPLE_RATE' => self::RateForm,
 		'BWFXML/SPEED/AUDIO_BIT_DEPTH' => self::NumberForm,
 		'BWFXML/SPEED/DIGITIZER_SAMPLE_RATE' => self::RateForm,
@@ -494,8 +494,24 @@ class TWAVEMetadata extends TComponent
 	/** @var ?\DOMDocument The document of an XML chunk. */
 	private ?\DOMDocument $_dom = null;
 
+	/**
+	 * @var array<int, array{0: \DOMElement, 1: string}> The namespace declarations of the
+	 *   document that a scrub removed, each as its element and its prefix: left out when
+	 *   the document is written ({@see TXMP::writeWithoutDeclarations()}).
+	 */
+	private array $_dropped = [];
+
 	/** @var int The bytes held that the chunk was read out of. */
 	private int $_held = 0;
+
+	/**
+	 * @var array<int, ?array<int, array<string, string>>> What each attached picture of the
+	 *   tag holds unread, by the place of its frame, for the bytes the chunk now holds: by
+	 *   {@see TPrivacyCategory::Unread} flag, what the image reports; null for a picture that
+	 *   does not open.  A picture is opened to be judged and let go, and opened again only
+	 *   to be cleaned ({@see findPicture()}).
+	 */
+	private array $_pictures = [];
 
 	/**
 	 * Constructs the metadata of a chunk; {@see read()} is how one is opened.
@@ -519,6 +535,20 @@ class TWAVEMetadata extends TComponent
 	public static function isReadType(string $type): bool
 	{
 		return in_array($type, [self::BroadcastType, self::CartType, self::IxmlType, self::AxmlType, ...self::Id3Types], true);
+	}
+
+	/**
+	 * Returns what a reading of a chunk is made within ({@see read()}): the part
+	 * allowance of the bytes held, the memory budget, the file ceiling an attached picture
+	 * is read within and the inflation ceiling of one in PNG.  A judgement of a chunk is
+	 * kept while these are what they were, so that one that did not read under a lower
+	 * ceiling is read again once the caller has raised it.
+	 * @param ?int $held The bytes held that the chunk is read out of, as {@see read()} takes them.
+	 * @return array<int, ?int> The ceilings.
+	 */
+	public static function getCeilings(?int $held = null): array
+	{
+		return [TImageFile::getPartAllowance((int) $held), TImageFile::getMemoryBudget(), TImageFile::getMaxFileSize(), static::ImageClass::PngClass::getMaxInflatedSize()];
 	}
 
 	/**
@@ -600,8 +630,30 @@ class TWAVEMetadata extends TComponent
 	 */
 	public function getUnread(): array
 	{
+		return $this->unreadOf($this->findParts());
+	}
+
+	/**
+	 * Reports what {@see getUnread()} and {@see getPictureUnread()} report, going through
+	 * the chunk once for both: nothing is changed.
+	 * @return array{0: array<string, array{0: int, 1: int, 2: int, 3: string}>, 1: array<string, array{0: int, 1: string[]}>}
+	 *   What {@see getUnread()} gives, and what {@see getPictureUnread()} gives.
+	 */
+	public function getUnreadWithPictures(): array
+	{
+		$parts = $this->findParts();
+		return [$this->unreadOf($parts), $this->picturesOf($parts)];
+	}
+
+	/**
+	 * Gathers what parts are not read, as {@see getUnread()} reports them.
+	 * @param array $parts The parts, as {@see findParts()} gives them.
+	 * @return array<string, array{0: int, 1: int, 2: int, 3: string}> As {@see getUnread()} gives it.
+	 */
+	protected function unreadOf(array $parts): array
+	{
 		$unread = [];
-		foreach ($this->findParts() as [$flag, $name, $bytes]) {
+		foreach ($parts as [$flag, $name, $bytes]) {
 			if ($name !== null) {
 				$unread[$name] ??= [$flag, 0, 0, self::describe($name)];
 				$unread[$name][1]++;
@@ -613,19 +665,28 @@ class TWAVEMetadata extends TComponent
 
 	/**
 	 * Reports what the attached pictures of a tag hold that is not read, each under
-	 * {@see PictureName} and the name the image gives it: nothing is changed.
+	 * {@see PictureName} and the name the image gives it: nothing is changed.  The pictures
+	 * are opened one at a time, each let go before the next is opened.
 	 * @return array<string, array{0: int, 1: string[]}> By name: the
 	 *   {@see TPrivacyCategory::Unread} flag, and what each picture that holds it says of it.
 	 */
 	public function getPictureUnread(): array
 	{
+		return $this->picturesOf($this->findParts());
+	}
+
+	/**
+	 * Gathers what the attached pictures among parts hold that is not read, as
+	 * {@see getPictureUnread()} reports it.
+	 * @param array $parts The parts, as {@see findParts()} gives them.
+	 * @return array<string, array{0: int, 1: string[]}> As {@see getPictureUnread()} gives it.
+	 */
+	protected function picturesOf(array $parts): array
+	{
 		$unread = [];
-		foreach ($this->findParts() as $part) {
-			if (!isset($part[4])) {
-				continue;
-			}
-			foreach ([TPrivacyCategory::TrailingData, TPrivacyCategory::UnreadCarrier, TPrivacyCategory::UnknownBlock] as $flag) {
-				foreach ($part[4][0]->getUnreadData($flag) as $inner => $what) {
+		foreach ($parts as $part) {
+			foreach (isset($part[4]) ? $this->_pictures[$part[3][0]] ?? [] : [] as $flag => $found) {
+				foreach ($found as $inner => $what) {
 					$name = static::PictureName . ': ' . $inner;
 					$unread[$name] ??= [$flag, []];
 					$unread[$name][1][] = $what;
@@ -638,8 +699,11 @@ class TWAVEMetadata extends TComponent
 	/**
 	 * Removes the fields of the categories asked for, and the parts of no known purpose
 	 * or not read where their flag is asked for.  A fixed field is made zeros; an element
-	 * or attribute of an XML document, or a frame of a tag, leaves it.  An attached
-	 * picture is cleaned with the same flags and written back into its frame.
+	 * or attribute of an XML document, or a frame of a tag, leaves it.  A namespace
+	 * declaration that nothing in a document uses is of no known purpose, and one that
+	 * named only what was removed goes with it: the document is written without them
+	 * ({@see toBinary()}).  An attached picture is cleaned with the
+	 * same flags and written back into its frame.
 	 * @param int $types The {@see TPrivacyCategory} flags.
 	 * @param ?string $name The name of the parts to remove, as {@see getUnread()} or
 	 *   {@see getPictureUnread()} gives them; null for every part of those flags.
@@ -656,15 +720,28 @@ class TWAVEMetadata extends TComponent
 			return 0;
 		}
 		if ($this->_dom !== null) {
+			$used = $this->readDeclarations()[1];
 			foreach ($cut as [, , , $node]) {
-				if ($node instanceof \DOMAttr) {
+				if (is_array($node)) {
+					$this->_dropped[] = $node;
+				} elseif ($node instanceof \DOMAttr) {
 					$node->ownerElement?->removeAttributeNode($node);
 				} else {
 					$node->parentNode?->removeChild($node);
 				}
 			}
+			// A declaration that named only what was removed goes with it: left, it would be
+			// one that nothing uses.
+			[$declared, $using] = $this->readDeclarations();
+			foreach ($declared as $declaration) {
+				[, $prefix, $namespace] = $declaration;
+				if (isset($used["$prefix $namespace"]) && !isset($using["$prefix $namespace"])) {
+					$this->_dropped[] = $declaration;
+				}
+			}
 		} elseif (in_array($this->_type, self::Id3Types, true)) {
 			$this->_data = $this->rebuildId3($parts, $cut, $frames);
+			$this->_pictures = [];
 		} else {
 			foreach ($cut as [, , , [$at, $length]]) {
 				$this->_data = substr_replace($this->_data, str_repeat("\0", $length), $at, $length);
@@ -675,16 +752,18 @@ class TWAVEMetadata extends TComponent
 
 	/**
 	 * Returns the bytes of the chunk as they now are.  An XML document that was changed
-	 * is written as UTF-8 with the declaration that says so.
-	 * @return string The bytes.
+	 * is written as UTF-8 with the declaration that says so, without the namespace
+	 * declarations a scrub removed ({@see TXMP::writeWithoutDeclarations()}).
+	 * @return ?string The bytes, or null where the document would not be written as XML
+	 *   that reads, which is then not written at all.
 	 */
-	public function toBinary(): string
+	public function toBinary(): ?string
 	{
 		if ($this->_dom === null) {
 			return $this->_data;
 		}
 		$this->_dom->encoding = 'UTF-8';
-		return (string) $this->_dom->saveXML();
+		return static::XmpClass::writeWithoutDeclarations($this->_dom, $this->_dropped);
 	}
 
 	/**
@@ -705,12 +784,13 @@ class TWAVEMetadata extends TComponent
 	 * Goes through the chunk once and says, for each part that is not kept, what it is.
 	 * The parts are given in the same order every time for the same bytes, so that a
 	 * place given once names the same part when the chunk is gone through again.
-	 * @return array<int, array{0: int, 1: ?string, 2: int, 3: mixed, 4?: array{0: TImageFile, 1: int, 2: int, 3: int, 4: int}}>
+	 * @return array<int, array{0: int, 1: ?string, 2: int, 3: mixed, 4?: array{0: string, 1: int, 2: int, 3: int, 4: int}}>
 	 *   By place: the {@see TPrivacyCategory} flags that remove it, the name it is reported
 	 *   under (null for one removed by a category of fact, which is not reported), its
-	 *   length in bytes, and where it is: a node of a document, a run of bytes as an
-	 *   offset and a length, or a frame of a tag; and for an attached picture, what
-	 *   {@see findId3Parts()} gives of it.
+	 *   length in bytes, and where it is: a node of a document, a namespace declaration as
+	 *   its element, its prefix and its namespace ({@see readDeclarations()}), a run of
+	 *   bytes as an offset and a length, or a frame of a tag; and for an attached picture,
+	 *   what {@see findId3Parts()} gives of it.
 	 */
 	protected function findParts(): array
 	{
@@ -724,6 +804,14 @@ class TWAVEMetadata extends TComponent
 				}
 			}
 			$this->walkElement($root, $root->localName, $table, $parts);
+			[$declared, $used] = $this->readDeclarations();
+			foreach ($declared as $declaration) {
+				[, $prefix, $namespace] = $declaration;
+				if (!isset($used["$prefix $namespace"])) {
+					$length = strlen(sprintf(' xmlns%s="%s"', $prefix === '' ? '' : ":$prefix", htmlspecialchars($namespace, ENT_XML1 | ENT_COMPAT)));
+					$parts[] = [TPrivacyCategory::UnknownBlock, $this->_type . ' fields of unknown purpose', $length, $declaration];
+				}
+			}
 			return $parts;
 		}
 		return match ($this->_type) {
@@ -816,6 +904,25 @@ class TWAVEMetadata extends TComponent
 				$this->addHeld($parts, $child, $what, $child->textContent);
 			}
 		}
+	}
+
+	/**
+	 * Goes through the elements of the document for the namespaces each declares and the
+	 * ones each element and attribute is in, as {@see TXMP::readNamespaceUse()} reads them;
+	 * a declaration a scrub removed is not listed.
+	 * @return array{0: array<int, array{0: \DOMElement, 1: string, 2: string}>, 1: array<string, true>}
+	 *   The declarations, each as its element, its prefix (empty for the default namespace)
+	 *   and its namespace; and the prefix and namespace of every node that is in one, as
+	 *   the prefix, a space and the namespace.
+	 */
+	protected function readDeclarations(): array
+	{
+		[$declared, $used] = static::XmpClass::readNamespaceUse($this->_dom->documentElement);
+		$dropped = [];
+		foreach ($this->_dropped as [$element, $prefix]) {
+			$dropped[spl_object_id($element) . ' ' . $prefix] = true;
+		}
+		return [array_values(array_filter($declared, static fn (array $declaration): bool => !isset($dropped[spl_object_id($declaration[0]) . ' ' . $declaration[1]]))), $used];
 	}
 
 	/**
@@ -912,9 +1019,11 @@ class TWAVEMetadata extends TComponent
 	 * four bytes of seven, and the tag is to lie whole in the chunk, with the footer an
 	 * ID3v2.4 tag may end with.  An ID3v2.2 or ID3v2.3 tag that says its bytes were made
 	 * safe from reading as a synchronization (`FF` followed by a zero byte where `FF`
-	 * stood) is given back as they were; an ID3v2.4 tag says that of each frame, whose
-	 * length is of the bytes as they are.  An extended header of ID3v2.3 or ID3v2.4 is
-	 * stepped over.  An ID3v2.2 tag that says it is compressed does not read: no scheme of
+	 * stood) is given back as they were; in an ID3v2.4 tag that is said of the frames,
+	 * whose length is of the bytes as they are, and given back frame by frame
+	 * ({@see decodeFrame()}).  An extended header of ID3v2.3 or ID3v2.4 is where the frames
+	 * do not begin; what it holds past its fields is told by {@see extendedHeaderEnd()}.
+	 * An ID3v2.2 tag that says it is compressed does not read: no scheme of
 	 * compression was ever given for it, and the standard has a reader ignore such a tag.
 	 * @param string $data The bytes of the chunk.
 	 * @return ?array{0: int, 1: int, 2: string, 3: int, 4: int} The version (1 for an
@@ -1013,39 +1122,45 @@ class TWAVEMetadata extends TComponent
 	/**
 	 * Goes through the tag and says of each part that is not kept what it is: each frame
 	 * by its id ({@see Id3PrivacyFrames}, {@see Id3KeptFrames}, the ids of ID3v2.2 by
-	 * {@see Id3v22Frames}); the padding after the frames, where it is not zeros; the bytes
-	 * between the ID3v2 tag and the end of the chunk, or an ID3v1 tag in its last 128
-	 * bytes, and the fields of that tag by {@see Id3v1Fields}.  An attached picture that
-	 * opens as an image ({@see findPicture()}) is given as a part that no flag removes,
-	 * with the image and where its parts lie; the first {@see TImageFile::MaxFurtherCopies}
-	 * pictures of a tag are opened, and the others are unread carriers.
-	 * @return array<int, array{0: int, 1: ?string, 2: int, 3: array{0: int, 1: int, 2?: string}, 4?: array{0: TImageFile, 1: int, 2: int, 3: int, 4: int}}>
+	 * {@see Id3v22Frames}), what it holds read as {@see decodeFrame()} gives it; what an
+	 * extended header holds past the fields its version defines ({@see extendedHeaderEnd()});
+	 * the padding after the frames, where it is not zeros; the ten bytes where an ID3v2.4
+	 * footer stands that do not repeat the header; the bytes between the ID3v2 tag and the
+	 * end of the chunk, or an ID3v1 tag in its last 128 bytes, and the fields of that tag by
+	 * {@see Id3v1Fields}.  An attached picture that opens as an image ({@see findPicture()})
+	 * is given as a part that no flag removes, with its bytes and where its parts lie; the
+	 * first {@see TImageFile::MaxFurtherCopies} pictures of a tag are opened, each let go
+	 * before the next, and the others are unread carriers.
+	 * @return array<int, array{0: int, 1: ?string, 2: int, 3: array{0: int, 1: int, 2?: string}, 4?: array{0: string, 1: int, 2: int, 3: int, 4: int}}>
 	 *   The parts that are not kept, as {@see findParts()} gives them: a frame by its place
 	 *   in the frames, or a run of bytes, as an offset and a length.  A run after the
 	 *   ID3v2 tag lies at an offset past the frames by its place in the chunk, with what
-	 *   it is blanked with.  A picture holds the image, where its description and the zero
+	 *   it is blanked with.  A picture holds its bytes, where its description and the zero
 	 *   that ends it lie, where the image begins in what the frame holds, and the length
 	 *   of the frame's header.
 	 */
 	protected function findId3Parts(): array
 	{
-		[$version, , $body, $start, $end] = (array) self::readId3($this->_data);
+		[$version, $flags, $body, $start, $end] = (array) self::readId3($this->_data);
 		$parts = [];
 		$length = strlen($body);
+		$defined = self::extendedHeaderEnd($version, $body, $start);
+		if (trim(substr($body, $defined, $start - $defined), "\0") !== '') {
+			$parts[] = [TPrivacyCategory::UnknownBlock, 'ID3 fields of unknown purpose', $start - $defined, [$defined, $start - $defined]];
+		}
 		$pictures = 0;
 		$held = 0;
 		$walk = self::walkId3Frames($version, $body, $start);
 		foreach ($walk as $at => [$id, $head, $size, $format]) {
 			$name = $version === 2 ? (self::Id3v22Frames[$id] ?? $id) : $id;
-			$payload = substr($body, $at + $head, $size);
-			// Compressed, encrypted, grouped or made safe from synchronization, a picture is
-			// not where its frame has it: any flag of how it is stored says so.
-			$picture = $name === 'APIC' && $format === 0 && $pictures++ < TImageFile::MaxFurtherCopies ? $this->findPicture($payload, $version === 2, $held) : null;
+			$payload = static::decodeFrame($version, $flags, $format, substr($body, $at + $head, $size));
+			// Compressed, encrypted or grouped, a picture is not where its frame has it.
+			$picture = $name === 'APIC' && $payload !== null && $pictures++ < TImageFile::MaxFurtherCopies ? $this->findPicture($at, $payload, $version === 2, $held) : null;
 			if ($picture !== null) {
 				$parts[] = [0, null, $head + $size, [$at, $head + $size], [...$picture, $head]];
 				continue;
 			}
-			$part = $this->classifyFrame($name, $format, $payload);
+			$part = $this->classifyFrame($name, $payload);
 			if ($part !== null) {
 				$parts[] = [$part[0], $part[1], $head + $size, [$at, $head + $size]];
 			}
@@ -1053,6 +1168,10 @@ class TWAVEMetadata extends TComponent
 		$at = $walk->getReturn();
 		if ($at < $length && trim(substr($body, $at), "\0") !== '') {
 			$parts[] = [TPrivacyCategory::UnknownBlock, 'ID3 fields of unknown purpose', $length - $at, [$at, $length - $at]];
+		}
+		// A footer repeats the header but for its first three bytes, and states nothing else.
+		if ($version === 4 && ($flags & 0x10) !== 0 && substr($this->_data, $end - 10, 10) !== '3DI' . substr($this->_data, 3, 7)) {
+			$parts[] = [TPrivacyCategory::UnknownBlock, 'ID3 fields of unknown purpose', 10, [$length + $end - 10, 10]];
 		}
 		$v1 = strlen($this->_data) - self::Id3v1Length;
 		$v1 = $v1 >= $end && substr($this->_data, $v1, 3) === 'TAG' ? $v1 : strlen($this->_data);
@@ -1070,14 +1189,108 @@ class TWAVEMetadata extends TComponent
 	}
 
 	/**
+	 * Says where the fields an extended header is defined to hold end.  In ID3v2.3 those
+	 * are its length, two bytes of flags and the size of the padding, and a checksum of
+	 * four bytes where the first flag says so.  In ID3v2.4 they are its length, the number
+	 * of bytes of flags, which is one, and that byte, then the data of each flag it sets,
+	 * a byte of length and as many bytes: none for an update, five for a checksum, one for
+	 * the restrictions.  A flag ID3v2.4 does not define, or a length the flag does not
+	 * have, is where what is defined ends.
+	 * @param int $version The version of ID3.
+	 * @param string $body The frames and padding, after the header of the tag.
+	 * @param int $start Where the frames begin: after the extended header, or zero.
+	 * @return int Where the defined fields end, at most where the frames begin.
+	 */
+	protected static function extendedHeaderEnd(int $version, string $body, int $start): int
+	{
+		if ($start === 0) {
+			return 0;
+		}
+		if ($version === 3) {
+			return min($start, (ord($body[4]) & 0x80) !== 0 ? 14 : 10);
+		}
+		$flags = ord($body[5]);
+		if (ord($body[4]) !== 1 || ($flags & 0x8F) !== 0) {
+			return min($start, 4);
+		}
+		$at = 6;
+		foreach ([0x40 => 0, 0x20 => 5, 0x10 => 1] as $flag => $size) {
+			if (($flags & $flag) !== 0) {
+				if (ord($body[$at] ?? "\xFF") !== $size) {
+					break;
+				}
+				$at += 1 + $size;
+			}
+		}
+		return min($start, $at);
+	}
+
+	/**
+	 * Gives what a frame holds as its layout has it.  Each frame of ID3v2.2 and ID3v2.3,
+	 * whose tag was made safe from synchronization as a whole and is given back by
+	 * {@see readId3()}, holds it as stored.  A frame of ID3v2.4 may state the length of
+	 * what it holds before it, and may be made safe from synchronization itself -- by its
+	 * own flag, or by the flag of the tag, which ID3v2.4 has stand for every frame -- and
+	 * is given back as it was.  A frame that says it is compressed, encrypted or grouped,
+	 * or one of a flag its version leaves undefined, does not hold its fields where its
+	 * layout has them.
+	 * @param int $version The version of ID3.
+	 * @param int $flags The flags of the tag.
+	 * @param int $format The second byte of the flags of the frame, which says how its
+	 *   bytes are stored.
+	 * @param string $payload The bytes the frame holds as stored.
+	 * @return ?string What it holds, or null where its fields are not where its layout has
+	 *   them, or the length it states is not that of what it holds.
+	 */
+	protected static function decodeFrame(int $version, int $flags, int $format, string $payload): ?string
+	{
+		if ($version < 4 || ($format & ~0x03) !== 0) {
+			return $format === 0 ? $payload : null;
+		}
+		$stated = null;
+		if (($format & 0x01) !== 0) {
+			$stated = self::readSyncSafe(str_pad(substr($payload, 0, 4), 4, "\x80"));
+			$payload = (string) substr($payload, 4);
+		}
+		if ((($format | $flags >> 6) & 0x02) !== 0) {
+			$payload = str_replace("\xFF\x00", "\xFF", $payload);
+		}
+		return ($format & 0x01) === 0 || $stated === strlen($payload) ? $payload : null;
+	}
+
+	/**
+	 * Stores what a frame is to hold in the form its frame says, as {@see decodeFrame()}
+	 * reads it: in ID3v2.4, made safe from synchronization where the frame or the tag
+	 * says so -- `FF` followed by a zero byte before a byte that would make it read as a
+	 * synchronization, a zero or one of `E0` and up, and at the end -- and after the length
+	 * of what it holds where the frame states one.
+	 * @param int $version The version of ID3.
+	 * @param int $flags The flags of the tag.
+	 * @param int $format The second byte of the flags of the frame.
+	 * @param string $payload What the frame is to hold.
+	 * @return string The bytes it stores.
+	 */
+	protected static function encodeFrame(int $version, int $flags, int $format, string $payload): string
+	{
+		if ($version < 4) {
+			return $payload;
+		}
+		$length = strlen($payload);
+		if ((($format | $flags >> 6) & 0x02) !== 0) {
+			$payload = (string) preg_replace('/\xFF(?=[\x00\xE0-\xFF]|\z)/', "\xFF\x00", $payload);
+		}
+		return ($format & 0x01) !== 0 ? self::writeSyncSafe($length) . $payload : $payload;
+	}
+
+	/**
 	 * Says what a frame of a tag is to a scrub.
 	 * @param string $id The four-character frame id, an ID3v2.2 one given as the id ID3v2.3 has for it.
-	 * @param int $format The second byte of its flags, which says how its bytes are stored.
-	 * @param string $payload The bytes it holds.
+	 * @param ?string $payload What it holds, as {@see decodeFrame()} gives it; null where its
+	 *   fields are not where its layout has them.
 	 * @return ?array{0: int, 1: ?string} The flags that remove it and the name it is
 	 *   reported under, or null for a frame that is kept.
 	 */
-	protected function classifyFrame(string $id, int $format, string $payload): ?array
+	protected function classifyFrame(string $id, ?string $payload): ?array
 	{
 		foreach (self::Id3PrivacyFrames as $category => $ids) {
 			if (in_array($id, $ids, true)) {
@@ -1088,14 +1301,55 @@ class TWAVEMetadata extends TComponent
 			return [TPrivacyCategory::UnknownBlock, 'ID3 fields of unknown purpose'];
 		}
 		$form = self::Id3KeptFrames[$id];
-		// Compressed, encrypted, grouped or made safe from synchronization, a frame's
-		// fields are not where its layout has them: any flag of how it is stored says so.
-		$name = $format !== 0 ? null : ($form === null ? static::readId3Layout($id, $payload) : (in_array($payload[0] ?? '', ["\0", "\3"], true) && preg_match($form, rtrim(substr($payload, 1), "\0")) === 1 ? '' : null));
+		$text = $payload === null || $form === null ? null : static::decodeId3Text($payload);
+		$name = match (true) {
+			$payload === null => null,
+			$form === null => static::readId3Layout($id, $payload),
+			default => $text !== null && preg_match($form, $text) === 1 ? '' : null,
+		};
 		return match (true) {
 			$name === null => [TPrivacyCategory::UnknownBlock, 'ID3 fields holding other than they are defined to'],
 			in_array(strtolower($name), static::Id3AdjustmentNames, true) => null,
 			default => [TPrivacyCategory::Description, null],
 		};
+	}
+
+	/**
+	 * Reads the text of a text frame of the ones that are kept, by the encoding its first
+	 * byte names: ISO-8859-1 and UTF-8 as they are, and UTF-16 -- with the mark of its byte
+	 * order first, or big-endian without one -- a character at a time.  The text such a
+	 * frame is held to is ASCII, so a character past ASCII in UTF-16 is text it is not held
+	 * to and is not read.  The zeros that end the text are left off.
+	 * @param string $payload What the frame holds.
+	 * @return ?string The text, or null where the encoding is none ID3 defines, or UTF-16
+	 *   with no mark of its order where it needs one, half a character, or a character past
+	 *   ASCII.
+	 */
+	protected static function decodeId3Text(string $payload): ?string
+	{
+		$encoding = ord($payload[0] ?? "\xFF");
+		$text = (string) substr($payload, 1);
+		if ($encoding === 0 || $encoding === 3) {
+			return rtrim($text, "\0");
+		}
+		$length = strlen($text);
+		if ($encoding > 3 || $length % 2 !== 0 || ($encoding === 1 && !in_array(substr($text, 0, 2), ["\xFF\xFE", "\xFE\xFF"], true))) {
+			return null;
+		}
+		$format = $encoding === 2 || str_starts_with($text, "\xFE\xFF") ? 'n*' : 'v*';
+		$read = '';
+		// Unpacked a few thousand characters at a time, never as a list of every one.
+		for ($at = 0; $at < $length; $at += 4096) {
+			foreach ((array) unpack($format, substr($text, $at, 4096)) as $unit) {
+				if ($unit !== 0xFEFF) {
+					if ($unit > 0x7F) {
+						return null;
+					}
+					$read .= chr($unit);
+				}
+			}
+		}
+		return rtrim($read, "\0");
 	}
 
 	/**
@@ -1128,8 +1382,9 @@ class TWAVEMetadata extends TComponent
 				return $at === $length ? substr($payload, 0, (int) $end) : null;
 			case 'EQU2':
 				// The method of interpolation, the identification, and points of a frequency
-				// and an adjustment, two bytes each.
-				$end = strpos($payload, "\0", 1);
+				// and an adjustment, two bytes each.  The zero that ends the identification is
+				// looked for after the method, where there is one.
+				$end = $length > 1 ? strpos($payload, "\0", 1) : false;
 				return $byte(0) <= 1 && $end !== false && ($length - $end - 1) % 4 === 0 ? substr($payload, 1, $end - 1) : null;
 			case 'RVAD':
 				// Which way each channel goes, the bits of each field, and two to twelve fields
@@ -1183,29 +1438,36 @@ class TWAVEMetadata extends TComponent
 	}
 
 	/**
-	 * Opens an attached picture: the frame holds its parts in their forms
-	 * ({@see readPictureLayout()}), and the picture is an image the library reads.
-	 * @param string $payload What the frame holds.
+	 * Finds an attached picture: the frame holds its parts in their forms
+	 * ({@see readPictureLayout()}), and the picture is an image the library reads.  Whether
+	 * it is one is found by opening it ({@see openPicture()}) once for the bytes the chunk
+	 * holds, what it holds unread is noted, and the image is let go: what cleans a picture
+	 * opens it again.
+	 * @param int $place Where the frame lies in the frames.
+	 * @param string $payload What the frame holds, as {@see decodeFrame()} gives it.
 	 * @param bool $short Whether it is an ID3v2.2 frame.
-	 * @param int $held The bytes of the pictures of the tag opened before it, by
+	 * @param int $held The bytes of the pictures of the tag found before it, by
 	 *   reference: what it adds, where it opens.
-	 * @return ?array{0: TImageFile, 1: int, 2: int, 3: int} The image, where the
+	 * @return ?array{0: string, 1: int, 2: int, 3: int} The bytes of the picture, where the
 	 *   description begins, where the zero that ends it lies, and where the image begins;
 	 *   null where it does not open.
 	 */
-	protected function findPicture(string $payload, bool $short, int &$held): ?array
+	protected function findPicture(int $place, string $payload, bool $short, int &$held): ?array
 	{
 		$layout = static::readPictureLayout($payload, $short);
 		if ($layout === null) {
 			return null;
 		}
 		$bytes = substr($payload, $layout[2]);
-		$picture = $this->openPicture($bytes, $held);
-		if ($picture === null) {
+		if (!array_key_exists($place, $this->_pictures)) {
+			$picture = $this->openPicture($bytes, $held);
+			$this->_pictures[$place] = $picture === null ? null : array_map($picture->getUnreadData(...), [TPrivacyCategory::TrailingData => TPrivacyCategory::TrailingData, TPrivacyCategory::UnreadCarrier => TPrivacyCategory::UnreadCarrier, TPrivacyCategory::UnknownBlock => TPrivacyCategory::UnknownBlock]);
+		}
+		if ($this->_pictures[$place] === null) {
 			return null;
 		}
 		$held += strlen($bytes);
-		return [$picture, ...$layout];
+		return [$bytes, ...$layout];
 	}
 
 	/**
@@ -1252,14 +1514,15 @@ class TWAVEMetadata extends TComponent
 	/**
 	 * Opens the bytes of an attached picture as the image they are, through the factory
 	 * of {@see ImageClass}, which tells the format from them.  The picture is held beside
-	 * the file it was read out of and the pictures of the tag opened before it, so it is
-	 * opened only where those together are within the
+	 * the file it was read out of and the bytes of the pictures of the tag found before
+	 * it, so it is opened only where those together are within the
 	 * {@see TImageFile::getMaxFileSize() file ceiling}; its own parts are counted against
-	 * its own allowance, as those of any image.  No image holds a WAVE file, so a picture
+	 * its own allowance, as those of any image, and it is the one picture open at a time:
+	 * each is let go before the next is opened.  No image holds a WAVE file, so a picture
 	 * holds no tag and nothing nests deeper: the carriers it holds are read to
 	 * {@see TImageFile::MaxCarrierDepth} from it, as in any image.
 	 * @param string $bytes The bytes of the picture.
-	 * @param int $beside The bytes of the pictures of the tag opened before it.
+	 * @param int $beside The bytes of the pictures of the tag found before it.
 	 * @return ?TImageFile The image, or null where the bytes are no image the library reads
 	 *   or are more than may be held.
 	 */
@@ -1282,6 +1545,8 @@ class TWAVEMetadata extends TComponent
 	 * text a person gives the picture, as the description of a comment is.  The MIME type
 	 * or format and the picture type say what the picture is, and stay.  Where no name is
 	 * given every picture is cleaned; where one is, the pictures that hold what it names.
+	 * Each picture is opened, cleaned, written and let go before the next is opened, and
+	 * its frame is written in the form it was stored in ({@see encodeFrame()}).
 	 * @param array<int, array> $parts The parts, as {@see findId3Parts()} gives them.
 	 * @param int $types The {@see TPrivacyCategory} flags.
 	 * @param ?string $name The name of the parts to remove, as {@see getPictureUnread()}
@@ -1297,20 +1562,30 @@ class TWAVEMetadata extends TComponent
 		$removed = 0;
 		$tag = null;
 		foreach ($parts as $place => $part) {
+			$picture = null;   // the picture before is let go before the next is opened
 			if (!isset($part[4]) || ($name !== null && !str_starts_with($name, $prefix))) {
 				continue;
 			}
-			[$picture, $text, $textEnd, $start, $head] = $part[4];
-			$count = $name === null || isset($picture->getUnreadData($types)[substr($name, strlen($prefix))]) ? $picture->clearPrivateData($types) : 0;
+			// A picture is opened to be cleaned of a kind only where it was found to hold it.
+			$inner = $name === null ? null : substr($name, strlen($prefix));
+			$holds = $inner === null || array_filter($this->_pictures[$part[3][0]] ?? [], static fn (array $found, int $flag): bool => ($flag & $types) !== 0 && isset($found[$inner]), ARRAY_FILTER_USE_BOTH) !== [];
+			$picture = $holds ? $this->openPicture($part[4][0], 0) : null;
+			if ($picture === null) {
+				continue;
+			}
+			[, $text, $textEnd, $start, $head] = $part[4];
+			$count = $picture->clearPrivateData($types);
 			$blank = $name === null && ($types & TPrivacyCategory::Description) !== 0 && $textEnd > $text;
 			if ($count === 0 && !$blank) {
 				continue;
 			}
 			$tag ??= (array) self::readId3($this->_data);
 			$frame = substr($tag[2], $part[3][0], $part[3][1]);
-			$payload = substr($frame, $head);
+			$format = $tag[0] === 2 ? 0 : ord($frame[9]);
+			$payload = (string) static::decodeFrame($tag[0], $tag[1], $format, substr($frame, $head));
 			$from = $blank ? $textEnd : $text;
 			$payload = substr($payload, 0, $text) . substr($payload, $from, $start - $from) . ($count > 0 ? $picture->toBinary() : substr($payload, $start));
+			$payload = static::encodeFrame($tag[0], $tag[1], $format, $payload);
 			$frames[$place] = static::writeFrameHeader($tag[0], substr($frame, 0, $head), strlen($payload)) . $payload;
 			$removed += $count + (int) $blank;
 		}
@@ -1343,11 +1618,15 @@ class TWAVEMetadata extends TComponent
 	 * pictures written anew.  The frames that stay keep their bytes; the tag keeps its
 	 * length with the zeros ID3 gives a tag as padding, but for an ID3v2.4 tag with a
 	 * footer, which is not to have padding and is written as long as what it holds, and a
-	 * tag whose pictures were left longer, which grows by that much.  An extended header
-	 * is not written, since what it states -- a checksum of the frames, the padding -- no
-	 * longer holds; nor is an ID3v2.2 or ID3v2.3 tag made safe from synchronization again,
-	 * and its flags say so.  What follows the tag in the chunk keeps its place and length,
-	 * the parts of it that are cut blanked where they lie.
+	 * tag whose pictures were left longer, which grows by that much.  What follows the last
+	 * frame and is no frame, where it stays, is written after the padding, at the end of
+	 * the tag where it was: written before it, a frame it begins and that ran past the tag
+	 * would be made whole by the zeros, and read as one.  An extended header is not
+	 * written, since what it states -- a checksum of the frames, the padding -- no longer
+	 * holds; nor is an ID3v2.2 or ID3v2.3 tag made safe from synchronization again, and its
+	 * flags say so, while an ID3v2.4 tag keeps its frames in the form they were stored in.
+	 * A footer is written as the header it repeats.  What follows the tag in the chunk
+	 * keeps its place and length, the parts of it that are cut blanked where they lie.
 	 * @param array<int, array> $parts The parts that are not kept, as {@see findId3Parts()} gives them.
 	 * @param array<int, array> $cut The ones of those that are cut, by the same places.
 	 * @param array<int, string> $frames The frames written anew, by the same places.
@@ -1358,14 +1637,26 @@ class TWAVEMetadata extends TComponent
 	{
 		[$version, $flags, $body, $start, $end] = (array) self::readId3($this->_data);
 		$length = strlen($body);
+		$walk = self::walkId3Frames($version, $body, $start);
+		while ($walk->valid()) {
+			$walk->next();
+		}
+		$last = $walk->getReturn();   // where the frames end, and what is no frame begins
+		$tail = substr($body, $last);
 		$kept = '';
 		$at = $start;
 		$after = substr($this->_data, $end);
 		foreach ($parts as $place => [, , $size, $where]) {
 			if ($where[0] >= $length) {
-				if (isset($cut[$place])) {
+				// After the tag; ten bytes before it are the footer, which is written anew.
+				if ($where[0] - $length >= $end && isset($cut[$place])) {
 					$after = substr_replace($after, str_repeat($where[2] ?? "\0", $size), $where[0] - $length - $end, $size);
 				}
+				continue;
+			}
+			if ($where[0] < $start || $where[0] >= $last) {
+				// In the extended header, which is not written, or what is no frame.
+				$tail = $where[0] >= $last && isset($cut[$place]) ? '' : $tail;
 				continue;
 			}
 			$kept .= substr($body, $at, $where[0] - $at) . ($frames[$place] ?? (isset($cut[$place]) ? '' : substr($body, $where[0], $size)));
@@ -1374,14 +1665,14 @@ class TWAVEMetadata extends TComponent
 		if ($version === 1) {
 			return $after;
 		}
-		$kept .= substr($body, $at);
+		$kept .= substr($body, $at, $last - $at);
 		$flags &= $version === 4 ? 0xBF : 0x3F;
 		$footer = $version === 4 && ($flags & 0x10) !== 0;
-		$size = $footer ? strlen($kept) : max($end - 10, strlen($kept));
+		$size = $footer ? strlen($kept . $tail) : max($end - 10, strlen($kept . $tail));
 		if ($size > static::MaxTagSize) {
 			throw new TIOException('wavemetadata_id3_tag_too_long', $size, static::MaxTagSize);
 		}
-		$kept = str_pad($kept, $size, "\0");
+		$kept = str_pad($kept, $size - strlen($tail), "\0") . $tail;
 		$header = chr($version) . $this->_data[4] . chr($flags) . self::writeSyncSafe($size);
 		return 'ID3' . $header . $kept . ($footer ? '3DI' . $header : '') . $after;
 	}

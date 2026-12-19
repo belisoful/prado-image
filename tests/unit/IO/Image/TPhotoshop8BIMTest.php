@@ -1,6 +1,10 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
+use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\TPhotoshop8BIM;
+use Prado\IO\Image\TPhotoshopIRB;
+use Prado\IO\Image\TPhotoshopResource;
 
 class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 {
@@ -87,13 +91,30 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		self::assertEquals("Photoshop 3.0\08BIM\x04\x04\0\0\0\0\0\0", TPhotoshop8BIM::iptcEncode($data));
 
 		$data = 'X';
-		self::assertEquals("Photoshop 3.0\08BIM\x04\x04A\0\0\0\0\1X", TPhotoshop8BIM::iptcEncode($data, 'A'));
+		self::assertEquals("Photoshop 3.0\08BIM\x04\x04\x01A\0\0\0\1X", TPhotoshop8BIM::iptcEncode($data, 'A'));
 
 		$data = 'XY';
-		self::assertEquals("Photoshop 3.0\08BIM\x04\x04AB\0\0\0\0\0\2XY", TPhotoshop8BIM::iptcEncode($data, 'AB'));
+		self::assertEquals("Photoshop 3.0\08BIM\x04\x04\x02AB\0\0\0\0\2XY", TPhotoshop8BIM::iptcEncode($data, 'AB'));
 
 		$data = 'XYZ';
-		self::assertEquals("Photoshop 3.0\08BIM\x04\x04ABC\0\0\0\0\3XYZ", TPhotoshop8BIM::iptcEncode($data, 'ABC'));
+		self::assertEquals("Photoshop 3.0\08BIM\x04\x04\x03ABC\0\0\0\3XYZ", TPhotoshop8BIM::iptcEncode($data, 'ABC'));
+	}
+
+	public function testANamedIptcBlockIsOneThePhotoshopReaderReads()
+	{
+		// The name of a resource is a Pascal string: written ended by a zero, no reader
+		// found the payload after a name, and the block read as none.
+		$datasets = "\x1C\x02\x5A\x00\x04Oslo";
+		$block = TPhotoshop8BIM::iptcEncode($datasets, 'caption');
+		$irb = TPhotoshopIRB::parse($block);
+		self::assertSame(['caption', 'Oslo'], [$irb->getResource(TPhotoshopResource::IptcNaa)->getName(), $irb->getIPTC()[TIPTCTags::City]]);
+		self::assertSame($irb->toBinary(), substr($block, strlen(TPhotoshopIRB::Signature)) . "\0", 'as the block writes it, but for the pad byte after the data');
+		self::assertSame(strlen($datasets), TPhotoshop8BIM::iptcDecode($block));
+		self::assertSame($datasets, $block);
+
+		// A name longer than its length byte can state is refused.
+		$this->expectException(TInvalidDataValueException::class);
+		TPhotoshop8BIM::iptcHeader(4, str_repeat('n', 256));
 	}
 
 	public function testIPTCDecode_String()
@@ -119,27 +140,27 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		self::assertEquals(0, TPhotoshop8BIM::iptcDecode($data));
 		self::assertEquals('', $data);
 
-		$data = "Photoshop 3.0\08BIM\x04\x04A\0\0\0\0\1X";
+		$data = "Photoshop 3.0\08BIM\x04\x04\x01A\0\0\0\1X";
 		self::assertEquals(1, TPhotoshop8BIM::iptcDecode($data));
 		self::assertEquals('X', $data);
 
-		$data = "Photoshop 3.0\08BIM\x04\x04AB\0\0\0\0\0\2XY";
+		$data = "Photoshop 3.0\08BIM\x04\x04\x02AB\0\0\0\0\2XY";
 		self::assertEquals(2, TPhotoshop8BIM::iptcDecode($data));
 		self::assertEquals('XY', $data);
 
-		$data = "Photoshop 3.0\08BIM\x04\x04ABC\0\0\0\0\3XYZ";
+		$data = "Photoshop 3.0\08BIM\x04\x04\x03ABC\0\0\0\3XYZ";
 		self::assertEquals(3, TPhotoshop8BIM::iptcDecode($data));
 		self::assertEquals('XYZ', $data);
 	}
 
 	public function testIPTCDecode_StringUnterminatedName()
 	{
-		// The resource name is never terminated.
-		$data = "Photoshop 3.0\08BIM\x04\x04" . str_repeat('N', 300);
+		// The resource name is a Pascal string, and this one runs past the block.
+		$data = "Photoshop 3.0\08BIM\x04\x04\xFF" . str_repeat('N', 200);
 		self::assertFalse(TPhotoshop8BIM::iptcDecode($data));
 
-		// The name terminates, but only past the 256-byte name limit.
-		$data = "Photoshop 3.0\08BIM\x04\x04" . str_repeat('N', 300) . "\0\0\0\0\0";
+		// The block ends where the length of the name would be.
+		$data = "Photoshop 3.0\08BIM\x04\x04";
 		self::assertFalse(TPhotoshop8BIM::iptcDecode($data));
 	}
 
@@ -188,12 +209,12 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		self::assertEquals(0, TPhotoshop8BIM::iptcDecode($mem));
 		self::assertEquals(26, ftell($mem));
 
-		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04A\0\0\0\0\1X");
+		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04\x01A\0\0\0\1X");
 		self::assertEquals(1, $size = TPhotoshop8BIM::iptcDecode($mem));
 		self::assertEquals(26, ftell($mem));
 		self::assertEquals('X', fread($mem, $size));
 
-		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04AB\0\0\0\0\0\2XY");
+		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04\x02AB\0\0\0\0\2XY");
 		self::assertEquals(2, $size = TPhotoshop8BIM::iptcDecode($mem));
 		self::assertEquals(28, ftell($mem));
 		self::assertEquals('XY', fread($mem, $size));
@@ -203,7 +224,7 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		self::assertEquals(26, ftell($mem));
 		self::assertEquals('XYZ', fread($mem, $size));
 
-		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04ABC\0\0\0\0\3XYZ");
+		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04\x03ABC\0\0\0\3XYZ");
 		self::assertEquals(3, $size = TPhotoshop8BIM::iptcDecode($mem));
 		self::assertEquals(28, ftell($mem));
 		self::assertEquals('XYZ', fread($mem, $size));
@@ -217,7 +238,7 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 		// wrapper: a header read in one call was a byte of it, and no header.
 		stream_wrapper_register('onebyte', TOneByteWrapper::class);
 		try {
-			TOneByteWrapper::$data = "Photoshop 3.0\08BIM\x04\x04AB\0\0\0\0\0\2XY";
+			TOneByteWrapper::$data = "Photoshop 3.0\08BIM\x04\x04\x02AB\0\0\0\0\2XY";
 			$handle = fopen('onebyte://block', 'rb');
 			self::assertTrue(TPhotoshop8BIM::isPhotoshop($handle));
 			self::assertSame(0, ftell($handle));
@@ -233,8 +254,13 @@ class TPhotoshop8BIMTest extends PHPUnit\Framework\TestCase
 	{
 		$mem = fopen('php://memory', 'w+b');
 
-		// A resource name running past the 256-byte limit leaves the stream where it was.
-		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04" . str_repeat('N', 300) . "\0\0\0\0\0");
+		// A resource name running past the bytes there are leaves the stream where it was.
+		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04\xFF" . str_repeat('N', 200));
+		self::assertFalse(TPhotoshop8BIM::iptcDecode($mem));
+		self::assertEquals(0, ftell($mem));
+
+		// The block ends where the length of the name would be.
+		self::putDataInStream($mem, "Photoshop 3.0\08BIM\x04\x04");
 		self::assertFalse(TPhotoshop8BIM::iptcDecode($mem));
 		self::assertEquals(0, ftell($mem));
 

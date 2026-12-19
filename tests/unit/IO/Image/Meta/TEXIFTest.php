@@ -585,11 +585,12 @@ class TEXIFTest extends PHPUnit\Framework\TestCase
 			. pack('V', 0) . pack('VV', 58, 70) . 'STRIP-ONE!!!STRIP-TWO!!!';
 
 		// In a block inside another format they were never carried: they are bytes no
-		// field owns, and reported.  The field is left out with them, where it used to
-		// be written naming a place in the new layout that holds something else.
+		// field owns, and reported, and strips in the first directory of a block are no
+		// picture's.  The field is left out with them, where it used to be written naming
+		// a place in the new layout that holds something else.
 		$block = TEXIF::fromSegment(TEXIF::ExifSignature . $tiff);
 		self::assertCount(1, $block->getTiff()->getUnplacedBlocks());
-		self::assertSame(['bytes no field owns'], array_keys($block->getUnreadData()));
+		self::assertSame(['fields of unknown purpose', 'bytes no field owns'], array_keys($block->getUnreadData()));
 		$round = TEXIF::fromSegment($block->toBinary());
 		self::assertSame([256], array_keys($round->getIfd0()->getTags()));
 		self::assertSame([], $round->getTiff()->getWarnings());
@@ -620,5 +621,25 @@ class TEXIFTest extends PHPUnit\Framework\TestCase
 			}
 		}
 		self::assertSame([256, 273, 279], array_keys($file->getIfd0()->getTags()));
+	}
+
+	public function testTheAccessorsGiveADirectoryAnotherFieldHolds()
+	{
+		// Where the Exif and GPS pointers of the first directory named directories read
+		// under other fields first, the accessors gave none, and a value set by name made a
+		// second directory, written beside the first.
+		$bytes = ContainerFixtures::tiff([
+			'P' => ['ifd', [[256, 4, pack('V', 1)], [330, 4, ['@', 'D']], [34665, 4, ['@', 'E']], [34853, 4, ['@', 'G']]]],
+			'D' => ['ifd', [[256, 4, pack('V', 1)], [34665, 4, ['@', 'E']]]],
+			'E' => ['ifd', [[36867, 2, "2020:01:02 03:04:05\0"], [40965, 4, ['@', 'G']]]],
+			'G' => ['ifd', [[1, 2, "N\0"]]],
+		]);
+		$exif = TEXIF::fromTiffString($bytes);
+		$held = $exif->getIfd0()->getTag(330)->getSubIfd()->getTag(34665)->getSubIfd();
+		self::assertSame([true, true, ['2020:01:02 03:04:05', 'N']], [$exif->getExifIfd() === $held, $exif->getGpsIfd() === $held->getTag(40965)->getSubIfd(), [$exif->getValueByName('DateTimeOriginal'), $exif->getValueByName('GPSLatitudeRef')]]);
+		$exif->setValueByName('DateTimeOriginal', '2022:02:02 02:02:02');
+		$exif->setValueByName('GPSLatitudeRef', 'S');
+		$again = TEXIF::fromTiffString($exif->getTiff()->toBinary());
+		self::assertSame([4, ['2022:02:02 02:02:02', 'S'], '2022:02:02 02:02:02'], [count($again->getTiff()->getAllIfds()), [$again->getValueByName('DateTimeOriginal'), $again->getValueByName('GPSLatitudeRef')], $again->getIfd0()->getTag(330)->getSubIfd()->getTag(34665)->getSubIfd()->getTagValue(36867)]);
 	}
 }

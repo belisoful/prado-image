@@ -18,6 +18,7 @@ use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TEXIFTags;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TJFXX;
+use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\Makernote\TCanonMakernote;
 use Prado\IO\Image\Meta\Makernote\TKonicaMinoltaMakernote;
 use Prado\IO\Image\Meta\Makernote\TMakernote;
@@ -1050,6 +1051,162 @@ class THostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertLessThan(3 * strlen($file), $peak);
 	}
 
+	public function testFragmentsAreSortedByTheirNumbersWhateverTheNumbersAre()
+	{
+		// The fragments of a JUMBF box and the parts of an extended packet are put in the
+		// order of the numbers the file gives them, and a number taken twice is found:
+		// numbered far apart, out of the order of the file, or twice, they read as they say.
+		$count = 48;
+		$jumbf = function (array $numbers): TJPEG {
+			// One box of as many boxes as fragments, the fragment numbered n holding the box
+			// that is n-th in the sequence, whatever its place in the file.
+			$order = $numbers;
+			sort($order);
+			$length = 8 + 12 * count($numbers);
+			$segments = '';
+			foreach ($numbers as $number) {
+				$segments .= "\xFF\xEB" . pack('n', 2 + 16 + 12) . 'JP' . pack('nN', 1, $number) . pack('N', $length) . 'jumb' . pack('N', 12) . 'free' . pack('N', (int) array_search($number, $order, true));
+			}
+			return TJPEG::fromString($this->jpeg($segments));
+		};
+		$box = static fn (TJPEG $jpeg): array => array_map(static fn (TJUMBFBox $box): string => bin2hex($box->toBinary()), $jpeg->getJumbfBoxes());
+		$inOrder = $box($jumbf(range(0, $count - 1)));
+		self::assertCount(1, $inOrder);
+		$far = range(0, 65536 * ($count - 1), 65536);
+		$read = [
+			'numbered far apart' => $box($jumbf($far)),
+			'out of the order of the file' => $box($jumbf(array_reverse($far))),
+			'a number twice' => $box($jumbf([...range(0, $count - 2), 7])),
+		];
+		self::assertSame(['numbered far apart' => $inOrder, 'out of the order of the file' => $inOrder, 'a number twice' => []], $read);
+
+		// Boxes of other types, numbered so that the keys of their types share a slot of
+		// PHP's hash table (DJBX33A), are each read, in the order of the file.
+		$names = [];
+		$segments = '';
+		for ($i = 0; count($names) < $count; $i++) {
+			$type = chr(97 + $i % 26) . chr(97 + intdiv($i, 26) % 26) . 'zz';
+			$hash = 5381;
+			foreach (str_split($type) as $character) {
+				$hash = ($hash * 33 + ord($character)) & 0xFFFFFFFF;
+			}
+			$need = (0x1234 - ($hash * 1089)) & 0xFFFF;
+			if ($need > 33 * 255 + 32) {
+				continue;
+			}
+			$high = min(255, intdiv($need, 33));
+			$segments .= "\xFF\xEB" . pack('n', 18) . 'JP' . chr($high) . chr($need - 33 * $high) . pack('N', 1) . pack('N', 8) . $type;
+			$names[] = $type;
+		}
+		$types = array_map(static fn (TJUMBFBox $box): string => $box->getType(), TJPEG::fromString($this->jpeg($segments))->getJumbfBoxes());
+		self::assertSame($names, $types);
+
+		// The parts of an extended packet, out of order and with a second part at one
+		// offset after the first, are the packet; parts numbered past its length are not.
+		$packet = TXMP::blank();
+		$packet->setProperty(TXMP::NS_DC, 'source', str_repeat('extended ', 200));
+		$text = $packet->toPacketText(false);
+		$digest = strtoupper(md5($text));
+		$main = TXMP::blank();
+		$main->setProperty(TXMP::NS_NOTE, 'HasExtendedXMP', $digest);
+		$extended = function (array $parts, int $total) use ($main, $digest): TJPEG {
+			$payload = TJPEG::XMP_IDENTIFIER . $main->toPacketText(false);
+			$segments = "\xFF\xE1" . pack('n', 2 + strlen($payload)) . $payload;
+			foreach ($parts as [$offset, $bytes]) {
+				$payload = TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('NN', $total, $offset) . $bytes;
+				$segments .= "\xFF\xE1" . pack('n', 2 + strlen($payload)) . $payload;
+			}
+			return TJPEG::fromString($this->jpeg($segments));
+		};
+		$parts = array_map(static fn (int $offset): array => [$offset, substr($text, $offset, 40)], range(0, strlen($text) - 1, 40));
+		$source = static fn (TJPEG $jpeg): mixed => $jpeg->getXMP()?->getProperty(TXMP::NS_DC, 'source');
+		$read = [
+			'in order' => $source($extended($parts, strlen($text))),
+			'out of order, an offset twice' => $source($extended([...array_reverse($parts), [40, str_repeat('x', 40)]], strlen($text))),
+			'numbered far apart' => $source($extended(array_map(static fn (int $at): array => [$at * 65536, 'x'], range(0, $count - 1)), 1)),
+		];
+		self::assertSame(['in order' => str_repeat('extended ', 200), 'out of order, an offset twice' => str_repeat('extended ', 200), 'numbered far apart' => null], $read);
+	}
+
+	public function testWhatTheFileNumbersIsSortedAsAList()
+	{
+		// Kept in tables keyed by the numbers the file gives them, and boxes by a key made
+		// of their type, fragments whose numbers or names all fall to one slot of PHP's hash
+		// table cost the square of their count to store: 26,000 segments took a second and
+		// a half to open.  What the file numbers is sorted as a list, and the list is what
+		// the boxes and the packet are read from.
+		$jumbf = '';
+		foreach ([65536 * 2, 0, 65536] as $number) {
+			$jumbf .= "\xFF\xEB" . pack('n', 18) . 'JP' . pack('nN', 1, $number) . pack('N', 8) . 'jumb';
+		}
+		$packet = TXMP::blank();
+		$packet->setProperty(TXMP::NS_DC, 'source', 'extended');
+		$text = $packet->toPacketText(false);
+		$digest = strtoupper(md5($text));
+		$main = TXMP::blank();
+		$main->setProperty(TXMP::NS_NOTE, 'HasExtendedXMP', $digest);
+		$payload = TJPEG::XMP_IDENTIFIER . $main->toPacketText(false);
+		$extended = "\xFF\xE1" . pack('n', 2 + strlen($payload)) . $payload;
+		foreach ([[40, substr($text, 40)], [0, substr($text, 0, 40)]] as [$offset, $part]) {
+			$payload = TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('NN', strlen($text), $offset) . $part;
+			$extended .= "\xFF\xE1" . pack('n', 2 + strlen($payload)) . $payload;
+		}
+		$file = $this->jpeg($jumbf . $extended);
+		TSortingJpeg::$sorted = [];
+		$sorting = TSortingJpeg::fromString($file);
+		$plain = TJPEG::fromString($file);
+		$read = static fn (TJPEG $jpeg): array => [
+			array_map(static fn (TJUMBFBox $box): string => bin2hex($box->toBinary()), $jpeg->getJumbfBoxes()),
+			$jpeg->getXMP()?->getProperty(TXMP::NS_DC, 'source'),
+		];
+		self::assertSame([[bin2hex(pack('N', 8) . 'jumb')], 'extended'], $read($plain));
+		self::assertSame($read($plain), $read($sorting));
+		self::assertSame(['finalizeJumbf' => [3, true], 'mergeExtendedXmp' => [2, true]], TSortingJpeg::$sorted);
+	}
+
+	public function testTheSegmentsOfACarrierAreComparedWithWhereItWasReadOnce()
+	{
+		// Every segment of a carrier compared the carrier's places in the list with those it
+		// was read from, so a carrier of n segments cost n times n: 55,000 Photoshop
+		// segments, a megabyte, took a minute to open.  The places of each carrier are
+		// compared once a list, however many segments it has.
+		$segment = static fn (int $marker, string $payload): string => "\xFF" . chr($marker) . pack('n', 2 + strlen($payload)) . $payload;
+		$files = [
+			'Photoshop segments' => static fn (int $at): string => $segment(0xED, "Photoshop 3.0\0" . ($at === 0 ? '8BIM' : 'x')),
+			'JUMBF segments' => static fn (int $at): string => $segment(0xEB, 'JP' . pack('nN', 1, $at + 1)),
+		];
+		$found = [];
+		foreach ($files as $what => $one) {
+			$file = $this->jpeg($segment(0xFE, 'a comment') . implode('', array_map($one, range(0, 199))));
+			TPlaceComparingJpeg::$compared = 0;
+			$jpeg = TPlaceComparingJpeg::fromString($file);
+			$jpeg->replaceSegments($jpeg->getSegments());
+			$jpeg->clearPrivateData(TPrivacyCategory::Description);
+			$found[$what] = TPlaceComparingJpeg::$compared <= 8;
+		}
+		self::assertSame(['Photoshop segments' => true, 'JUMBF segments' => true], $found);
+	}
+
+	public function testTheFurtherImagesAreReadOnceHoweverManyRemovalsAScrubMakes()
+	{
+		// Every removal from the first image changes its segments, and each change had the
+		// further images read again to see that they still were images: a file of three
+		// images and a dozen findings took most of a minute.  They are read again only when
+		// the bytes they lie in change.
+		$further = $this->jpeg("\xFF\xFE" . pack('n', 9) . 'comment');
+		$segment = static fn (int $marker, string $payload): string => "\xFF" . chr($marker) . pack('n', 2 + strlen($payload)) . $payload;
+		$jfif = $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0x");
+		$findings = 'stray' . $segment(0xF5, 'x') . $segment(0xE5, 'x') . $segment(0xDC, 'xx') . $segment(0xDD, "\0\0x") . $segment(0xDB, "\x0F" . str_repeat('t', 64))
+			. $jfif . $jfif . $segment(0xEC, 'Type=x') . $segment(0xE1, TJPEG::XMP_EXTENSION_IDENTIFIER . 'x');
+		$index = static fn (string $table): string => "MPF\0II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvV', 0xB000, 7, 4) . '0100' . pack('vvVV', 0xB001, 4, 1, 2) . pack('vvVV', 0xB002, 7, 32, 50) . pack('V', 0) . $table;
+		$app2 = static fn (string $table): string => "\xFF\xE2" . pack('n', 2 + strlen($index($table))) . $index($table);
+		$first = strlen($this->jpeg($app2(str_repeat("\0", 32)) . $findings));
+		$file = $this->jpeg($app2(pack('V3v2', 0x20030000, $first, 0, 0, 0) . pack('V3v2', 0x020002, strlen($further), $first - 10, 0, 0)) . $findings) . $further;
+		$jpeg = TCountingJpeg::fromString($file);
+		self::assertSame([10, 3], [$jpeg->clearPrivateData(), $jpeg->reads]);
+	}
+
 	// ---- reads are bounded by what the stream holds -----------------------------------
 
 	public function testAThumbnailThatClaimsTwoGigabytesIsNoThumbnail()
@@ -1665,6 +1822,50 @@ class TCountingXMP extends TXMP
 	{
 		$this->walks++;
 		return parent::getDescriptions();
+	}
+}
+
+/** Counts the further images of a Multi-Picture file it reads. */
+class TSortingJpeg extends TJPEG
+{
+	/** @var array<string, array{0: int, 1: bool}> For each caller, how many it sorted and whether they were a list. */
+	public static array $sorted = [];
+
+	protected static function sortList(array $list, int $flags = SORT_REGULAR): array
+	{
+		self::$sorted[debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 2)[1]['function']] = [count($list), array_is_list($list)];
+		return parent::sortList($list, $flags);
+	}
+}
+
+/** A JPEG that counts how often a carrier's places are compared with where it was read. */
+class TPlaceComparingJpeg extends TJPEG
+{
+	/** @var int How many times. */
+	public static int $compared = 0;
+
+	protected static function samePlaces(array $now, array $was): bool
+	{
+		self::$compared++;
+		return parent::samePlaces($now, $was);
+	}
+
+	/** @param array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> $segments The segments. */
+	public function replaceSegments(array $segments): void
+	{
+		$this->setSegmentsDirect($segments);
+	}
+}
+
+class TCountingJpeg extends TJPEG
+{
+	/** @var int The images read. */
+	public int $reads = 0;
+
+	protected function readMultiPictureImage(int $start, int $length): static
+	{
+		$this->reads++;
+		return parent::readMultiPictureImage($start, $length);
 	}
 }
 

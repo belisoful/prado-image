@@ -138,9 +138,10 @@ class TPrivacyScrubTest extends PHPUnit\Framework\TestCase
 		foreach (['Author' => TPrivacyCategory::Author, 'Identity' => TPrivacyCategory::Identity, 'All' => TPrivacyCategory::All] as $name => $types) {
 			$xmp = $this->faceRegionXmp();
 			self::assertStringContainsString('FaceSecretName', $xmp->toPacketText());
-			// A scrub of everything also counts the three namespaces only the regions used,
-			// which are declared for nothing once the regions have gone.
-			self::assertSame($name === 'All' ? 5 : 2, $xmp->clearPrivateData($types), "$name removes both region sets");
+			// A scrub of everything also counts the two namespaces only the regions used that
+			// are no standard's, declared for nothing once the regions have gone; a standard
+			// one declared under its own prefix (mwg-rs, stArea, MP) is not counted.
+			self::assertSame($name === 'All' ? 4 : 2, $xmp->clearPrivateData($types), "$name removes both region sets");
 			$packet = $xmp->toPacketText();
 			self::assertStringNotContainsString('FaceSecretName', $packet, "$name removes the MWG face name");
 			self::assertStringNotContainsString('FaceSecretPerson', $packet, "$name removes the Microsoft person name");

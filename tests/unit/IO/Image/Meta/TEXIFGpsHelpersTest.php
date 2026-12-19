@@ -39,6 +39,17 @@ class TEXIFGpsHelpersTest extends PHPUnit\Framework\TestCase
 		self::assertStringContainsString('33° 52\'', $exif->getTextByName('GPSLatitude'));
 	}
 
+	public function testACoordinateWhoseSecondsRoundUpCarriesIntoItsMinutes()
+	{
+		// 10.1 degrees is 5 minutes and 59.99999... seconds, which rounded to the place the
+		// field keeps was written as 60 seconds: [10, 5, 60], a value no reader takes.
+		$exif = new TEXIF();
+		$exif->setLatitude(10.1);
+		$exif->setLongitude(-0.99999999);
+		self::assertSame([[[10, 1], [6, 1], [0, 10000]], [[1, 1], [0, 1], [0, 10000]]], [$exif->getGpsIfd()->getTag(2)->getValues(), $exif->getGpsIfd()->getTag(4)->getValues()]);
+		self::assertEqualsWithDelta(10.1, $exif->getLatitude(), 1e-9);
+	}
+
 	public function testAltitudeAboveAndBelowSeaLevel()
 	{
 		$exif = new TEXIF();

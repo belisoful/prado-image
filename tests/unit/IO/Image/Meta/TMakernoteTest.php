@@ -109,13 +109,16 @@ class TMakernoteTest extends PHPUnit\Framework\TestCase
 	 * own, and the camera information it points at -- where the first directory of the
 	 * file, the note's and the camera information's hold one, one and two fields of forty
 	 * rationals, all of them the same forty.
-	 * @param bool $relative Whether the note holds everything its directories name, with
-	 *   its offsets measured from its own start: how a note is read where the bytes
-	 *   around it are not held.  Otherwise they are measured from the start of the file.
+	 * @param bool $relative Whether the offsets of the note are measured from its own
+	 *   start: how a note handed over alone is read.  Otherwise they are measured from the
+	 *   start of the file, as a Ricoh note's are.
+	 * @param bool $holdsAll Whether the note holds everything its directories name: what
+	 *   is read of a note where the bytes around it are not held.  Default as $relative.
 	 * @return array{0: string, 1: string} The file, and the note with everything it names.
 	 */
-	private function ricohFile(bool $relative): array
+	private function ricohFile(bool $relative, ?bool $holdsAll = null): array
 	{
+		$holdsAll ??= $relative;
 		$count = 32;
 		$makeAt = 8 + 2 + 12 * 3 + 4;
 		$exifAt = $makeAt + 6;
@@ -126,7 +129,7 @@ class TMakernoteTest extends PHPUnit\Framework\TestCase
 		$base = $relative ? 0 : $noteAt;
 		$first = pack('n', 3) . pack('nnNN', 271, TTIFFDataType::Ascii, 6, $makeAt) . pack('nnNN', 34665, TTIFFDataType::ULong, 1, $exifAt)
 			. pack('nnNN', 50000, TTIFFDataType::URational, $count, $noteAt + $headLength + $blockHead) . pack('N', 0);
-		$exif = pack('n', 1) . pack('nnNN', TEXIF::MakerNoteTag, TTIFFDataType::Undefined, $relative ? $headLength + $blockLength : $headLength, $noteAt) . pack('N', 0);
+		$exif = pack('n', 1) . pack('nnNN', TEXIF::MakerNoteTag, TTIFFDataType::Undefined, $holdsAll ? $headLength + $blockLength : $headLength, $noteAt) . pack('N', 0);
 		$note = "RICOH\0\0\0" . pack('n', 2) . pack('nnNN', 1, TTIFFDataType::URational, $count, $base + $headLength + $blockHead)
 			. pack('nnNN', 0x2001, TTIFFDataType::Undefined, $blockLength, $base + $headLength) . pack('N', 0);
 		$block = "[Ricoh Camera Info]\0" . pack('n', 2) . str_repeat(pack('nnNN', 1, TTIFFDataType::URational, $count, $blockHead), 2);
@@ -144,7 +147,7 @@ class TMakernoteTest extends PHPUnit\Framework\TestCase
 		// the file's eleven parts, then the note's seven, then the twelve under it.
 		$blocks = [
 			'read whole' => TEXIF::fromTiffString($this->ricohFile(false)[0]),
-			'scanned' => TEXIF::scanStream(TestIOHelper::dataResource($this->ricohFile(true)[0])),
+			'scanned' => TEXIF::scanStream(TestIOHelper::dataResource($this->ricohFile(false, true)[0])),
 		];
 		$found = [];
 		$warnings = [];

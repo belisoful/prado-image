@@ -171,4 +171,51 @@ class TXMPTest extends PHPUnit\Framework\TestCase
 		self::assertNotFalse($round);
 		self::assertSame('value', $round->getProperty('http://example.com/ns/', 'name'));
 	}
+
+	public function testMarkupAMergeLosesIsCountedAndAPropertyIsNot()
+	{
+		// What a packet loses when its properties are taken into another: markup that is
+		// no property outside a description that holds one, and a namespace nothing uses.
+		// A property is no such thing, known to this library or not, nor markup a
+		// description carries with it, nor a namespace the library knows declared as
+		// writers declare it, the one of XML among them.  What a scrub would remove under a
+		// category of its own is lost as well, and was not counted: the name of a
+		// description that holds no property, and the toolkit named on the wrapper -- but
+		// for the toolkit the packet merged into names alike, which that packet still says.
+		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">';
+		$close = '</rdf:RDF></x:xmpmeta>';
+		$properties = '<rdf:Description rdf:about="" xmlns:GDepth="http://ns.google.com/photos/1.0/depthmap/" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+			. '<GDepth:Format>RangeInverse</GDepth:Format><dc:title><rdf:Alt><rdf:li xml:lang="x-default">T</rdf:li></rdf:Alt></dc:title></rdf:Description>';
+		$counted = [];
+		foreach ([
+			'properties' => $open . $properties . $close,
+			'a comment' => $open . $properties . '<!--note-->' . $close,
+			'a namespace nothing uses' => $open . str_replace('<rdf:Description ', '<rdf:Description xmlns:ex="http://example.com/ns/" ', $properties) . $close,
+			'a known namespace nothing uses' => $open . str_replace('<rdf:Description ', '<rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" ', $properties) . $close,
+			'a known namespace under another prefix' => $open . str_replace('<rdf:Description ', '<rdf:Description xmlns:ex="http://ns.adobe.com/exif/1.0/" ', $properties) . $close,
+			'an element of no property' => $open . $properties . '<other>text</other>' . $close,
+			'a comment in a description' => $open . str_replace('</rdf:Description>', '<!--note--></rdf:Description>', $properties) . $close,
+			'a comment in a description of no property' => $open . $properties . '<rdf:Description rdf:about=""><!--note--></rdf:Description>' . $close,
+			'an attribute of no property on a description' => $open . str_replace('<rdf:Description ', '<rdf:Description rdf:ID="note" ', $properties) . $close,
+			'an attribute of no property on rdf:RDF' => str_replace('<rdf:RDF ', '<rdf:RDF rdf:ID="note" ', $open) . $properties . $close,
+			'the name of a description of no property' => $open . $properties . '<rdf:Description rdf:about="uuid:SECRET"/>' . $close,
+			'the toolkit on the wrapper' => str_replace('<x:xmpmeta ', '<x:xmpmeta x:xmptk="Tool 1.0" ', $open) . $properties . $close,
+		] as $what => $text) {
+			$xmp = TXMP::parse($text);
+			self::assertNotFalse($xmp, $what);
+			$counted[$what] = $xmp->countMarkupLostByMerge();
+		}
+		$tool = TXMP::parse(str_replace('<x:xmpmeta ', '<x:xmpmeta x:xmptk="Tool 1.0" ', $open) . $properties . $close);
+		$into = static fn (string $toolkit): TXMP|false => TXMP::parse(str_replace('<x:xmpmeta ', '<x:xmpmeta x:xmptk="' . $toolkit . '" ', $open) . $close);
+		self::assertNotFalse($tool);
+		$counted['the toolkit the packet merged into names alike'] = $tool->countMarkupLostByMerge($into('Tool 1.0') ?: null);
+		$counted['the toolkit the packet merged into names otherwise'] = $tool->countMarkupLostByMerge($into('Tool 2.0') ?: null);
+		self::assertSame([
+			'properties' => 0, 'a comment' => 1, 'a namespace nothing uses' => 1, 'a known namespace nothing uses' => 0, 'a known namespace under another prefix' => 1,
+			'an element of no property' => 1, 'a comment in a description' => 0, 'a comment in a description of no property' => 1,
+			'an attribute of no property on a description' => 0, 'an attribute of no property on rdf:RDF' => 1,
+			'the name of a description of no property' => 1, 'the toolkit on the wrapper' => 1,
+			'the toolkit the packet merged into names alike' => 0, 'the toolkit the packet merged into names otherwise' => 1,
+		], $counted);
+	}
 }

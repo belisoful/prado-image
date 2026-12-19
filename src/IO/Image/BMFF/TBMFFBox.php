@@ -203,6 +203,39 @@ class TBMFFBox extends TComponent
 	}
 
 	/**
+	 * Returns what the box is, with what each box it holds is, for {@see restoreState()}
+	 * to put back.  It is what a file keeps of itself while an edit is tried: undone, the
+	 * edit leaves each box the object it was, so that whoever holds one -- a removal found
+	 * before the edit -- acts on the file and not on a box the file no longer holds.
+	 * Nothing is copied: a payload is the same string until it is changed, and one left in
+	 * a source is the same range.
+	 * @return array<int, mixed> The state.
+	 */
+	public function getState(): array
+	{
+		return [
+			$this->_type, $this->_payload, $this->_source, $this->_patches, $this->_children, $this->_remainder, $this->_fullBoxHeader,
+			$this->_keepsHeader, $this->_isOpaque, $this->_usesLargeSize, $this->_isSizeToEnd, $this->_statedLength,
+			array_map(static fn (TBMFFBox $child): array => $child->getState(), $this->_children),
+		];
+	}
+
+	/**
+	 * Puts the box back as it was, and each box it held then ({@see getState()}).
+	 * @param array<int, mixed> $state The state, as {@see getState()} gave it.
+	 */
+	public function restoreState(array $state): void
+	{
+		[
+			$this->_type, $this->_payload, $this->_source, $this->_patches, $this->_children, $this->_remainder, $this->_fullBoxHeader,
+			$this->_keepsHeader, $this->_isOpaque, $this->_usesLargeSize, $this->_isSizeToEnd, $this->_statedLength, $children,
+		] = $state;
+		foreach ($this->_children as $index => $child) {
+			$child->restoreState($children[$index]);
+		}
+	}
+
+	/**
 	 * Refuses a list that holds anything but boxes: one that was taken could not be
 	 * written, and the file it was set on was then no file at all.
 	 * @param array<mixed> $boxes What was given as a list of boxes.
@@ -687,15 +720,76 @@ class TBMFFBox extends TComponent
 
 	/**
 	 * Writes runs of bytes over the payload of a box that is not a container, which keeps
-	 * its length.  A payload that is held is rebuilt once, however many the runs; over one
-	 * left in its source the runs are held beside it, each taking the place of whatever was
-	 * written there before, and the source is not read.
+	 * its length.  A payload that is held is rebuilt once, however many the runs, or, where
+	 * they are short beside it, written where it lies; over one left in its source the runs
+	 * are held beside it, each taking the place of whatever was written there before, and
+	 * the source is not read.
 	 * @param array<int, array{0: int, 1: int|string}> $runs For each run, where it begins in
 	 *   the payload and the bytes to write there, or a number of zeros to write.  A run is
 	 *   cut where the payload ends, and where two of one call overlap the one that begins
 	 *   first is written whole.
 	 */
 	public function patchPayload(array $runs): void
+	{
+		$fitted = $this->fitRuns($runs);
+		if ($fitted === []) {
+			return;
+		}
+		if ($this->_source === null) {
+			$written = array_sum(array_map(static fn (array $run): int => is_int($run[1]) ? $run[1] : strlen($run[1]), $fitted));
+			if ($written * 16 < strlen($this->_payload)) {
+				// A few bytes of a long payload are written where they lie: rebuilt for each
+				// call, a payload written over in many calls was copied whole for each.
+				$payload = $this->_payload;
+				$this->_payload = '';
+				foreach ($fitted as [$from, $bytes]) {
+					$length = is_int($bytes) ? $bytes : strlen($bytes);
+					for ($i = 0; $i < $length; $i++) {
+						$payload[$from + $i] = is_int($bytes) ? "\0" : $bytes[$i];
+					}
+				}
+				$this->_payload = $payload;
+				$this->_isOpaque = true;
+				return;
+			}
+			$parts = [];
+			$at = 0;
+			foreach ($fitted as [$from, $bytes]) {
+				$parts[] = substr($this->_payload, $at, $from - $at);
+				$parts[] = is_int($bytes) ? str_repeat("\0", $bytes) : $bytes;
+				$at = $from + strlen($parts[count($parts) - 1]);
+			}
+			$parts[] = substr($this->_payload, $at);
+			$this->setPayload(implode('', $parts));
+			return;
+		}
+		$this->_patches = $this->mergePatches($fitted);
+	}
+
+	/**
+	 * Tells how many bytes are held beside the source of a payload left there, written
+	 * over it ({@see patchPayload()}): the bytes of the runs, each byte once however often
+	 * it was written, and none for a run of zeros, which is held as its length.
+	 * @param ?array<int, array{0: int, 1: int|string}> $runs Runs to count as written as
+	 *   well, as {@see patchPayload()} takes them, which are not written; null for none.
+	 * @return int The bytes; none where the payload is held, since it is then held whole.
+	 */
+	public function getPatchedLength(?array $runs = null): int
+	{
+		if ($this->_source === null) {
+			return 0;
+		}
+		$patches = $runs === null ? $this->_patches : $this->mergePatches($this->fitRuns($runs));
+		return array_sum(array_map(static fn (array $run): int => is_int($run[1]) ? 0 : strlen($run[1]), $patches));
+	}
+
+	/**
+	 * Fits runs to the payload, in order: each cut where the payload ends, and where two
+	 * overlap, the one that begins first written whole.
+	 * @param array<int, array{0: int, 1: int|string}> $runs The runs, as {@see patchPayload()} takes them.
+	 * @return array<int, array{0: int, 1: int|string}> The runs that write anything, in order and apart.
+	 */
+	private function fitRuns(array $runs): array
 	{
 		usort($runs, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
 		$length = $this->getPayloadLength();
@@ -709,23 +803,18 @@ class TBMFFBox extends TComponent
 				$at = $to;
 			}
 		}
-		if ($fitted === []) {
-			return;
-		}
-		if ($this->_source === null) {
-			$parts = [];
-			$at = 0;
-			foreach ($fitted as [$from, $bytes]) {
-				$parts[] = substr($this->_payload, $at, $from - $at);
-				$parts[] = is_int($bytes) ? str_repeat("\0", $bytes) : $bytes;
-				$at = $from + strlen($parts[count($parts) - 1]);
-			}
-			$parts[] = substr($this->_payload, $at);
-			$this->setPayload(implode('', $parts));
-			return;
-		}
-		// What was written before stays where no new run covers it.  Both lists are in
-		// order, so they are gone through together and once.
+		return $fitted;
+	}
+
+	/**
+	 * Lays runs over what was written over a payload left in its source before: what was
+	 * written before stays where no new run covers it.  Both lists are in order, so they
+	 * are gone through together and once.
+	 * @param array<int, array{0: int, 1: int|string}> $fitted The new runs ({@see fitRuns()}).
+	 * @return array<int, array{0: int, 1: int|string}> The runs held after, in order and apart.
+	 */
+	private function mergePatches(array $fitted): array
+	{
 		$kept = [];
 		$next = 0;
 		foreach ($this->_patches as [$from, $bytes]) {
@@ -744,8 +833,9 @@ class TBMFFBox extends TComponent
 				$kept[] = [$at, is_int($bytes) ? $to - $at : substr($bytes, $at - $from)];
 			}
 		}
-		$this->_patches = [...$kept, ...$fitted];
-		usort($this->_patches, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
+		$patches = [...$kept, ...$fitted];
+		usort($patches, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
+		return $patches;
 	}
 
 	/**

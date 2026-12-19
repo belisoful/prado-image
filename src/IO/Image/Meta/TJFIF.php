@@ -164,9 +164,11 @@ class TJFIF extends TComponent
 	/**
 	 * Sets the major version number.
 	 * @param int $value The major version.
+	 * @throws TInvalidDataValueException When it is outside the byte it is written in.
 	 */
 	public function setVersionMajor(int $value): void
 	{
+		self::assertFieldRange('major version', $value, 0xFF);
 		$this->_versionMajor = $value;
 	}
 
@@ -182,9 +184,11 @@ class TJFIF extends TComponent
 	/**
 	 * Sets the minor version number.
 	 * @param int $value The minor version.
+	 * @throws TInvalidDataValueException When it is outside the byte it is written in.
 	 */
 	public function setVersionMinor(int $value): void
 	{
+		self::assertFieldRange('minor version', $value, 0xFF);
 		$this->_versionMinor = $value;
 	}
 
@@ -198,19 +202,26 @@ class TJFIF extends TComponent
 	}
 
 	/**
-	 * Sets the pixel-density units, converting the densities between ppi and ppcm.
+	 * Sets the pixel-density units, converting the densities between ppi and ppcm.  A
+	 * density that would be more in inches than its two bytes hold is refused, and nothing
+	 * is changed: written, it was another density.
 	 * @param int $value A UNITS_* constant (clamped to 0-2).
+	 * @throws TInvalidDataValueException When a converted density is past 65,535.
 	 */
 	public function setUnits(int $value): void
 	{
 		$value = min(2, max(0, $value));
+		$x = $this->getXDensity();
+		$y = $this->getYDensity();
 		if ($this->_units === self::UNITS_PPI && $value === self::UNITS_PPCM) {
-			$this->setXDensity((int) round($this->getXDensity() / 2.54));
-			$this->setYDensity((int) round($this->getYDensity() / 2.54));
+			[$x, $y] = [(int) round($x / 2.54), (int) round($y / 2.54)];
 		} elseif ($this->_units === self::UNITS_PPCM && $value === self::UNITS_PPI) {
-			$this->setXDensity((int) round($this->getXDensity() * 2.54));
-			$this->setYDensity((int) round($this->getYDensity() * 2.54));
+			[$x, $y] = [(int) round($x * 2.54), (int) round($y * 2.54)];
 		}
+		self::assertFieldRange('horizontal density', $x, 0xFFFF);
+		self::assertFieldRange('vertical density', $y, 0xFFFF);
+		$this->_xDensity = $x;
+		$this->_yDensity = $y;
 		$this->_units = $value;
 	}
 
@@ -226,9 +237,11 @@ class TJFIF extends TComponent
 	/**
 	 * Sets the X pixel density.
 	 * @param int $value The X density in the current units.
+	 * @throws TInvalidDataValueException When it is outside the two bytes it is written in.
 	 */
 	public function setXDensity(int $value): void
 	{
+		self::assertFieldRange('horizontal density', $value, 0xFFFF);
 		$this->_xDensity = $value;
 	}
 
@@ -244,10 +257,28 @@ class TJFIF extends TComponent
 	/**
 	 * Sets the Y pixel density.
 	 * @param int $value The Y density in the current units.
+	 * @throws TInvalidDataValueException When it is outside the two bytes it is written in.
 	 */
 	public function setYDensity(int $value): void
 	{
+		self::assertFieldRange('vertical density', $value, 0xFFFF);
 		$this->_yDensity = $value;
+	}
+
+	/**
+	 * Refuses a number a field of the segment cannot hold.  A field is written in the
+	 * bytes the format gives it, and a number past them, or under zero, would be written
+	 * as another number: masked, a density of 72,000 was written as 6,464.
+	 * @param string $field What the field is, for the message.
+	 * @param int $value The number.
+	 * @param int $max The largest number the field holds; the smallest is zero.
+	 * @throws TInvalidDataValueException When the number is outside 0 to the largest.
+	 */
+	public static function assertFieldRange(string $field, int $value, int $max): void
+	{
+		if ($value < 0 || $value > $max) {
+			throw new TInvalidDataValueException('jfif_field_out_of_range', $field, $value, $max);
+		}
 	}
 
 	/**

@@ -257,6 +257,24 @@ class TTIFFImageDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame([[324 => [0 => 8]], 2, 0, []], TTIFFRaster::measureBlocks($exif->getIfd0()));
 	}
 
+	public function testAFieldThatHidTheEndOfThePictureIsMeasuredPastOnceItIsGone()
+	{
+		// The image data was measured before the misformed field that kept it from being
+		// measured was removed: the strip's tail stayed, and the next scrub found it.
+		$bytes = $this->tiffOf([self::Rows . 'SECRET-afterrows'], [339 => [TTIFFDataType::Undefined, "\x09"]]);
+		$tiff = TTIFF::fromString($bytes);
+		self::assertSame(['EXIF fields holding other than they are defined to', 'image data not measured'], array_keys($tiff->getUnreadData()));
+		self::assertSame(2, $tiff->clearPrivateData(), 'the field, and the tail it hid');
+		$written = $tiff->toBinary();
+		self::assertStringNotContainsString('SECRET', $written);
+		self::assertSame([[], 0], [TTIFF::fromString($written)->getUnreadData(), TTIFF::fromString($written)->clearPrivateData()]);
+
+		// Asked to keep what it does not know, the scrub leaves the field, and the tail with it.
+		$tiff = TTIFF::fromString($bytes);
+		self::assertSame(0, $tiff->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+		self::assertStringContainsString('SECRET', $tiff->toBinary());
+	}
+
 	public function testAFaxCodedBlockEndsWithItsLastRowAndTheCodesThatEndIt()
 	{
 		// A picture sixteen pixels wide and three high, in each of the fax codings: the

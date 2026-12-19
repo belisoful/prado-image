@@ -14,6 +14,7 @@ use Prado\Collections\TMap;
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
+use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\IConformable;
 use Prado\IO\Image\TConformanceCategory;
 use Prado\IO\Image\IPrivacyScrubbable;
@@ -65,10 +66,23 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	use \Prado\IO\Image\TStreamIOTrait;
 
 	/**
+	 * @var class-string<TImageFile> The class whose rules a preview this carrier keeps is
+	 *   judged by ({@see TImageFile::findPreviewMetadata()}), and so its JPEG and color-profile
+	 *   classes.  A subclass names its own here to have that used instead.
+	 */
+	public const ImageClass = TImageFile::class;
+
+	/**
 	 * @var class-string<TImageGraphics> The graphics facade this class draws through.
 	 *   A subclass names its own here to have that used instead.
 	 */
 	public const GraphicsClass = TImageGraphics::class;
+
+	/**
+	 * @var class-string<TICCProfile> The class created for the color profile a record set
+	 *   carries (3:66).  A subclass names its own here to have that created instead.
+	 */
+	public const IccClass = TICCProfile::class;
 
 	/**
 	 * @var bool Whether the datasets were {@see read() read from bytes}.  Such a set is
@@ -111,6 +125,16 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 
 	/** @var string[] The names Latin-1 goes by, in upper case: the set whose every byte is the character of that number. */
 	protected const Latin1Names = ['ISO-8859-1', 'ISO_8859-1', 'LATIN1', 'L1'];
+
+	/**
+	 * @var string[] The character sets a designation can name that do not hold ASCII as
+	 *   their seven bits, in upper case: ISO 5427 has Cyrillic where ASCII has Latin
+	 *   letters, the Chinese and Japanese national variants of ISO 646 have other
+	 *   characters at a few places, and the Japanese sets of two bytes a character have
+	 *   none of it.  Text left unchanged by a conversion to one of them is not therefore
+	 *   written in it ({@see encodeText()}).
+	 */
+	protected const AsciiLessCharsets = ['ISO-5427', 'ISO646-CN', 'JIS_X0201', 'JIS0208', 'JIS_X0212'];
 
 	/** @var string[] The names Windows-1252 goes by, in upper case: Latin-1 but for the bytes 0x80 to 0x9F. */
 	protected const Windows1252Names = ['CP1252', 'WINDOWS-1252'];
@@ -160,14 +184,40 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	private int $_loose = 0;
 
 	/**
-	 * @var array<string, array<string, array{0: string, 1: ?string}>> The text that was
-	 *   read with nothing to convert it by, by tag id and by the text it is held as: the
+	 * @var array<string, array<int, array{0: string, 1: string, 2: ?string}>> The text
+	 *   that was read with nothing to convert it by, by tag id: the text it is held as, the
 	 *   bytes it was read in, and the character set they were declared to be in (null
-	 *   where the block named none).  Such text is held as what its bytes spell in another
-	 *   set, so it is written back as those bytes for as long as it is not changed and the
-	 *   set still declares what it did.
+	 *   where the block named none), sorted by the text and found again by halving
+	 *   ({@see findHeld()}).  Such text is held as what its bytes spell in another set, so
+	 *   it is written back as those bytes for as long as it is not changed and the set
+	 *   still declares what it did.  Kept in a sorted list, and not keyed by the text: the
+	 *   text is the file's, and texts a file chooses to hash alike made a table keyed by
+	 *   them cost the square of their number to fill.
 	 */
 	private array $_unconverted = [];
+
+	/**
+	 * @var int The bytes of the {@see TImageFile::getMemoryBudget() memory budget} that pay
+	 *   for one byte the text of a set grows by when it is read as UTF-8: a caption in
+	 *   Latin-1 is as long again for every byte over 127.  That growth is in the text the
+	 *   set holds, in the bytes {@see encodeText()} reads back to check a conversion, and
+	 *   in what an edit or a scrub writes from them.  A set whose text would grow by more
+	 *   than the budget has room for beside the block reads as absent, as metadata over a
+	 *   ceiling does, and is reported by its container as a carrier that was not read.
+	 *   Measured with JPEG files that are one caption of 7.3 MB, of Latin-1 with every
+	 *   byte over 127 against one of ASCII, each read, given a city or scrubbed by a
+	 *   category and written back: a byte of growth cost 4.8 bytes at the peak.
+	 */
+	public const BudgetBytesPerGrownByte = 5;
+
+	/**
+	 * @var int The most bytes the extended form of a dataset's length is read as stated
+	 *   in: eight hold any length a file can have.  `0x8000` counts none, and states a
+	 *   length of none, as ExifTool reads it.  A count past eight, `0x8009` to `0xFFFF`,
+	 *   is read as a plain length a writer put past the 32,767 the plain form allows,
+	 *   which errs toward reading more: ExifTool stops reading the record set there.
+	 */
+	public const MaxLengthOctets = 8;
 
 	/** @var bool Whether text can be converted at all, as {@see read()} found it. */
 	private bool $_converts = true;
@@ -637,6 +687,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		$count = 0;
 		$last = null;
 		$loose = 0;
+		$grown = 0;
 		while ($position < $end) {
 			if ($read(1) !== self::IPTC_TAG_MARKER) {
 				if ($first) {
@@ -657,11 +708,16 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$tagid = ord($header[1]);
 			$data = substr($header, 2);
 			$len = unpack('n', $data)[1];
-			if ($len === 0x8004) {
-				if (($data = $read(4)) === false || strlen($data) !== 4) {
+			if ($len <= 0x8000 + self::MaxLengthOctets && $len >= 0x8000) {
+				// The extended form: the other fifteen bits say how many bytes state the
+				// length, and none state a length of none.  Read as a plain length, a
+				// caption whose length was stated in two bytes swallowed every dataset after
+				// it.  A count past what any length takes is a plain length a writer put
+				// past 32,767, as it was read before.
+				$len = self::readExtendedLength($read, $len & 0x7FFF, $length);
+				if ($len === null) {
 					return false;
 				}
-				$len = unpack('N', $data)[1];
 			}
 			$value = $len === 0 ? '' : $read($len);
 			if ($value === false) {
@@ -685,6 +741,15 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$last = $tag;
 			$bytes = (string) $value;
 			$value = $this->decodeValue($tag, $bytes, $record, $tagid, $charset);
+			// Text read in a set of one byte a character is longer as the UTF-8 it is held
+			// as, and is held, encoded and read back again in that length by a write: what
+			// it grows by is paid for, beside the bytes of the block, before it is kept.
+			if (is_string($value) && strlen($value) > strlen($bytes)) {
+				$grown += strlen($value) - strlen($bytes);
+				if (!TImageFile::allowsCost($grown * static::BudgetBytesPerGrownByte, $length)) {
+					return false;
+				}
+			}
 
 			// Held as it was read, and not as a caller's value is taken: cut to the length
 			// the dataset allows and filtered to the characters it takes, a caption of
@@ -708,14 +773,38 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		// declares in the end, wherever in the block it says so.
 		$under = $this->declaredName();
 		foreach ($this->_unconverted as $tag => $texts) {
-			foreach ($texts as $text => $bytes) {
-				$this->_unconverted[$tag][$text] = [$bytes, $under];
+			foreach ($texts as $index => [$text, $bytes]) {
+				$texts[$index] = [$text, $bytes, $under];
 			}
+			$this->_unconverted[$tag] = self::sortHeld($texts);
 		}
 		$this->_loose = $loose;
 		$this->_asRead = true;
 		$this->_raw = substr($iptc_block, $start, $end - $start);
 		return true;
+	}
+
+	/**
+	 * Reads the length of a dataset of the extended form: as many bytes as the two bytes
+	 * of its length said, the number they spell big-endian.  A number past what the block
+	 * holds stands for the rest of it, as a plain length past the end of the block does.
+	 * @param \Closure $read Reads that many bytes of the block, or answers false at its end.
+	 * @param int $octets How many bytes state the length, 0 to {@see MaxLengthOctets}: none
+	 *   state a length of none.
+	 * @param int $held The length of the block.
+	 * @return ?int The length, or null where the block ends before the bytes that state it.
+	 */
+	protected static function readExtendedLength(\Closure $read, int $octets, int $held): ?int
+	{
+		if ($octets === 0) {
+			return 0;
+		}
+		$bytes = $read($octets);
+		if ($bytes === false || strlen($bytes) !== $octets) {
+			return null;
+		}
+		$bytes = ltrim($bytes, "\0");
+		return strlen($bytes) > 7 ? $held : min($held, unpack('J', str_pad($bytes, 8, "\0", STR_PAD_LEFT))[1]);
 	}
 
 	/**
@@ -803,14 +892,14 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$text = static::convertText($value, $charset, true);
 			if (preg_match('//u', $text) === 1) {
 				if ($declared && ($text === $value || !$this->_converts) && preg_match('/[\x80-\xFF]/', $value) === 1) {
-					$this->_unconverted[$tag][$text] = $value;
+					$this->_unconverted[$tag][] = [$text, $value, null];
 				}
 				return $text;
 			}
 		}
 		$text = static::decodeUndeclared($value);
 		if (($declared || !$this->_converts) && $text !== $value && !static::readsAsLatin1($value, $charset)) {
-			$this->_unconverted[$tag][$text] = $value;
+			$this->_unconverted[$tag][] = [$text, $value, null];
 		}
 		return $text;
 	}
@@ -881,13 +970,75 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		$under = $this->declaredName();
 		foreach ($this->_unconverted as $id => $texts) {
 			foreach ((array) ($this->_d[$id] ?? []) as $index => $value) {
-				[$bytes, $declared] = $texts[(string) $value] ?? [null, null];
+				[, $bytes, $declared] = self::findHeld($texts, (string) $value) ?? [null, null, null];
 				if ($bytes !== null && ($every || $declared === $under)) {
 					$found[$id][$index] = $bytes;
 				}
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * Finds the segments of the object preview that hold metadata of its own
+	 * ({@see TImageFile::findPreviewMetadata()}): a preview in JPEG is a JPEG like any other.
+	 * @param int $types The {@see PrivacyCategory} flags asked for.
+	 * @return array<int, array{0: int, 1: int}> What was found, by the category, or the
+	 *   preview under {@see TImageFile::PreviewNotCut}; none where there is no preview, or
+	 *   it is not a JPEG.
+	 */
+	protected function findPreviewMetadata(int $types): array
+	{
+		$preview = $this->_d[TIPTCTags::ObjectPreviewData] ?? null;
+		return is_string($preview) ? static::ImageClass::findPreviewMetadata($preview, $types) : [];
+	}
+
+	/**
+	 * Sorts text held as the bytes it was read in by the text, one entry for each text:
+	 * the last of those given for it, as a table keyed by the text would keep it.
+	 * @param array<int, array{0: string, 1: string, 2: ?string}> $held The entries.
+	 * @return array<int, array{0: string, 1: string, 2: ?string}> The entries, sorted.
+	 */
+	private static function sortHeld(array $held): array
+	{
+		usort($held, static fn (array $a, array $b): int => strcmp($a[0], $b[0]));   // stable: of one text, the later stays later
+		$sorted = [];
+		$last = -1;
+		foreach ($held as $entry) {
+			if ($last >= 0 && $sorted[$last][0] === $entry[0]) {
+				$sorted[$last] = $entry;
+			} else {
+				$sorted[++$last] = $entry;
+			}
+		}
+		return $sorted;
+	}
+
+	/**
+	 * Finds the entry of a text among text held as the bytes it was read in, by halving
+	 * the list {@see sortHeld()} sorted.
+	 * @param array<int, array{0: string, 1: string, 2: ?string}> $held The sorted entries.
+	 * @param string $text The text.
+	 * @return ?array{0: string, 1: string, 2: ?string} The entry, or null where the text
+	 *   is not held so.
+	 */
+	private static function findHeld(array $held, string $text): ?array
+	{
+		$low = 0;
+		$high = count($held) - 1;
+		while ($low <= $high) {
+			$middle = ($low + $high) >> 1;
+			$order = strcmp($held[$middle][0], $text);
+			if ($order === 0) {
+				return $held[$middle];
+			}
+			if ($order < 0) {
+				$low = $middle + 1;
+			} else {
+				$high = $middle - 1;
+			}
+		}
+		return null;
 	}
 
 
@@ -1044,8 +1195,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 					$found[$id] = null;
 				}
 			} elseif ($id === TIPTCTags::ICC_Profile) {
-				$profile = (string) $value;
-				if (strlen($profile) < 132 || substr($profile, 36, 4) !== 'acsp' || unpack('N', $profile)[1] !== strlen($profile)) {
+				if (!self::holdsProfile((string) $value)) {
 					$found[$id] = null;
 				}
 			} elseif (isset(self::ReferenceDatasets[$id])) {
@@ -1058,6 +1208,32 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * Tells whether the bytes of the color profile dataset (3:66) are in the form of a
+	 * profile: as long as the header a profile opens with, signed as one, and of the
+	 * length that header states.
+	 * @param string $bytes The bytes of the dataset.
+	 * @return bool Whether they are.
+	 */
+	private static function holdsProfile(string $bytes): bool
+	{
+		return strlen($bytes) >= 132 && substr($bytes, 36, 4) === 'acsp' && unpack('N', $bytes)[1] === strlen($bytes);
+	}
+
+	/**
+	 * Reads the color profile the record set carries (3:66) as a profile, where the
+	 * dataset is in the form of one and reads.  It is cleaned by category and held to
+	 * what a profile is as a file's own is, wherever it lies: left alone, the maker of
+	 * the device it was made for and the text a profiling tool was given stayed in a set a
+	 * scrub had reported clean.
+	 * @return ?TICCProfile The profile, or null where there is none to read.
+	 */
+	private function readProfileDataset(): ?TICCProfile
+	{
+		$value = (string) ($this->_d[TIPTCTags::ICC_Profile] ?? '');
+		return self::holdsProfile($value) ? static::IccClass::parse($value) : null;
 	}
 
 	/**
@@ -1178,9 +1354,12 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		// hold -- is not written: as UTF-8, the misreading of it was all the file kept.
 		$declared = $this->_d[TIPTCTags::CodedCharacterSet] ?? null;
 		$escape = $declared === null ? null : static::encodeEscapeCharset((string) $declared);
+		if ($escape !== null && $this->_declared !== null && $this->_declared[0] === $declared) {
+			$escape = $this->_declared[1];
+		}
 		$target = $escape === null ? $charset : (string) $declared;
 		$held = $this->findUnconverted();
-		$text = $this->encodeDatasets($target, $held);
+		$text = $this->encodeDatasets($target, $held, $escape !== null && static::keepsAscii($escape));
 		if ($text === null && $escape === null && !$free) {
 			throw new TIOException('iptc_text_not_in_charset', $charset);
 		}
@@ -1193,8 +1372,6 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$escape = (string) static::encodeEscapeCharset('UTF-8');
 		} elseif ($escape === null) {
 			$escape = (string) $declared;   // a designation this library cannot name, over text it can write: as it was read
-		} elseif ($this->_declared !== null && $this->_declared[0] === $declared) {
-			$escape = $this->_declared[1];
 		}
 
 		// The datasets read with no definition go back where they stood: after the dataset
@@ -1242,11 +1419,13 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * @param string $charset The character set.
 	 * @param array<string, array<int, string>> $held The bytes of the text that is
 	 *   written as it was read, and so not asked of the character set.
+	 * @param bool $keepsAscii Whether the designation the set is written under leaves
+	 *   the seven bits ASCII ({@see keepsAscii()}).
 	 * @return ?array<string, array<int, string>> The bytes of each text value, by tag id
 	 *   and by its place among the values of its dataset, or null when any of them cannot
 	 *   be written in that character set.
 	 */
-	protected function encodeDatasets(string $charset, array $held = []): ?array
+	protected function encodeDatasets(string $charset, array $held = [], bool $keepsAscii = false): ?array
 	{
 		$encoded = [];
 		foreach ($this->_d as $id => $values) {
@@ -1254,7 +1433,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				continue;
 			}
 			foreach (is_array($values) ? $values : [$values] as $index => $value) {
-				$bytes = $held[$id][$index] ?? static::encodeText((string) $value, $charset);
+				$bytes = $held[$id][$index] ?? static::encodeText((string) $value, $charset, $keepsAscii);
 				if ($bytes === null) {
 					return null;
 				}
@@ -1268,23 +1447,86 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * Answers text as the bytes it has in a character set, or null where it has none
 	 * there.  The conversion is believed only when it reads back as the text it was given:
 	 * a failed one hands back the UTF-8 it could not convert, as a missing extension
-	 * does, and some put a character of their own choosing where the set has none.
+	 * does, and some put a character of their own choosing where the set has none.  Text
+	 * that comes back unchanged is the sign of a conversion that was not made beyond the
+	 * seven bits most sets share, and is read back as well: a set that holds no ASCII
+	 * ({@see AsciiLessCharsets}) reads those bytes as other characters, as ISO 5427 reads
+	 * Latin letters as Cyrillic.  In such a set, unchanged text is believed only where the
+	 * set is shown to be converted here at all, since a set the extension does not know
+	 * reads back as what it was given whatever it holds.  Under a designation that puts
+	 * such a set past the seven bits and leaves them ASCII, as `ESC ) I` does, the text is
+	 * written as {@see encodeBeyondAscii()} writes it.
 	 * @param string $text The text, as UTF-8.
 	 * @param string $charset The character set.
+	 * @param bool $keepsAscii Whether the designation the text is written under leaves
+	 *   the seven bits ASCII ({@see keepsAscii()}).
 	 * @return ?string The bytes, or null when the text cannot be written in that set.
 	 */
-	protected static function encodeText(string $text, string $charset): ?string
+	protected static function encodeText(string $text, string $charset, bool $keepsAscii = false): ?string
 	{
 		if (strcasecmp($charset, 'UTF-8') === 0) {
 			return $text;
 		}
-		$bytes = static::convertText($text, $charset, false);
-		if ($bytes === $text) {
-			// Unchanged: right for the seven bits every set here shares, and otherwise
-			// the sign of a conversion that was not made.
-			return preg_match('/[\x80-\xFF]/', $text) === 1 ? null : $text;
+		if ($keepsAscii && in_array(strtoupper($charset), self::AsciiLessCharsets, true)) {
+			return static::encodeBeyondAscii($text, $charset);
 		}
-		return static::convertText($bytes, $charset, true) === $text ? $bytes : null;
+		$bytes = static::convertText($text, $charset, false);
+		if ($bytes === $text && preg_match('/[\x80-\xFF]/', $text) === 1) {
+			return null;
+		}
+		if (static::convertText($bytes, $charset, true) !== $text) {
+			return null;
+		}
+		if ($bytes === $text && in_array(strtoupper($charset), self::AsciiLessCharsets, true)) {
+			$probe = implode('', range('!', '~'));
+			return static::convertText($probe, $charset, true) === $probe ? null : $text;
+		}
+		return $bytes;
+	}
+
+	/**
+	 * Answers text as its bytes under a designation that leaves the seven bits ASCII and
+	 * puts a set that holds no ASCII past them ({@see keepsAscii()}): ASCII is itself
+	 * there and is written as it is, with nothing to convert it, and each run of other
+	 * characters is written in the set where the conversion gives it bytes past 127 that
+	 * read back as it.  An iconv's JIS X 0201 may be the seven-bit form of the set, as
+	 * that of macOS is, and those bytes would be read as ASCII.
+	 * @param string $text The text, as UTF-8.
+	 * @param string $charset The character set.
+	 * @return ?string The bytes, or null when the text cannot be written in that set.
+	 */
+	protected static function encodeBeyondAscii(string $text, string $charset): ?string
+	{
+		$bytes = '';
+		foreach (preg_split('/([\x80-\xFF]+)/', $text, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [] as $index => $run) {
+			if ($index % 2 === 1) {
+				$converted = static::convertText($run, $charset, false);
+				if ($converted === $run || preg_match('/[\x00-\x7F]/', $converted) === 1 || static::convertText($converted, $charset, true) !== $run) {
+					return null;
+				}
+				$run = $converted;
+			}
+			$bytes .= $run;
+		}
+		return $bytes;
+	}
+
+	/**
+	 * Tells whether a designation leaves the seven bits ASCII: whether it puts no set
+	 * but ASCII into G0, which those bytes are read in.  `ESC ( I`, `ESC ( J` and
+	 * `ESC $ B` put another set there; `ESC ) I`, as `ESC - A` does, puts one into G1,
+	 * the bytes past 127, and leaves the seven bits as they were.
+	 * @param string $designation The bytes of the designation.
+	 * @return bool Whether ASCII is what the seven bits are under it.
+	 */
+	protected static function keepsAscii(string $designation): bool
+	{
+		foreach (explode("\x1B", $designation) as $code) {
+			if (preg_match('/^(?:\((?!B)|\$(?![)*+\-.\/]))/', $code) === 1) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -1310,6 +1552,39 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * @var array<string, string> The designations of the parts of ISO 8859 that the
+	 *   framework's table ({@see TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP}) has none
+	 *   for, by the final byte of each one's registration in the ISO-IR register: L
+	 *   (8859-5, IR 144), M (8859-9, IR 148), V (8859-10), T (8859-11), Y (8859-13), _
+	 *   (8859-14), b (8859-15) and f (8859-16).  Without them the text of a block that
+	 *   declares one was read as Latin-1, and written back so after an edit.  They come
+	 *   ahead of the framework's table, so that ISO 8859-5 is written as `ESC - L` and
+	 *   not under E, which the register gives to ECMA Cyrillic (IR 111) and which is
+	 *   still read as 8859-5.  This is a measure of this class's own until the
+	 *   framework's table has them (pradosoft/prado#1749); then it goes.
+	 */
+	protected const EscapeDesignations = [
+		"\x1B\x2C\x4C" => 'ISO-8859-5', "\x1B\x2D\x4C" => 'ISO-8859-5', "\x1B\x2E\x4C" => 'ISO-8859-5', "\x1B\x2F\x4C" => 'ISO-8859-5',
+		"\x1B\x2C\x4D" => 'ISO-8859-9', "\x1B\x2D\x4D" => 'ISO-8859-9', "\x1B\x2E\x4D" => 'ISO-8859-9', "\x1B\x2F\x4D" => 'ISO-8859-9',
+		"\x1B\x2C\x56" => 'ISO-8859-10', "\x1B\x2D\x56" => 'ISO-8859-10', "\x1B\x2E\x56" => 'ISO-8859-10', "\x1B\x2F\x56" => 'ISO-8859-10',
+		"\x1B\x2C\x54" => 'ISO-8859-11', "\x1B\x2D\x54" => 'ISO-8859-11', "\x1B\x2E\x54" => 'ISO-8859-11', "\x1B\x2F\x54" => 'ISO-8859-11',
+		"\x1B\x2C\x59" => 'ISO-8859-13', "\x1B\x2D\x59" => 'ISO-8859-13', "\x1B\x2E\x59" => 'ISO-8859-13', "\x1B\x2F\x59" => 'ISO-8859-13',
+		"\x1B\x2C\x5F" => 'ISO-8859-14', "\x1B\x2D\x5F" => 'ISO-8859-14', "\x1B\x2E\x5F" => 'ISO-8859-14', "\x1B\x2F\x5F" => 'ISO-8859-14',
+		"\x1B\x2C\x62" => 'ISO-8859-15', "\x1B\x2D\x62" => 'ISO-8859-15', "\x1B\x2E\x62" => 'ISO-8859-15', "\x1B\x2F\x62" => 'ISO-8859-15',
+		"\x1B\x2C\x66" => 'ISO-8859-16', "\x1B\x2D\x66" => 'ISO-8859-16', "\x1B\x2E\x66" => 'ISO-8859-16', "\x1B\x2F\x66" => 'ISO-8859-16',
+	];
+
+	/**
+	 * Answers the table of designations this class reads and writes: its own
+	 * {@see EscapeDesignations} ahead of the framework's.
+	 * @return array<string, string> The character set of each designation.
+	 */
+	protected static function escapeDesignations(): array
+	{
+		return static::EscapeDesignations + TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP;
+	}
+
+	/**
 	 * Names the character set the bytes of a CodedCharacterSet designate.  A sequence may
 	 * designate more than one set: one for each half of the code table, as `ESC ( B`,
 	 * `ESC - A` does for Latin-1.  It names a character set here when the sets it
@@ -1325,8 +1600,9 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	{
 		$esc = "\x1B";
 		$names = [];
+		$table = static::escapeDesignations();
 		foreach (explode($esc, trim($charset, $esc)) as $code) {
-			$name = TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP[$esc . $code] ?? null;
+			$name = $table[$esc . $code] ?? null;
 			if ($name !== null) {
 				$names[$name] = true;
 			}
@@ -1342,15 +1618,16 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * Tells whether bytes are designations the framework's table knows and nothing else.
 	 * @param string $charset The bytes of a character set designation.
 	 * @return bool Whether every escape sequence in them is one of
-	 *   {@see TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP} and no byte stands outside one.
+	 *   {@see escapeDesignations()} and no byte stands outside one.
 	 */
 	protected static function isEscapeCharset(string $charset): bool
 	{
 		if (($charset[0] ?? '') !== "\x1B") {
 			return false;
 		}
+		$table = static::escapeDesignations();
 		foreach (explode("\x1B", substr($charset, 1)) as $code) {
-			if (!isset(TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP["\x1B" . $code])) {
+			if (!isset($table["\x1B" . $code])) {
 				return false;
 			}
 		}
@@ -1368,7 +1645,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	protected static function encodeEscapeCharset(string $charset): ?string
 	{
-		$found = array_keys(TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP, $charset, true);
+		$found = array_keys(static::escapeDesignations(), $charset, true);
 		foreach ($found as $sequence) {
 			if ($sequence[1] === "\x2D") {
 				return $sequence;
@@ -1423,16 +1700,19 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	/**
 	 * Reports the datasets read with no definition in this class: what a scrub cannot
 	 * tell the meaning of, and removes only when asked to with
-	 * {@see TPrivacyCategory::UnknownBlock}.
+	 * {@see TPrivacyCategory::UnknownBlock}.  What the color profile the set carries (3:66)
+	 * holds that a profile does not define is reported as
+	 * `copy of ICC profile: ICC profile data of unknown purpose`, as the Photoshop block's
+	 * copy of one is.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name.
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
+		$unread = static::ImageClass::reportPreviewMetadata($this->findPreviewMetadata($types), 'preview', 'the object preview');
 		if (($types & TPrivacyCategory::UnknownBlock) === 0) {
-			return [];
+			return $unread;
 		}
-		$unread = [];
 		if ($this->_unknown !== []) {
 			$bytes = array_sum(array_map('strlen', $this->getUnknownDatasets()));
 			$unread['datasets with no definition'] = sprintf('%d of them, %d bytes, kept as read and not interpreted', count($this->_unknown), $bytes);
@@ -1447,6 +1727,10 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		$unlisted = $this->findUnlistedDatasets();
 		if ($unlisted !== []) {
 			$unread['datasets of unknown purpose'] = sprintf('%d of them (%s): an application\'s own, or the object the record set carries', count($unlisted), implode(', ', $unlisted));
+		}
+		$what = $this->readProfileDataset()?->describeUnknownData();
+		if ($what !== null) {
+			$unread['copy of ICC profile: ICC profile data of unknown purpose'] = $what;
 		}
 		return $unread;
 	}
@@ -1530,9 +1814,18 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 
 	/**
 	 * Adds a dataset, resolving names, coercing dates/times/integers, and filtering strings.
+	 * A value is refused before anything changes where it cannot be written as the
+	 * dataset: a dataset IIM does not define, a list for a dataset that holds one value,
+	 * a list of lists, what is neither text nor a number, and a number its dataset has no
+	 * room for.  Taken, the first was a warning, the second wrote the first of the list
+	 * alone, the third and a null were an error at the next write, and a number past its
+	 * field was written as another.  A list's keys are not kept: its values are written
+	 * in order.
 	 * @param mixed $key The tag id or tag name.
-	 * @param mixed $value The value (or array for repeatable datasets).
-	 * @throws TInvalidDataValueException When the key is not a valid tag.
+	 * @param mixed $value The value (or array for repeatable datasets); null only for a
+	 *   date or a time, which it takes as now.
+	 * @throws TInvalidDataValueException When the key is not a dataset, or the value is one
+	 *   the dataset cannot hold.
 	 * @return mixed The previous value at the key.
 	 */
 	public function add($key, $value): mixed
@@ -1541,6 +1834,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			throw new TInvalidDataValueException('iptc_not_a_valid_tagid', is_int($key) || is_string($key) ? (string) $key : get_debug_type($key));
 		}
 		$key = $mapped;
+		$value = self::checkValue($key, $value);
 		$metaType = self::TAG_MAP[$key][self::TYPE_KEY];
 		$metaProperty = self::TAG_MAP[$key][self::PROPERTY_KEY];
 		$metaMin = self::TAG_MAP[$key][self::MIN_KEY];
@@ -1551,14 +1845,10 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		} elseif ($metaProperty & self::PROP_DATE) {
 			$value = is_array($value) ? array_map([$this, 'coerceDate'], $value) : $this->coerceDate($value);
 		} elseif ($metaType === self::TYPE_STRING) {
-			$filter = fn ($s) => $this->filterString($s, $metaProperty, $metaMin, $metaMax);
+			$filter = fn ($s) => $this->filterString((string) $s, $metaProperty, $metaMin, $metaMax);
 			$value = is_array($value) ? array_map($filter, $value) : $filter($value);
-		} elseif ($metaType === self::TYPE_UINT32) {
-			$value = (int) $value;
-		} elseif ($metaType === self::TYPE_UINT16) {
-			$value = max(min((int) $value, 0xFFFF), 0);
-		} elseif ($metaType === self::TYPE_UINT8) {
-			$value = max(min((int) $value, 0xFF), 0);
+		} elseif ($metaType === self::TYPE_UINT32 || $metaType === self::TYPE_UINT16 || $metaType === self::TYPE_UINT8) {
+			// A whole number within the field: checkValue() has refused any other.
 		} elseif ($metaType === self::TYPE_UNDEF && is_string($value)) {
 			self::fixBoundary($value, $metaMin, $metaMax);
 		}
@@ -1574,6 +1864,63 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			$this->place($key);
 		}
 		return $key;
+	}
+
+	/**
+	 * Refuses a value a dataset cannot be written with, and answers it in the form it is
+	 * taken in: a list as its values in order, a number as an integer.
+	 * @param string $key The tag id, which may name no dataset.
+	 * @param mixed $value The value as a caller gave it.
+	 * @throws TInvalidDataValueException When the dataset is not defined, or cannot hold
+	 *   the value.
+	 * @return mixed The value.
+	 */
+	protected static function checkValue(string $key, mixed $value): mixed
+	{
+		if (!isset(self::TAG_MAP[$key])) {
+			throw new TInvalidDataValueException('iptc_dataset_undefined', $key);
+		}
+		if (is_array($value)) {
+			if ((self::TAG_MAP[$key][self::PROPERTY_KEY] & self::PROP_REPEATABLE) === 0) {
+				throw new TInvalidDataValueException('iptc_dataset_single', $key);
+			}
+			return array_map(static fn (mixed $item): mixed => self::checkItem($key, $item), array_values($value));
+		}
+		return self::checkItem($key, $value);
+	}
+
+	/**
+	 * Refuses one value of a dataset that it cannot be written with: what is neither text
+	 * nor a number -- but for a null where a date or a time is taken as now -- and a number
+	 * that is no whole number of the size the dataset holds.
+	 * @param string $key The tag id of a dataset.
+	 * @param mixed $item The value.
+	 * @throws TInvalidDataValueException When the dataset cannot hold it.
+	 * @return mixed The value; a number as an integer.
+	 */
+	protected static function checkItem(string $key, mixed $item): mixed
+	{
+		$type = self::TAG_MAP[$key][self::TYPE_KEY];
+		if ($item === null && (self::TAG_MAP[$key][self::PROPERTY_KEY] & (self::PROP_DATE | self::PROP_TIME))) {
+			return null;
+		}
+		if (!is_scalar($item) && !$item instanceof \Stringable) {
+			throw new TInvalidDataValueException('iptc_value_invalid', $key, get_debug_type($item));
+		}
+		$greatest = [self::TYPE_UINT8 => 0xFF, self::TYPE_UINT16 => 0xFFFF, self::TYPE_UINT32 => 0xFFFFFFFF][$type] ?? null;
+		if ($greatest === null) {
+			return is_object($item) ? (string) $item : $item;
+		}
+		$number = match (true) {
+			is_int($item) => $item,
+			is_float($item) => is_finite($item) && floor($item) === $item && abs($item) < 2 ** 53 ? (int) $item : -1,
+			is_bool($item) => -1,
+			default => preg_match('/^\s*\+?(\d{1,19})\s*$/D', (string) $item, $digits) === 1 ? (int) $digits[1] : -1,
+		};
+		if ($number < 0 || $number > $greatest) {
+			throw new TInvalidDataValueException('iptc_number_out_of_range', $key, (string) $greatest, is_bool($item) ? var_export($item, true) : (string) $item);
+		}
+		return $number;
 	}
 
 	/**
@@ -1626,17 +1973,14 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 
 	/**
 	 * Filters a string to the characters its dataset permits, then bounds its length.
-	 * @param ?string $s The value.
+	 * @param string $s The value.
 	 * @param int $property The dataset property flags.
 	 * @param ?int $min The minimum length.
 	 * @param ?int $max The maximum length.
-	 * @return ?string The filtered value.
+	 * @return string The filtered value.
 	 */
-	private function filterString(?string $s, int $property, ?int $min, ?int $max): ?string
+	private function filterString(string $s, int $property, ?int $min, ?int $max): string
 	{
-		if ($s === null) {
-			return null;
-		}
 		if (preg_match('//u', $s) !== 1) {
 			// Not the UTF-8 text is held as: what a block declared and did not keep to.
 			// Filtered as it is, nothing of it matched and the value was written empty.
@@ -1646,7 +1990,9 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		$chars = '';
 		if ($property & self::PROP_GRAPHICCHAR) {
 			$opt = 'u';
-			$chars .= '\pL\pN\pM\pS\pP';
+			// The format characters are of the spelling: the zero-width non-joiner Persian
+			// writes words with, and the joiner of a sequence of emoji.
+			$chars .= '\pL\pN\pM\pS\pP\p{Cf}';
 		}
 		if ($property & self::PROP_NUMERIC) {
 			$chars .= '\d';
@@ -1697,7 +2043,12 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 */
 	public function clear(): void
 	{
-		parent::clear();
+		// Each removed as the map removes it, and not through remove(): that gives an
+		// envelope number made again from the sender and the date while they are there,
+		// and one that stood ahead of them was left behind for the next set read into this one.
+		foreach (array_keys($this->_d) as $key) {
+			parent::remove($key);
+		}
 		$this->_asRead = false;
 		$this->_raw = null;
 		$this->_unknown = [];
@@ -1747,11 +2098,14 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			// Text another set read with nothing to convert it by is no more the text it
 			// is held as here, and is written from here as the bytes that set read.
 			foreach ($data instanceof self ? $data->_unconverted : [] as $id => $texts) {
+				$found = $this->_unconverted[$id] ?? [];
 				foreach ((array) ($this->_d[$id] ?? []) as $value) {
-					if (isset($texts[(string) $value])) {
-						$this->_unconverted[$id][(string) $value] = $texts[(string) $value];
+					$held = self::findHeld($texts, (string) $value);
+					if ($held !== null) {
+						$found[] = $held;
 					}
 				}
+				$this->_unconverted[$id] = self::sortHeld($found);
 			}
 			// So is a number another set read from bytes that spell more than it.
 			if ($data instanceof self) {
@@ -1947,9 +2301,15 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * and never writes a dataset the set did not hold.  Under
 	 * {@see TPrivacyCategory::UnknownBlock} it also removes what {@see getUnreadData()}
 	 * reports: datasets with no definition or of unknown purpose, what a kept dataset
-	 * holds beyond its definition, and the bytes of the block no dataset read holds.
+	 * holds beyond its definition, and the bytes of the block no dataset read holds.  The
+	 * color profile the set carries (3:66) is cleaned as a file's own is
+	 * ({@see TICCProfile::removePrivateData()}): its text beside the description and the
+	 * copyright by category, and under {@see TPrivacyCategory::UnknownBlock} what it holds
+	 * that a profile does not define; its header is kept.  A profile left with no tag is
+	 * removed with its dataset.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
-	 * @return int The number of datasets removed or replaced.
+	 * @return int The number of datasets removed or replaced, and of the profile's tags
+	 *   and the unknown data of the profile, counted once, removed.
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
@@ -1980,6 +2340,20 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			unset($this->_d[$dataset]);
 			$removed++;
 		}
+		// The color profile, held to what a profile is and whose text beside its
+		// description and copyright goes by category, as the file's own is.
+		$profile = $this->readProfileDataset();
+		$count = ($types & TPrivacyCategory::UnknownBlock) && $profile?->removeUnknownData() > 0 ? 1 : 0;
+		$count += (int) $profile?->removePrivateData($types);
+		if ($count > 0) {
+			$this->_raw = null;
+			if ($profile->getTagSignatures() === []) {
+				unset($this->_d[TIPTCTags::ICC_Profile]);   // it describes no color
+			} else {
+				$this->_d[TIPTCTags::ICC_Profile] = $profile->toBinary();
+			}
+			$removed += $count;
+		}
 		foreach (self::PrivacyDatasets as $flag => $datasets) {
 			if (($types & $flag) === 0) {
 				continue;
@@ -1991,6 +2365,22 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 					$removed++;
 				}
 			}
+		}
+		// A preview that stays keeps its picture, without the segments of its own; one that
+		// went with its category is not counted again.
+		// One that cannot be made again within the memory budget goes whole, with the
+		// datasets that say what it is.
+		$preview = $this->findPreviewMetadata($types);
+		if (isset($preview[TImageFile::PreviewNotCut])) {
+			foreach (self::PrivacyDatasets[TPrivacyCategory::Thumbnail] as $dataset) {
+				unset($this->_d[$dataset], $this->_misfit[$dataset]);
+			}
+			$this->_raw = null;
+			$removed++;
+		} elseif ($preview !== []) {
+			$this->_d[TIPTCTags::ObjectPreviewData] = static::ImageClass::cleanPreviewMetadata((string) $this->_d[TIPTCTags::ObjectPreviewData], $preview, $types, $removed);
+			$this->_raw = null;
+			unset($this->_misfit[TIPTCTags::ObjectPreviewData]);
 		}
 		// IIM mandates DateSent, ServiceIdentifier, and EnvelopeNumber in the envelope, and
 		// conform() refills any that are missing with today's date, a PRADO service id,

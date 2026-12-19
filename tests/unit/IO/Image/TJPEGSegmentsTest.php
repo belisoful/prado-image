@@ -14,6 +14,7 @@ use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TConformanceCategory;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TImageGraphics;
+use Prado\IO\Image\TImageGraphicsMode;
 use Prado\IO\Image\TJPEG;
 use Prado\IO\Image\TPhotoshop8BIM;
 use Prado\IO\Image\TPrivacyCategory;
@@ -73,7 +74,7 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$padded = TJPEG::fromString($bytes);
 		self::assertSame(24, $padded->getWidth());
 		self::assertSame(16, $padded->getHeight());
-		self::assertSame([[0, 'gap', "\x00\x00"], [TJPEG::SOF0, 'raw', substr(self::SOF, 4)]], array_map(array_values(...), $padded->getSegments()));
+		self::assertSame([[0, 'gap', "\x00\x00", [2, 2]], [TJPEG::SOF0, 'raw', substr(self::SOF, 4), [4, 13]]], array_map(array_values(...), $padded->getSegments()));
 		self::assertSame(bin2hex($bytes), bin2hex($padded->toBinary()));
 
 		// So is a standalone marker (no length field, no payload), fill bytes before it and all.
@@ -100,7 +101,7 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		foreach ([TJPEG::fromString("\xFF\xD8\xFF\xE0"), TJPEG::fromStreamLazy(TestIOHelper::dataResource("\xFF\xD8\xFF\xE0"))] as $jpeg) {
 			self::assertNull($jpeg->getWidth());
 			self::assertNull($jpeg->getHeight());
-			self::assertSame([['marker' => 0, 'kind' => 'gap', 'payload' => "\xFF\xE0"]], $jpeg->getSegments());
+			self::assertSame([['marker' => 0, 'kind' => 'gap', 'payload' => "\xFF\xE0", 'read' => [2, 2]]], $jpeg->getSegments());
 			self::assertSame('', $jpeg->getScan());
 			self::assertSame(0, $jpeg->getTrailingLength());
 			self::assertSame(bin2hex("\xFF\xD8\xFF\xE0"), bin2hex($jpeg->toBinary()));
@@ -373,9 +374,13 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$form = new TJFXX();
 		$form->setFormat(0x7F);
 		$info = new TPictureInfo();
+		$info->setHeader('[picture info]');
 		$info->setText(str_repeat('i', 65534));
 		$exif = new TEXIF();
 		$exif->getExifIfd(true)->setTagValues(0x927C, TTIFFDataType::Undefined, str_repeat('m', 65534));
+		$meta = new TEXIF();
+		$meta->setIsMeta(true);
+		$meta->getExifIfd(true)->setTagValues(0x927C, TTIFFDataType::Undefined, str_repeat('m', 65534));
 		$refused = [
 			'a comment' => [fn () => $jpeg->setComment(str_repeat('c', 65534)), TIOException::class],
 			'a JFIF thumbnail' => [fn () => $jpeg->setJFIF($jfif), TIOException::class],
@@ -383,7 +388,7 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			'a JFXX thumbnail in no form' => [fn () => $jpeg->setJFXX($form), TInvalidDataValueException::class],
 			'picture information' => [fn () => $jpeg->setPictureInfo($info), TIOException::class],
 			'an Exif block' => [fn () => $jpeg->setEXIF($exif), TIOException::class],
-			'a Meta block' => [fn () => $jpeg->setMeta($exif), TIOException::class],
+			'a Meta block' => [fn () => $jpeg->setMeta($meta), TIOException::class],
 			'boxes past their numbers' => [fn () => $jpeg->setJumbfBoxes(array_fill(0, TJPEG::MaxJumbfBoxes + 1, new TJUMBFBox('jumb'))), TIOException::class],
 		];
 		foreach ($refused as $what => [$set, $class]) {
@@ -399,6 +404,41 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		// What a segment does hold is taken and written.
 		$jpeg->setComment(str_repeat('c', TJPEG::MaxSegmentPayload));
 		self::assertSame(TJPEG::MaxSegmentPayload, strlen((string) TJPEG::fromString($jpeg->toBinary())->getComment()));
+	}
+
+	public function testABlockOrPictureInformationThatWouldNotReadBackAsGivenIsRefused()
+	{
+		// A block under the Exif signature given to setMeta() was written under it and read
+		// back as the file's Exif; one under the Meta signature given to setEXIF() the other
+		// way about.  Picture information with no header and a text that does not open with
+		// Type= was written and not read back at all.
+		$jpeg = TJPEG::fromString($this->minimalJpeg());
+		$before = $jpeg->toBinary();
+		$exif = new TEXIF();
+		$exif->setValueByName('Artist', 'A. Name');
+		$meta = clone $exif;
+		$meta->setIsMeta(true);
+		$info = new TPictureInfo();
+		$info->setText("Camera=X\r\n");
+		$refused = [];
+		foreach (['an Exif block to setMeta()' => fn () => $jpeg->setMeta($exif), 'a Meta block to setEXIF()' => fn () => $jpeg->setEXIF($meta), 'picture information under no header' => fn () => $jpeg->setPictureInfo($info)] as $what => $call) {
+			try {
+				$call();
+				$refused[$what] = 'taken';
+			} catch (TInvalidDataValueException $e) {
+				$refused[$what] = 'refused';
+			}
+		}
+		self::assertSame(['an Exif block to setMeta()' => 'refused', 'a Meta block to setEXIF()' => 'refused', 'picture information under no header' => 'refused'], $refused);
+		self::assertSame(bin2hex($before), bin2hex($jpeg->toBinary()));
+
+		// Each where it belongs is written and read back.
+		$jpeg->setEXIF($exif);
+		$jpeg->setMeta($meta);
+		$info->setText("Type=X\r\n");
+		$jpeg->setPictureInfo($info);
+		$read = TJPEG::fromString($jpeg->toBinary());
+		self::assertSame(['A. Name', 'A. Name', "Type=X\r\n"], [$read->getEXIF()?->getValueByName('Artist'), $read->getMeta()?->getValueByName('Artist'), $read->getPictureInfo()?->getText()]);
 	}
 
 	/**
@@ -533,6 +573,26 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(24, TJPEG::fromString($out)->getWidth());
 	}
 
+	public function testTheRecordSetOfAPhotoshopBlockThatIsSetIsWritten()
+	{
+		// A block given to setPhotoshopIRB() had the record set it holds dropped for the
+		// file's own, here none, where PNG and TIFF write the set the block holds.
+		$iptc = new TIPTC();
+		$iptc[TIPTCTags::CaptionAbstract] = 'A caption';
+		$irb = new \Prado\IO\Image\TPhotoshopIRB();
+		$irb->setIPTC($iptc);
+		$irb->setResource(new \Prado\IO\Image\TPhotoshopResource(0x040B, 'http://example.test/'));
+		$jpeg = TJPEG::fromString($this->minimalJpeg());
+		$jpeg->setPhotoshopIRB($irb);
+		$read = TJPEG::fromString($jpeg->toBinary());
+		self::assertSame(['A caption', 'http://example.test/'], [$read->getIPTC()?->offsetGet(TIPTCTags::CaptionAbstract), $read->getPhotoshopIRB()?->getResource(0x040B)?->getData()]);
+
+		// The block the file holds, given again, keeps the set the file has.
+		$read->setIPTC(null);
+		$read->setPhotoshopIRB($read->getPhotoshopIRB());
+		self::assertNull(TJPEG::fromString($read->toBinary())->getIPTC());
+	}
+
 	public function testJfifInjectedIntoAJpegWithoutApp0()
 	{
 		$jpeg = TJPEG::fromString($this->minimalJpeg());
@@ -628,6 +688,49 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertNull($jpeg->getXMP()?->getProperty(TXMP::NS_NOTE, 'HasExtendedXMP'));
 	}
 
+	public function testAnExtendedPacketThatHoldsMoreThanItIsReadAsIsWrittenAfreshByAScrub()
+	{
+		// The main packet and its extension are written as they were read while the packet
+		// is unchanged.  What they held that the merged packet does not -- a comment, an
+		// instruction or an element that is no property in the extension, a property both
+		// held of which one is read -- was in the file after a full scrub, and no report
+		// named it.
+		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/">';
+		$close = '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$extensions = [
+			'a comment' => $open . '<tiff:ResolutionUnit>2</tiff:ResolutionUnit>' . $close . '<!--SECRET-->',
+			'an instruction' => '<?note SECRET?>' . $open . '<tiff:ResolutionUnit>2</tiff:ResolutionUnit>' . $close,
+			'an element of no property' => $open . '<tiff:ResolutionUnit>2</tiff:ResolutionUnit></rdf:Description><other>SECRET</other></rdf:RDF></x:xmpmeta>',
+			'a property twice' => $open . '<tiff:ResolutionUnit>2</tiff:ResolutionUnit><tiff:ResolutionUnit>SECRET</tiff:ResolutionUnit>' . $close,
+			'a property of the main packet' => $open . '<tiff:Orientation>1</tiff:Orientation><tiff:ResolutionUnit>2</tiff:ResolutionUnit>' . $close,
+		];
+		$found = [];
+		foreach ($extensions as $what => $text) {
+			$digest = strtoupper(md5($text));
+			$main = TXMP::blank();
+			$main->setProperty(TXMP::NS_NOTE, 'HasExtendedXMP', $digest);
+			$main->setProperty(TXMP::NS_TIFF, 'Orientation', $what === 'a property of the main packet' ? 'SECRET' : '1');
+			$file = $this->minimalJpeg($this->segment(TJPEG::APP1, TJPEG::XMP_IDENTIFIER . $main->toPacketText(false))
+				. $this->segment(TJPEG::APP1, TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('N', strlen($text)) . pack('N', 0) . $text));
+			$jpeg = TJPEG::fromString($file);
+			$unread = array_keys($jpeg->getUnreadData());
+			$removed = $jpeg->clearPrivateData();
+			$out = $jpeg->toBinary();
+			$found[$what] = [$unread, $removed, str_contains($out, 'SECRET'), TJPEG::fromString($out)->getXMP()?->getProperty(TXMP::NS_TIFF, 'ResolutionUnit'), TJPEG::fromString($out)->clearPrivateData()];
+		}
+		$cleaned = [['XMP segments not merged whole'], 1, false, '2', 0];
+		self::assertSame(array_fill_keys(array_keys($extensions), $cleaned), $found);
+
+		// What the two hold is the packet they are read as, laid out with the white space
+		// other writers put between properties: nothing is said of them.
+		$text = $open . "\n\t<tiff:ResolutionUnit>2</tiff:ResolutionUnit>\n" . $close;
+		$main = $this->mainNaming(strtoupper(md5($text)));
+		$file = $this->minimalJpeg($main . $this->segment(TJPEG::APP1, TJPEG::XMP_EXTENSION_IDENTIFIER . strtoupper(md5($text)) . pack('N', strlen($text)) . pack('N', 0) . $text));
+		$jpeg = TJPEG::fromString($file);
+		self::assertSame([[], 0, bin2hex($file)], [$jpeg->getUnreadData(), $jpeg->clearPrivateData(), bin2hex($jpeg->toBinary())]);
+	}
+
 	public function testEmptyJumbfBoxEmitsOneHeaderOnlySegment()
 	{
 		// A box with no payload still has to be written: one APP11 carrying the eight
@@ -645,6 +748,28 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertCount(1, $reloaded->getJumbfBoxes());
 		self::assertSame('json', $reloaded->getJumbfBoxes()[0]->getType());
 		self::assertSame('', $reloaded->getJumbfBoxes()[0]->getPayload());
+	}
+
+	public function testANewBoxIsNumberedPastTheBoxesThatWereNotRead()
+	{
+		// Two segments under one number make no box and stay as they are.  The boxes that
+		// were read were numbered again from one when a box was added, and the first of them
+		// took the number of the two: read back, it was joined with them and lost.
+		$segment = fn (TJUMBFBox $box, int $number): string => $this->segment(0xEB, 'JP' . pack('nN', $number, 1) . $box->toBinary());
+		$file = $this->minimalJpeg($segment(TJUMBFBox::json('broken', '{"a":1}'), 1) . $segment(TJUMBFBox::json('broken', '{"a":1}'), 1) . $segment(TJUMBFBox::json('sound', '{"b":2}'), 2));
+		$jpeg = TJPEG::fromString($file);
+		$jpeg->setJumbfBoxes([...$jpeg->getJumbfBoxes(), TJUMBFBox::json('added', '{}')]);
+		$labels = static fn (TJPEG $image): array => array_map(static fn (TJUMBFBox $box): ?string => $box->getLabel(), $image->getJumbfBoxes());
+		self::assertSame(['sound', 'added'], $labels(TJPEG::fromString($jpeg->toBinary())));
+
+		// The numbers the segments not read hold count against the numbers a file has.
+		$refused = 'taken';
+		try {
+			$jpeg->setJumbfBoxes(array_fill(0, TJPEG::MaxJumbfBoxes, TJUMBFBox::json('box', '{}')));
+		} catch (TIOException $e) {
+			$refused = 'refused';
+		}
+		self::assertSame(['refused', ['sound', 'added']], [$refused, $labels($jpeg)]);
 	}
 
 	public function testTruncatedJfifSegmentIsNotReadAndIsKept()
@@ -845,6 +970,23 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($jpeg->toBinary()));
 	}
 
+	public function testWhatAnOlderFormSegmentHoldsAfterItsRecordSetIsReportedAndRemoved()
+	{
+		// The older form is a signature and one resource: what the segment holds after that
+		// was written back from the bytes that were read, and no report named it.  It is
+		// cut, and the set is then written as any set that changed is.
+		$segment = substr($this->legacyIptc('Older'), 4);
+		$file = $this->minimalJpeg($this->segment(TJPEG::APP13, $segment . 'SECRET-after'));
+		$found = [];
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$found[$how] = [$jpeg->getIPTC()[TIPTCTags::CaptionAbstract], array_keys($jpeg->getUnreadData()), $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock), bin2hex($this->written($jpeg))];
+		}
+		// Changed, the set is written as a Photoshop block, as it is after any change.
+		$clean = ['Older', ['bytes past the end of a segment'], 1, bin2hex($this->minimalJpeg($this->segment(TJPEG::APP13, str_replace("Photoshop 2.5\0", "Photoshop 3.0\0", $segment))))];
+		self::assertSame(['read whole' => $clean, 'read lazily' => $clean], $found);
+	}
+
 	public function testKodakMetaSegmentIsRewrittenAndDroppable()
 	{
 		$meta = new TEXIF();
@@ -910,6 +1052,109 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			self::assertFalse($cut->removeTrailingData());
 			self::assertSame("\xFF\xD8" . self::SOF . $open, $cut->toBinary());
 		}
+	}
+
+	public function testFillBytesInTheCodedDataBeforeARestartMarkerOrAStuffedZeroAreTheScans()
+	{
+		// Fill bytes may stand before any marker (ISO 10918-1, B.1.1.2), a restart marker in
+		// the coded data among them, and libjpeg reads FF FF 00 as the one data byte FF.
+		// Taken for the end of the scan, what followed was read as segments and the bytes
+		// between them, and a scrub cut the picture there.
+		$coded = "ab\xFF\xFF\xD0cd\xFF\xFF\xFF\x00ef\xFF\xD1gh\xFF\xFF\xFF\xD2ij\xFF\xFF";
+		$dri = $this->segment(TJPEG::DRI, "\x00\x01");
+		$results = [];
+		foreach (['baseline' => self::SOF, 'progressive' => "\xFF\xC2" . substr(self::SOF, 2)] as $how => $frame) {
+			$scans = self::SOS . $coded . "\xFF\xFF" . self::SOS . $coded;
+			$file = "\xFF\xD8" . $this->segment(TJPEG::COM, 'SECRET-comment') . $dri . $frame . $scans . "\xFF\xD9";
+			foreach ($this->readers() as $name => $read) {
+				$jpeg = $read($file);
+				$results["$how, $name"] = [$jpeg->getUnreadData(), $jpeg->clearPrivateData(), bin2hex($this->written($jpeg)), $jpeg->clearPrivateData()];
+			}
+			$expected[$how] = [[], 1, bin2hex("\xFF\xD8" . $dri . $frame . $scans . "\xFF\xD9"), 0];
+		}
+		self::assertSame([
+			'baseline, read whole' => $expected['baseline'], 'baseline, read lazily' => $expected['baseline'],
+			'progressive, read whole' => $expected['progressive'], 'progressive, read lazily' => $expected['progressive'],
+		], $results);
+	}
+
+	public function testAScrubKeepsThePixelsOfAScanWhoseCodedDataHoldsFillBytes()
+	{
+		TestGraphics::requireGd();
+		// A picture of noise, so that its coded data holds the stuffed pair FF 00, given a
+		// fill byte before each and a comment to remove.
+		$image = imagecreatetruecolor(32, 32);
+		mt_srand(17);
+		for ($y = 0; $y < 32; $y++) {
+			for ($x = 0; $x < 32; $x++) {
+				imagesetpixel($image, $x, $y, mt_rand(0, 0xFFFFFF));
+			}
+		}
+		ob_start();
+		imagejpeg($image, null, 95);
+		$plain = (string) ob_get_clean();
+		$scan = strpos($plain, "\xFF\xDA");
+		self::assertGreaterThan(0, substr_count($plain, "\xFF\x00", $scan));
+		$file = substr($plain, 0, 2) . $this->segment(TJPEG::COM, 'SECRET-comment') . substr($plain, 2, $scan - 2)
+			. str_replace("\xFF\x00", "\xFF\xFF\x00", substr($plain, $scan));
+		$jpeg = TJPEG::fromString($file);
+		self::assertSame(1, $jpeg->clearPrivateData());
+		$out = $jpeg->toBinary();
+		self::assertStringEndsWith(substr($file, strpos($file, "\xFF\xDA")), $out);
+		$pixels = static function (string $bytes): array {
+			$picture = imagecreatefromstring($bytes);
+			$colors = [];
+			for ($y = 0; $y < 32; $y++) {
+				for ($x = 0; $x < 32; $x++) {
+					$colors[] = imagecolorat($picture, $x, $y);
+				}
+			}
+			return $colors;
+		};
+		self::assertTrue($pixels($file) === $pixels($out));
+	}
+
+	public function testThePictureIsTheOneTheFileIsWrittenWith()
+	{
+		// getImage() decoded the bytes the file was read from, which an edit that changes
+		// what the scan is decoded with leaves behind: it showed a picture the file no
+		// longer held.  Here a subclass doubles the quantization tables.
+		TestGraphics::requireGd();
+		$image = imagecreatetruecolor(16, 16);
+		mt_srand(23);
+		for ($y = 0; $y < 16; $y++) {
+			for ($x = 0; $x < 16; $x++) {
+				imagesetpixel($image, $x, $y, mt_rand(0, 0xFFFFFF));
+			}
+		}
+		ob_start();
+		imagejpeg($image, null, 90);
+		$file = (string) ob_get_clean();
+		$jpeg = TVendorJpeg::fromString($file);
+		$segments = $jpeg->getSegments();
+		foreach ($segments as $place => $segment) {
+			if ($segment['marker'] === TJPEG::DQT) {
+				$tables = '';
+				for ($i = 0; $i + 65 <= strlen($segment['payload']); $i += 65) {
+					$tables .= $segment['payload'][$i] . implode('', array_map(static fn (int $value): string => chr(min(255, 2 * $value)), array_values(unpack('C64', $segment['payload'], $i + 1))));
+				}
+				$segments[$place]['payload'] = $tables;
+			}
+		}
+		$jpeg->replaceSegments($segments);
+		$pixels = static function (\GdImage $picture): string {
+			$colors = '';
+			for ($y = 0; $y < 16; $y++) {
+				for ($x = 0; $x < 16; $x++) {
+					$colors .= pack('N', imagecolorat($picture, $x, $y));
+				}
+			}
+			return md5($colors);
+		};
+		$shown = $jpeg->getImage(TImageGraphicsMode::GD);
+		self::assertInstanceOf(\GdImage::class, $shown);
+		$written = $pixels(imagecreatefromstring($jpeg->toBinary()));
+		self::assertSame([$written, true], [$pixels($shown), $written !== $pixels(imagecreatefromstring($file))]);
 	}
 
 	public function testRemovingTrailingDataDropsTheMpfIndexEvenWithNothingAppended()
@@ -1146,6 +1391,36 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testAGainMapKeepsItsParametersAndTheDirectorySaysHowLongItIs()
+	{
+		// An Ultra HDR picture: its packet lists the files after it with the length of each,
+		// and the gain map's packet says how the HDR rendition is made from it.  A scrub took
+		// out the parameters, which left a map no reader can apply, and cleaned the map
+		// shorter while the directory still stated the length it had.
+		$namespaces = 'xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"';
+		$packet = static fn (string $properties): string => TJPEG::XMP_IDENTIFIER . '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" ' . $namespaces . '>' . $properties . '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$map = $this->minimalJpeg($this->segment(TJPEG::APP1, $packet('<hdrgm:Version>1.0</hdrgm:Version><hdrgm:GainMapMax>2.5</hdrgm:GainMapMax><hdrgm:HDRCapacityMax>2.5</hdrgm:HDRCapacityMax>'))
+			. $this->segment(TJPEG::COM, 'SECRET-in the gain map'));
+		$directory = static fn (int $length): string => '<Container:Directory><rdf:Seq>'
+			. '<rdf:li rdf:parseType="Resource"><Container:Item rdf:parseType="Resource"><Item:Semantic>Primary</Item:Semantic><Item:Mime>image/jpeg</Item:Mime></Container:Item></rdf:li>'
+			. '<rdf:li rdf:parseType="Resource"><Container:Item rdf:parseType="Resource"><Item:Semantic>GainMap</Item:Semantic><Item:Mime>image/jpeg</Item:Mime><Item:Length>' . $length . '</Item:Length></Container:Item></rdf:li>'
+			. '</rdf:Seq></Container:Directory><hdrgm:Version>1.0</hdrgm:Version>';
+		$file = $this->multiPicture([[$map]], ['head' => $this->segment(TJPEG::APP1, $packet($directory(strlen($map))))]);
+		$jpeg = TJPEG::fromString($file);
+		self::assertSame([], $jpeg->getUnreadData());
+		self::assertSame(1, $jpeg->clearPrivateData());
+		$out = $jpeg->toBinary();
+		$length = strlen($map) - strlen($this->segment(TJPEG::COM, 'SECRET-in the gain map'));
+		$cleaned = (string) $this->readIndex($out)['entries'][1][1];
+		$again = TJPEG::fromString($out);
+		self::assertSame(
+			[$length, ['2.5'], [], 0],
+			[strlen($cleaned), [TJPEG::fromString($cleaned)->getXMP()?->getProperty(TXMP::NS_HDRGM, 'GainMapMax')], $again->getUnreadData(), $again->clearPrivateData()],
+		);
+		self::assertStringContainsString('<Item:Length>' . $length . '</Item:Length>', (string) $again->getXmpText());
+	}
+
 	public function testTheHeaderOfTheProfileOfAFurtherImageIsClearedWhereAsked()
 	{
 		// The profile of the second image of a stereo pair names the device in its header:
@@ -1232,6 +1507,38 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $jpeg->getUnreadData());
 		self::assertSame(0, $jpeg->clearPrivateData());
 		self::assertSame(bin2hex($file), bin2hex($jpeg->toBinary()));
+	}
+
+	public function testTheAttributeDirectoryOfAFurtherImageIsKeptAndCleaned()
+	{
+		// Each image after the first of a stereo pair or a panorama states what it is in an
+		// APP2 directory of its own (CIPA DC-007, 5.2.4), which lists no images.  Read as an
+		// index that did not read, it and everything after it were trailing data of that
+		// image, and the numbers that describe the pair went with a full scrub.
+		$attributes = static function (string $more): string {
+			$fields = [[0xB000, 7, 4, '0100'], [0xB101, 4, 1, pack('V', 2)], [0xB204, 4, 1, pack('V', 1)]];
+			$extra = $more === '' ? [] : [[0xC001, 2, strlen($more), pack('V', 8 + 2 + 12 * 4 + 4)]];
+			$directory = pack('v', count($fields) + count($extra));
+			foreach (array_merge($fields, $extra) as [$tag, $type, $count, $value]) {
+				$directory .= pack('vvV', $tag, $type, $count) . $value;
+			}
+			return "MPF\0II*\0" . pack('V', 8) . $directory . pack('V', 0) . $more;
+		};
+		$picture = fn (string $more): string => $this->minimalJpeg($this->segment(0xE2, $attributes($more)));
+		$file = $this->multiPicture([[$picture("SECRET-field\0")]]);
+		$jpeg = TJPEG::fromString($file);
+		self::assertSame(['image 2: Multi-Picture index: fields of no known purpose'], array_keys($jpeg->getUnreadData()));
+		self::assertSame(1, $jpeg->clearPrivateData());
+		$out = $jpeg->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringContainsString(substr($attributes(''), 0, 8 + 2 + 12 * 3), $out);
+		self::assertSame([[], 0], [TJPEG::fromString($out)->getUnreadData(), TJPEG::fromString($out)->clearPrivateData()]);
+
+		// One that holds nothing else is nothing to report, and a directory that holds a
+		// field of an index is no attribute directory.
+		self::assertSame([], TJPEG::fromString($this->multiPicture([[$picture('')]]))->getUnreadData());
+		$index = $this->minimalJpeg($this->segment(0xE2, str_replace(pack('vvV', 0xB101, 4, 1), pack('vvV', 0xB001, 4, 1), $attributes(''))));
+		self::assertSame(['image 2: data after the end of the image'], array_keys(TJPEG::fromString($this->multiPicture([[$index]]))->getUnreadData()));
 	}
 
 	public function testASecondMultiPictureIndexIsNotReadAndIsAnUnreadCarrier()
@@ -1668,6 +1975,27 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $jpeg->clearPrivateData());
 	}
 
+	public function testARestartIntervalDefinedAgainBeforeAScanUsesItIsReportedAndRemoved()
+	{
+		// A restart interval is a table of one number: one defined again before a scan has
+		// used it is no part of the picture, and two bytes of anything a segment.
+		$intervals = '';
+		foreach (str_split('SECRET-spelled.', 2) as $two) {
+			$intervals .= $this->segment(TJPEG::DRI, str_pad($two, 2, "\0"));
+		}
+		$last = $this->segment(TJPEG::DRI, "\x00\x00");
+		$file = $this->minimalJpeg($intervals . $last);
+		$jpeg = TJPEG::fromString($file);
+		self::assertStringContainsString('restart intervals', $jpeg->getUnreadData()['tables the picture does not use']);
+		self::assertSame(1, $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(bin2hex($this->minimalJpeg($last)), bin2hex($jpeg->toBinary()));
+
+		// One the scan uses is kept, and so is one defined between the scans that the next
+		// one uses.
+		$used = "\xFF\xD8" . self::SOF . $this->segment(TJPEG::DRI, "\x00\x04") . self::SOS . 'scan' . $this->segment(TJPEG::DRI, "\x00\x08") . self::SOS . "more\xFF\xD9";
+		self::assertSame([], TJPEG::fromString($used)->getUnreadData());
+	}
+
 	public function testTheSegmentsBetweenTheScansAreCountedAsParts()
 	{
 		// Each segment and stray run between the scans is a record once it is asked for,
@@ -1754,6 +2082,29 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertStringContainsString($this->segment(0xE0, "JFXX\0\x13\x01\x01" . 'bgr') . $this->segment(0xEC, $info . 'SECRET-info-tail'), $out);
 	}
 
+	public function testAHeaderAfterTheFirstScanIsHeldToItsDefinedLength()
+	{
+		// A scan header, a frame header and a DHP segment are as long as the components they
+		// list, wherever they lie; what one holds past that is no part of the picture.
+		$frame = "\x08\x00\x10\x00\x18\x01\x01\x11\x00";
+		$found = [];
+		foreach ([TJPEG::SOS => ["\x01\x01\x00\x00\x3F\x00", 'more'], 0xC0 => [$frame, ''], 0xDE => [$frame, '']] as $marker => [$header, $coded]) {
+			$file = "\xFF\xD8" . self::SOF . self::SOS . 'scandata' . $this->segment($marker, $header . 'SECRET-after') . $coded . "\xFF\xD9";
+			$jpeg = TJPEG::fromString($file);
+			$found[$marker] = [array_keys($jpeg->getUnreadData()), $jpeg->clearPrivateData(), bin2hex($jpeg->toBinary())];
+			$expected[$marker] = [['bytes past the end of a segment'], 1, bin2hex("\xFF\xD8" . self::SOF . self::SOS . 'scandata' . $this->segment($marker, $header) . $coded . "\xFF\xD9")];
+		}
+		// One too short to say how many components it lists states no length to hold it
+		// to, and is left as it is.
+		foreach (['a scan header of nothing' => [TJPEG::SOS, ''], 'a frame header of three bytes' => [0xC1, "\x08\x00\x10"], 'a DHP segment of five' => [0xDE, "\x08\x00\x10\x00\x18"]] as $what => [$marker, $header]) {
+			$file = "\xFF\xD8" . self::SOF . self::SOS . 'scandata' . $this->segment($marker, $header) . self::SOS . "more\xFF\xD9";
+			$jpeg = TJPEG::fromString($file);
+			$found[$what] = [array_keys($jpeg->getUnreadData()), $jpeg->clearPrivateData(), bin2hex($jpeg->toBinary())];
+			$expected[$what] = [[], 0, bin2hex($file)];
+		}
+		self::assertSame($expected, $found);
+	}
+
 	public function testACarrierThatWasChangedIsWrittenOnceWhereItsFirstSegmentStood()
 	{
 		// A Photoshop block read from two segments and then changed is written as one
@@ -1785,6 +2136,386 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testTheFillAndTheStrayBytesOfARemovedSegmentGoWithIt()
+	{
+		// A comment between the scans with fill bytes before it and bytes that are no
+		// segment after it.  Removed, it left its fill bytes to run into the stray bytes and
+		// make a marker of them, and the stray bytes the report named stayed.
+		$file = "\xFF\xD8" . self::SOF . self::SOS . 'scan' . "\xFF\xFF" . $this->segment(TJPEG::COM, 'SECRET-between') . "\x41\x20\x00SECRET-stray" . self::SOS . "more\xFF\xD9";
+		$found = [];
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$found[$how] = [$jpeg->clearPrivateData(), bin2hex($this->written($jpeg))];
+		}
+		$clean = [2, bin2hex("\xFF\xD8" . self::SOF . self::SOS . 'scan' . self::SOS . "more\xFF\xD9")];
+		self::assertSame(['read whole' => $clean, 'read lazily' => $clean], $found);
+
+		// Before the scan, an edit takes the fill bytes with the segment, and the bytes that
+		// are no segment are written after the next one, where they stood after a segment.
+		$jpeg = TJPEG::fromString($this->minimalJpeg("\xFF\xFF" . $this->segment(TJPEG::COM, 'a comment') . "\x41\x30\x00stray"));
+		$jpeg->setComment(null);
+		self::assertSame(bin2hex("\xFF\xD8" . self::SOF . "\x41\x30\x00stray" . self::SOS . "scandata\xFF\xD9"), bin2hex($jpeg->toBinary()));
+
+		// So does a carrier taken out whose segment is written as nothing, and the fill bytes
+		// of a segment a subclass takes out of the list.
+		$packet = $this->segment(TJPEG::APP1, TJPEG::XMP_IDENTIFIER . TXMP::blank()->toPacketText(false));
+		$jpeg = TJPEG::fromString($this->minimalJpeg($this->segment(TJPEG::COM, 'kept') . "\xFF\xFF" . $packet . "\x41\x30\x00stray"));
+		$jpeg->setXmpText(null);
+		self::assertSame(bin2hex($this->minimalJpeg($this->segment(TJPEG::COM, 'kept') . "\x41\x30\x00stray")), bin2hex($jpeg->toBinary()));
+		$jpeg = TVendorJpeg::fromString($this->minimalJpeg($this->segment(TJPEG::COM, 'kept') . "\xFF\xFF" . $this->segment(TJPEG::COM, 'a comment') . "\x41\x30\x00stray"));
+		$jpeg->replaceSegments(array_values(array_filter($jpeg->getSegments(), static fn (array $segment): bool => $segment['payload'] !== 'a comment')));
+		self::assertSame(bin2hex($this->minimalJpeg($this->segment(TJPEG::COM, 'kept') . "\x41\x30\x00stray")), bin2hex($jpeg->toBinary()));
+	}
+
+	public function testTheFillBytesOfASegmentAfterAScanThatHasNoEndGoWithIt()
+	{
+		// A file with no end-of-image marker, whose scan is followed by fill bytes and a
+		// segment under a reserved marker.  Removed, the segment left its fill bytes at the
+		// end of the file, which the next reading reported as bytes between the segments and
+		// the next scrub removed: a scrub that a second one found more to do after.
+		$file = "\xFF\xD8" . self::SOF . self::SOS . 'scan' . "\xFF\xFF" . $this->segment(0x45, 'SECRET-trail');
+		$found = [];
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$removed = $jpeg->clearPrivateData();
+			$written = $this->written($jpeg);
+			$found[$how] = [$removed, bin2hex($written), TJPEG::fromString($written)->clearPrivateData()];
+		}
+		$clean = [1, bin2hex("\xFF\xD8" . self::SOF . self::SOS . 'scan'), 0];
+		self::assertSame(['read whole' => $clean, 'read lazily' => $clean], $found);
+	}
+
+	public function testTheFillBytesOfASegmentTheFileCutsShortGoWithIt()
+	{
+		// A file that ends inside a segment, with fill bytes before it.  A scrub removed the
+		// segment and wrote the fill bytes at the end of the file, where the next reading
+		// found them as bytes between the segments.
+		$file = "\xFF\xD8" . $this->segment(TJPEG::COM, 'SECRET-comment') . "\xFF\xFF\xFF" . "\xFF\xDB\x00\x43\x01\x05\x05";
+		$found = [];
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$removed = $jpeg->clearPrivateData();
+			$written = $this->written($jpeg);
+			$found[$how] = [$removed, bin2hex($written), TJPEG::fromString($written)->clearPrivateData()];
+		}
+		$clean = [2, bin2hex("\xFF\xD8"), 0];
+		self::assertSame(['read whole' => $clean, 'read lazily' => $clean], $found);
+	}
+
+	public function testAFileCutShortAfterFillBytesIsWrittenAsItWasRead()
+	{
+		// Fill bytes and then a marker the file ends at: nothing was removed, and the fill
+		// bytes were still dropped, so a file that was only read was written a byte short.
+		$file = "\xFF\xD8" . $this->segment(TJPEG::COM, 'comment') . "\xFF\xFF\xE1";
+		$found = [];
+		foreach ($this->readers() as $how => $read) {
+			$found[$how] = bin2hex($this->written($read($file)));
+		}
+		self::assertSame(['read whole' => bin2hex($file), 'read lazily' => bin2hex($file)], $found);
+	}
+
+	public function testAListOfSegmentsHandedBackUnchangedIsWrittenAsItWasRead()
+	{
+		// The records of getSegments() said nothing of where each lay, and handed back
+		// unchanged they were taken for new ones: fill bytes before bytes that are no
+		// segment were dropped as though their segment had gone, and stray bytes right
+		// after the start of the image were moved past the next segment.  A record that is
+		// taken out still takes its fill bytes with it.
+		$files = [
+			'cut short after fill bytes' => "\xFF\xD8" . $this->segment(TJPEG::COM, 'comment') . "\xFF\xFF\xE1",
+			'stray bytes after the start of the image' => "\xFF\xD8\x01\x02\x03\x04" . substr($this->minimalJpeg($this->segment(TJPEG::COM, 'comment')), 2),
+			'fill bytes before stray bytes' => $this->minimalJpeg($this->segment(TJPEG::COM, 'kept') . "\xFF\xFF" . $this->segment(TJPEG::COM, 'second') . "\x41\x30\x00stray"),
+		];
+		$readers = [
+			'read whole' => static fn (string $bytes): TVendorJpeg => TVendorJpeg::fromString($bytes),
+			'read lazily' => static fn (string $bytes): TVendorJpeg => TVendorJpeg::fromStreamLazy(TestIOHelper::dataResource($bytes)),
+		];
+		$found = [];
+		foreach ($files as $what => $file) {
+			foreach ($readers as $how => $read) {
+				$jpeg = $read($file);
+				$jpeg->replaceSegments($jpeg->getSegments());
+				$found["$what, $how"] = bin2hex($this->written($jpeg)) === bin2hex($file);
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($found), true), $found);
+
+		$jpeg = TVendorJpeg::fromString($files['fill bytes before stray bytes']);
+		$jpeg->replaceSegments(array_values(array_filter($jpeg->getSegments(), static fn (array $segment): bool => $segment['payload'] !== 'second')));
+		self::assertSame(bin2hex($this->minimalJpeg($this->segment(TJPEG::COM, 'kept') . "\x41\x30\x00stray")), bin2hex($jpeg->toBinary()));
+	}
+
+	public function testARecordIsWrittenFromWhereItWasReadOnlyWhereThatPlaceHoldsIt()
+	{
+		// A record handed back says where it was read, and was written from there whatever
+		// the place held: the records of another file read the bytes of this one, a warning
+		// where they lay past its end; fill or stray bytes said to lie there were a
+		// ValueError; a segment said to lie before the start wrote the end of the file; and
+		// stray bytes made a segment of a marker of their own were written as the stray
+		// bytes.  Each is written as the record says, as a record that says nothing is.
+		$file = $this->minimalJpeg($this->segment(TJPEG::APP6, 'vendor-six') . $this->segment(TJPEG::COM, 'a comment') . "\x41\x30\x00\x05stray");
+		$other = $this->minimalJpeg($this->segment(TJPEG::COM, str_repeat('c', 200)) . "\x41\x30\x00\x05stray" . $this->segment(TJPEG::APP7, 'other-seven'));
+		$theirs = TVendorJpeg::fromString($other)->getSegments();
+		$edits = [
+			'the records of another file' => static fn (array $records): array => $theirs,
+			'the records of another file after its own' => static fn (array $records): array => array_merge($records, $theirs),
+			'stray bytes said to lie past the end' => static fn (array $records): array => [...$records, ['marker' => 0, 'kind' => 'gap', 'payload' => 'xx', 'read' => [100000, 2]]],
+			'fill bytes said to lie past the end' => static fn (array $records): array => [...$records, ['marker' => 0xFF, 'kind' => 'fill', 'payload' => "\xFF", 'read' => [100000, 1]]],
+			'a segment said to lie past the end' => static fn (array $records): array => [...$records, ['marker' => TJPEG::APP7, 'kind' => 'raw', 'payload' => 'xx', 'read' => [100000, 6]]],
+			'a segment said to lie before the start' => static fn (array $records): array => [...$records, ['marker' => 0xD9, 'kind' => 'raw', 'payload' => '', 'read' => [-2, 4]]],
+			'a segment given another marker' => static fn (array $records): array => array_map(static fn (array $record): array => $record['marker'] === TJPEG::APP6 ? ['marker' => TJPEG::APP8] + $record : $record, $records),
+			'stray bytes made a segment' => static fn (array $records): array => array_map(static fn (array $record): array => $record['kind'] === 'gap'
+				? ['marker' => 0x30, 'kind' => 'raw', 'payload' => substr($record['payload'], 4)] + $record : $record, $records),
+			'stray bytes changed' => static fn (array $records): array => array_map(static fn (array $record): array => $record['kind'] === 'gap' ? ['payload' => strtoupper($record['payload'])] + $record : $record, $records),
+			'stray bytes lengthened' => static fn (array $records): array => array_map(static fn (array $record): array => $record['kind'] === 'gap' ? ['payload' => $record['payload'] . '-more'] + $record : $record, $records),
+			'a segment changed' => static fn (array $records): array => array_map(static fn (array $record): array => $record['marker'] === TJPEG::APP6 ? ['payload' => 'vendor-SIX'] + $record : $record, $records),
+			'a segment lengthened' => static fn (array $records): array => array_map(static fn (array $record): array => $record['marker'] === TJPEG::APP6 ? ['payload' => 'vendor-six-and-more'] + $record : $record, $records),
+			'a segment said to be of no length at all' => static fn (array $records): array => [...$records, ['marker' => TJPEG::APP7, 'kind' => 'raw', 'payload' => 'xx', 'read' => [2, -1]]],
+			'a segment said to be shorter than its header' => static fn (array $records): array => [...$records, ['marker' => TJPEG::APP6, 'kind' => 'raw', 'payload' => '', 'read' => [2, 2]]],
+			'a segment said to hold less than it states' => static fn (array $records): array => [...$records, ['marker' => TJPEG::APP6, 'kind' => 'raw', 'payload' => 'vendor-s', 'read' => [2, 12]]],
+			'a segment said to hold more than it states' => static fn (array $records): array => [...$records, ['marker' => TJPEG::APP6, 'kind' => 'raw', 'payload' => 'vendor-six' . "\xFF\xFE\x00\x0Ba ", 'read' => [2, 20]]],
+		];
+		$found = [];
+		$expected = [];
+		TestErrors::throwOnWarnings();
+		try {
+			foreach ($this->vendorReaders() as $how => $read) {
+				foreach ($edits as $what => $edit) {
+					$records = $edit($read($file)->getSegments());
+					$jpeg = $read($file);
+					$jpeg->replaceSegments($records);
+					$found["$what, $how"] = bin2hex($this->written($jpeg));
+					$plain = $read($file);
+					$plain->replaceSegments(array_map(static fn (array $record): array => array_diff_key($record, ['read' => true]), $records));
+					$expected["$what, $how"] = bin2hex($this->written($plain));
+				}
+			}
+		} finally {
+			TestErrors::restore();
+		}
+		self::assertSame($expected, $found);
+	}
+
+	public function testASubclassAddsARecordWithAPlaceOnlyWhereThatPlaceHoldsIt()
+	{
+		// A record a subclass adds may say where it was read, and is written from there:
+		// only where the place holds it, and never for a carrier, whose segments are where
+		// the parse read them.
+		$file = $this->minimalJpeg($this->segment(TJPEG::COM, 'a comment') . $this->segment(TJPEG::APP2, "ICC_PROFILE\0\x01\x01" . ICCProfileBuilder::sRgb()));
+		$records = [
+			[TJPEG::COM, 'raw', 'a comment', [2, 13]],
+			[TJPEG::APP7, 'raw', 'xx', [100000, 6]],
+			[TJPEG::COM, 'raw', 'a COMMENT', [2, 13]],
+			[TJPEG::APP2, 'icc', '', [15, 14]],
+		];
+		$found = [];
+		$expected = [];
+		TestErrors::throwOnWarnings();
+		try {
+			foreach ($records as $at => [$marker, $kind, $payload, $read]) {
+				$jpeg = TVendorJpeg::fromString($file);
+				$jpeg->addRecord($marker, $kind, $payload, $read);
+				$found[$at] = [bin2hex($this->written($jpeg)), array_map(static fn (array $record): ?array => $record['read'] ?? null, $jpeg->getSegments())];
+				$plain = TVendorJpeg::fromString($file);
+				$plain->addRecord($marker, $kind, $payload, null);
+				$places = array_map(static fn (array $record): ?array => $record['read'] ?? null, $plain->getSegments());
+				$expected[$at] = [bin2hex($this->written($plain)), $at === 0 ? [...array_slice($places, 0, -1), $read] : $places];
+			}
+		} finally {
+			TestErrors::restore();
+		}
+		self::assertSame($expected, $found);
+	}
+
+	public function testASegmentTheFileCutsShortIsWrittenAsItWasReadOnlyWhileItIsLast()
+	{
+		// A comment that states more than the file holds of it, read at the end of the
+		// file.  Handed back ahead of the segment it followed, it was written from where it
+		// was read, stating that length still, and swallowed the segment after it.
+		$file = "\xFF\xD8" . $this->segment(TJPEG::APP6, 'vendor') . "\xFF\xFE\x00\x64" . 'cut-comment';
+		$found = [];
+		foreach ($this->vendorReaders() as $how => $read) {
+			$jpeg = $read($file);
+			[$vendor, $comment] = $jpeg->getSegments();
+			$jpeg->replaceSegments([$comment, $vendor]);
+			$moved = $this->written($jpeg);
+			$jpeg->replaceSegments([$comment]);
+			$found[$how] = [bin2hex($moved), array_column(TJPEG::fromString($moved)->getSegments(), 'payload'), bin2hex($this->written($jpeg))];
+		}
+		$written = [bin2hex("\xFF\xD8" . $this->segment(TJPEG::COM, 'cut-comment') . $this->segment(TJPEG::APP6, 'vendor')), ['cut-comment', 'vendor'], bin2hex("\xFF\xD8\xFF\xFE\x00\x64cut-comment")];
+		self::assertSame(['read whole' => $written, 'read lazily' => $written], $found);
+	}
+
+	public function testACarrierHandedBackWithoutEachOfItsSegmentsOnceIsComposedWhole()
+	{
+		// The segments of a carrier handed back with one of them taken out, or one twice,
+		// were written as they were read, each from its place: a profile missing a part,
+		// one with a part twice that the next reading took for a second profile, and a
+		// packet that names an extension that was no longer there.  A carrier is written
+		// as it was read only from all of its places, each once.
+		$profile = ICCProfileBuilder::sRgb();
+		$third = intdiv(strlen($profile), 3);
+		$parts = [substr($profile, 0, $third), substr($profile, $third, $third), substr($profile, 2 * $third)];
+		$icc = $this->minimalJpeg(implode('', array_map(fn (int $at): string => $this->segment(TJPEG::APP2, "ICC_PROFILE\0" . chr($at + 1) . "\x03" . $parts[$at]), [0, 1, 2])));
+		$text = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:source>extended-source</dc:source></rdf:Description></rdf:RDF></x:xmpmeta>';
+		$digest = strtoupper(md5($text));
+		$half = intdiv(strlen($text), 2);
+		$extension = fn (int $offset, string $part): string => $this->segment(TJPEG::APP1, TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('NN', strlen($text), $offset) . $part);
+		$xmp = $this->minimalJpeg($this->mainNaming($digest) . $extension(0, substr($text, 0, $half)) . $extension($half, substr($text, $half)));
+		$without = static function (string $kind, int $which): \Closure {
+			return static function (array $records) use ($kind, $which): array {
+				$count = 0;
+				return array_values(array_filter($records, static fn (array $record): bool => $record['kind'] !== $kind || ++$count !== $which));
+			};
+		};
+		$twice = static fn (array $records): array => array_merge(...array_map(static fn (array $record): array => $record['kind'] === 'icc' ? [$record, $record] : [$record], $records));
+		$cases = [
+			'a part of the profile taken out' => [$icc, $without('icc', 2)],
+			'each part of the profile twice' => [$icc, $twice],
+			'the extension taken out' => [$xmp, static fn (array $records): array => array_values(array_filter($records, static fn (array $record): bool => $record['kind'] !== 'xmpext'))],
+			'a part of the extension taken out' => [$xmp, $without('xmpext', 1)],
+		];
+		$found = [];
+		foreach ($this->vendorReaders() as $how => $read) {
+			foreach ($cases as $what => [$file, $edit]) {
+				$jpeg = $read($file);
+				$jpeg->replaceSegments($edit($jpeg->getSegments()));
+				$again = TJPEG::fromString($this->written($jpeg));
+				$found["$what, $how"] = [$again->getICCProfile() === ($file === $icc ? $profile : null), str_contains((string) $again->getXmpText(), 'extended-source') === ($file === $xmp), $again->getUnreadData()];
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($found), [true, true, []]), $found);
+	}
+
+	/** @return array<string, callable(string): TVendorJpeg> */
+	private function vendorReaders(): array
+	{
+		return [
+			'read whole' => static fn (string $bytes): TVendorJpeg => TVendorJpeg::fromString($bytes),
+			'read lazily' => static fn (string $bytes): TVendorJpeg => TVendorJpeg::fromStreamLazy(TestIOHelper::dataResource($bytes)),
+		];
+	}
+
+	public function testTheIndexIsCorrectedWhereStrayBytesBeforeItWaitForTheNextSegment()
+	{
+		// A comment, stray bytes, then the index.  Once a scrub took the comment out, the
+		// stray bytes waited for the index to be written ahead of them, and the index was
+		// looked up by the count of what was written before it: the stray bytes were taken
+		// for it, it was not corrected, and the further image was lost to the next scrub.
+		$second = $this->minimalJpeg();
+		$file = $this->multiPicture([[$second]], ['head' => $this->segment(TJPEG::COM, 'SECRET-comment') . "\x01\x02\x03\x04"]);
+		$found = [];
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			$removed = $jpeg->clearPrivateData(TPrivacyCategory::Description);
+			$out = $this->written($jpeg);
+			$found[$how] = [$removed, str_contains($out, 'SECRET'), array_column($this->readIndex($out)['entries'], 1), array_keys(TJPEG::fromString($out)->getUnreadData())];
+		}
+		$clean = [1, false, [null, $second], ['bytes between the segments']];
+		self::assertSame(['read whole' => $clean, 'read lazily' => $clean], $found);
+	}
+
+	public function testAnExtendedPacketOfPropertiesOfNoKnownPurposeIsMergedWhole()
+	{
+		// Properties this library does not know are merged like any other, and the packet
+		// reports them.  They were reported a second time, as the segments not merged
+		// whole, and counted twice by the scrub that removed them.
+		$text = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:GDepth="http://ns.google.com/photos/1.0/depthmap/">'
+			. '<GDepth:Format>RangeInverse</GDepth:Format></rdf:Description></rdf:RDF></x:xmpmeta>';
+		$digest = strtoupper(md5($text));
+		$file = $this->minimalJpeg($this->mainNaming($digest)
+			. $this->segment(TJPEG::APP1, TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('N', strlen($text)) . pack('N', 0) . $text));
+		$jpeg = TJPEG::fromString($file);
+		$alone = TXMP::parse((string) $jpeg->getXmpText());
+		self::assertNotFalse($alone);
+		$unread = array_keys($jpeg->getUnreadData());
+		$removed = $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock);
+		$out = $jpeg->toBinary();
+		$found = [$unread, $removed, str_contains($out, 'RangeInverse'), TJPEG::fromString($out)->getUnreadData()];
+		self::assertSame([['XMP properties of unknown purpose'], $alone->clearPrivateData(TPrivacyCategory::UnknownBlock), false, []], $found);
+	}
+
+	public function testMarkupAnExtendedPacketCarriesIntoTheMergedPacketIsReportedOnce()
+	{
+		// A comment, an instruction or text inside a description of the extension is
+		// carried into the packet the two are merged into, which reports it.  It was
+		// reported a second time, as the segments not merged whole, and counted twice.
+		$found = [];
+		foreach (['a comment' => '<!--SECRET-->', 'an instruction' => '<?note SECRET?>', 'text' => 'SECRET'] as $what => $markup) {
+			$text = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+				. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:source>v</dc:source>' . $markup . '</rdf:Description></rdf:RDF></x:xmpmeta>';
+			$digest = strtoupper(md5($text));
+			$jpeg = TJPEG::fromString($this->minimalJpeg($this->mainNaming($digest)
+				. $this->segment(TJPEG::APP1, TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('N', strlen($text)) . pack('N', 0) . $text)));
+			$alone = TXMP::parse((string) $jpeg->getXmpText());
+			self::assertNotFalse($alone, $what);
+			$unread = array_keys($jpeg->getUnreadData());
+			$removed = $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$found[$what] = [$unread, $removed === $alone->clearPrivateData(TPrivacyCategory::UnknownBlock), str_contains($jpeg->toBinary(), 'SECRET')];
+		}
+		$once = [['XMP properties of unknown purpose'], true, false];
+		self::assertSame(['a comment' => $once, 'an instruction' => $once, 'text' => $once], $found);
+	}
+
+	public function testWhatAMergeDropsOfAnExtendedPacketIsReportedWhateverItRemovesItUnder()
+	{
+		// The name of a description of the extension that holds no property, and the
+		// toolkit named on its wrapper, are not merged: the segments written as they were
+		// read still held them, and as a scrub would remove them under a category of their
+		// own, they were not counted as lost, not reported, and left by every scrub.  The
+		// toolkit the main packet names alike is no loss, as the files of the tools that
+		// write extended packets have it.
+		$open = static fn (string $toolkit): string => '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="' . $toolkit . '"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">';
+		$close = '</rdf:RDF></x:xmpmeta>';
+		$property = '<rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/"><tiff:Orientation>1</tiff:Orientation></rdf:Description>';
+		$found = [];
+		foreach ([
+			'the name of a description of no property' => $open('Tool 1.0') . $property . '<rdf:Description rdf:about="SECRET-about"/>' . $close,
+			'another toolkit' => $open('SECRET-tool') . $property . $close,
+			'the toolkit the main packet names' => $open('Tool 1.0') . $property . $close,
+		] as $what => $text) {
+			$digest = strtoupper(md5($text));
+			$main = $open('Tool 1.0') . '<rdf:Description rdf:about="" xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmpNote:HasExtendedXMP="' . $digest . '"/>' . $close;
+			$file = $this->minimalJpeg($this->segment(TJPEG::APP1, TJPEG::XMP_IDENTIFIER . $main)
+				. $this->segment(TJPEG::APP1, TJPEG::XMP_EXTENSION_IDENTIFIER . $digest . pack('NN', strlen($text), 0) . $text));
+			$jpeg = TJPEG::fromString($file);
+			$unread = array_keys($jpeg->getUnreadData());
+			$jpeg->clearPrivateData();
+			$found[$what] = [$unread, str_contains($jpeg->toBinary(), 'SECRET'), TJPEG::fromString($file)->toBinary() === $file];
+		}
+		self::assertSame([
+			'the name of a description of no property' => [['XMP segments not merged whole'], false, true],
+			'another toolkit' => [['XMP segments not merged whole'], false, true],
+			'the toolkit the main packet names' => [[], false, true],
+		], $found);
+	}
+
+	public function testWhatAnApp11SegmentHoldsAfterItsBoxIsReportedAndRemoved()
+	{
+		// A box of JPEG XT states its length as JUMBF does, in the same framing: what the
+		// segment holds past it is no part of the picture.  So is what follows a box stated
+		// in the long form, and a segment too short to state one is not judged.
+		$long = 'JP' . pack('nN', 2, 1) . pack('N', 1) . 'RESI' . pack('NN', 0, 18) . 'xy';
+		$found = [];
+		foreach (['short' => 'JP' . pack('nN', 1, 1) . pack('N', 10) . 'SPEC' . 'xy', 'long' => $long] as $how => $segment) {
+			$jpeg = TJPEG::fromString($this->minimalJpeg($this->segment(0xEB, $segment . 'SECRET-after')));
+			$found[$how] = [array_keys($jpeg->getUnreadData()), $jpeg->clearPrivateData(), bin2hex($jpeg->toBinary())];
+			$expected[$how] = [['bytes past the end of a segment'], 1, bin2hex($this->minimalJpeg($this->segment(0xEB, $segment)))];
+		}
+		$short = $this->minimalJpeg($this->segment(0xEB, 'JP' . pack('nN', 1, 1) . 'SP'));
+		$found['too short'] = [array_keys(TJPEG::fromString($short)->getUnreadData())];
+		$expected['too short'] = [['application segments of unknown purpose']];
+		// A box that states less than its own header, in either form, says nothing of where
+		// it ends: the segment is not judged by it, and nothing in it is reported.
+		foreach (['under its header' => 'JP' . pack('nN', 1, 1) . pack('N', 4) . 'SPEC', 'under its long header' => 'JP' . pack('nN', 1, 1) . pack('N', 1) . 'SPEC' . pack('NN', 0, 12)] as $how => $segment) {
+			$found[$how] = array_keys(TJPEG::fromString($this->minimalJpeg($this->segment(0xEB, $segment . 'after')))->getUnreadData());
+			$expected[$how] = [];
+		}
+		self::assertSame($expected, $found);
+	}
+
 	public function testOnlyTheSegmentsAnIccProfileCountsAreItsOwnAndOnlyTheBytesItStates()
 	{
 		// Joined by number alone, a second segment under a number replaced the first, one
@@ -1812,6 +2543,24 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			self::assertSame(1, $jpeg->clearPrivateData(TPrivacyCategory::UnreadCarrier), $how);
 			self::assertSame(bin2hex($this->minimalJpeg($this->segment(0xE2, $part(1, 1, $profile)))), bin2hex($this->written($jpeg)), $how);
 		}
+	}
+
+	public function testAProfileThatIsRemovedTakesTheSegmentsOfTheProfilesNotReadWithIt()
+	{
+		// Two profiles under the same number: the first is read and the second is an unread
+		// carrier.  The first emptied by a scrub and removed, the second was the file's
+		// profile the next time the file was read, and a second scrub found it.
+		$part = static fn (string $bytes): string => "ICC_PROFILE\0\x01\x01" . $bytes;
+		$profile = static function (string $text): string {
+			$bytes = str_repeat("\0", 128) . pack('N', 1) . pack('NNN', 0x41000000, 144, 12) . "text\0\0\0\0" . $text;
+			$bytes = substr_replace(substr_replace(substr_replace($bytes, 'acsp', 36, 4), "\x02\x10\0\0", 8, 4), 'RGB XYZ ', 16, 8);
+			return substr_replace($bytes, pack('N', strlen($bytes)), 0, 4);
+		};
+		$file = $this->minimalJpeg($this->segment(0xE2, $part($profile('one'))) . $this->segment(0xE2, $part($profile('two'))));
+		$jpeg = TJPEG::fromString($file);
+		self::assertSame(1, $jpeg->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		$out = $jpeg->toBinary();
+		self::assertSame([bin2hex($this->minimalJpeg()), 0], [bin2hex($out), TJPEG::fromString($out)->clearPrivateData()]);
 	}
 
 	public function testNoMoreFurtherCopiesAreListedThanAreRead()
@@ -1875,6 +2624,60 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			$jpeg = $read($file);
 			self::assertSame([24, 16], [$jpeg->getWidth(), $jpeg->getHeight()], $how);
 		}
+	}
+
+	public function testAPictureWhoseHeightIsNotFoundIsRefusedEveryTimeItIsAskedFor()
+	{
+		// A frame of no height, looked for its number of lines after the scan, where more
+		// segments lie than the file may have: the first ask threw, and the second answered
+		// none, the walk having been noted as made.
+		$file = "\xFF\xD8" . $this->segment(0xC0, "\x08\x00\x00\x00\x10\x01\x01\x11\x00") . self::SOS . "\x00" . str_repeat($this->segment(TJPEG::COM, ''), 40) . "\xFF\xD9";
+		$asks = [];
+		TJPEG::setMaxParts(20);
+		try {
+			foreach ($this->readers() as $how => $read) {
+				$jpeg = $read($file);
+				foreach ([1, 2] as $ask) {
+					try {
+						$asks["$how, ask $ask"] = $jpeg->getHeight();
+					} catch (TIOException $e) {
+						$asks["$how, ask $ask"] = 'refused';
+					}
+				}
+			}
+		} finally {
+			TJPEG::setMaxParts(null);
+		}
+		self::assertSame(['refused'], array_values(array_unique($asks)));
+	}
+
+	public function testAJpegLsFrameIsThePicturesAndItsCodedDataIsWalkedByItsOwnRule()
+	{
+		// A file whose only frame is JPEG-LS (T.87: SOF55, marker F7) keeps it through a
+		// scrub, and so does its preset parameters segment (LSE, F8).  In its coded data an
+		// FF followed by a byte under 80 is data: a scan that holds FF 7F does not end there.
+		$frame = $this->segment(0xF7, "\x08\x00\x04\x00\x04\x01\x01\x11\x00");
+		$preset = $this->segment(0xF8, "\x01\x00\xFF\x00\x01\x00\x02\x00\x03\x00\x40");
+		$scan = $this->segment(TJPEG::SOS, "\x01\x01\x00\x00\x00\x00") . "\x00\xFF\x7F\xFF\x30\x01\xFF\xFF\xD9";
+		$file = "\xFF\xD8" . $this->segment(TJPEG::COM, 'SECRET-comment') . $frame . $preset . $scan;
+		$jpeg = TJPEG::fromString($file);
+		self::assertTrue($jpeg->getIsJpegLs());
+		self::assertSame([[], 1], [$jpeg->getUnreadData(), $jpeg->clearPrivateData()]);
+		self::assertSame(bin2hex("\xFF\xD8" . $frame . $preset . $scan), bin2hex($jpeg->toBinary()));
+
+		// A frame of another coding put in its place has the coded data walked by that
+		// coding's rule, where FF 30 is a marker.
+		$other = TVendorJpeg::fromString("\xFF\xD8" . $frame . $this->segment(TJPEG::SOS, "\x01\x01\x00\x00\x00\x00") . "\x00\xFF\x30\x00\x06abcd\x00\xFF\xD9");
+		self::assertSame([], $other->getUnreadData());
+		$other->replaceSegments(array_map(static fn (array $segment): array => $segment['marker'] === 0xF7 ? ['marker' => 0xC0, 'kind' => 'raw', 'payload' => $segment['payload']] : $segment, $other->getSegments()));
+		self::assertFalse($other->getIsJpegLs());
+		self::assertContains('segments under a reserved marker', array_keys($other->getUnreadData()));
+
+		// Beside a frame of another coding, F7 and F8 are what they are to that coding: not
+		// the picture's.
+		$mixed = TJPEG::fromString($this->minimalJpeg($this->segment(0xF7, 'SECRET-f7')));
+		self::assertFalse($mixed->getIsJpegLs());
+		self::assertSame(['segments under a reserved marker'], array_keys($mixed->getUnreadData()));
 	}
 
 	public function testAPhotoshopBlockAScrubTookLooseBytesFromIsNotWrittenAsItWasRead()
@@ -1992,7 +2795,7 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$frame = $this->segment(TJPEG::SOF2, "\x08\x00\x20\x00\x28\x01\x01\x11\x00");   // 40 by 32, stated after the first scan
 		$structure = "\xFF\x00\xFF\xD3" . $this->segment(TJPEG::DRI, "\x00\x04") . "\xFF\xFF" . $frame . 'gap' . "\xFF\xFF\xFF"
 			. $this->segment(TJPEG::COM, 'between') . self::SOS . "more\xFF\xD9" . 'trailing';
-		$end = "\xFF\x00\xFF\xD3" . $this->segment(TJPEG::DRI, "\x00\x04") . "\xFF\xFF" . $frame . "\xFF\xFF\xFF" . self::SOS . "more\xFF\xD9";
+		$end = "\xFF\x00\xFF\xD3" . $this->segment(TJPEG::DRI, "\x00\x04") . "\xFF\xFF" . $frame . self::SOS . "more\xFF\xD9";
 		$names = ['data after the end of the image', 'bytes between the segments', 'segments between the scans'];
 		$block = TJPEG::ReadSize;
 		$fill = '';
@@ -2135,9 +2938,22 @@ class TVendorJpeg extends TJPEG
 		$this->addSegment(self::APP5, $kind, $payload);
 	}
 
+	/** @param ?array{0: int, 1: int} $read Where the record says it was read. */
+	public function addRecord(int $marker, string $kind, string $payload, ?array $read): void
+	{
+		$this->addSegment($marker, $kind, $payload, $read);
+	}
+
+
 	public function replaceScan(string $scan): void
 	{
 		$this->setScanDirect($scan);
+	}
+
+	/** @param array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> $segments The segments. */
+	public function replaceSegments(array $segments): void
+	{
+		$this->setSegmentsDirect($segments);
 	}
 
 	/** @param array<int, array{0: int, 1: string}> $segments Each segment's marker and payload. */

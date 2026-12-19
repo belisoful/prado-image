@@ -60,6 +60,13 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 {
 	use \Prado\IO\Image\TStreamIOTrait;
 
+	/**
+	 * @var class-string<TImageFile> The class whose rules a preview this carrier keeps is
+	 *   judged by ({@see TImageFile::findPreviewMetadata()}), and so its JPEG and color-profile
+	 *   classes.  A subclass names its own here to have that used instead.
+	 */
+	public const ImageClass = TImageFile::class;
+
 	/** The RDF syntax namespace. */
 	public const NS_RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 
@@ -126,6 +133,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	/** The Google photo-sphere (panorama) namespace. */
 	public const NS_GPANO = 'http://ns.google.com/photos/1.0/panorama/';
 
+	/** The Adobe gain-map namespace: how an HDR rendition is made from the gain map of an Ultra HDR picture. */
+	public const NS_HDRGM = 'http://ns.adobe.com/hdr-gain-map/1.0/';
+
+	/** The Google container namespace: the directory of the files appended to the picture. */
+	public const NS_GCONTAINER = 'http://ns.google.com/photos/1.0/container/';
+
+	/** The Google container item namespace: the fields of an entry of that directory. */
+	public const NS_GITEM = 'http://ns.google.com/photos/1.0/container/item/';
+
 	/** The Metadata Working Group image-regions namespace (named face regions). */
 	public const NS_MWG_RS = 'http://www.metadataworkinggroup.com/schemas/regions/';
 
@@ -146,6 +162,37 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 
 	/** The version (stVer) structure namespace. */
 	public const NS_STVER = 'http://ns.adobe.com/xap/1.0/sType/Version#';
+
+	/** The font (stFnt) structure namespace, of `xmpTPg:Fonts`. */
+	public const NS_STFNT = 'http://ns.adobe.com/xap/1.0/sType/Font#';
+
+	/** The manifest-item (stMfs) structure namespace, of `xmpMM:Manifest`. */
+	public const NS_STMFS = 'http://ns.adobe.com/xap/1.0/sType/ManifestItem#';
+
+	/** The area (stArea) structure namespace, of the MWG regions. */
+	public const NS_STAREA = 'http://ns.adobe.com/xmp/sType/Area#';
+
+	/** The colorant (xmpG) structure namespace, of `xmpTPg:Colorants` and `xmpTPg:SwatchGroups`. */
+	public const NS_XMPG = 'http://ns.adobe.com/xap/1.0/g/';
+
+	/** The thumbnail (xmpGImg) structure namespace, of `xmp:Thumbnails`. */
+	public const NS_XMPGIMG = 'http://ns.adobe.com/xap/1.0/g/img/';
+
+	/**
+	 * The fields of a thumbnail (`xmpGImg`) that hold text and no picture: its format, its
+	 * width and its height.  One of them is read as a picture only where its text begins
+	 * as a JPEG's does, with a marker after the start of the image ({@see findThumbnailText()}).
+	 */
+	public const ThumbnailTextFields = ['format', 'width', 'height'];
+
+	/** The qualifier namespace of `xmp:Identifier` (xmpidq). */
+	public const NS_XMPIDQ = 'http://ns.adobe.com/xmp/Identifier/qual/1.0/';
+
+	/** The Metadata Working Group keywords namespace (hierarchical keywords). */
+	public const NS_MWG_KW = 'http://www.metadataworkinggroup.com/schemas/keywords/';
+
+	/** The Metadata Working Group collections namespace. */
+	public const NS_MWG_COLL = 'http://www.metadataworkinggroup.com/schemas/collections/';
 
 	/** The xpacket id of a writable packet. */
 	public const XPACKET_ID = 'W5M0MpCehiHzreSzNTczkc9d';
@@ -174,6 +221,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		self::NS_IPTC_EXT => 'Iptc4xmpExt',
 		self::NS_PLUS => 'plus',
 		self::NS_GPANO => 'GPano',
+		self::NS_HDRGM => 'hdrgm',
+		self::NS_GCONTAINER => 'Container',
+		self::NS_GITEM => 'Item',
 		self::NS_MWG_RS => 'mwg-rs',
 		self::NS_MP => 'MP',
 		self::NS_STJOB => 'stJob',
@@ -181,6 +231,14 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		self::NS_STREF => 'stRef',
 		self::NS_STDIM => 'stDim',
 		self::NS_STVER => 'stVer',
+		self::NS_STFNT => 'stFnt',
+		self::NS_STMFS => 'stMfs',
+		self::NS_STAREA => 'stArea',
+		self::NS_XMPG => 'xmpG',
+		self::NS_XMPGIMG => 'xmpGImg',
+		self::NS_XMPIDQ => 'xmpidq',
+		self::NS_MWG_KW => 'mwg-kw',
+		self::NS_MWG_COLL => 'mwg-coll',
 	];
 
 	/** @var int The default whitespace padding bytes appended for in-place editing. */
@@ -199,12 +257,37 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	private array $_prefixes = [];
 
 	/**
+	 * @var int The most namespaces a packet written afresh ({@see rebuild()}) declares on
+	 *   its `rdf:RDF` element among those this class has no prefix for; the others are
+	 *   declared on the element that uses them.  libxml2 finds a declaration by going
+	 *   through those in scope one at a time, so that 8,000 declared on one element made
+	 *   each element written under it search all of them: a second, and the square of
+	 *   their number.  A packet any tool writes uses a few.  A subclass names its own
+	 *   number here.
+	 */
+	public const MaxSharedDeclarations = 256;
+
+	/**
 	 * @var int The most attributes one tag of a packet may have.  A packet written by any
 	 *   tool has a few hundred on its fullest: the parser of libxml2 before 2.12 compares
 	 *   each attribute of a tag with every other, so that 40,000 on one tag took it three
 	 *   seconds.  A subclass names its own number here.
 	 */
 	public const MaxAttributes = 4096;
+
+	/**
+	 * @var int The most properties a packet's descriptions may hold together, and the most
+	 *   fields of one structure.  Each is listed by its name, and names are what a file
+	 *   chooses: PHP keys its tables by a hash of the name that anyone can find names
+	 *   alike for, and 26,000 properties named alike took six seconds to list.  At this
+	 *   number, twice {@see MaxAttributes} so that two descriptions full of attributes are
+	 *   read, names that are all alike take 0.6 seconds to list and as long again to
+	 *   report on and scrub; a packet any tool writes holds a few hundred.  A packet of
+	 *   more reads as absent and is reported by its container as a carrier that was not
+	 *   read.  The items of a list are numbered, and not held to it.  A subclass names
+	 *   its own number here.
+	 */
+	public const MaxProperties = 8192;
 
 	/**
 	 * @var int The bytes of the {@see TImageFile::getMemoryBudget() memory budget} that pay
@@ -371,6 +454,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * ({@see allowsOpening()}): a packet in Latin-1 or in UTF-16 is rewritten as UTF-8,
 	 * and what that makes it longer by is paid for out of the one budget, beside the bytes
 	 * of the file it was read out of.
+	 *
+	 * Nor is one with more names in one place than {@see MaxProperties}: properties of
+	 * its descriptions, or fields of one structure.
 	 * @param ?int $held The bytes held that the packet was read out of: the length of a
 	 *   file read whole, with anything the container put together beside it to have the
 	 *   packet.  Null for a packet that is all there is, which is counted beside its own
@@ -378,7 +464,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * @return false|static The parsed XMP, or false when the text is empty, is in no
 	 *   encoding a packet has, the XML does not parse, it declares a document type, it
 	 *   holds more markup than is read, it would grow by more than the memory budget has
-	 *   room for, or it carries no rdf:RDF element.
+	 *   room for, it carries no rdf:RDF element, or it names more in one place than is read.
 	 */
 	public static function parse(string $xml, ?int $held = null): false|static
 	{
@@ -387,7 +473,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			return false;
 		}
 		[$dom, $xml] = $read;
-		if ($dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
+		if ($dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0 || !static::allowsNames($dom)) {
 			return false;
 		}
 		$xmp = new static($dom);
@@ -790,6 +876,22 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * Tells whether a packet names no more in one place than {@see MaxProperties}: the
+	 * properties of its top-level descriptions together, and the elements of any one
+	 * element other than the items of a list.  One query each, gone through once.
+	 * @param \DOMDocument $dom The packet.
+	 * @return bool Whether it is within the ceiling.
+	 */
+	protected static function allowsNames(\DOMDocument $dom): bool
+	{
+		$xpath = new \DOMXPath($dom);
+		$xpath->registerNamespace('rdf', self::NS_RDF);
+		$most = (int) static::MaxProperties;
+		return !$xpath->evaluate("boolean(//*[count(*[not(self::rdf:li)]) > $most])")
+			&& $xpath->evaluate('count(//rdf:RDF/rdf:Description/* | //rdf:RDF/rdf:Description/@*[namespace-uri() != "' . self::NS_RDF . '"])') <= $most;
+	}
+
+	/**
 	 * Refuses text a packet cannot hold: bytes that are not UTF-8, and the characters XML
 	 * has no way to write (a NUL, most control characters).  Written anyway, the first
 	 * makes the whole packet unreadable and the second cuts the text short, and neither
@@ -797,19 +899,35 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * fields.  And what is not text is refused where it has no way to be written as text:
 	 * an object, and a number that is none -- written anyway, the first was an error of
 	 * PHP's own after the old value had gone, and the second its warning.
+	 * An array whose keys are all numbers is a list, of its values in order, whatever the
+	 * numbers are; one with names among its keys is a structure, and a number among them
+	 * names no field, so it is refused -- written anyway, the number was made a name and
+	 * the XML library refused it after the old value had gone.  And a value is refused
+	 * that lies more than {@see MaxValueDepth} elements inside its property, past which
+	 * the packet would not be read back.
 	 * @param mixed $value The value about to be written.
 	 * @param bool $namesFields Whether the string keys of an array are field names, as
 	 *   they are everywhere but in a language alternative. Default true.
+	 * @param int $depth How many arrays hold the value. Default 0.
 	 * @throws TInvalidDataValueException When any text or field name cannot be written.
 	 */
-	protected static function assertValue(mixed $value, bool $namesFields = true): void
+	protected static function assertValue(mixed $value, bool $namesFields = true, int $depth = 0): void
 	{
 		if (is_array($value)) {
+			$structure = $namesFields && self::isStructure($value);
+			// A field is one element inside what holds it, an item two: the list and its item.
+			$inner = $depth + ($structure ? 1 : 2);
+			if ($inner > self::MaxValueDepth) {
+				throw new TInvalidDataValueException('xmp_value_too_deep', (string) self::MaxValueDepth);
+			}
 			foreach ($value as $key => $item) {
-				if (is_string($key) && $namesFields) {
+				if ($structure) {
+					if (!is_string($key)) {
+						throw new TInvalidDataValueException('xmp_field_unnamed', (string) $key);
+					}
 					array_map([self::class, 'assertName'], explode(':', $key, 2));
 				}
-				self::assertValue(is_string($key) && !$namesFields ? [$key, $item] : $item, $namesFields);
+				self::assertValue(is_string($key) && !$namesFields ? [$key, $item] : $item, $namesFields, $inner);
 			}
 			return;
 		}
@@ -818,6 +936,66 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		}
 		if (is_float($value) ? !is_finite($value) : $value !== null && !is_scalar($value)) {
 			throw new TInvalidDataValueException('xmp_value_invalid');
+		}
+	}
+
+	/**
+	 * @var int The most elements a value given to the packet may lie inside its property:
+	 *   a field of a structure is one element inside what holds it, an item of a list two
+	 *   (the list and the item).  The property lies four deep in a packet (`x:xmpmeta`,
+	 *   `rdf:RDF`, `rdf:Description`), and the XML library opens no element past 256 open
+	 *   ones, so the deepest element a packet that reads holds lies 257 deep.  A value set
+	 *   past that was taken and the packet then could not be written.  A value of the
+	 *   depth a packet is read to is taken: not every value read is, since a field stated
+	 *   as an attribute, or an empty structure, at the innermost level is written one
+	 *   element deeper than it lay, and a packet may hold its `rdf:RDF` deeper than four.
+	 */
+	public const MaxValueDepth = 253;
+
+	/**
+	 * Tells whether an array given as a value is a structure, which names its fields, and
+	 * not a list: one key that is not a number makes it one.
+	 * @param array<int|string, mixed> $value The array.
+	 * @return bool Whether it is a structure.
+	 */
+	protected static function isStructure(array $value): bool
+	{
+		foreach ($value as $key => $item) {
+			if (is_string($key)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Refuses a structure field whose prefix names no namespace this packet knows of.
+	 * Written anyway, the field was put in the namespace of the structure under its own
+	 * name, so that `foo:bar` was written and read as another schema's `bar`.  Each
+	 * prefix is looked up once.
+	 * @param mixed $value A value {@see assertValue()} has taken.
+	 * @throws TInvalidDataValueException When a field's prefix names no namespace.
+	 */
+	protected function assertFieldPrefixes(mixed $value): void
+	{
+		$prefixes = [];
+		$pending = [$value];
+		while ($pending !== []) {
+			$item = array_pop($pending);
+			if (!is_array($item)) {
+				continue;
+			}
+			foreach ($item as $key => $held) {
+				if (is_string($key) && str_contains($key, ':')) {
+					$prefixes[explode(':', $key, 2)[0]] = true;
+				}
+				$pending[] = $held;
+			}
+		}
+		foreach (array_keys($prefixes) as $prefix) {
+			if ($this->namespaceFor((string) $prefix) === null) {
+				throw new TInvalidDataValueException('xmp_prefix_unregistered', $prefix);
+			}
 		}
 	}
 
@@ -928,18 +1106,86 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * not, and nothing read it again.  In what that library writes a start tag holds a
 	 * `<` after its first in no other place, so each tag is found whole, its quoted values
 	 * with it, and comments, character data sections and processing instructions are
-	 * stepped over as what they are.
+	 * stepped over as what they are.  It is gone through by searching for each end, and
+	 * not by a pattern: a pattern's search for the end of a comment of a megabyte passed
+	 * the limit the pattern library sets on its work, and the packet that read could not
+	 * be written.  Each end is searched for once past where it was last found, so the
+	 * work is the length of the text.
 	 * @param string $xml The XML as it was serialized.
-	 * @return string The XML with its declarations as XML; no text at all where the text
-	 *   could not be gone through, which nothing then takes for XML that reads.
+	 * @return string The XML with its declarations as XML.
 	 */
 	protected static function escapeDeclarations(string $xml): string
 	{
-		return (string) preg_replace_callback(
-			'/<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<[^<>"\'!?\/][^<>"\']*+(?:(?:"[^"]*+"|\'[^\']*+\')[^<>"\']*+)*+>/s',
-			static fn (array $tag): string => $tag[0][1] === '!' || $tag[0][1] === '?' ? $tag[0] : '<' . str_replace('<', '&lt;', substr($tag[0], 1)),
-			$xml,
-		);
+		$ends = [];
+		// Where the next of a string is at or after a place.  The last answer for each
+		// string is kept with where it was searched from, and holds for any place between
+		// the two: nothing lies there, or the search would have stopped sooner.
+		$next = static function (string $end, int $from) use ($xml, &$ends): int|false {
+			[$searched, $found] = $ends[$end] ?? [PHP_INT_MAX, false];
+			if ($from < $searched || ($found !== false && $found < $from)) {
+				$ends[$end] = [$from, $found = strpos($xml, $end, $from)];
+			}
+			return $found;
+		};
+		$pieces = [];
+		$done = 0;
+		$length = strlen($xml);
+		for ($at = strpos($xml, '<'); $at !== false; $at = $at < $length ? strpos($xml, '<', $at) : false) {
+			$skip = ['<!--' => '-->', '<![CDATA[' => ']]>', '<?' => '?>'];
+			$stepped = false;
+			foreach ($skip as $open => $close) {
+				if (substr_compare($xml, $open, $at, strlen($open)) === 0) {
+					$found = $next($close, $at + strlen($open));
+					$at = $found === false ? $at + 1 : $found + strlen($close);
+					$stepped = true;
+					break;
+				}
+			}
+			if ($stepped) {
+				continue;
+			}
+			$tagEnd = self::startTagEnd($xml, $at, $next);
+			if ($tagEnd === null) {
+				$at++;
+				continue;
+			}
+			$tag = substr($xml, $at + 1, $tagEnd - $at);
+			if (str_contains($tag, '<')) {
+				$pieces[] = substr($xml, $done, $at + 1 - $done);
+				$pieces[] = str_replace('<', '&lt;', $tag);
+				$done = $tagEnd + 1;
+			}
+			$at = $tagEnd + 1;
+		}
+		$pieces[] = substr($xml, $done);
+		return implode('', $pieces);
+	}
+
+	/**
+	 * Finds the end of a start tag {@see escapeDeclarations()} is at: a name that opens
+	 * with none of `<>"'!?/`, then text with none of `<>"'` and quoted values, to a `>`.
+	 * @param string $xml The XML.
+	 * @param int $at Where the `<` of the tag is.
+	 * @param \Closure $next Finds the next of a string at or after a place.
+	 * @return ?int Where the `>` of the tag is, or null where no tag starts there.
+	 */
+	private static function startTagEnd(string $xml, int $at, \Closure $next): ?int
+	{
+		$at++;
+		if (!isset($xml[$at]) || strpbrk($xml[$at], '<>"\'!?/') !== false) {
+			return null;
+		}
+		$at++;
+		do {
+			$at += strcspn($xml, '<>"\'', $at);
+			$char = $xml[$at] ?? '<';
+			if ($char === '>' || $char === '<') {
+				return $char === '>' ? $at : null;
+			}
+			$close = $next($char, $at + 1);   // past a quoted value
+			$at = (int) $close + 1;
+		} while ($close !== false);
+		return null;   // a value whose quote is not closed
 	}
 
 	/**
@@ -1702,6 +1948,11 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		],
 		TPrivacyCategory::Description => [
 			[self::NS_DC, 'title'], [self::NS_DC, 'description'], [self::NS_DC, 'subject'],
+			// The MWG's keywords and collections say what the picture is of, as dc:subject
+			// does: the hierarchy of keywords and the names of the collections it is in.
+			[self::NS_MWG_KW, 'Keywords'], [self::NS_MWG_KW, 'Hierarchy'], [self::NS_MWG_KW, 'Keyword'],
+			[self::NS_MWG_KW, 'Applied'], [self::NS_MWG_KW, 'Children'],
+			[self::NS_MWG_COLL, 'Collections'], [self::NS_MWG_COLL, 'CollectionName'], [self::NS_MWG_COLL, 'CollectionURI'],
 			[self::NS_PHOTOSHOP, 'Headline'], [self::NS_PHOTOSHOP, 'Instructions'], [self::NS_PHOTOSHOP, 'Category'],
 			[self::NS_PHOTOSHOP, 'SupplementalCategories'], [self::NS_PHOTOSHOP, 'TransmissionReference'],
 			[self::NS_IPTC_CORE, 'SubjectCode'], [self::NS_IPTC_CORE, 'IntellectualGenre'], [self::NS_IPTC_CORE, 'Scene'],
@@ -1912,6 +2163,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			'PoseHeadingDegrees', 'PosePitchDegrees', 'PoseRollDegrees', 'ProjectionType', 'SourcePhotosCount',
 			'UsePanoramaViewer',
 		],
+		// How the HDR rendition of an Ultra HDR picture is made from its gain map, and the
+		// directory that says where the gain map, or a motion photo's video, lies: a scrub
+		// that took them out left a gain map no reader can apply.
+		self::NS_HDRGM => [
+			'Version', 'BaseRenditionIsHDR', 'GainMapMin', 'GainMapMax', 'Gamma', 'OffsetSDR', 'OffsetHDR',
+			'HDRCapacityMin', 'HDRCapacityMax',
+		],
+		self::NS_GCONTAINER => ['Directory', 'Item'],
+		self::NS_GITEM => ['Mime', 'Semantic', 'Length', 'Padding'],
 		self::NS_PHOTOSHOP => ['ColorMode', 'ICCProfile', 'LegacyIPTCDigest', 'Urgency'],
 		self::NS_DC => ['format'],
 		self::NS_NOTE => ['HasExtendedXMP'],
@@ -1941,6 +2201,10 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			'image/avif', 'image/jxl', 'image/dng', 'image/x-adobe-dng', 'image/vnd.adobe.photoshop',
 			'application/vnd.adobe.photoshop', 'video/mp4', 'video/quicktime', 'video/x-msvideo', 'video/avi',
 		],
+		self::NS_GITEM . ' Mime' => [
+			'image/jpeg', 'image/png', 'image/heic', 'image/heif', 'image/avif', 'video/mp4', 'video/quicktime',
+		],
+		self::NS_GITEM . ' Semantic' => ['Primary', 'GainMap', 'MotionPhoto', 'Depth', 'Confidence', 'Original'],
 		self::NS_PHOTOSHOP . ' ICCProfile' => [
 			'sRGB IEC61966-2.1', 'Adobe RGB (1998)', 'Display P3', 'ProPhoto RGB', 'Dot Gain 20%', 'Gray Gamma 2.2',
 			'U.S. Web Coated (SWOP) v2',
@@ -1983,8 +2247,10 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
+		$report = [];
+		$report += static::ImageClass::reportPreviewMetadata(static::ImageClass::addPreviewFindings(array_column($this->findPreviewMetadata($types), 1)), 'thumbnail', 'the thumbnail');
 		if (($types & TPrivacyCategory::UnknownBlock) === 0) {
-			return [];
+			return $report;
 		}
 		$count = $this->findLooseMarkup();
 		$overfull = [];
@@ -1998,7 +2264,6 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 				$count++;
 			}
 		}
-		$report = [];
 		if ($count > 0) {
 			$report['properties of unknown purpose'] = sprintf('%d item%s: properties this library does not know, or markup that is no property', $count, $count === 1 ? '' : 's');
 		}
@@ -2006,6 +2271,199 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			$report['properties holding more than they are defined to'] = sprintf('%d of the properties that describe the picture: text, fields or markup their definition has no place for', count($overfull));
 		}
 		return $report;
+	}
+
+	/**
+	 * Counts what the packet loses when its properties are taken into another
+	 * ({@see merge()}): markup of no known purpose -- a comment, a processing
+	 * instruction, text between the elements, an element or an attribute where none
+	 * belongs -- outside an `rdf:Description` that holds a property, an element wrapped
+	 * around `rdf:RDF` other than the one `x:xmpmeta`, and a namespace declared and used
+	 * by nothing, but for one this class knows declared under its own prefix, as writers
+	 * declare them.  Whatever a scrub would remove it under is counted: the name of a
+	 * description that holds no property, the toolkit named on the wrapper.  A description
+	 * that holds a property is carried whole, its markup with it, and a property is never
+	 * counted, known to this class or not.  Nor is an attribute of no property, wherever
+	 * it lies, whose namespace, name and value one of the attributes of `rdf:RDF` or of an
+	 * element around it in the packet merged into has: the merged packet still says it,
+	 * as it says the toolkit that wrote both and names itself on each wrapper.
+	 * @param ?TXMP $into The packet this one is merged into, or null to count every
+	 *   attribute of no property the merge drops.
+	 * @return int How many.
+	 */
+	public function countMarkupLostByMerge(?TXMP $into = null): int
+	{
+		$kept = [];
+		for ($element = $into?->getRdf(); $element instanceof \DOMElement; $element = $element->parentNode) {
+			foreach ($element->attributes as $attribute) {
+				$kept[$attribute->namespaceURI . ' ' . $attribute->localName . '=' . $attribute->value] = true;
+			}
+		}
+		$count = $this->findLooseMarkup(false);
+		foreach ($this->classifyNodes() as $found) {
+			if ($found[2] !== null) {
+				continue;
+			}
+			$node = $found[0];
+			$holder = $node instanceof \DOMAttr ? $node->ownerElement : $node->parentNode;
+			$carried = $holder instanceof \DOMElement && $holder->namespaceURI === self::NS_RDF && $holder->localName === 'Description'
+				&& self::propertyNodesOf($holder) !== [];
+			$count += (int) !($carried || ($node instanceof \DOMAttr && isset($kept[$node->namespaceURI . ' ' . $node->localName . '=' . $node->value])));
+		}
+		return $count;
+	}
+
+	/**
+	 * Finds the thumbnails of the packet (`xmp:Thumbnails`, whose image is a JPEG in
+	 * base64) that hold metadata of their own ({@see TImageFile::findPreviewMetadata()}):
+	 * the text of each picture, wherever it lies in the property, read as base64.
+	 * @param int $types The {@see PrivacyCategory} flags asked for.
+	 * @return array<int, array{0: \DOMNode, 1: array<int, array{0: int, 1: int, 2?: int}>}>
+	 *   The node that holds each such thumbnail (an element or an attribute) and what was
+	 *   found in it.
+	 */
+	protected function findPreviewMetadata(int $types): array
+	{
+		$found = [];
+		$both = TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock;
+		$xpath = new \DOMXPath($this->_dom);
+		foreach ($this->getPropertyNodes()[self::NS_XMP . ' Thumbnails'] ?? [] as $property) {
+			foreach ($this->findThumbnailText($xpath, $property) as [$node, $length]) {
+				// Read as base64, a thumbnail is held twice beside the packet, its text and its
+				// bytes: one the budget has no room for is not gone through, and goes whole,
+				// whichever of what it may hold is asked for.
+				if (!static::ImageClass::allowsPreviewCut($length)) {
+					$segments = ($types & $both) ? [TImageFile::PreviewNotCut => [1, intdiv($length * 3, 4), $both]] : [];
+				} else {
+					$segments = static::ImageClass::findPreviewMetadata(self::decodeThumbnail($node), $types);
+				}
+				if ($segments !== []) {
+					$found[] = [$node, $segments];   // the picture is let go: a packet can hold many
+				}
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Finds the pictures of a thumbnails property: each element in it, the property
+	 * included, whose text begins as the base64 of a JPEG does, and each attribute in it,
+	 * the property's own included, whose value does.  An element's text is that of its
+	 * own text and CDATA nodes, joined: a comment between two of them is no part of it.
+	 * The white space before the first characters is passed over however long it is.  A
+	 * field that holds text and no picture ({@see ThumbnailTextFields}) is read as one
+	 * only where a marker follows the start of the image, which is how every JPEG goes on:
+	 * a format whose first characters only read as the start of an image is a format.  How
+	 * the text ends says nothing, since a JPEG with a byte after its end is read as the JPEG
+	 * it is.  The elements and the attributes are two queries: libxml merges a union of
+	 * them with a check for duplicates that costs the square of the nodes it holds.
+	 * @param \DOMXPath $xpath The packet's XPath.
+	 * @param \DOMNode $property The property, an element or an attribute.
+	 * @return \Generator<int, array{0: \DOMNode, 1: int}> Each picture's element or
+	 *   attribute, and the length of its text.
+	 */
+	protected function findThumbnailText(\DOMXPath $xpath, \DOMNode $property): \Generator
+	{
+		$lists = $property instanceof \DOMAttr ? [[$property]] : [$this->queryNodes($xpath, 'descendant-or-self::*[text()]', $property), $this->queryNodes($xpath, 'descendant-or-self::*/@*', $property)];
+		foreach ($lists as $nodes) {
+			foreach ($nodes as $node) {
+				$field = $node->namespaceURI === self::NS_XMPGIMG && in_array($node->localName, self::ThumbnailTextFields, true);
+				[$head, $length] = self::readThumbnailHead(self::thumbnailPieces($node));
+				if (str_starts_with((string) base64_decode($head, true), $field ? "\xFF\xD8\xFF" : "\xFF\xD8")) {
+					yield [$node, $length];
+				}
+			}
+		}
+	}
+
+	/**
+	 * Reads how a thumbnail's text begins: its first four characters that are not white
+	 * space.  Each piece is read once and gone through once, white space by the run.
+	 * @param \DOMText[] $pieces The pieces of the text, in order.
+	 * @return array{0: string, 1: int} The first four characters, and the length of the
+	 *   text in bytes.
+	 */
+	protected static function readThumbnailHead(array $pieces): array
+	{
+		$head = '';
+		$length = 0;
+		foreach ($pieces as $piece) {
+			$text = static::readPiece($piece);
+			$length += strlen($text);
+			for ($at = 0; strlen($head) < 4 && $at < strlen($text); $at += $run) {
+				$at += strspn($text, " \t\r\n", $at);
+				$run = strcspn($text, " \t\r\n", $at);
+				$head .= substr($text, $at, min($run, 4 - strlen($head)));
+			}
+		}
+		return [$head, $length];
+	}
+
+	/**
+	 * Reads a piece of a thumbnail's text.  The one place its text is taken from the
+	 * document: libxml copies the whole of a node's text to hand back any of it, so each
+	 * piece is read once.
+	 * @param \DOMText $piece The piece.
+	 * @return string Its text.
+	 */
+	protected static function readPiece(\DOMText $piece): string
+	{
+		return $piece->data;
+	}
+
+	/**
+	 * Lists the text of a thumbnail's picture: the text and CDATA nodes of its element,
+	 * or the text of its attribute.
+	 * @param \DOMNode $node The element or the attribute.
+	 * @return \DOMText[] The pieces, in order.
+	 */
+	protected static function thumbnailPieces(\DOMNode $node): array
+	{
+		$pieces = [];
+		foreach ($node->childNodes as $child) {
+			if ($child instanceof \DOMText) {
+				$pieces[] = $child;
+			}
+		}
+		return $pieces;
+	}
+
+	/**
+	 * Puts new text in the place of a thumbnail's picture, in its first piece; the
+	 * others are emptied.
+	 * @param \DOMNode $node The element or the attribute.
+	 * @param string $text The text, which holds no markup to escape.
+	 */
+	protected static function replaceThumbnail(\DOMNode $node, string $text): void
+	{
+		foreach (self::thumbnailPieces($node) as $piece) {
+			$piece->data = $text;
+			$text = '';
+		}
+	}
+
+	/**
+	 * Runs an XPath query.  The one place {@see findThumbnailText()} asks libxml for nodes.
+	 * @param \DOMXPath $xpath The packet's XPath.
+	 * @param string $expression The query.
+	 * @param \DOMNode $context The node it is asked of.
+	 * @return \DOMNodeList<\DOMNode>|false The nodes.
+	 */
+	protected function queryNodes(\DOMXPath $xpath, string $expression, \DOMNode $context): \DOMNodeList|false
+	{
+		return $xpath->query($expression, $context);
+	}
+
+	/**
+	 * Reads the picture a thumbnail's text holds, as base64.
+	 * @param \DOMNode $node The element or the attribute.
+	 * @return string The bytes, or none where the text is not base64.
+	 */
+	protected static function decodeThumbnail(\DOMNode $node): string
+	{
+		$pieces = self::thumbnailPieces($node);
+		$text = count($pieces) === 1 ? static::readPiece($pieces[0]) : implode('', array_map(static fn (\DOMText $piece): string => static::readPiece($piece), $pieces));
+		return (string) base64_decode($text, true);   // which passes over white space
 	}
 
 	/**
@@ -2191,9 +2649,13 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * element, the address, the prefix -- in a place no property accounts for.  A
 	 * namespace this class does not know is the business of whatever uses it, and is
 	 * counted here only once nothing does.
+	 * @param bool $prefixes Whether a namespace this class knows is counted under another
+	 *   prefix than its own, where it is used; when false, a namespace is counted only
+	 *   where nothing uses it, and one this class knows not under its own prefix, which
+	 *   says nothing a writer chose.
 	 * @return int The number of such elements and declarations.
 	 */
-	protected function findLooseMarkup(): int
+	protected function findLooseMarkup(bool $prefixes = true): int
 	{
 		$loose = 0;
 		$wrappers = 0;
@@ -2222,9 +2684,153 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$known = [self::NS_RDF => 'rdf', self::NS_X => 'x', self::NS_XML => 'xml'] + $this->_prefixes + self::Prefixes;
 		foreach (array_keys($declared) as $pair) {
 			[$prefix, $namespace] = explode(' ', $pair, 2);
-			$loose += (int) (isset($known[$namespace]) ? $known[$namespace] !== $prefix : !isset($used[$pair]));
+			$loose += (int) ($prefixes && isset($known[$namespace]) ? $known[$namespace] !== $prefix : !isset($used[$pair]) && ($known[$namespace] ?? null) !== $prefix);
 		}
 		return $loose;
+	}
+
+	/**
+	 * Lists the namespaces the elements of a tree declare, each with the element that
+	 * declares it, and the namespaces its elements and attributes are in: what an XML
+	 * document other than a packet -- the iXML and aXML chunks of a WAVE file -- is held
+	 * to, a declaration nothing uses being text of the writer's choosing that no field
+	 * accounts for, as {@see findLooseMarkup()} has it of a packet.  An element's
+	 * declarations are listed by SimpleXML, or without it read from the start tags of the
+	 * tree as libxml writes it ({@see readStartTags()}), and either costs what they are
+	 * long -- but for a namespace written with a reference in it, which is looked up from
+	 * its element, as far as the declaration lies along the element's.  A declaration of no namespace takes a default away and is not listed; the
+	 * `xml` namespace is declared by XML itself.
+	 * @param \DOMElement $root The root of the tree.
+	 * @return array{0: array<int, array{0: \DOMElement, 1: string, 2: string}>, 1: array<string, true>}
+	 *   The declarations, each as its element, its prefix (empty for the default
+	 *   namespace) and its namespace; and the prefix and namespace of every element and
+	 *   attribute in one, as the prefix, a space and the namespace.
+	 */
+	public static function readNamespaceUse(\DOMElement $root): array
+	{
+		$declared = [];
+		$used = [];
+		$tags = static::hasSimpleXml() ? null : static::readStartTags((string) $root->ownerDocument?->saveXML($root));
+		foreach (static::elementsOf($root) as $element) {
+			foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
+				if ($node->namespaceURI !== null) {
+					$used[$node->prefix . ' ' . $node->namespaceURI] = true;
+				}
+			}
+			if ($tags === null) {
+				$own = simplexml_import_dom($element)->getDocNamespaces(false, false);
+			} else {
+				$own = [];
+				// libxml writes a namespace as it holds it but for a quote, and what holds a
+				// reference is looked up by its prefix instead.
+				foreach ($tags->current() as [$prefix, $namespace]) {
+					$own[$prefix] = str_contains($namespace, '&') ? (string) $element->lookupNamespaceURI($prefix === '' ? null : $prefix) : $namespace;
+				}
+				$tags->next();
+			}
+			foreach ($own as $prefix => $namespace) {
+				$prefix = (string) $prefix;
+				if ($namespace !== '' && $prefix !== 'xml') {
+					$declared[] = [$element, $prefix, $namespace];
+				}
+			}
+		}
+		return [$declared, $used];
+	}
+
+	/**
+	 * Writes a document as libxml writes it, with namespace declarations left out: how a
+	 * declaration nothing uses is removed from a document other than a packet.  Removing
+	 * one from the tree ({@see \DOMElement::removeAttributeNS()}) keeps it in a list of
+	 * the document's that each removal goes through to its end, which on PHP 8.2 made a
+	 * hundred thousand of them half a minute; written without them, the document costs
+	 * what it is long.  libxml writes a namespace that stays as it holds it, so a `<` in
+	 * one is written escaped, as a packet's is ({@see escapeDeclarations()}): written as
+	 * itself, the document no longer read.  So is a tab, a line feed or a carriage return,
+	 * as a reference to it, since written as itself it reads back as a space and the
+	 * namespace is another.  Text that does not read even so is not handed back
+	 * ({@see isReadable()}).
+	 * @param \DOMDocument $document The document.
+	 * @param array<int, array{0: \DOMElement, 1: string}> $declarations The declarations to
+	 *   leave out, each as its element and its prefix (empty for the default namespace).
+	 * @return ?string The text, or null where it would not read as XML.
+	 */
+	public static function writeWithoutDeclarations(\DOMDocument $document, array $declarations): ?string
+	{
+		$xml = (string) $document->saveXML();
+		$leave = [];
+		foreach ($declarations as [$element, $prefix]) {
+			$leave[spl_object_id($element)][0] = $element;
+			$leave[spl_object_id($element)][1][$prefix] = true;
+		}
+		// The elements by their place in document order, which is the order of their start
+		// tags in the text; a declaration's element is held, so its id is its alone.
+		$places = [];
+		$place = 0;
+		foreach (static::elementsOf($document->documentElement) as $element) {
+			if (($leave[spl_object_id($element)][0] ?? null) === $element) {
+				$places[$place] = $leave[spl_object_id($element)][1];
+			}
+			$place++;
+		}
+		$text = '';
+		$from = 0;
+		$place = 0;
+		foreach (static::readStartTags($xml) as $tag) {
+			foreach ($tag as [$prefix, $namespace, $start, $end]) {
+				if (isset($places[$place][$prefix])) {
+					$text .= substr($xml, $from, $start - $from);
+					$from = $end;
+				} elseif (strpbrk($namespace, "<\t\n\r") !== false) {
+					$value = $end - 1 - strlen($namespace);
+					$text .= substr($xml, $from, $value - $from) . strtr($namespace, ['<' => '&lt;', "\t" => '&#9;', "\n" => '&#10;', "\r" => '&#13;']);
+					$from = $end - 1;
+				}
+			}
+			$place++;
+		}
+		$text .= substr($xml, $from);
+		return static::isReadable($text) ? $text : null;
+	}
+
+	/**
+	 * Reads the namespace declarations of the start tags of text as libxml writes it, in
+	 * the order of the text: past comments, processing instructions, character data and
+	 * end tags, and from each start tag the attributes written as a name, an equals sign
+	 * and a value in double or single quotes, as libxml writes them.  A declaration's
+	 * value is its namespace as written, references and all.  The spaces between them are
+	 * XML's four, spelled out: a class of spaces depends on the locale, and under a UTF-8
+	 * one on macOS takes in the second byte of a character such as `à` (C3 A0), so a
+	 * prefix holding one was not found.
+	 * @param string $xml The text, of no document type.
+	 * @return \Generator<int, array<int, array{0: string, 1: string, 2: int, 3: int}>> For
+	 *   each start tag, its declarations: the prefix (empty for the default namespace),
+	 *   the namespace as written, and where the declaration and the space before it begin and end.
+	 */
+	protected static function readStartTags(string $xml): \Generator
+	{
+		$at = 0;
+		while (($at = strpos($xml, '<', $at)) !== false) {
+			$close = match ($xml[$at + 1] ?? '') {
+				'!' => ($xml[$at + 2] ?? '') === '-' ? '-->' : ']]>',
+				'?' => '?>',
+				'/' => '>',
+				default => null,
+			};
+			if ($close !== null) {
+				$at = (int) strpos($xml, $close, $at + 2) + strlen($close);
+				continue;
+			}
+			$at += strcspn($xml, " \t\r\n/>", $at);
+			$declarations = [];
+			while (preg_match('/\G[ \t\r\n]++([^ \t\r\n=\/>]++)=("[^"]*+"|\'[^\']*+\')/', $xml, $match, 0, $at) === 1) {
+				if ($match[1] === 'xmlns' || str_starts_with($match[1], 'xmlns:')) {
+					$declarations[] = [(string) substr($match[1], 6), substr($match[2], 1, -1), $at, $at + strlen($match[0])];
+				}
+				$at += strlen($match[0]);
+			}
+			yield $declarations;
+		}
 	}
 
 	/**
@@ -2254,7 +2860,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * Writes the packet afresh from what it holds, leaving out the {@see findLooseMarkup()
 	 * markup that says nothing}: one `x:xmpmeta` around one `rdf:RDF`, each namespace in
 	 * use declared once on that, under its own prefix where this class knows it and a
-	 * numbered one that is no other namespace's where it does not, and every element, attribute and piece of text
+	 * numbered one that is no other namespace's where it does not -- but for those past
+	 * the first {@see MaxSharedDeclarations} of the numbered ones, which are declared where
+	 * they are used -- and every element, attribute and piece of text
 	 * under `rdf:RDF` made again in its place.  The toolkit named on the wrapper stays
 	 * where a scrub has left it.  Nothing a declaration can be removed with reaches one
 	 * that is merely unused, so the packet is made without it instead.
@@ -2279,12 +2887,17 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 				}
 			}
 		}
+		// The prefixes taken are a set, made once: searched through for each new one, the
+		// namespaces of a packet that gives each element its own cost their square.
+		$taken = array_fill_keys(array_merge(array_values($prefixes), array_values($this->_prefixes)), true);
+		$shared = count($prefixes) - 3 + static::MaxSharedDeclarations;
 		$number = 0;
 		foreach (array_keys(array_diff_key($unknown, $prefixes)) as $namespace) {
 			do {
 				$prefix = 'ns' . ++$number;
-			} while (in_array($prefix, $prefixes + $this->_prefixes, true));
+			} while (isset($taken[$prefix]));
 			$prefixes[$namespace] = $prefix;
+			$taken[$prefix] = true;
 		}
 		$meta = $this->_dom->createElementNS(self::NS_X, 'x:xmpmeta');
 		$old = $this->_dom->documentElement;   // held until it has been read: let go, what it holds is freed
@@ -2294,7 +2907,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		}
 		$fresh = $this->_dom->createElementNS(self::NS_RDF, 'rdf:RDF');
 		$meta->appendChild($fresh);
-		foreach (array_slice($prefixes, 3, null, true) as $namespace => $prefix) {
+		foreach (array_slice($prefixes, 3, $shared, true) as $namespace => $prefix) {
 			$fresh->setAttributeNS(self::NS_XMLNS, 'xmlns:' . $prefix, $namespace);
 		}
 		$this->copyChildren($rdf, $fresh, $prefixes);
@@ -2442,6 +3055,20 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = [];
+		$previews = 0;
+		$whole = 0;
+		foreach (($types & TPrivacyCategory::Thumbnail) ? [] : $this->findPreviewMetadata($types) as [$node, $segments]) {
+			// The thumbnail stays, without them; one that goes with its category is not
+			// counted again.  One that cannot be made again within the memory budget has
+			// its picture removed.  Each is decoded again here, one at a time.
+			if (isset($segments[TImageFile::PreviewNotCut])) {
+				self::replaceThumbnail($node, '');
+				$whole = 1;
+				continue;
+			}
+			self::replaceThumbnail($node, base64_encode(static::ImageClass::cleanPreviewMetadata(self::decodeThumbnail($node), $segments, $types, $previews)));
+		}
+		$previews += $whole;
 		foreach ($this->classifyNodes() as $index => $found) {
 			[$node, $category, $property] = $found;
 			// A field goes with the property it lies in where that is removed, and is not one more.
@@ -2464,7 +3091,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			$this->rebuild();
 			$this->_packetPadding = max(0, $this->_packetPadding - max(0, strlen($this->serialize()) - $length));
 		}
-		return count($removed) + $loose;
+		return count($removed) + $loose + $previews;
 	}
 
 	/**
@@ -2494,6 +3121,9 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			// Before anything is removed: a refusal leaves the packet as it was.  The keys of
 			// a language alternative are languages, and those of anything else field names.
 			self::assertValue($value, $arrayType !== null || !TXMPSchemas::isLangAlt($namespace, $name));
+			if ($arrayType !== null || !TXMPSchemas::isLangAlt($namespace, $name)) {
+				$this->assertFieldPrefixes($value);
+			}
 		}
 		if ($value !== null && $arrayType === null && TXMPSchemas::isLangAlt($namespace, $name)) {
 			$this->setLangAlt($namespace, $name, $this->langMap(is_array($value) ? $value : (string) $value));
@@ -2528,7 +3158,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			$element->appendChild($this->_dom->createTextNode((string) $value));
 			return;
 		}
-		if ($value !== [] && !array_is_list($value)) {
+		if (self::isStructure($value)) {
 			$element->setAttributeNS(self::NS_RDF, 'rdf:parseType', 'Resource');
 			foreach ($value as $fieldName => $fieldValue) {
 				[$fieldNamespace, $fieldPrefix, $localName] = $this->resolveFieldName((string) $fieldName, $namespace, $prefix);
@@ -2541,7 +3171,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		$form = in_array($arrayType, ['Alt', 'Bag', 'Seq'], true) ? $arrayType : 'Bag';
 		$collection = $this->_dom->createElementNS(self::NS_RDF, 'rdf:' . $form);
 		$element->appendChild($collection);
-		foreach ($value as $index => $item) {   // a list by now: a structure was written above
+		foreach (array_values($value) as $index => $item) {   // a list by now, of its values in order
 			$li = $this->_dom->createElementNS(self::NS_RDF, 'rdf:li');
 			if ($form === 'Alt' && $index === 0 && !is_array($item)) {
 				$li->setAttributeNS(self::NS_XML, 'xml:lang', self::DefaultLanguage);
@@ -2563,11 +3193,8 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	{
 		if (str_contains($fieldName, ':')) {
 			[$fieldPrefix, $localName] = explode(':', $fieldName, 2);
-			$fieldNamespace = $this->namespaceFor($fieldPrefix);
-			if ($fieldNamespace !== null) {
-				return [$fieldNamespace, $fieldPrefix, $localName];
-			}
-			return [$namespace, $prefix, $localName];
+			// A prefix that names nothing was refused before anything changed ({@see assertFieldPrefixes()}).
+			return [(string) $this->namespaceFor($fieldPrefix), $fieldPrefix, $localName];
 		}
 		return [$namespace, $prefix, $fieldName];
 	}

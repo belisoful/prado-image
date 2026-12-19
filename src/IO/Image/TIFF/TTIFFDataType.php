@@ -72,6 +72,22 @@ class TTIFFDataType extends TEnumerable
 	];
 
 	/**
+	 * @var array<int, array{0: int, 1: int}> The least and the greatest number each type of
+	 *   whole numbers holds: for a rational, each of its two numbers.
+	 */
+	public const Ranges = [
+		self::UByte => [0, 0xFF],
+		self::SByte => [-0x80, 0x7F],
+		self::UShort => [0, 0xFFFF],
+		self::SShort => [-0x8000, 0x7FFF],
+		self::ULong => [0, 0xFFFFFFFF],
+		self::Ifd => [0, 0xFFFFFFFF],
+		self::SLong => [-0x80000000, 0x7FFFFFFF],
+		self::URational => [0, 0xFFFFFFFF],
+		self::SRational => [-0x80000000, 0x7FFFFFFF],
+	];
+
+	/**
 	 * @var int The memory one unpacked number takes: an array slot, measured at 21 bytes a
 	 *   value and counted as the 32 an array costs just after it has grown.
 	 */
@@ -180,7 +196,12 @@ class TTIFFDataType extends TEnumerable
 	 */
 	public static function assertValues(int $type, array|string $values): void
 	{
-		static::getSize($type);
+		$size = static::getSize($type);
+		if (is_string($values) && strlen($values) % $size !== 0) {
+			// The bytes of a field of numbers are a whole number of them, or its count
+			// would say fewer than the bytes written.
+			throw new TInvalidDataValueException('tiff_values_uneven', $type, strlen($values), $size);
+		}
 		if (is_string($values) || $values === []) {
 			return;
 		}
@@ -197,6 +218,15 @@ class TTIFFDataType extends TEnumerable
 				self::Float, self::Double => 'a list of numbers, or their bytes',
 				default => 'a list of whole numbers, or their bytes',
 			});
+		}
+		// A number past what the type holds was held as given and cut to another number
+		// when the field was written: 65544 as a SHORT was 8 in the file.
+		if (isset(self::Ranges[$type])) {
+			[$low, $high] = self::Ranges[$type];
+			$numbers = $type === self::URational || $type === self::SRational ? array_merge(array_column($values, 0), array_column($values, 1)) : $values;
+			if (min($numbers) < $low || max($numbers) > $high) {
+				throw new TInvalidDataValueException('tiff_values_out_of_range', $type, $low, $high);
+			}
 		}
 	}
 
@@ -238,16 +268,21 @@ class TTIFFDataType extends TEnumerable
 	}
 
 	/**
-	 * Returns the element count of a value set: the byte length of one held as a string,
-	 * otherwise the number of array elements.
+	 * Returns the element count of a value set: of one held as a string, how many values
+	 * of the type its bytes are, and otherwise the number of array elements.
 	 * @param int $type The data type.
 	 * @param array|string $values The value set.
 	 * @return int The element count.
 	 */
 	public static function countOf(int $type, array|string $values): int
 	{
-		if (is_string($values) || $type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
+		if ($type === self::Ascii || $type === self::Undefined || $type === self::Utf8) {
 			return strlen((string) $values);
+		}
+		if (is_string($values)) {
+			// Counted as values, not as bytes: a field of LONG given its bytes was written
+			// stating four times the values it held.
+			return intdiv(strlen($values), self::Sizes[$type] ?? 1);
 		}
 		return count($values);
 	}

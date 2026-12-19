@@ -71,6 +71,7 @@
 ### Framework Specific Guidelines
 - All components inherit from `TComponent` base class
 - `TComponent` has features for dynamic event and extension by attached Behaviors (__call, __callStatic), dynamic properties (__get, __set, __isset, __unset), __clone, __sleep, __wakeup, and _getZappableSleepProps
+- A `__clone()` of a `TComponent` subclass calls `parent::__clone()` first: the framework's copies the behaviors onto the copy, and without it the copy shared the original's and detaching one from the copy threw (`TBMFFBox`, `TTIFFIfd`, `TTIFFTag`, `TXMP`; `TTIFFDocumentTest::testACopyOfADirectoryOrAFieldHasBehaviorsOfItsOwn`). The sibling has no counterpart.
 - Behaviors can be attached to any `TComponent` to alter its behavior and functionality.
 - Use the event-driven programming model with events; like `onLoad`, `onInit`, `onPreRender`
 - Methods with prefix 'dy' are dynamic events to call attached and active Behaviors; like 'dyShouldContinue', 'dyClone', and 'dyValidate'
@@ -113,6 +114,7 @@
 - Use mock objects where appropriate
 - Functional tests should verify complete user workflows
 - Tests should be isolated from each other (no shared state)
+- No test reads a clock. A clock fails on a loaded machine and under a coverage driver, which makes a call many times slower — the branch run's path coverage makes linear work look superlinear, and a test that passed in the suite failed there — and passes on a machine fast enough to hide the square it is there to catch. A test of what something costs counts instead, and holds the count to a bound: the calls through a protected seam a test subclass records (`TJPEG::sortList()`, through which every sort of what a JPEG file numbers goes, and `samePlaces()`, which compares a carrier's places, recorded by `TSortingJpeg` and `TPlaceComparingJpeg` in `THostileInputTest`; `TTIFFDocument::cutLog()`), the lookups, queries and reads a subclass counts (`TPngCountingLookups` in `TPNGCarriersTest`, `TCountingJpeg`), the entries or bytes read, the records a change keeps, or the objects still alive through `\WeakReference`. A collision guard checks that what the file numbers is sorted as a list, never held in a table keyed by the numbers.
 - Test images are generated in memory with `ext-gd` (imagejpeg/imagepng/imagewebp); do not commit binary image fixtures.
 - Imagick-path tests must `markTestSkipped` when `ext-imagick` is not loaded; never hard-fail on a missing optional extension.
 - A test of what iconv or zlib itself does — text converted from another character set, a chunk inflated or deflated — begins with `TestExtensions::requireIconv()` or `TestExtensions::requireZlib()` (`tests/test_tools/TestExtensions.php`), so it is skipped where the extension is missing; a test of how the library degrades without one overrides the `hasIconv()`/`hasZlib()` seam instead.
@@ -130,16 +132,14 @@
   seconds. It is run as many short processes (`tests/test_tools/branch-run.php`) for the reason
   CLAUDE.md gives under Checks. Branch coverage is the stronger measure: it
   catches a decision that only ever goes one way, which a covered line hides. Every one of the
-  remaining untaken branches — 12 at last measure, capped at 21 — is unreachable by
+  remaining untaken branches — 12 at last measure, capped at 20 — is unreachable by
   construction, and most are not code anyone wrote — PHP emits an implicit
   `UnhandledMatchError` edge for a `match` behind a range guard, an implicit `return null`
   after a `while (true)` that only exits by return or throw, an implicit `default` for a
   `switch` over a validated private field, and an implicit rethrow for a multi-catch whose
   `try` can only raise the listed types. The rest are guards made redundant by an identical
-  earlier check. Do not chase them. Two are worth naming, because they look testable and are
-  not. `TBMFF::removeColourInPlace()` falls out of its loop without
-  finding the property, which its one caller found in that same list a moment earlier.
-  `TJXLSizeHeader::readSmallDimension()` returns null when the bits run out, which they cannot:
+  earlier check. Do not chase them. One is worth naming, because it looks testable and is
+  not. `TJXLSizeHeader::readSmallDimension()` returns null when the bits run out, which they cannot:
   the codestream buffer is always a whole number of bytes, so any prefix short enough to starve
   that five-bit read fails at the one-bit `small` flag or the three-bit ratio first. The gate's
   per-file figures are **maximums with a total cap**, not exact counts: the compiler emits
@@ -158,6 +158,15 @@
   The gate leaves that record out and says how many files it did so for; the body of a
   closure is held to the line gate, and a decision worth a branch test belongs in a method:
   keep branch logic out of closures, which the gate does not count.
+- Xdebug 3.5.3 crashes now and then while it measures paths (a SIGBUS or SIGSEGV in
+  `xdebug_branch_info_mark_reached`), marking a branch of a generator or a closure: under
+  lldb a part died marking one of the generator `TPNG::findFurtherCarriers()`. Whether it
+  does moves with the memory layout, so a change of form elsewhere — a `try/finally` made a
+  catch and rethrow — can start or stop it without being its cause, and correct code is not
+  rewritten to dodge it; the branch run runs a part that died once more, which absorbs it.
+  Xdebug also names a closure by its file and the lines it spans, so two closures on one line
+  share one branch table, which has crashed a run: a new closure goes on lines of its own (the
+  source still holds a few lines with two).
 - Line coverage of `src` is **99.97%** and is expected to stay there: a change that adds
   an uncovered line is a change that needs a test.  Exactly three lines are knowingly
   unreachable from a test, and each is unreachable for a stated reason — do not "cover"

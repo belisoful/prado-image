@@ -127,7 +127,12 @@ class TMakernote extends TComponent
 	}
 
 	/**
-	 * Detects and decodes the makernote of an EXIF block.
+	 * Detects and decodes the makernote of an EXIF block.  The note is read against the
+	 * bytes the block was read from only where it lies in them, at its place: a note
+	 * given to another block -- the Exif of a JPEG given to a TIFF file -- keeps the place
+	 * it was read at until the block is written, and was decoded against the bytes of the
+	 * file it was given to, which reads as a note of nothing.  Elsewhere it is read from
+	 * its own bytes, at that place ({@see fromNote()}).
 	 * @param TEXIF $exif The EXIF metadata.
 	 * @return ?self The decoded makernote, or null when absent or unrecognized.
 	 */
@@ -138,11 +143,13 @@ class TMakernote extends TComponent
 		if ($tag === null || $note === null || $note === '') {
 			return null;
 		}
+		$offset = $tag->getOffset() ?? 0;
+		$bytes = $exif->getRawTiff() ?? '';
 		return static::fromNote(
 			$note,
 			$exif->getMake() ?? '',
-			$exif->getRawTiff() ?? '',
-			$tag->getOffset() ?? 0,
+			substr($bytes, $offset, strlen($note)) === $note ? $bytes : '',
+			$offset,
 			$exif->getTiff()->getIsBigEndian(),
 			$exif->getTiff(),
 		);
@@ -153,7 +160,8 @@ class TMakernote extends TComponent
 	 * @param string $note The makernote bytes.
 	 * @param string $make The camera make (IFD0 tag 271), guiding maker detection.
 	 * @param string $tiffBytes The surrounding TIFF bytes ('' when unavailable; offsets
-	 *   are then resolved within the note itself).
+	 *   are then resolved within the note itself, as lying at the note's offset, and a
+	 *   value outside the note is not read).
 	 * @param int $noteOffset The note's offset within the TIFF bytes.
 	 * @param bool $bigEndian The TIFF byte order.
 	 * @param ?TTIFFDocument $document The document the note was read with, for its
@@ -315,9 +323,13 @@ class TMakernote extends TComponent
 
 		$reader = $this->createReader($order);
 		$relative = ($variant['localOffsets'] ?? false) || ($variant['offsetsRelativeToMakernote'] ?? false);
-		if ($relative || $tiffBytes === '') {
+		if ($relative) {
 			// Offsets resolve within the note itself.
 			[$this->_ifd] = $reader->readIfdAt($note, $ifdOffset, 0, $variant['hasNextIfdPointer'] ?? true);
+		} elseif ($tiffBytes === '') {
+			// Offsets are absolute, and there are only the note's bytes to read them in:
+			// a value lies where its offset names, less the place of the note.
+			[$this->_ifd] = $reader->readIfdAt($note, $ifdOffset, -$noteOffset, $variant['hasNextIfdPointer'] ?? true);
 		} else {
 			// Standard makernote offsets are absolute within the whole TIFF block.
 			[$this->_ifd] = $reader->readIfdAt($tiffBytes, $noteOffset + $ifdOffset, 0, $variant['hasNextIfdPointer'] ?? true);

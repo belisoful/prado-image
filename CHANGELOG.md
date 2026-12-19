@@ -269,7 +269,7 @@ so.
     `tables the picture does not use`, `segments out of place`,
     `segments under a reserved marker`, `bytes after the end of the ICC profile`, and
     `Multi-Picture index: fields of no known purpose` and
-    `Multi-Picture index: bytes no field owns`;
+    `Multi-Picture index: bytes no field owns` and `XMP segments not merged whole`;
   - in a PNG, `text chunks of unknown purpose`, `chunks a file holds one of`,
     `animation chunks no frame reaches`, `chunks not in the form of their type`,
     `bytes a chunk has no place for` and `image data after the end of the picture`;
@@ -310,6 +310,11 @@ so.
   the first scan, where a frame header states none. `TJPEG::MultiPictureTags`,
   `MpTypeLargeThumbnail` and the other Multi-Picture constants name what the index of such a
   file is read by, and `XtBoxTypes` the JPEG XT boxes that are the picture's.
+- **`TJPEG::getIsJpegLs()`**: whether the picture is coded in JPEG-LS, its frame under `F7`
+  (`TJPEG::SOF55`) and its preset parameters under `F8` (`LSE`).
+  **`TXMP::countMarkupLostByMerge()`**: what a packet holds that a merge into another does not
+  carry. `TXMP::NS_HDRGM`, `NS_GCONTAINER` and `NS_GITEM`, the namespaces of an Ultra HDR gain
+  map and of the directory of the files after the picture.
 - **`TPhotoshopIRB::getLooseLength()`**: how many bytes of a resource block no resource owns.
   `TXMP::NS_XMLNS`.
 - **`TEXIF::countPageCarriers()` and `removePageCarriers()`**: the XMP, IPTC and Photoshop
@@ -351,6 +356,22 @@ so.
   `TXMP::BudgetBytesPerGrownByte` and `TImageFile::allowsCost()`, and a second argument to
   `TXMP::parse()` for the bytes the packet's file is held in; see Security.
   `TXMP::MaxPacketPadding`, 1 MiB, is the most padding `setPacketPadding()` takes.
+- **What a preview holds of its own is found**: `TImageFile::findPreviewMetadata()`,
+  `stripPreviewMetadata()`, `cleanPreviewMetadata()`, `addPreviewFindings()`,
+  `describePreviewFindings()`, `reportPreviewMetadata()` and `describePreviewMetadata()`, and
+  the budget a cut is asked of, `allowsPreviewCut()` at `BudgetBytesPerCutByte` (2, measured),
+  with `PreviewNotCut` for a preview it has no room for. `TEXIF`, `TIPTC`, `TXMP` and
+  `TPhotoshopIRB` name the class whose rules they judge a preview by (`ImageClass`), and
+  `TXMP::ThumbnailTextFields` the fields of a thumbnail that hold text; see Security.
+- **More ceilings on what a carrier reads and is given**: `TIPTC::BudgetBytesPerGrownByte` and
+  `MaxLengthOctets`, `TXMP::MaxProperties`, `MaxValueDepth` and `MaxSharedDeclarations`, and
+  `TPhotoshopIRB::MaxResourceId`; see Security and Changed.
+- **The structure namespaces of XMP Part 2 and of the Metadata Working Group**:
+  `TXMP::NS_STFNT`, `NS_STMFS`, `NS_STAREA`, `NS_XMPG`, `NS_XMPGIMG`, `NS_XMPIDQ`, `NS_MWG_KW`
+  and `NS_MWG_COLL`, with their prefixes in `TXMP::Prefixes`, so their fields need no
+  `registerNamespace()`: a fresh packet wrote them under a numbered prefix, or in the
+  namespace of their property. `mwg-kw:Keywords` and `mwg-coll:Collections` go with
+  `Description`.
 - **What a kept carrier is held to, by name**: `TICCProfile::KnownTags`, `getUnknownTags()`,
   `getLooseLength()` and `removeUnknownData()`; `TPIM::getLooseLength()`;
   `TBMFF::KeyedNumberTypes`, `PropertyLengths`, `AuxiliarySubtypes` and `SampleEntryBoxes`;
@@ -376,13 +397,19 @@ so.
   raster is read at. See Security.
 - **What a movie's tracks are to a scrub, by name**: `TBMFF::MediaHandlers`, `PictureHandlers`,
   `PictureEntryBoxes`, `TextHandlers`, `TextSampleEntries`, `LocationHandlers`,
-  `LocationSampleEntries` and `MetadataSampleEntries`, and `TBMFF::UnlocatedTracks`, the name a
-  track whose samples are not located is reported under. See Security.
+  `LocationSampleEntries` and `MetadataSampleEntries`; the descriptions that make a track
+  pictures, sound or a timecode whatever its handler says (`PictureSampleEntries`,
+  `SoundSampleEntries`, `TimecodeSampleEntry`); the box in which a dashcam lists where its
+  positions lie (`GpsListBox`); and the names what a scrub cannot take out is reported under:
+  `TBMFF::UnlocatedTracks`, a track whose samples are not located, `UnlocatedData`, the data of
+  a box no accessor reads that is not located, and `ItemsPastCeiling`, items whose extents are
+  past the part ceiling. See Security.
 - **An Exif WAVE file is scrubbed like an image**: `TEXIFAudio` implements
   `IPrivacyScrubbable` (`clearPrivateData()`, `getUnreadData()`) and reads and writes XMP in
   `_PMX` (`getXmpText()`, `setXmpText()`, `getXMP()`, `setXMP()`, `hasXMP()`). The chunks it
   keeps, reports and removes are named in `TEXIFAudio::AudioChunks`, `PaddingChunks`,
-  `CarrierChunks` and `ReadOnceChunks`. See Security.
+  `CarrierChunks`, `ReadOnceChunks`, `SoundOnceChunks`, `WaveListChunks`, `ChannelEntryForm`
+  and `SampleFormatTags`. See Security.
 - **`TRIFFTags`**, the tags of an AVI's or a WAVE's `INFO` and `exif` lists by category
   (`PrivacyInfoTags`, `PrivacyExifTags`) and the form each kept one is held to
   (`KeptInfoTags`, `KeptExifTags`, `heldLength()`), named by a `TagsClass` constant on `TAVI`
@@ -427,7 +454,9 @@ so.
   `setFurtherExtents()` for an item of several extents; `TBMFF::ColourTypes`, `HeaderLengths`,
   `TableLengths` and `ReservedData`, what a `colr` property, a movie's headers and tables and
   their reserved fields are held to; `TJXL::getHasJpegReconstruction()` and
-  `TJXLSizeHeader::getHoldsProfile()`.
+  `TJXLSizeHeader::getHoldsProfile()`; `TBMFFBox::getState()` and `restoreState()`, what a box is
+  and putting it back, and `getPatchedLength()`, the bytes written over a payload left in its
+  source.
 - **`decompressUpTo()`** on `TLZWCompressor`, `TPackBitsCompressor` and
   `TGIFLZWCompressor`, which decodes up to a length and cuts there, where `decompress()` now
   throws past it; see Changed. `TImageGraphicsImagick::DecodedFormats`, the formats
@@ -440,9 +469,13 @@ so.
   `AxmlFields`, `Id3PrivacyFrames`, `Id3KeptFrames`, `Id3v22Frames`, `Id3v1Fields`,
   `LabelChunks`); `TEXIFAudio::MetadataClass` names it, and `config/classMap.json` lists it. A
   picture an ID3 tag holds is opened as the image it is (`TWAVEMetadata::ImageClass`), and
-  `getPictureUnread()` says what such pictures hold unread; `PictureName`, `MaxPictureType`,
-  `MaxFrameSizes` and `MaxTagSize` name the rest. `TXMP::readDocument()` reads any XML document
-  with the care a packet is read with. See Security.
+  `getPictureUnread()` says what such pictures hold unread, `getUnreadWithPictures()` gives
+  both reports from one pass over the chunk, `getCeilings()` what a reading is made within, and
+  `toBinary()` answers null for a document that would not be written as XML that reads;
+  `PictureName`, `MaxPictureType`, `MaxFrameSizes` and `MaxTagSize` name the rest.
+  `TXMP::readDocument()` reads any XML document with the care a packet is read with, and
+  `TXMP::readNamespaceUse()` and `writeWithoutDeclarations()` say which namespace declarations
+  of such a document are used and write it without the others. See Security.
 - **`TTIFFIfd::MaxEntries` and `MaxTagId`**, the most fields a directory can state and the
   greatest field id, and `TTIFFDataType::assertValues()`, which a field checks the values it is
   given by; `TEXIFTags::encodeUtf16String()` and `decodeUtf16String()`, the text of the Windows
@@ -557,9 +590,24 @@ Passing the memory limit is a fatal error that no caller can catch.
   more than about 7.5 MiB whose every byte is over 127, or a UTF-16 one of more than 10. One
   that is not opened reads as absent, and is reported and removed as `XMP packet not read`. A
   packet in UTF-8 does not grow and is never refused while its file is read at all.
+- **IPTC text that grows as it is read was paid for nowhere.** A caption in Latin-1 is as long
+  again in UTF-8 for every byte over 127, and that growth is in the text the set holds, in the
+  bytes read back to check a conversion and in what an edit or a scrub writes from them: a JPEG
+  holding one caption of 7 MB ended an edit, or a scrub by category, in a fatal error under
+  the stock 128M. A set pays for what its text grows by out of the memory budget, beside the
+  block (`TIPTC::BudgetBytesPerGrownByte`, five, measured at 4.8 bytes a byte of growth), and
+  one the budget has no room for reads as absent and is reported by its container as a
+  carrier that was not read.
 - **The segments between the scans of a JPEG were not counted as parts**: 2 MB of 500,000
   four-byte segments ran `getUnreadData()` out of memory. They are counted by whatever first
   walks the scan, which throws `TIOException` past the ceiling.
+- **A scrub of a lazily opened Multi-Picture JPEG gathered every cleaned image before it asked
+  the ceiling** (also in v0.1.0, in another form): a file of many large images was a fatal
+  error under a limit of 32 MB, and under one of 128 MB. Each image counts against the file
+  ceiling as it is cleaned, beside the pieces of the scan the file holds, and the scrub throws
+  `TIOException` (`imagefile_parts_too_long`) at the image that passes it. The further images
+  are cleaned before the first image's carriers, so a refused scrub leaves the file as it was;
+  the first image had lost its comment.
 - **zlib inflated up to an eighth past the inflation ceiling before it refused.** A compressed
   PNG chunk is inflated 2,048 bytes of stream at a time and given up when it passes the ceiling.
 - **A JPEG of nothing but two-byte tables ran a report or a scrub out of memory.** Judging
@@ -610,6 +658,11 @@ Passing the memory limit is a fatal error that no caller can catch.
   times its length, where the file ceiling is sized for three. A list now lets its payload go
   once its chunks are read and is gathered once for a write; such a file is read, scrubbed and
   written back in about three times its length.
+- **A HEIF, a movie or a JPEG XL file read whole was held beside its boxes**, which hold the
+  same bytes, so an Exif item near the file ceiling took 1.2 times the memory budget where
+  seven eighths are promised: 73.7 MiB through a report, a scrub and a write, under a budget
+  of 59.5 MiB. The bytes are let go once the boxes are read, and the same file peaks at
+  44.3 MiB (44.9 MiB of a budget of 58.0 in prado-image). See Changed for `getBytes()`.
 - **A decode `TLZWFilter` or `TPackBitsFilter` attached without a `maxLength` had no limit**
   (prado-image only): what a read gave it was decoded whole before the caller read a byte of
   it, and about 5 KB decoded to over 28 MB. It now decodes no more than the inflation ceiling
@@ -634,6 +687,48 @@ Passing the memory limit is a fatal error that no caller can catch.
   beside the bytes of the profile): a profile of more reads as absent and is reported as
   `ICC profile not read`. Under 64 MB the same files are read, scrubbed and written back at
   15 to 24 MB.
+- **A TIFF's IPTC record set was unpacked into a number for every four bytes, and copied**
+  (also in v0.1.0): edited, or scrubbed of one category, the set of an 8.9 MB TIFF was two
+  million numbers twice over, a fatal error under a limit of 128 MB. The set is held in its
+  LONG field as its bytes and written as they are, whatever the byte order of the file: a
+  field of numbers wider than a byte that holds bytes gives `TTIFFTag::getIntegers()` no
+  numbers, and `TTIFFDataType::countOf()` counts its bytes as values. The same file is edited,
+  scrubbed and written back.
+- **The text of a field was a string for each of its values**: the text of a field of
+  2.8 MB — 5 KB in a PNG — was a fatal memory error. `TEXIFTags::textValue()` spells out the
+  first `TEXIFTags::MaxTextValues` (1,024) and counts the rest (`... (N more)`), for lookups,
+  numbers, numeric strings and ComponentsConfiguration alike.
+- **A HEIF item was written out to the lengths its extents only state.** A length is a number
+  in the file: a HEIF of 662 bytes asked a default scrub for 2 GB, and extents that name the
+  same bytes thousands of times were padded to their sum. An extent is now clipped to what the
+  file holds, one that begins past its end being no place to write, an item of one extent is
+  written at the length of its data, and what a write appends is paid for beside what the file
+  holds before it is made: past the file ceiling it is refused with `TIOException`
+  (`imagefile_parts_too_long`).
+- **The copies of an Exif item of a HEIF or a JPEG XL file, and what a scrub writes beside the
+  file, were not counted**: an Exif item of 15 MB in a file of its length was a fatal error
+  under a limit of 128 MB, on a read, a scrub or a save. An Exif item or box is opened only
+  where the memory budget has room to clean it and write it back beside what the file holds,
+  at `TImageFile::BudgetBytesPerFileByte` a byte (`TBMFF::allowsOpeningItem()`,
+  `TJXL::allowsOpeningBox()`, both protected), by its accessor and by the reader of further
+  copies alike; one with no room reads as absent and is an unread carrier, which a scrub of
+  those removes whole. What a write appends, and the bytes it writes over media data left in
+  the source, are counted in what the file holds, each byte once however often it is
+  written. The same files open, scrub and save under that limit.
+- **The pictures of an Exif WAVE file's ID3 tag were all open at once**, each within a part
+  allowance of its own: sixteen in a file of 3.7 MB were a fatal error in a report or a scrub
+  under a limit of 128 MB, and a file of 0.6 MB under 32 MB. A picture is now opened once for
+  a report and let go, only what it holds unread kept (`TWAVEMetadata::findPicture()`); a scrub
+  opens, cleans, writes and lets go of each before the next is opened, and a scrub of one
+  unread kind opens only the pictures found to hold it.
+- **The iXML, aXML and ID3 documents of an Exif WAVE file were all held at once**, each
+  counted alone against the part ceiling, in memory that libxml takes and `memory_limit` does
+  not count: 110 documents in 12.3 MB held 437 MB while PHP counted 36 MB, and nothing but the
+  system stopped it. Each is now read within an allowance of its own and held one at a time,
+  let go before the next is read (`TEXIFAudio::readCarrier()`); what it holds unread is kept
+  with its bytes and the ceilings it was judged within (`TWAVEMetadata::getCeilings()`), so a
+  document that did not read under a lower ceiling is read again once the caller raises it.
+  The same file is read and scrubbed in under 70 MB.
 
 #### A small file could hold the processor
 
@@ -642,6 +737,12 @@ Passing the memory limit is a fatal error that no caller can catch.
   each of 64 levels: a 349-byte JPEG never finished opening. So did a chain of distinct IFDs
   that each point twice at the next, with no loop in it. `TTIFFDocument` now reads each IFD
   once per parse, whichever pointer leads to it, and notes the others as warnings.
+- **Thousands of SubIFDs whose offsets differ only in their high bits took half a minute to
+  open.** The offsets read were kept under their own value, and an array of integers puts a
+  key in the slot its low bits name: six thousand of them fell in one slot, each compared with
+  all before it, for 28 to 30 seconds. They are kept under keys the file cannot choose
+  (`TTIFFDocument::ifdKey()`: four rounds of a Feistel network keyed by numbers chosen for the
+  process, so no two offsets share a key), and the same file opens in half a second.
 - **Small files took seconds to minutes of CPU** (the first five also in v0.1.0). Each of
   these is now linear in the file:
   - 32,000 JPEG segments, each looked up among all before it;
@@ -653,6 +754,22 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **IPTC parsing was quadratic in a repeated dataset**: each keyword read filtered and copied
   every earlier one again, so 7 MB of JPEG `APP13` segments took twenty seconds to open and a
   60 KB PNG with one compressed chunk took minutes. They are gathered and added once.
+- **IPTC text and XMP property names keyed tables by what the file chose.** PHP's hash of a
+  string is not seeded, so names that collide are easy to make: 900 KB of IPTC keywords read
+  unconverted took 8.6 seconds where as many that do not collide take 0.3, and an XMP packet
+  of 26,000 properties named alike took six seconds to list. Text read unconverted is held in
+  lists sorted by it (`TIPTC::sortHeld()`, `findHeld()`), never keyed by it, and a packet whose
+  descriptions name more than `TXMP::MaxProperties` (8,192) properties together, or one
+  structure more fields, reads as absent and is reported as a carrier that was not read; the
+  items of a list are numbered, and not held to it.
+- **Two more squares.** The bytes between removed Photoshop resources were added to the
+  resource before them one removal at a time: 22 seconds for 15 MB with no memory limit. They
+  are gathered and joined once. A packet written afresh numbered its prefixes by searching the
+  ones it had made, and declared every namespace on `rdf:RDF`, where libxml2 finds a
+  declaration by going through those in scope one at a time: 8,000 namespaces took 1.7
+  seconds. It declares there no more than `TXMP::MaxSharedDeclarations` (256) of those it has
+  no prefix for, and the rest where they are used: 0.05 seconds. File Info gathers its keywords
+  in one pass.
 - **An XMP packet's tags and attributes were not counted** (also in v0.1.0). Each becomes a node
   costing far more than its bytes, and the XML parser's own lists are linear: a hundred thousand
   attributes on one tag held it for half a minute. They are counted against the part ceiling,
@@ -663,6 +780,19 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **An `iloc` table with zero-width fields cost 65535 steps an item.** A 60 KB HEIF took over
   forty seconds to answer `getEXIF()`. A table that states no extent lengths has its extents
   stepped over rather than read; one that states them has each recorded, as a part.
+- **A HEIF's items, color profiles and free space were each gone through once for every
+  other.** Item ids that share their low bits share a key in PHP's integer hash, so the
+  tables keyed by them were looked up in time the square of their number: 1.2 MB of 30,000
+  such ids held a default scrub for 34 seconds. Color profiles that do not read were removed
+  an edit at a time, each laying `ipco` out again (128 KB held a scrub for 41 seconds, 336 KB
+  for 17); the runs written over an item's extents piled up unsorted and every read went
+  through all of them (1.1 MB of 10,000 extents, opened lazily, 46 seconds); the zeros many
+  items name were looked through once for each (8.6 MB, 36 seconds); and a run of 20,000 free
+  boxes was merged by copying the first once for each (3.3 MB, 4 seconds). Ids are keyed by a
+  mix of the id with a number chosen for the process, which no file can know
+  (`TBMFF::idKey()`); the profiles go in one edit; the runs are kept in order and apart and
+  found by halving; which items hold data is found in one sweep over all their extents; and a
+  run of free space is made one box once. The same files take 0.07 to 0.72 seconds.
 - **A CCITT fax row could fail to advance, or hold more changes than it has columns.** A row
   now has no more changes than columns, and the reference row is searched once for a row,
   not once for every code.
@@ -721,6 +851,12 @@ Passing the memory limit is a fatal error that no caller can catch.
   search for the first chunk of a keyword that does, and the search went through all of them:
   a file of such chunks took 2.8 seconds. They now share one ceiling for the file, and the
   search stops at its answer: 0.03 seconds.
+- **A PNG of many raw profiles was reported on and scrubbed in time the square of their
+  number.** What the file held of the chunks it had decoded was added up again for every chunk
+  it kept, so 24,000 small profiles in 1 MB took 9.4 seconds to report on; the bytes held are
+  now a running total, and the same file takes 0.11 seconds. A profile tried as a copy that
+  decoded to neither carrier was not counted against `TImageFile::MaxFurtherCopies`, and a
+  file of 200 such profiles took 4.7 seconds; every profile tried counts, and it takes 0.4.
 - **An XMP packet of thousands of namespace declarations was read in time the square of their
   number**, because libxml lists an element's declarations through a copy of the element and
   the namespace axis. An element's own declarations are now listed through SimpleXML and the
@@ -732,6 +868,23 @@ Passing the memory limit is a fatal error that no caller can catch.
   on and as long again to merge, and a JPEG holding it 3.9 seconds to report, scrub and report
   again. The elements are now gone through by their children (`TXMP::elementsOf()`) or by one
   XPath query: 38 and 19 milliseconds, and 75 for the JPEG.
+- **What a JPEG numbers was sorted in a table keyed by the numbers**, and the file chooses the
+  numbers: JUMBF fragments or extended XMP parts numbered 65,536 apart, and JUMBF boxes whose
+  types hash alike, all fall in one bucket of PHP's table, each a step through every one before
+  it. 26,000 fragments took 1.4 seconds to open, 25,000 parts 1.4 and 26,000 box types 0.9.
+  They are sorted as a list (`TJPEG::sortList()`): 0.06 to 0.14 seconds.
+- **Every removal a scrub made of a Multi-Picture JPEG read its further images again**: 1.6 MB
+  held a scrub some 45 seconds. They are read once for a walk of the file, and the same scrub
+  takes 0.44 seconds.
+- **Two forms an iXML or aXML value is held to went back over white space** (`WordForm`,
+  `AdmValueForm`): forty aXML elements of 4,000 spaces, 161 KB, took 17 seconds to report on
+  and 27 to scrub, and one iXML field of 100,000 spaces 4.3 seconds. The forms of numbers,
+  rates, words, versions, languages and ADM values (`TWAVEMetadata::NumberForm` and the rest)
+  take white space possessively, spelled out as XML's four characters so that no locale
+  changes what they match: under a hundredth of a second.
+- **The label lists of an Exif WAVE file were removed one at a time**, each removal going
+  through every chunk and reading the file's attributes again: 12,000 lists in 289 KB took
+  5.8 seconds to scrub. They are removed in one pass (`TEXIFAudio::cutLists()`): 0.05 seconds.
 
 #### A file could end in an error no caller expects, or a write in the wrong place
 
@@ -740,6 +893,10 @@ Passing the memory limit is a fatal error that no caller can catch.
   place in any file (`TBMFFItem::isLocatable()`) is no longer recorded: the item reads as
   holding nothing, and a write that would have to move it is refused with the documented
   `TIOException`.
+- **Extent lengths of a HEIF that together pass the largest integer ended a default scrub in
+  a `\TypeError`**, and a movie's `keys` box too short for its keys in a `\ValueError`.
+  `TBMFFItem::getDataLength()` and the lengths a report adds up stop at the largest integer,
+  and the list of keys is written again only where a key leaves it.
 - **A HEIF item stored in `idat` was written past the end of its box**, and one appended
   ahead of bytes that trail the file was not found again.
 - **A HEIF whose media data comes before its tables had the picture's location moved off its
@@ -770,6 +927,16 @@ Passing the memory limit is a fatal error that no caller can catch.
   frames** (also in v0.1.0), leaving image data that no longer decoded under the new canvas.
   That image and its canvas are kept, and frames that reach past it throw
   `TInvalidDataValueException`.
+- **An animated PNG could be written with frames no decoder reads** (also in v0.1.0). Where
+  the first frame is the default image, `setApngFrames()` set the canvas from the frames'
+  extents and left that frame's data at its old size, so a frame that enlarged or moved the
+  animation left the picture of the file undecodable; a first frame that is not the whole
+  canvas, at 0, 0, is now refused with `TInvalidDataValueException`
+  (`png_first_frame_not_canvas`). A frame given as a picture
+  was encoded in whatever form the encoder chose and its data then decoded under the file's
+  header: `addApngFrame()` and `fromApngImages()` refuse a frame whose bit depth, color type,
+  compression, filter or interlace method is not the file's, or, in a palette picture, whose
+  palette or transparency is not, naming what differs (`png_frame_form_mismatch`).
 - **A streamed Multi-Picture JPEG kept the index it was read with** (also in v0.1.0), pointing
   at where the further images had been, and `setImage()` dropped everything after the first
   image. `streamTo()` writes what `toBinary()` does, and `setImage()` keeps what follows the
@@ -789,6 +956,9 @@ Passing the memory limit is a fatal error that no caller can catch.
   application that turns warnings into exceptions saw as a failure; and
   `TPhotoshop8BIM::isPhotoshop()` raised the framework's own `\RuntimeException` on a stream
   that does not seek, where it now throws `TInvalidDataValueException`.
+- **An empty `EQU2` frame in the ID3 tag of an Exif WAVE file ended every report and scrub in
+  a `\ValueError`.** It is reported as `ID3 fields holding other than they are defined to`, as
+  a frame of numbers of any other length its layout does not have is.
 - **The names XML keeps for itself were accepted as XMP prefixes and namespaces** (also in
   v0.1.0), and the setter then failed with a `\DOMException`, the property it was replacing
   already gone. `xml`, `xmlns` and their namespaces are refused with
@@ -809,6 +979,76 @@ Passing the memory limit is a fatal error that no caller can catch.
   any header or stream list, no standard index in the media, in its record lists or beside
   it, no `AVIX` segment; a media list left in the source never is, and one that was not read
   is gone through by its chunk headers in place.
+- **A lazily opened TIFF that one read failed inside was saved as 14 bytes over the
+  photograph.** The scan took a failed or short read for the end of the data, and read a file
+  of no fields. A scan that leaves the strips in the source (`TTIFF::fromStreamLazy()`)
+  throws the failure on (`TIOException`, `imagefile_stream_failed`); a scan for metadata
+  alone (`TEXIF::scanFile()`) still reads such a stream to where it stops.
+- **A lazy read of a TIFF left out a value past the file ceiling, and the file was written
+  without it**, with nothing but a warning. The value is left in the source as a strip is,
+  claimed and counted, written from there by `streamTo()` and `save()`, and read whole only
+  when it is asked for, within the ceiling (`TTIFFTag::getDeferredValue()`): `getValues()`
+  throws for one that cannot be, and `getIntegers()`, `getBytes()`, `getValue()` and
+  `getRational()` answer none, as they do for a type they do not read (`canBeRead()`). A
+  carrier that long — the XMP packet, the IPTC set, the Photoshop block, the ICC profile, a
+  later page's carrier — reads as absent and is reported as an unread carrier
+  (`XMP field not read`, with its length, more than may be read whole). A scrub judges such a
+  value by its type and count alone and never removes it for what it was not read for; the
+  corrections it makes of the values it can read are checked together against the ceiling
+  before anything changes (`TTIFFDocument::assertHolds()`) and read one at a time as each is
+  made. A field of offsets or byte counts that cannot be read makes its blocks unplaced, and
+  the write is refused before a byte is written.
+- **A TIFF past 4 GiB was written with its offsets wrapped**, each naming a place in the first
+  four gigabytes. A layout longer than four-byte offsets address is refused before anything
+  is written (`TIOException`, `tiff_too_long`).
+- **Values in the byte order of the file they were read from were written into a file of the
+  other**: UTF-16 text read back as other characters, a maker note as a note of nothing, and
+  an IPTC set was lost. A document read from bytes keeps its order:
+  `TTIFFDocument::setIsBigEndian()` of the other throws `TInvalidOperationException`
+  (`tiff_byte_order_fixed`), and `getIsByteOrderFixed()` and `setIsByteOrderFixed()` tell and
+  free it. A TIFF made by
+  `fromImage()` and given no metadata yet takes the order of the first EXIF given to
+  `setEXIF()`.
+- **A directory pointer that was not followed was written with its old number, and a pointer
+  of 0 was read as a directory.** An offset of 0 names no directory, and a directory several
+  fields name is read once and written once: the first field to name it in a walk of the
+  document holds it, every other is given its place at layout (`TTIFFTag::getNamedIfds()`,
+  `getIfdLinks()`, `getLinkedPlaces()`), the next that names it holds it when that field goes,
+  and it goes when none does. A pointer past the depth that is read, or at a directory still
+  being read, names it once the parse is done where it was read elsewhere, and is otherwise
+  written as 0; a chain's next pointer at a directory read under a field makes that directory
+  a page. A file whose 3,000 SubIFDs offsets name one picture, of which 2,999 were dropped
+  with a warning each, is written back byte for byte, and so are pages that share an Exif
+  directory. The accessors (`TEXIF::getGpsIfd()` and the rest) give a directory another field
+  holds, and a setter writes into it rather than make a second.
+- **The default scrub cut a JPEG's picture short where its coded data holds fill bytes.** The
+  standard lets `FF` fill bytes stand before a restart marker, and the walk of the scan took
+  `FF FF D0` or `FF FF 00` for the end of the coded data: a scrub of such a file left 668 of
+  its 2,690 bytes. A run of `FF` in the coded data is fill, and a restart marker or a stuffed
+  zero after it is still coded data; files of every coding, with fill before every kind of
+  marker, now keep their scans byte for byte, and GD, ImageMagick and djpeg decode the same
+  pixels from them. A segment that was removed left the fill bytes before its marker, which
+  then joined the bytes after them into a marker of their own — one scrub left no picture —
+  and one removed after the coded data of a scan left the stray bytes that followed it to be
+  read as more coded data, counted as removed and named by no later report. A segment takes
+  its fill with it (`TJPEG::withoutSegments()`), and one after the coded data the stray bytes
+  after it too. A fill goes only where what followed it went, so a file that was only read is
+  still written as it was read.
+- **A JPEG-LS file lost its frame header to a scrub.** Its frame is under `F7`, a marker the
+  JPEG standard reserves, and was removed as a segment under a reserved marker. Where `F7` is
+  the only frame marker, the frame and the preset parameters under `F8` are the picture's
+  (`TJPEG::getIsJpegLs()`), and the coded data is walked by JPEG-LS's rule, an `FF` followed
+  by a byte under `0x80` being data.
+- **The Multi-Picture attributes of a further image were removed with the trailing data.**
+  CIPA DC-007 gives each image after the first an `MPF` segment of its own attributes, which
+  was read as an index that does not read. It is kept as the picture's, and cleaned as the
+  index is of fields of no known purpose and bytes no field owns.
+- **A scrub of an Ultra HDR picture took out the parameters of its gain map and kept the gain
+  map**, which no reader could then apply, and the directory in the first packet went on
+  stating the length an image had before the scrub rewrote it. The gain-map namespace and
+  Google's container and item namespaces are the picture's (`TXMP::NS_HDRGM`, `NS_GCONTAINER`,
+  `NS_GITEM`), and each `Item:Length` that stated the length its image had is corrected with
+  the index.
 
 #### A path or a picture could reach more than a file
 
@@ -920,10 +1160,63 @@ Passing the memory limit is a fatal error that no caller can catch.
   that. A text chunk goes with the category of its keyword as well, under the names the PNG
   specification and the tools in use give them, and one under a keyword of no known purpose is
   reported.
+- **A PNG scrub cleaned one chunk and left the carrier it had read in another** (the second
+  case also in v0.1.0). Where a `Raw profile type 8bim` chunk that holds no record set stands
+  beside a `Raw profile type iptc` chunk that does, as ImageMagick writes them, the cleaned set
+  was written into the Photoshop block and the profile it was read from stayed, its caption
+  and byline with it, for a second scrub to find again. It is written back to the profile it
+  was read from, and an emptied set removes that profile where a Photoshop block is there.
+  Where one `APP1` profile holds the Exif block and a later one the packet, writing the cleaned
+  Exif block back made the packet's profile the first of its keyword, which the scrub then
+  took for the carrier, and the packet the file was read with stayed. The chunks the packet and
+  the Exif block are read from are now decided once for a scrub, before any carrier is written
+  back.
+- **A scrub of everything left text in a JPEG's segments where no reader looks**: what a scan
+  header, a frame header or a DHP segment after the first scan holds past its defined length,
+  and restart intervals defined again before a scan uses them, two bytes each (both also in
+  v0.1.0); what an older-form IPTC segment holds after its record set; what an APP11 segment
+  holds after its JPEG XT box; and what an extended XMP packet holds that the merge into the
+  main packet leaves out — markup that is no property, copies of a property that are not read
+  — which the segments it was read from still held. They are reported as
+  `bytes past the end of a segment`, `tables the picture does not use` (a restart interval is
+  a table of one number) and `XMP segments not merged whole`, and removed under
+  `UnknownBlock`, the packet then written afresh. And `setICCProfile(null)` left the APP2
+  segments of profiles that were not read, the first of which the next read took for the
+  file's profile, so a second scrub found one: they go with it.
 - **A thumbnail scrub left the preview image of a Multi-Picture JPEG** (also in v0.1.0): a full
   copy of the picture as it was before a crop. An image the index types a preview of the first
   goes with `Thumbnail`, and the index is cleaned of its list of image identifiers under
   `SerialNumber`.
+- **A scrub by category left the metadata inside a preview, and no report named it** (also in
+  v0.1.0). A preview a carrier keeps — the thumbnail of an Exif block, a Photoshop thumbnail
+  resource, an IPTC object preview (2:202), a JFXX thumbnail, the pictures of
+  `xmp:Thumbnails` — is a JPEG like any other, and the Exif block, packet or comment of its own
+  kept a place, a title and a comment through every scrub but `Thumbnail`. Each is now gone
+  through by its segments to the first scan, without being opened: its application segments
+  and comments are reported as `… holding metadata` under `UnreadCarrier` and cut from it, and
+  the preview stays. What is its picture's is held to the rules of the file's own segments:
+  what a JPEG keeps through a scrub (Adobe's APP14, the boxes of JPEG XT), the first JFIF
+  header, Photoshop's `Adobe_CM` and a color profile that reads as one are kept, a second JFIF
+  header is a segment not read, and what such a segment holds past its defined length — a JFIF
+  header past fourteen bytes and its thumbnail, `Adobe_CM` past ten, Adobe's APP14 past twelve,
+  the tables, frames and restart segments — is reported as
+  `… holding bytes past the end of a segment` under `UnknownBlock` and cut, the segment then
+  stating its new length. Nothing is kept for a segment as a preview is walked, and a preview
+  is made again only where the memory budget has room for it beside the files being gone
+  through (`TImageFile::allowsPreviewCut()`): one it has no room for is one entry,
+  `<name> not cut`, under the categories of what it holds, and is removed whole by a scrub of
+  any of them. A preview that goes with `Thumbnail` is counted there, and once. An XMP
+  thumbnail is the joined text of an element, or the value of an attribute, under
+  `xmp:Thumbnails` whose base64 decodes to the start of a JPEG, after any white space. The
+  second directory of a TIFF file is a page, and is not judged as a preview; the inside of a
+  preview's color profile and of its JPEG XT boxes is not judged.
+- **An IPTC dataset whose length was stated in other than four bytes was misread** (also in
+  v0.1.0). The extended form of a length, `0x8001` to `0x8008`, states it in as many bytes as
+  its low bits say, and only `0x8004` was read so: any other was taken for a length of 32,769
+  bytes or more, so a scrub of `Location` removed nothing and reported nothing while other
+  readers showed the city. Each is read as stated (`TIPTC::MaxLengthOctets`); `0x8000` is that
+  form stating a length of none, as ExifTool reads it, and `0x8009` and up are read as plain
+  lengths, which errs toward reading more.
 - **What was kept for the picture was kept whatever it held** (the XMP, Exif, JPEG, PNG and GIF
   cases also in v0.1.0, and the kept Photoshop resource). A scrub of everything left, each now
   reported and removed as an unknown block:
@@ -959,7 +1252,14 @@ Passing the memory limit is a fatal error that no caller can catch.
     still and in a frame, and what a profile's chunk holds past the end of the profile;
   - PNG: a second or undecodable copy of a carrier where the first did not decode, what a
     carrier's chunk holds beside its carrier, a color profile's text chunk that holds none,
-    chunks past the length of their type, one more of a chunk a file holds one of, unknown
+    a chunk of a length its type does not have in this picture or that this picture has no
+    use for (`chunks not in the form of their type`: held to the header and to the palette as
+    it is written, so a transparency in a gray picture with alpha, a palette of more colors
+    than the bit depth indexes or a histogram that does not count the palette's colors is one;
+    removed whole, since a decoder passes over such a chunk and, cut, it would apply — only
+    palette entries past the bit depth and what the end marker holds are cut), the frames of
+    an animation past the count its `acTL` chunk states or behind one a decoder does not take
+    (`animation chunks no frame reaches`), one more of a chunk a file holds one of, unknown
     critical chunks, and image data after the end of the compressed stream;
   - GIF: an application extension that names no application, what follows an application's
     identity, sub-blocks a loop extension does not define, bytes after a profile's stated
@@ -988,6 +1288,10 @@ Passing the memory limit is a fatal error that no caller can catch.
   second; in a WebP a chunk that did not read ahead of the frames had the scrub clean the
   wrong frame. Every removal is now of the chunks, boxes and items that were found when the
   file was gone through.
+- **A scrub of unknown blocks made the second of two Photoshop resources of one id the
+  first.** It removed the first, of no known purpose or not of its form, and left the second
+  as a repeat, which the next scrub then removed as the first. A resource that repeats an id
+  is judged first as the resource it is, so the two go together.
 - **A scrub of one category left the fields of an XMP structure that the category names**
   (also in v0.1.0). A history event, a version or a reference went whole with one category,
   so `Software` left `stEvt:softwareAgent` and `Timestamp` left `stEvt:when`. A field of a
@@ -1026,38 +1330,80 @@ Passing the memory limit is a fatal error that no caller can catch.
   without reading its media data. Where the tables do not say where the samples lie —
   fragments, media in another file, a table cut short — the track is kept whole, counted as
   nothing and reported as `tracks whose samples are not located`.
+- **A track that named no handler was neither judged nor reported**, so a subtitle track whose
+  handler was gone outlived a full scrub; and a track whose handler is of no type anyone
+  defines was taken for one of unknown purpose though its samples were pictures or sound. A
+  track is what its sample descriptions say where they say text, timed metadata or a place;
+  descriptions of pictures, sound or a timecode keep it whatever its handler says
+  (`TBMFF::PictureSampleEntries`, `SoundSampleEntries`, `TimecodeSampleEntry`); and one that
+  names no handler and whose descriptions say none of those is kept.
+- **Boxes that say where data lies were blanked and the data stayed**: a dashcam's list of
+  the blocks that hold its positions, a movie box after the first, and a `meta` box of items
+  in the movie, whose positions, subtitles, Exif and XMP were then in the file with nothing
+  left to report them. A `gps ` box in `moov` (`TBMFF::GpsListBox`, a Novatek dashcam's) is a
+  track of positions whose samples are the blocks it lists, and goes with `Location`; a
+  further movie box, or a `meta` box of items in the movie, goes with the data it locates,
+  zeroed where it lies but for bytes a track or an item that stays names. Data such a box does
+  not say where all of lies stays, and is reported as
+  `data of boxes not read that is not located` (`TBMFF::UnlocatedData`).
+- **Where an edit of a HEIF's color profile was undone, the removals found before it acted on
+  boxes no longer in the file**, and were counted though what they named stayed. An undone
+  edit puts each box back as it was, the same object (`TBMFFBox::getState()`,
+  `restoreState()`), so a removal found before the edit acts on the file.
 - **An Exif WAVE file could not be scrubbed at all.** `TEXIFAudio`, the sound a camera records
   beside a photograph, had no `clearPrivateData()`: its maker and model, its recording time and
-  its maker note stayed in every copy. It is now scrubbed like the image containers. The
-  `exif` list and the `LIST INFO` tags go by category and XMP in `_PMX` is cleaned by it; the
-  sound's own chunks (`fmt `, `data`, `fact`, `cue `, `smpl`, `inst`) are kept, cut to the
+  its maker note stayed in every copy. It is now scrubbed like the image containers. The `exif`
+  list and the `LIST INFO` tags go by category and XMP in `_PMX` is cleaned by it; the sound's
+  own chunks (`fmt `, `data`, `fact`, `cue `, `smpl`, `inst` and the channel allocation `chna`,
+  whose entries are held to the form of their fields, `ChannelEntryForm`) are kept, cut to the
   length each is defined to. The broadcast extension, the cart chunk, the iXML and aXML
-  documents, the ID3 tag and the cue-point labels are read by their published layouts (EBU
-  Tech 3285, AES46, iXML, EBU Core and ADM, ID3v2.2, 2.3 and 2.4 and ID3v1, the RIFF `adtl`
-  list; `TWAVEMetadata`) and cleaned field by field: the originator, dates, UMID and coding
-  history of `bext`; the title, artist, cut and client of `cart`; the notes, place and file
-  ids of iXML; EBU Core's creators, dates and identifiers; ID3 frames by category, the
-  three-character ids of ID3v2.2 by the frames ID3v2.3 made of them (`Id3v22Frames`); the
-  fields of an ID3v1 tag in the chunk's last 128 bytes, alone or after an ID3v2 tag, blanked
-  where they lie (`Id3v1Fields`; the genre to 255, since 0 is a genre); and labels and notes
-  under `Description`. A picture an ID3 tag holds (`APIC`, and `PIC` in ID3v2.2) is opened as
-  the image it is, cleaned with the same flags and written back into its frame, its
-  description going with `Description`; what it holds unread is reported as
-  `attached picture: …`, and one that does not open stays an unread carrier, as
-  `ID3 pictures and files not read`; a picture that would leave its frame, or a tag, longer
-  than its header can state is refused with `TIOException` (`wavemetadata_id3_frame_too_long`,
-  `wavemetadata_id3_tag_too_long`) before anything changes. The frames of numbers that describe the sound — the adjustments of volume
+  documents, the ID3 tag and the cue-point labels are read by their published layouts (EBU Tech
+  3285, AES46, iXML, EBU Core and ADM, ID3v2.2, 2.3 and 2.4 and ID3v1, the RIFF `adtl` list;
+  `TWAVEMetadata`) and cleaned field by field: the originator, dates, UMID and coding history
+  of `bext`; the title, artist, cut and client of `cart`; the notes, place and file ids of
+  iXML; EBU Core's creators, dates and identifiers; ID3 frames by category, the three-character
+  ids of ID3v2.2 by the frames ID3v2.3 made of them (`Id3v22Frames`), each frame read as it is
+  stored — unsynchronized by its own flag or by the tag's, with the length it states checked,
+  and written back in that form — and the text of tempo, key and the other frames of numbers
+  read in any of ID3's four encodings, so that one in UTF-16 is kept; the fields of an ID3v1
+  tag in the chunk's last 128 bytes, alone or after an ID3v2 tag, blanked where they lie
+  (`Id3v1Fields`; the genre to 255, since 0 is a genre); and labels and notes under
+  `Description`. A picture an ID3 tag holds (`APIC`, and `PIC` in ID3v2.2) is opened as the
+  image it is, cleaned with the same flags and written back into its frame, its description
+  going with `Description`; what it holds unread is reported as `attached picture: …`, and one
+  that does not open stays an unread carrier, as `ID3 pictures and files not read`; a picture
+  that would leave its frame, or a tag, longer than its header can state is refused with
+  `TIOException` (`wavemetadata_id3_frame_too_long`, `wavemetadata_id3_tag_too_long`) before
+  anything changes. The frames of numbers that describe the sound — the adjustments of volume
   and equalization, the timing codes and the tables a player seeks by — are held to their
   layouts (`TWAVEMetadata::readId3Layout()`): one that holds other than its layout, text after
-  its events or a compressed form, is reported as
-  `ID3 fields holding other than they are defined to`, and an adjustment named by words of
-  its writer's rather than none, `track` or `album` (`Id3AdjustmentNames`) goes with
-  `Description`. Fixed-layout chunks keep their length, and what the audio needs
-  is kept and held to its form: the time reference, loudness, rates, track layout and the ADM
-  model. One that does not read is reported as `metadata chunks that do not read` and removed
-  whole. A second `INFO`, `exif` or `_PMX`, unknown chunks and tags, padding that holds data
-  and what follows the container are reported as well, and each is removed whole when asked. A 64-bit file keeps its `ds64`. A WAVE file has no Exif block, ICC profile
-  or IPTC record set: their getters answer null and their setters throw.
+  its events or a compressed form, is reported as `ID3 fields holding other than they are
+  defined to`, and an adjustment named by words of its writer's rather than none, `track` or
+  `album` (`Id3AdjustmentNames`) goes with `Description`. What an extended header or a footer
+  holds past its fields is reported as `ID3 fields of unknown purpose`, and a tag that is
+  rebuilt puts its padding before a frame that was cut short, which stays cut: after it, the
+  zeros made the frame whole and its text was there for the next scrub. Fixed-layout chunks
+  keep their length, and what the audio needs is kept and held to its form: the time reference,
+  loudness, rates, track layout and the ADM model. One that does not read is reported as
+  `metadata chunks that do not read` and removed whole. Namespace declarations nothing uses in
+  iXML and aXML are reported and left out when the document is written; a document a scrub
+  could not write as XML that reads is kept as it was read, and is from then on an unread
+  carrier, `metadata chunks that cannot be written cleaned` (`TEXIFAudio::UnwritableCarrier`),
+  removed whole by `UnreadCarrier` in the same call. A second `INFO`, `exif` or `_PMX`, unknown
+  chunks and tags, padding that holds data and what follows the container are reported as well,
+  and each is removed whole when asked. A 64-bit file keeps its `ds64`, held to its table;
+  `fact` is held to four bytes where the sound is samples (`SampleFormatTags`) and keeps what
+  another coding adds, and `smpl` to its loops, the data of a sampler that may follow them
+  being the maker's and removed under `UnknownBlock`. The sound is the first `data` chunk
+  wherever it stands, or where the file has none the first wave list (`LIST wavl`) that holds
+  sound or silence, which a scrub removed as a list of unknown purpose: such a list is gone
+  through by the headers of its chunks and never read into chunks, so no wave list makes a
+  report or a scrub throw, and what it holds besides sound and silence is reported as `wave
+  list parts of unknown purpose` and cut where it lies; one a lazy read left in its source is
+  kept whole and reported as `sound not looked into` (`TEXIFAudio::UnmeasuredWaveList`). A
+  second `fmt `, `data`, `fact` or `ds64` (`SoundOnceChunks`) is reported as `second copies of
+  the sound's chunks` and removed whole. A WAVE file has no Exif block, ICC profile or IPTC
+  record set: their getters answer null and their setters throw.
 - **A scrub left the identifying text of an ICC profile.** A profiling tool fills tags with
   the device's maker and model, the sequence of profiles it was made from and the PostScript
   product it was made for (`CameraModel`); the viewing and screening conditions, the target it
@@ -1081,6 +1427,18 @@ Passing the memory limit is a fatal error that no caller can catch.
   different profile is read once, up to 1,024 in a TIFF file (`TTIFF::MaxFurtherCopies`) and 16
   in an Exif block (`TEXIF::MaxFurtherCopies`); the rest are reported as
   `ICC profile fields past those read` and removed as unread carriers.
+- **A color profile in a PNG's `Raw profile type icc` or `icm` chunk, or in an IPTC record set
+  (3:66), was neither cleaned nor reported** (also in v0.1.0): the maker of the device it was
+  made for, its serial number and its private tags stayed through a scrub that reported the
+  file clean. Each is now cleaned by category as a file's own profile is and held to what a
+  profile is, what it holds of unknown purpose reported — as
+  `Raw profile type icc: ICC profile data of unknown purpose` under the chunk's keyword, and as
+  `copy of ICC profile: ICC profile data of unknown purpose` in the record set — and removed
+  by `UnknownBlock`; a profile left with no tag goes with its chunk or dataset. The PNG's is
+  the first chunk of its keyword that holds a profile, written back compressed where it was;
+  its header fields are reported under its keyword and cleared where
+  `setClearProfileHeader(true)` asks. The record set's is read through `TIPTC::IccClass`,
+  and its header is kept.
 - **A scrub by category did not reach the resources of an older-form Photoshop block** (a
   Photoshop 2.5 APP13 segment) that holds more than the IPTC record set: a URL in it went with
   `Author` and was never reached. Where no standard block holds a record set and the joined
@@ -1111,10 +1469,52 @@ Passing the memory limit is a fatal error that no caller can catch.
   zero bytes read as a box that ran to the end of the file, and such a box was blanked whole,
   every item in it with it. Eight zero bytes are now no box (`TBMFFBox::ZeroType`), and a box
   an item is stored in is emptied only of what no item names.
+- **An item of a HEIF stored in more extents than the part ceiling allows read as holding
+  nothing**, so an Exif block in forty thousand extents outlived a full scrub and no report
+  named it. Such an item, unless a scrub would keep it, is reported as
+  `items whose extents are past the part ceiling` (`TBMFF::ItemsPastCeiling`), an unread
+  carrier, and the items after it whose extents fit are still read. A scrub of unread
+  carriers takes it out of a still wherever every other item was located: its rows go from
+  `iinf`, `iloc`, `iref` and `ipma`, `meta` keeps its length by free space of its own, and
+  only the bytes of its extents that no other item names are zeroed. Where blocks of unknown
+  purpose are asked for as well, the media data its removal brings to light is zeroed in the
+  same scrub. In a movie, or where another item was not located, the scrub is refused with
+  `TIOException` (`bmff_item_past_ceiling`) before anything changes; so it is where the item's
+  bytes lie in media data left in the source, in more runs than may be held beside it, and
+  that media data may not be read whole (`bmff_item_past_ceiling_unheld`). The runs of media
+  data no item names are worked out once, so the cost is linear in the extents and the boxes.
+- **A row of a HEIF's location table that locates no item could cost a scrub the picture.** A
+  row of an id no entry describes, or a second row of an id, names nothing; read among the
+  rest, one that named no place made the table say nothing, and a picture stored after the
+  last box was cut off as trailing data, or the scrub refused. Such a row is neither read nor
+  counted where a scrub finds what an item is stored in, what follows the last box, the media
+  data no item names and the bytes a removal zeroes.
 - **The chunks of an AVI's streams past the 99th that FFmpeg names** (`:0wb` is stream 100)
   were taken for chunks of no stream, and a full scrub replaced them with padding. Two
   characters name a stream, as two hex digits or as FFmpeg's tens and units
   (`TAVI::StreamPattern`), and a chunk either reading makes a stream's is kept.
+- **A scrub of unknown blocks left a TIFF's picture undecodable where its fields took a form
+  other readers take**: JPEG tables beside Adobe's segment were removed, and so were a
+  BitsPerSample or SamplesPerPixel stored in BYTE, after which no strip decoded. Three forms
+  are corrected and not removed (`TEXIF::keptValues()`): whole numbers stored in bytes are
+  written as SHORT (SSHORT for signed bytes), a field of more values than its tag takes is cut
+  to them, and JPEG tables are cut to what a decoder reads of them — the start of the image,
+  the quantization and Huffman tables and the restart interval, Adobe's segment and a bare
+  JFIF header, and the end of the image (`jpegTables()`).
+- **A scrub of everything left parts of a TIFF it had no name for, and a second scrub found
+  more** (the first two also in v0.1.0). Strips and tiles of an Exif block outside its
+  thumbnail directory, and FreeOffsets and FreeByteCounts with the blocks they name, are of
+  unknown purpose. An entry the parse passes over — of an unknown type, with a value past the
+  data, the first of a repeated id — was counted as read and written back: its twelve bytes
+  are bytes no field owns, and its value with them where no other field names it. A pointer
+  that leads to no directory — 0, a place past the data, one stored as text — is reported as
+  `fields holding other than they are defined to` and removed by `UnknownBlock`. In a TIFF
+  file the JPEG stream a later page names (513, 514) was taken for a thumbnail: it is that
+  page's, carried with it as its strips are. A reduced-resolution picture under SubIFDs goes
+  with `Thumbnail`. A directory that is both the Exif and the GPS directory is judged in each
+  role, so a `Location` scrub takes the position with the GPS pointer, and a field of it is
+  unknown only where neither role defines it. Image data that a misformed field kept from
+  being measured is measured again once the scrub has removed the field.
 
 ### Fixed
 
@@ -1357,6 +1757,24 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **`TPNG::setEXIF()` left a second `eXIf` chunk**, a chunk that goes by the palette could be
   placed ahead of it, and without zlib a record set that could not be written left the file half
   changed. A refused write leaves the file as it was.
+- **Setting the XMP packet of a PNG, or a scrub of `Author`, removed its Exif block** where
+  both were in `Raw profile type APP1` chunks: every profile of the keyword was taken for the
+  kind of the first, and `setXMP(null)` could leave the packet. Each profile is judged by what
+  it holds, the undecided ones decoded in the order they stand within one inflation ceiling; a
+  profile past it is kept, and a scrub cleans it as a copy.
+- **`TPNG::getImage()` of a file read whole showed the picture as it was read** (also in
+  v0.1.0), after a change to its chunks. It decodes the bytes the file would be written as.
+- **`TPNG::setImage()` dropped a carrier read from a draft chunk** — the Exif block of an
+  `exIf` or `zxIf` chunk, the packet of a `tXMP` chunk — and the `cICP`, `mDCv` and `cLLi`
+  chunks. It carries the first as the standard's `eXIf` or `iTXt` chunk and the others as they
+  are (`TPNG::CarriedChunks`). An `eXIf` chunk it carried, and a second one a scrub wrote
+  back, kept the signature of a JPEG segment it was read with, which ExifTool reports as
+  improper: every write of the chunk now leaves the signature off, and one that held nothing
+  else is not carried.
+- **A PNG whose image stream has no end was not reported**, as the README said it was. It is
+  reported as `image data not measured`, and kept.
+- **A PNG chunk of a type other than four bytes was taken** (also in v0.1.0), and written: every
+  byte after it moved, and the file read back as other chunks from there on. See Changed.
 - **`TEXIFTags::encodeCodedString()` wrote a comment short or empty** when the character code
   named could not hold the text. See Changed.
 - **A lazy scan of a TIFF read a file differently from a whole read**: other warnings, a value
@@ -1400,7 +1818,9 @@ Passing the memory limit is a fatal error that no caller can catch.
   libxml, and nothing checked what had been written. `TXMP::toXml()` and `toPacketText()` read
   back what they hand out, escape the declarations where that fails, and throw
   `TIOException` for a packet that still does not read; a namespace that does not read
-  back as it was given is refused by the setters before anything is changed.
+  back as it was given is refused by the setters before anything is changed. The escaping
+  found the declarations by a pattern, which a long comment took past PHP's backtracking limit,
+  and the packet then could not be written; they are found by a scan of the text.
 - **Without `ext-iconv`, an edit of one IPTC dataset rewrote the text of the others for good.**
   A caption in a declared ISO 8859-2, read unconverted, was written back as UTF-8 under a
   declaration that said so: other characters, and no way back. Text read where it could not
@@ -1520,6 +1940,12 @@ Passing the memory limit is a fatal error that no caller can catch.
   `bytes after the image data` and cut with the literal's header rewritten
   (`TPackBitsCompressor::cut()`), since libtiff stops at a literal cut short.
 - **Writing an IPTC set to an older-form Photoshop block dropped the other resources in it.**
+- **`TJPEG::setPhotoshopIRB()` dropped the IPTC record set of the block it was given** (also
+  in v0.1.0), and wrote the file's own set, or none, in its place: a block copied from another
+  file lost its caption. A block other than the file's own brings its set with it.
+- **A new JUMBF box could take the number of an APP11 segment that is not read as a box** — a
+  layer of JPEG XT, or a fragment of a box that did not reassemble — and the next read lost
+  the box that had it. New boxes are numbered past them.
 - **A JPEG setter accepted what no segment can hold**, and the write then failed. `setComment()`,
   `setJFIF()`, `setJFXX()` (which also refuses a thumbnail of no form it writes),
   `setPictureInfo()`, `setEXIF()` and `setMeta()` (the block laid out, but for the block the
@@ -1528,6 +1954,26 @@ Passing the memory limit is a fatal error that no caller can catch.
   (`jpeg_jumbf_too_many`, `jpeg_jfxx_form_unknown`). A scrub or `conform()` that would leave
   the Exif or Meta block too long for its segment throws, is not counted, and leaves the block
   as it was, read again from its segment; what the same call removed before it stays removed.
+- **A JPEG carrier took numbers its fields cannot hold, and wrote them masked** (also in
+  v0.1.0): a JFIF density of 72,000 was written as 6,464. `TJFIF::setVersionMajor()`,
+  `setVersionMinor()`, `setXDensity()`, `setYDensity()` and `setUnits()` (a density converted
+  past two bytes), `TJFXX::setXThumbnail()` and `setYThumbnail()` (under zero), `setPalette()`
+  (more than 768 bytes) and the `TJUMBFDescription` constructor (a label holding a zero byte,
+  an id past four bytes, a signature not of 32 bytes, toggles that are no byte or name a
+  field it does not hold) refuse them with `TInvalidDataValueException`
+  (`jfif_field_out_of_range`, `jfxx_side_negative`, `jfxx_palette_too_long`,
+  `jumbf_label_zero`, `jumbf_id_out_of_range`, `jumbf_signature_length`,
+  `jumbf_toggles_invalid`). So do `TJPEG::setEXIF()` given a Meta block and `setMeta()` given
+  anything else, which were written under a signature that reads as the other
+  (`jpeg_exif_signature`, `jpeg_meta_signature`), and `setPictureInfo()` given what would not
+  read back as it was given (`jpeg_picture_info_unread`).
+- **A JPEG whose height is not found answered 0 the second time it was asked**, having thrown
+  the first; it throws every time. `validate()` reported the digest of an extended XMP packet
+  the file was no longer written with; it reports it only while the packet is written as it
+  was read.
+- **`TJPEG::getImage()` decoded the bytes the file was read from**, so after an edit to the
+  segments a scan is decoded with it showed a picture the file no longer held. It decodes what
+  `toBinary()` writes, as `TPNG::getImage()` does.
 - **An IPTC record set longer than one segment, in a JPEG with no Photoshop block, was never
   written**; it is written as a Photoshop block over several APP13 segments.
 - **A PNG's IPTC set read from a `Raw profile type iptc` chunk was written back as a
@@ -1587,6 +2033,55 @@ Passing the memory limit is a fatal error that no caller can catch.
   now public) and characters XML cannot hold are dropped; text a caller sets that is not UTF-8
   or holds such characters is refused (`fileinfo_text_invalid`), a date that is not one is
   refused before anything changes, and IPTC limits cut between whole characters.
+- **The setters of XMP, IPTC, File Info and the Photoshop resources took values the next
+  write would fail on, or lose** (also in v0.1.0). Each is now refused with
+  `TInvalidDataValueException` before anything changes: an XMP value that lies more than
+  `TXMP::MaxValueDepth` (253) elements inside its property, which libxml cannot read back once
+  written (`xmp_value_too_deep`), a structure field named by a number (`xmp_field_unnamed`),
+  and a field prefix that names no namespace (`xmp_prefix_unregistered`), where `foo:bar` was
+  written in the namespace of the property; an IPTC dataset IIM does not define
+  (`iptc_dataset_undefined`), a list for a dataset of one value (`iptc_dataset_single`), a
+  value that is neither text nor a number (`iptc_value_invalid`), and a number its field
+  cannot hold (`iptc_number_out_of_range`), which was written as another; a File Info value
+  that is not text, a number or a list of those (`fileinfo_value_invalid`); and a Photoshop
+  resource id past `TPhotoshopIRB::MaxResourceId` (0xFFFF), which was masked to sixteen bits
+  (`photoshopresource_id_invalid`). An XMP list given numbers for keys is written as its
+  values: written with them as names, it lost the keywords it replaced.
+- **File Info read from a file could not be applied back when it held a date with a time or a
+  job reference** (also in v0.1.0): the first made `applyTo()` throw and the second, in its
+  schema's form (`xmpBJ:JobRef`), was dropped. Both are written back as they were read while
+  they are unchanged.
+- **Format characters were dropped from IPTC text**, the zero-width non-joiner and joiner that
+  Persian spellings and emoji need among them: the filter of `add()` and `conform()` took them
+  for control characters. They are text.
+- **ASCII text was believed written in a character set that has no ASCII** (also in v0.1.0): a
+  conversion that came back unchanged was taken as done, for ISO 5427 too, whose seven bits
+  hold Cyrillic. Text a set of `TIPTC::AsciiLessCharsets` hands back unchanged is not taken,
+  and the set is written as UTF-8.
+  That holds of the seven bits under a designation into G0 (`ESC ( I`, `ESC ( J`, `ESC $ B`):
+  one into G1, as `ESC ) I` is, leaves them ASCII, and ASCII text is written there as itself,
+  with nothing to convert it, beside katakana read unconverted as before. A character past
+  them is written in the set only where the conversion gives it bytes past 127 that read back
+  as it, since the JIS X 0201 of macOS's iconv is the seven-bit form (`keepsAscii()`,
+  `encodeBeyondAscii()`).
+- **ISO 8859-5 and 8859-9 were not known by their designations**, so a Cyrillic or Turkish
+  caption that declared one became other characters for good at the first edit. The
+  framework's table (`TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP`) has none for them, nor for
+  8859-10, -11, -13, -14, -15 and -16
+  ([prado#1749](https://github.com/pradosoft/prado/issues/1749)): until it does,
+  `TIPTC::EscapeDesignations` names each by its ISO-IR designation — L (8859-5), M (8859-9),
+  and V, T, Y, `_`, b and f — ahead of the framework's table (`escapeDesignations()`), and goes
+  once the framework has them. E, which the register gives to ECMA Cyrillic, is still read as
+  8859-5 and no longer written.
+- **`TIPTC::clear()` left an envelope number behind** (also in v0.1.0). It went through
+  `remove()`, which derives the number again from the sender and the date while they are
+  there, so a number that stood ahead of them stayed, and the next set read into the object
+  began with the last one's. Each dataset is now removed as the map removes it, so a `TMap`
+  behaviour still sees it go, and nothing is derived.
+- **`TPhotoshop8BIM::iptcEncode()` named its resource with a string ended by a zero byte**
+  (also in v0.1.0), which is no Pascal string, and `iptcDecode()` read one so. The name is a
+  Pascal string padded to an even length, as Photoshop reads it, and one of more than 255
+  bytes is refused (`photoshopresource_name_too_long`).
 - **`TPhotoshop8BIM::isPhotoshop()` and `iptcDecode()` read a stream that hands back short
   reads as less than it holds**, and the stream form did not refuse a block that is not a
   Photoshop block as the string form does. A stream is read whole across short reads, and
@@ -1595,8 +2090,10 @@ Passing the memory limit is a fatal error that no caller can catch.
   belongs, numbers that are not whole for an integer type, a rational that is not a pair —
   and wrote them as the word `Array` or as numbers cut, with a PHP warning for each value. It
   refuses them with `TInvalidDataValueException` (`tiff_values_invalid`) before anything
-  changes (`TTIFFDataType::assertValues()`): the bytes of a field fit any type, a list only the
-  values the type holds.
+  changes (`TTIFFDataType::assertValues()`): bytes that are a whole number of values of the
+  type (`tiff_values_uneven`), a list only the values the type holds, and of whole numbers only
+  those within its range (`TTIFFDataType::Ranges`, `tiff_values_out_of_range`; also in
+  v0.1.0, a SHORT given 65,544 was written as 8).
 - **XPTitle, XPComment, XPAuthor, XPKeywords and XPSubject set by name were not the text
   Windows stores.** They are written as UTF-16LE bytes ended by a zero, in BYTE (a field
   already UNDEFINED keeps its type), and read back as text (`TEXIFTags::encodeUtf16String()`,
@@ -1609,6 +2106,26 @@ Passing the memory limit is a fatal error that no caller can catch.
   SMaxSampleValue have definitions in `TEXIFTags`, which knows 223 tags.
 - **A maker note's text was decoded in the byte order of the block it lies in**; it is
   decoded in the note's own (`TMakernote::getIsBigEndian()`).
+- **A maker note given to another block was decoded against that block's bytes**, and read
+  as a note of nothing until it was written. It is read against the bytes it was read from
+  only where it still lies in them, and otherwise from its own, at the offsets it states less
+  its own place (`TMakernote::fromExif()`) — as the note of a lazily scanned TIFF now is, whose
+  values inside the note decode.
+- **Only the first page's maker note kept its place** (also in v0.1.0): the note under every
+  Exif pointer of every directory is pinned.
+- **The tables an older JPEG's fields name (519 to 521) were not carried through a write**
+  (also in v0.1.0), so any save broke the picture. They are carried as blocks, eagerly and
+  lazily (`TTIFFDocument::TableOffsets`), a Huffman table as long as sixteen bytes and the sum
+  of its counts. Their offsets are claimed one by one against the data before anything is
+  recorded, a field given up with the warning `tag N tables claim more bytes than the data
+  holds` the moment its claim passes what is left, and a place named more than once is read
+  once: a field naming one table 600,000 times is read at 28 MB, as before the tables were
+  carried.
+- **`TEXIF::setLatitude()` and `setLongitude()` wrote seconds that rounded up as 60** (also in
+  v0.1.0): 10.1° was 10° 5′ 60″. The seconds are rounded to ten-thousandths first
+  (`TEXIF::GpsSecondDivisor`), so the carry reaches the minutes.
+- **`TTIFFDocument::removeIfd()` of an index that names no page removed the last page** (also in
+  v0.1.0), and answered null: given -1, it changes nothing.
 - **Merging XMP packets took time the square of what they hold**: the merged descriptions
   were imported node by node, and each import reconciled the namespaces. They are written as
   text and the packet read once: measured, six descriptions of four thousand attributes went
@@ -1781,6 +2298,43 @@ Passing the memory limit is a fatal error that no caller can catch.
   small directories is therefore refused sooner, by the part ceiling.
   `TTIFFDocument::scanStream()` takes `null` for no cap of the caller's on one value, where it
   defaulted to 16 MiB.
+- **A scrub of a lazily opened TIFF that is refused part of the way through puts the file
+  back as it was** (`TTIFFDocument::keepChanges()`). Refused at the third page for a packet it
+  had no room to hold, it had cleaned the first two, and a file written then held one author
+  in four. Each field, directory and document keeps what a change sets of it, before its
+  first change, in one log that is put back last first on any exception: a value a lazy read
+  left in the source as that place, one held as it is held. What the change made is not kept,
+  and an inner change hands what it kept on to the one around it. A value the document held
+  when the outermost change began is kept once and not counted again, since the file
+  ceiling's ratio already pays for a copy held while a file is written; any other value kept
+  is counted with what the document holds, and each record of the log counts as part of a
+  part (`TTIFFDocument::KeptRecordsPerPart`, 24, measured at 70 to 88 bytes a record). A file
+  near its part allowance is therefore refused a scrub whose records do not fit, and put
+  back: measured under 128 MB, a lazily opened TIFF a scrub makes 20,000 corrections in, which
+  scrubbed at 26 MB, is refused here, where the part allowance is smaller, and scrubs at 44 MB
+  in php-image, where it took 20; lazy scrubs of 14.3 MB files peak where they did, at 77 and
+  62 MB. A lazily opened file counts what its fields hold as they come to be held
+  (`TTIFFDocument::holdValue()`), a field two documents hold counted by each, and a field or a
+  directory knows the documents that hold it by `\WeakReference`. A file read whole is kept
+  only inside the scrub of a lazily read one: kept on its own, a HEIF whose Exif block held a
+  15 MB Photoshop field held both and ran out of memory.
+- `TTIFF::setEXIF()` refuses, before anything changes, fields a lazy read left in its source
+  that would be longer than may be read whole together with what the TIFF holds beside them
+  (`TTIFFTag::fitsReadWhole()`; `TIOException`, `tiff_exif_field_unread`): begun, the merge had
+  removed the image's fields when it came to one it could not read. A directory the given
+  fields name more than once is copied once. `encodeImage()` copies a single stated resolution
+  axis to the other in the type it is stored in.
+- `TEXIF::fromTiffString()` and `TEXIF::scanStream()` take whether the bytes are a TIFF file
+  (`$isTiffFile`), and `TTIFFDocument::fromString()` and `scanStream()` whether they are a file
+  (`$isFile`): in a file, the JPEG stream a later page names is that page's. A TIFF's own
+  readers say so.
+- `TEXIF::getPageCarriers()` gives each field a fourth element: the length of a field too long
+  to be read whole, whose bytes are none.
+- `TTIFFTag::getSubIfds()` gives the directories the field holds; `getNamedIfds()` every one it
+  names, `getIfdLinks()` and `getLinkedPlaces()` those another field holds, and
+  `getNamesIfds()` whether it names any. New as well: `TTIFFTag::getDeferredValue()`,
+  `setDeferredValue()`, `canBeRead()` and `fitsReadWhole()`, and
+  `TTIFFDocument::getIsByteOrderFixed()`, `setIsByteOrderFixed()` and `keepChanges()`.
 - **A HEIF of very many items, or of long tables, is refused sooner**: an item, its location
   row, an association and a reference are each a part. `TImageFile::setMaxParts()` raises the
   ceiling for a file that is known. A still whose `iloc` states no extent lengths can no longer
@@ -1815,6 +2369,10 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **`TJPEG::getSegments()` lists one record for each segment of the file**, a carrier spread
   over several included, and two kinds that are no segment: `fill`, the `FF` bytes before a
   marker, and `gap`, the bytes between two segments that belong to neither.
+  A segment that was read says where it lay in the file, its offset and length under `read`.
+  Handed back to a subclass's `setSegmentsDirect()`, a record is written from there only where
+  that place still holds it, and a carrier's records only where they are all the places it
+  was read from, each once and in order; anything else is composed.
 - **A lazy read of a file that ends inside a chunk or a segment reads what the file holds**, as
   the reader of a whole file does, where `TPNG::fromStreamLazy()` and `TJPEG::fromStreamLazy()`
   threw. The lazy and the whole readers of JPEG, PNG, GIF and TIFF read a file alike and refuse
@@ -1838,6 +2396,13 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **`TPNG::setApngFrames()` keeps a default image that is not a frame**, and throws for frames
   that reach past it. `TPNG::setXmpText()` writes the packet compressed where it was read from a
   compressed chunk.
+- **`TPNG::setApngFrames()` refuses a first frame that is not the whole canvas** where the
+  first frame is the default image (`png_first_frame_not_canvas`), and `addApngFrame()` and
+  `fromApngImages()` a frame that does not encode in the form of the file — its bit depth,
+  color type, compression, filter and interlace methods, and in a palette picture its palette
+  and transparency (`png_frame_form_mismatch`) — with `TInvalidDataValueException`.
+  `TImageChunk`'s constructor, and `TImageChunk::deferred()`, throw
+  `TInvalidDataValueException` (`imagechunk_type_invalid`) for a type that is not four bytes.
 - **`TBMFF::setBoxes()` and `TJXL::setBoxes()` throw** `TIOException` when a box follows one
   that is cut short, and `TBMFF::setUserDataAtom()` throws `TInvalidDataValueException` for text
   over 65,535 bytes.
@@ -1960,11 +2525,28 @@ Passing the memory limit is a fatal error that no caller can catch.
   to it is in the file once it is given to `setXMP()`, and not before. `getXMP()` and
   `setXMP()` are `TImageFile`'s, no longer each container's. A TIFF's packet is opened against
   the bytes the file holds (`getHeldSize()`), as the other containers' are. The iXML and aXML
-  documents of an Exif WAVE file are read once for each chunk.
+  documents of an Exif WAVE file are held one at a time, each let go before the next is read,
+  and what each holds unread is kept with its bytes, so a report and a scrub judge each once.
 - **An ISO BMFF file sorts its boxes and reads its further copies once for a pass that changes
   nothing** — a report, or the finding of what a scrub removes — and keeps nothing past it,
   since its boxes change in place where no setter hears of it. A report sorted them 16 to 24
   times and a scrub 19 to 27; now once and four times. What either finds is the same.
+- **`TBMFF::getBytes()` and `TJXL::getBytes()` of a file read whole compose it**: the bytes it
+  was read from are no longer kept beside its boxes, so what they return is the file as it
+  would be written now — the same bytes until something is changed. Of a file read lazily
+  they return an empty string, as before.
+- **The carriers' setters refuse what they used to fit.** `TIPTC::add()`, and so setting a
+  dataset by its key, refuses a dataset IIM does not define, a list for a dataset of one value,
+  a value that is neither text nor a number and a number out of its field's range, where it
+  warned, kept the first of the list, failed at the next write or wrote another number; an XMP
+  field prefix must name a namespace the packet knows, has registered or declares, so
+  `rdf:value` as the name of a structure's field is refused where it was written in the
+  namespace of the property; a Photoshop resource id past 0xFFFF is refused where it was
+  masked. See Fixed.
+- **A remover a container lists in `findUnreadData()` is given the scrub's flags**, and
+  answers `TImageFile::RemovedAlready` where what it removes went with an earlier removal, which
+  is then not counted: a JFXX thumbnail that goes with `Thumbnail` is counted once, whatever
+  else is asked for. Any other answer, nothing included, counts.
 - Error keys: `bmff_item_not_emptiable` is removed with `TBMFFItem::getCanEmpty()`,
   `bmff_item_bytes_unlocated` is new and `bmff_item_not_writable` is reworded; new keys are
   `exif_field_value_invalid`, `exifaudio_exif_unsupported`, `exifaudio_iptc_unsupported`,
@@ -1973,8 +2555,17 @@ Passing the memory limit is a fatal error that no caller can catch.
   `png_field_out_of_range`, `gif_lzw_work_invalid`, `streamio_source_stalled`,
   `streamio_target_is_source`, `imagefile_wrapper_unread`, `imagefile_wrapper_unwritten`,
   `imagefile_ceiling_invalid`, `compressor_output_too_long`, `compressionfilter_output_too_long`,
-  `wavemetadata_id3_frame_too_long`, `wavemetadata_id3_tag_too_long` and
-  `fileinfo_text_invalid` (prado-image only; the
+  `wavemetadata_id3_frame_too_long`, `wavemetadata_id3_tag_too_long`,
+  `png_first_frame_not_canvas`, `png_frame_form_mismatch`, `imagechunk_type_invalid`,
+  `jpeg_meta_signature`, `jpeg_exif_signature`, `jpeg_picture_info_unread`,
+  `jfif_field_out_of_range`, `jfxx_side_negative`, `jfxx_palette_too_long`, `jumbf_label_zero`,
+  `jumbf_id_out_of_range`, `jumbf_signature_length`, `jumbf_toggles_invalid`,
+  `bmff_item_past_ceiling`, `bmff_item_past_ceiling_unheld`, `tiff_values_uneven`,
+  `tiff_values_out_of_range`, `tiff_byte_order_fixed`, `tiff_too_long`,
+  `tiff_exif_field_unread`, `iptc_dataset_undefined`, `iptc_dataset_single`,
+  `iptc_value_invalid`, `iptc_number_out_of_range`, `photoshopresource_id_invalid`,
+  `fileinfo_value_invalid`, `xmp_value_too_deep`, `xmp_field_unnamed`,
+  `xmp_prefix_unregistered` and `fileinfo_text_invalid` (prado-image only; the
   sibling's messages are at the throw site).
 - **The sizes of a read step and a write step are named** (prado-image only):
   `TStreamIOTrait::ReadSize` (1 MiB) and `WriteSize` (64 KiB), as php-image's `StreamIO` names

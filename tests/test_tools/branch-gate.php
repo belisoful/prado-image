@@ -43,7 +43,7 @@ const ALLOWED_UNTAKEN = [
 	'src/IO/Image/Meta/TEXIF.php' => 1,
 	'src/IO/Image/TIFF/TTIFFDocument.php' => 1,
 	'src/IO/Image/TIFF/TTIFFDataType.php' => 2,
-	'src/IO/Image/TBMFF.php' => 3,
+	'src/IO/Image/TBMFF.php' => 2,
 	'src/IO/Image/TImageGraphicsGD.php' => 2,
 	'src/IO/Image/TImageGraphicsImagick.php' => 2,
 	'src/IO/Image/TJPEG.php' => 3,
@@ -52,7 +52,7 @@ const ALLOWED_UNTAKEN = [
 ];
 
 /** The most unreachable branches the library may carry in total, on any PHP version. */
-const MAX_UNTAKEN = 21;
+const MAX_UNTAKEN = 20;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 

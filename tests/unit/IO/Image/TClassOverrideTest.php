@@ -12,6 +12,7 @@ use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Image\Meta\TIPTCTags;
 use Prado\IO\Image\Meta\TJFIF;
+use Prado\IO\Image\Meta\TJFXX;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TAVI;
 use Prado\IO\Image\TBMFF;
@@ -350,6 +351,38 @@ class TClassOverrideTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, TOwnGd::$decoded, 'the library\'s own container still draws through the library\'s own facade');
 	}
 
+	public function testAPreviewIsJudgedByTheRulesOfTheClassesItsHolderNames()
+	{
+		// The segments of a preview are held to the rules of the JPEG class its carrier
+		// names, and those of a JFXX thumbnail to the rules of the JPEG that holds it.
+		$preview = "\xFF\xD8\xFF\xDD\x00\x04\x00\x10\xFF\xD9";
+		$tail = 'thumbnail holding bytes past the end of a segment';
+		$exif = new TEXIF();
+		$own = new TOwnPreviewExif();
+		$iptc = new TIPTC();
+		$ownIptc = new TOwnPreviewIptc();
+		foreach ([$exif, $own] as $carrier) {
+			$carrier->setThumbnail($preview);
+		}
+		foreach ([$iptc, $ownIptc] as $carrier) {
+			$carrier[TIPTCTags::ObjectPreviewData] = $preview;
+		}
+		$jfxx = new TJFXX();
+		$jfxx->setFormat(TJFXX::JPEG_THUMB);
+		$jfxx->setThumbnail($preview);
+		$jpeg = TJPEG::fromString("\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x01\x00\x01\x01\x01\x11\x00\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x00\xFF\xD9");
+		$jpeg->setJFXX($jfxx);
+		$bytes = $jpeg->toBinary();
+		self::assertSame([[], [$tail], [], ['preview holding bytes past the end of a segment'], [], ['JFXX ' . $tail]], [
+			array_keys($exif->getUnreadData()),
+			array_keys($own->getUnreadData()),
+			array_keys($iptc->getUnreadData()),
+			array_keys($ownIptc->getUnreadData()),
+			array_keys(TJPEG::fromString($bytes)->getUnreadData()),
+			array_keys(TOwnPreviewJpeg::fromString($bytes)->getUnreadData()),
+		]);
+	}
+
 	public function testMakerNoteClasses()
 	{
 		$class = new ReflectionMethod(TMakernote::class, 'makerClass');
@@ -545,4 +578,25 @@ class TOwnMakernote extends TMakernote
 {
 	public const MakerClasses = ['Canon' => TOwnCanon::class];
 	public const GenericClass = self::class;
+}
+
+/** A JPEG whose restart interval is one byte long, so a preview's of two has a tail. */
+class TOwnPreviewJpeg extends TJPEG
+{
+	public const JpegClass = self::class;
+
+	protected static function definedLength(int $marker, string $payload): ?int
+	{
+		return $marker === self::DRI ? 1 : parent::definedLength($marker, $payload);
+	}
+}
+
+class TOwnPreviewExif extends TEXIF
+{
+	public const ImageClass = TOwnPreviewJpeg::class;
+}
+
+class TOwnPreviewIptc extends TIPTC
+{
+	public const ImageClass = TOwnPreviewJpeg::class;
 }
