@@ -46,7 +46,11 @@ class TLZWDecoder implements IStreamCodec
 	/** @var bool Whether the dictionary has been seeded. */
 	private bool $_started = false;
 
-	/** @var array<int, string> The dictionary (code to string). */
+	/**
+	 * @var array<int, string> The dictionary (code to string).  Only the codes under the next
+	 *   one to assign are its entries: a clear code takes the next one back to the first
+	 *   dynamic code and leaves what lies past it to be written over.
+	 */
 	private array $_dict = [];
 
 	/** @var ?int The previous code. */
@@ -111,17 +115,15 @@ class TLZWDecoder implements IStreamCodec
 					break 2;
 				}
 				if ($code === TLZWCompressor::ClearCode) {
-					$dict = [];
-					for ($k = 0; $k < 256; $k++) {
-						$dict[$k] = chr($k);
-					}
+					// The 256 roots stay: built again for every clear code, a megabyte of
+					// them was three seconds of work.
 					$next = TLZWCompressor::FirstCode;
 					$codeSize = TLZWCompressor::MinCodeSize;
 					$prev = null;
 					continue;
 				}
 				if ($prev === null) {
-					if (!isset($dict[$code])) {
+					if ($code >= $next) {
 						throw new TIOException('lzwcompressor_code_invalid', $code, $next);
 					}
 					$prev = $code;
@@ -131,7 +133,7 @@ class TLZWDecoder implements IStreamCodec
 					}
 					continue;
 				}
-				if (isset($dict[$code])) {
+				if ($code < $next) {
 					$entry = $dict[$code];
 				} elseif ($code === $next) {
 					// The one legal not-yet-defined code (the encoder's just-added entry).
@@ -179,9 +181,10 @@ class TLZWDecoder implements IStreamCodec
 	}
 
 	/**
-	 * Seeds the dictionary, next code, and code width to their initial state.
+	 * Seeds the dictionary, next code, and code width to their initial state, once for the
+	 * data and not for each clear code.
 	 */
-	private function resetDictionary(): void
+	protected function resetDictionary(): void
 	{
 		$this->_dict = [];
 		for ($c = 0; $c < 256; $c++) {

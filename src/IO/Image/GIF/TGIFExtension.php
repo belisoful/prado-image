@@ -38,6 +38,9 @@ class TGIFExtension extends TComponent
 	/** @var int The maximum bytes one data sub-block holds. */
 	public const MaxSubBlock = 255;
 
+	/** @var int The length of what names an application: eight bytes of identifier and three of authentication code. */
+	public const IdentityLength = 11;
+
 	/**
 	 * @var string The 258-byte "magic trailer" that ends a raw application extension: a
 	 *   1, then 255 counting down to 1, then two zeros.  A reader that walks sub-block
@@ -75,13 +78,15 @@ class TGIFExtension extends TComponent
 	/**
 	 * @param int $label The extension label (0-255). Default {@see TGIFBlockType::CommentLabel}.
 	 * @param array<int, string> $subBlocks The data sub-blocks. Default none.
-	 * @throws TInvalidDataValueException When the label does not fit its byte.
+	 * @throws TInvalidDataTypeException When a sub-block is not a string.
+	 * @throws TInvalidDataValueException When the label does not fit its byte, or the
+	 *   sub-blocks of a graphic control hold fewer than its four bytes.
 	 */
 	final public function __construct(int $label = TGIFBlockType::CommentLabel, array $subBlocks = [])
 	{
 		TGIFFrame::assertFieldRange('extension label', $label, 0xFF);
 		$this->_label = $label;
-		$this->_subBlocks = array_values($subBlocks);
+		$this->setSubBlocks($subBlocks);
 		parent::__construct();
 	}
 
@@ -97,11 +102,13 @@ class TGIFExtension extends TComponent
 	/**
 	 * Sets the extension label.
 	 * @param int $value The label (0-255).
-	 * @throws TInvalidDataValueException When the label does not fit its byte.
+	 * @throws TInvalidDataValueException When the label does not fit its byte, or is a
+	 *   graphic control's and the extension holds fewer than its four bytes.
 	 */
 	public function setLabel(int $value): void
 	{
 		TGIFFrame::assertFieldRange('extension label', $value, 0xFF);
+		self::assertHoldsControl($value, strlen($this->getData()));
 		$this->_label = $value;
 	}
 
@@ -119,6 +126,8 @@ class TGIFExtension extends TComponent
 	 * @param array<int, string> $value The sub-blocks, each at most 255 bytes.
 	 * @throws TInvalidDataTypeException When a value is not a string; the extension keeps
 	 *   the sub-blocks it had.
+	 * @throws TInvalidDataValueException When the sub-blocks of a graphic control hold
+	 *   fewer than its four bytes; the extension keeps the sub-blocks it had.
 	 */
 	public function setSubBlocks(array $value): void
 	{
@@ -127,7 +136,23 @@ class TGIFExtension extends TComponent
 				throw new TInvalidDataTypeException('gif_sub_block_invalid', get_debug_type($block));
 			}
 		}
+		self::assertHoldsControl($this->_label, array_sum(array_map('strlen', $value)));
 		$this->_subBlocks = array_values($value);
+	}
+
+	/**
+	 * Refuses a graphic control of fewer than the four bytes it is defined to hold: it was
+	 * written as it was given, and the file was then one no reader opened.
+	 * @param int $label The extension label.
+	 * @param int $length The bytes its sub-blocks hold together.
+	 * @throws TInvalidDataValueException When the label is a graphic control's and the bytes
+	 *   are fewer than four.
+	 */
+	private static function assertHoldsControl(int $label, int $length): void
+	{
+		if ($label === TGIFBlockType::GraphicControlLabel && $length < 4) {
+			throw new TInvalidDataValueException('gif_graphic_control_invalid', $length);
+		}
 	}
 
 	/**
@@ -142,9 +167,12 @@ class TGIFExtension extends TComponent
 	/**
 	 * Replaces the data, re-split into maximum-size sub-blocks.
 	 * @param string $value The extension data.
+	 * @throws TInvalidDataValueException When the extension is a graphic control and the
+	 *   data is shorter than its four bytes; the extension keeps the data it had.
 	 */
 	public function setData(string $value): void
 	{
+		self::assertHoldsControl($this->_label, strlen($value));
 		$this->_subBlocks = $value === '' ? [] : str_split($value, self::MaxSubBlock);
 	}
 
@@ -311,16 +339,17 @@ class TGIFExtension extends TComponent
 	 * Packs the extension: the introducer, the label, the sub-blocks, and the
 	 * zero-length terminator.  A {@see getIsRaw() raw} extension instead writes its
 	 * identity as one sub-block and then the payload verbatim, ended by the
-	 * {@see MagicTrailer} whose final zero is the terminator -- unless the payload
-	 * {@see canBeRaw() would not be read back} that way, when it is written in sub-blocks
-	 * like any other, which hold every byte.
+	 * {@see MagicTrailer} whose final zero is the terminator -- unless it is no application
+	 * extension with an identity of eleven bytes, or the payload {@see canBeRaw() would not
+	 * be read back} that way, when it is written in sub-blocks like any other, which hold
+	 * every byte.
 	 * @return string The extension bytes.
 	 */
 	public function toBinary(): string
 	{
 		$out = chr(TGIFBlockType::ExtensionIntroducer) . chr($this->_label);
-		if ($this->_isRaw && self::canBeRaw($data = implode('', array_slice($this->_subBlocks, 1)))) {
-			$identity = $this->_subBlocks[0] ?? '';
+		$identity = $this->_subBlocks[0] ?? '';
+		if ($this->_isRaw && $this->getIsApplication() && strlen($identity) === self::IdentityLength && self::canBeRaw($data = $this->getApplicationData())) {
 			return $out . chr(strlen($identity)) . $identity . $data . self::MagicTrailer;
 		}
 		foreach ($this->_subBlocks as $block) {

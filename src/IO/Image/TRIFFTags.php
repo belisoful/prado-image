@@ -57,7 +57,7 @@ class TRIFFTags
 	 *   codes of languages).  Text of any other form in one is not what the tag is.
 	 */
 	public const KeptInfoTags = [
-		'IDIM' => '/\A(?=[^\0]{1,64}\z) *[0-9]+(?:[.,][0-9]+)?(?:[ ,]*(?:[0-9]+(?:[.,][0-9]+)?|["\'*\/]|(?:inches|inch|in|cm|mm|ft|pixels|px|pt|high|h|wide|w|by|x)(?![A-Za-z])\.?))* *\z/i',
+		'IDIM' => '/\A(?=[^\0]{1,64}\z) *+[0-9]++(?:\.[0-9]++|(?:,[0-9]++)++(?:\.[0-9]++)?+)?+(?:[ ,]*+(?:[0-9]++(?:\.[0-9]++|(?:,[0-9]++)++(?:\.[0-9]++)?+)?+|["\'*\/]|(?:inches|inch|in|cm|mm|ft|pixels|px|pt|high|h|wide|w|by|x)(?![A-Za-z])\.?+))*+ *+\z/i',
 		'IDPI' => '/\A *[0-9]{1,6}(?: *[xX] *[0-9]{1,6})?(?: *(?:dpi|DPI))? *\z/',
 		'ILNG' => '/\A(?=[^\0]{2,64}\z)[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*(?: *[,;] *[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*)*\z/',
 		'IPLT' => '/\A *[0-9]{1,6} *\z/',

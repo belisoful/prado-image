@@ -3,6 +3,7 @@
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TJPEG;
+use Prado\IO\Image\TPrivacyCategory;
 
 class TXMPTest extends PHPUnit\Framework\TestCase
 {
@@ -217,5 +218,51 @@ class TXMPTest extends PHPUnit\Framework\TestCase
 			'the name of a description of no property' => 1, 'the toolkit on the wrapper' => 1,
 			'the toolkit the packet merged into names alike' => 0, 'the toolkit the packet merged into names otherwise' => 1,
 		], $counted);
+	}
+
+	public function testANamespaceThatHoldsATabOrALineEndIsWrittenAsItIs()
+	{
+		// libxml writes a declaration as it holds it, and a tab or a line end in one reads
+		// back as a space: the packet read, and the property was in another namespace.
+		$wrap = static fn (string $declarations, string $rest): string => '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" ' . $declarations . $rest . '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$seen = [];
+		foreach (['a tab' => "urn:a\tb", 'a line feed' => "urn:a\nb", 'a carriage return' => "urn:a\rb", 'each, and what is escaped' => "urn:<a\t\n\"\r'b>", 'none' => 'urn:a b'] as $what => $namespace) {
+			$xmp = TXMP::parse($wrap('xmlns:q="' . str_replace(["\t", "\n", "\r"], ['&#9;', '&#10;', '&#13;'], htmlspecialchars($namespace)) . '"', '><q:x>one</q:x>'));
+			self::assertNotFalse($xmp, $what);
+			$text = $xmp->toPacketText();
+			$seen[$what] = [TXMP::parse($xmp->toXml())->getProperty($namespace, 'x'), TXMP::parse($text)->getProperty($namespace, 'x'), $text === TXMP::parse($text)->toPacketText()];
+		}
+		self::assertSame(array_fill_keys(array_keys($seen), ['one', 'one', true]), $seen);
+	}
+
+	public function testAScrubCountsAsManyUnknownPartsAsTheReportNames()
+	{
+		// A property of no known purpose left the declaration of its namespace with nothing
+		// that used it, and the scrub counted that as one more; stated in two descriptions,
+		// the report counted it as two.
+		$wrap = static fn (string $attributes, string $rest): string => '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" ' . $attributes . '>' . $rest . '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$packets = [
+			'a property' => $wrap('xmlns:q="urn:q" q:x="SECRET"', ''),
+			'one stated twice' => $wrap('xmlns:q="urn:q"', '<q:x>SECRET</q:x><q:x>SECRET</q:x>'),
+			'two' => $wrap('xmlns:q="urn:q" q:x="SECRET"', '<q:y>SECRET</q:y>'),
+			'one that holds others' => $wrap('xmlns:q="urn:q"', '<q:x rdf:parseType="Resource"><q:y>SECRET</q:y><q:z>SECRET</q:z></q:x>'),
+			'a declaration nothing uses' => $wrap('xmlns:q="urn:SECRET"', ''),
+			'both, and a comment' => $wrap('xmlns:q="urn:q" xmlns:r="urn:SECRET" q:x="SECRET"', '<!--SECRET-->'),
+		];
+		$seen = [];
+		foreach ($packets as $what => $text) {
+			$xmp = TXMP::parse($text);
+			$reported = implode('; ', $xmp->getUnreadData(TPrivacyCategory::UnknownBlock));
+			$removed = $xmp->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$seen[$what] = [(int) $reported, $removed, $xmp->clearPrivateData(TPrivacyCategory::UnknownBlock), str_contains($xmp->toPacketText(), 'SECRET')];
+		}
+		self::assertSame([
+			'a property' => [1, 1, 0, false],
+			'one stated twice' => [1, 1, 0, false],
+			'two' => [2, 2, 0, false],
+			'one that holds others' => [1, 1, 0, false],
+			'a declaration nothing uses' => [1, 1, 0, false],
+			'both, and a comment' => [3, 3, 0, false],
+		], $seen);
 	}
 }

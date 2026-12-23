@@ -116,6 +116,11 @@ class TLZWEncoder implements IStreamCodec
 		$out = $this->startEncode();
 		if ($this->_w !== null) {
 			$this->pushBits($this->_dict[$this->_w], $this->_codeSize);
+			if ($this->_next + 1 === (1 << $this->_codeSize) && $this->_codeSize < TLZWCompressor::MaxCodeSize) {
+				// A decoder gains an entry from the last code as from any other, and reads the
+				// end code a bit wider when that entry is the one it widens at.
+				$this->_codeSize++;
+			}
 		}
 		$this->pushBits(TLZWCompressor::EndOfInformation, $this->_codeSize);
 		return $out . $this->drainBytes() . $this->flushBits();

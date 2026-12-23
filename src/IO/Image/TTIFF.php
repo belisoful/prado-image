@@ -206,6 +206,9 @@ class TTIFF extends TImageFile
 	/** @var int How many of those were fax-coded ones past the work the file is given. */
 	private int $_overFaxWork = 0;
 
+	/** @var int How many images the last measuring found to share JPEG tables that end inside a table. */
+	private int $_shortTables = 0;
+
 	/** @var ?int The fax-coded bytes and rows one report or scrub measures; null for {@see MaxFaxWork}. */
 	private ?int $_maxFaxWork = null;
 
@@ -221,6 +224,16 @@ class TTIFF extends TImageFile
 
 	/** The longest run of bytes after the picture data of a block left in its source that is read to see whether it holds anything. */
 	protected const MaxSlackRead = 65536;
+
+	/**
+	 * Copies the metadata, which holds every directory and field of the file, with the
+	 * file ({@see TEXIF::__clone()}).
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_exif = $this->_exif === null ? null : clone $this->_exif;
+	}
 
 	/**
 	 * Indicates whether the bytes begin with a TIFF byte-order mark and magic number.
@@ -281,12 +294,16 @@ class TTIFF extends TImageFile
 	 * fields when it came to one it could not read, and copies of values each within the
 	 * ceiling were held past the memory limit.  A TIFF opened lazily counts what its fields
 	 * hold ({@see TTIFFDocument::holdValue()}), and the copies are counted with what it
-	 * keeps: checked alone, they were held beside it whatever it held.
+	 * keeps: checked alone, they were held beside it whatever it held.  A directory the
+	 * given fields name may have strips, tiles or tables of its own: they are copied with
+	 * the field that names them, and counted with the values.
 	 * @param ?TEXIF $exif The EXIF metadata, or null to remove it.
 	 * @throws TIOException When the merged directory would hold more fields than a
-	 *   directory can ({@see TTIFFIfd::MaxEntries}), or the values the copy would hold are
-	 *   with what the TIFF holds beside them more than may be read whole, before anything
-	 *   is changed.
+	 *   directory can ({@see TTIFFIfd::MaxEntries}), the values the copy would hold are
+	 *   with what the TIFF holds beside them more than may be read whole, or a directory
+	 *   the given fields name has strips, tiles or tables whose bytes are not held --
+	 *   ones that could not be told apart, or of a file that was only scanned -- before
+	 *   anything is changed.
 	 */
 	public function setEXIF(?TEXIF $exif): void
 	{
@@ -314,8 +331,11 @@ class TTIFF extends TImageFile
 			$held = $scanned ? $target->getTiff()->getHeldWithout(array_diff_key($ifd0->getTags(), array_flip($kept))) : 0;
 			$unread = static::findUnreadField(array_diff_key($exif->getIfd0()->getTags(), array_flip(self::ImageTags)), $held, $scanned);
 			if ($unread !== null) {
-				[$tag, $before] = $unread;
-				throw new TIOException('tiff_exif_field_unread', $tag->getId(), $tag->getCount() * TTIFFDataType::getSize($tag->getType()), $before);
+				[$tag, $before, $length] = $unread;
+				if ($length === null) {
+					throw new TIOException('tiff_exif_blocks_unheld', $tag->getId());
+				}
+				throw new TIOException('tiff_exif_field_unread', $tag->getId(), $length, $before);
 			}
 		}
 		$this->_exif = $target;
@@ -346,13 +366,16 @@ class TTIFF extends TImageFile
 	 * what a copy would hold comes, beside what the TIFF holds, to more than may be read
 	 * whole ({@see TTIFFTag::fitsReadWhole()}): the values a lazy read left in the source,
 	 * which a copy reads, and for a scanned TIFF, which counts what its fields hold, every
-	 * value the copies hold.  Each directory is gone through once, however many fields
-	 * name it, as it is copied once.
+	 * value the copies hold; and the strips, tiles and tables of the directories, by the
+	 * same rule.  Each directory is gone through once, however many fields name it, as it
+	 * is copied once.  A field that names such data and does not hold it is found as well:
+	 * nothing could be copied of it but places in another file.
 	 * @param TTIFFTag[] $tags The fields.
 	 * @param int $held What the TIFF holds beside the copies.
 	 * @param bool $all Whether the values held are counted as well as those left in the source.
-	 * @return ?array{0: TTIFFTag, 1: int} The field and the bytes held beside it, or null
-	 *   where the copy may hold every one.
+	 * @return ?array{0: TTIFFTag, 1: int, 2: ?int} The field, the bytes held beside it and
+	 *   its own, null for a field whose data is not held; or null where the copy may hold
+	 *   every one.
 	 */
 	protected static function findUnreadField(array $tags, int $held, bool $all): ?array
 	{
@@ -361,8 +384,15 @@ class TTIFF extends TImageFile
 		while (($fields = array_pop($pending)) !== null) {
 			foreach ($fields as $tag) {
 				$length = $tag->getDeferredValue()?->getLength() ?? ($all ? $tag->getHeldBytes() : 0);
+				$blocks = $tag->getExternalData();
+				if ($blocks === null && (isset(TTIFFDocument::OffsetPairs[$tag->getId()]) || isset(TTIFFDocument::TableOffsets[$tag->getId()])) && $tag->getIntegers() !== []) {
+					return [$tag, $held, null];
+				}
+				foreach ($blocks ?? [] as $block) {
+					$length += is_string($block) ? ($all ? strlen($block) : 0) : $block->getLength();
+				}
 				if (!static::TagClass::fitsReadWhole($held + $length)) {
-					return [$tag, $held];
+					return [$tag, $held, max($length, $tag->getCount() * TTIFFDataType::getSize($tag->getType()))];
 				}
 				$held += $length;
 				foreach ($tag->getNamedIfds() as $ifd) {
@@ -378,7 +408,9 @@ class TTIFF extends TImageFile
 
 	/**
 	 * Copies a tag and the directories it names, and theirs, so the copy is laid out on
-	 * its own and an edit to it leaves the original unchanged.  A directory is copied
+	 * its own and an edit to it leaves the original unchanged.  The strips, tiles or tables
+	 * a field names are copied with it: without them the copy named places in the file it
+	 * came from, which hold something else in this one.  A directory is copied
 	 * once in a merge ({@see setEXIF()}): a field that names one already copied names the
 	 * copy, so a directory two fields share is shared by their copies, and none is lost
 	 * when the field that held it is not among them.
@@ -392,6 +424,8 @@ class TTIFF extends TImageFile
 		$copy = new (static::TagClass)($tag->getId(), $tag->getType(), $tag->getValues());
 		$copy->setOffset($tag->getOffset());
 		$copy->setPreserveOffset($tag->getPreserveOffset());
+		$blocks = $tag->getExternalData();
+		$copy->setExternalData($blocks === null ? null : array_map(static fn (TSourceRange|string $block): string => is_string($block) ? $block : $block->read(), $blocks));
 		$named = [];
 		foreach ($tag->getNamedIfds() as $sub) {
 			$id = spl_object_id($sub);
@@ -972,42 +1006,40 @@ class TTIFF extends TImageFile
 
 	/**
 	 * Measures the image data ({@see measureImageData()}) and says what of it is unread:
-	 * the bytes after the picture data of a strip or a tile, and the segments of a JPEG
-	 * stream that are not the picture's.
+	 * the bytes after the picture data of a strip or a tile, and what lies inside one and
+	 * is not the picture's -- the segments of a JPEG stream, the samples of an uncompressed
+	 * tile past the edge of the picture, and bits between fax-coded rows that are no fill.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> What was found, by
 	 *   name, as {@see findUnreadData()} lists it.
 	 */
 	protected function findImageDataFindings(): array
 	{
 		$found = [];
-		[$slack, $blocks, $bytes, $segments, $count, $length] = $this->measureImageData();
+		[$slack, $blocks, $bytes, $inside] = $this->measureImageData();
 		if ($slack !== []) {
 			$found['bytes after the image data'] = [
 				TPrivacyCategory::UnknownBlock,
 				self::describeUnread($blocks, 'block', $bytes, 'what a strip or a tile holds after the last byte its rows are decoded from'),
 				function () use ($slack): void {
 					foreach ($slack as [$tag, $lengths, $ifd]) {
-						$held = $tag->getExternalData();
-						foreach ($lengths as $index => $length) {
-							$held[$index] = static::RasterClass::cutBlock($ifd, $held[$index], $length);
-						}
-						$tag->setExternalData($held);
+						static::RasterClass::cutBlocks($ifd, $tag, $lengths);
 					}
 				},
 			];
 		}
-		// Cut once the bytes past each stream are, which leaves every segment where it was found.
-		if ($segments !== []) {
-			$found['JPEG segments in image data'] = [
+		// Taken out once the bytes past each block are, which the finding of them read past.
+		$named = [
+			'JPEG segments in image data' => ['segment', 'application segments and comments a JPEG-coded strip or tile holds, segments under a reserved marker, and what a segment of the picture holds past its end, which no reader of the picture reads'],
+			'bytes of tiles outside the picture' => ['tile', 'what the tiles at the edge of the picture hold past its last column or row, which no reader shows'],
+			'bytes between fax-coded rows' => ['row', 'what stands ahead of the end-of-line code of a fax-coded row and is no fill, which a decoder passes over'],
+		];
+		foreach ($inside as $name => [$count, $length, $fields]) {
+			$found[$name] = [
 				TPrivacyCategory::UnknownBlock,
-				self::describeUnread($count, 'segment', $length, 'application segments and comments a JPEG-coded strip or tile holds, which no reader of the picture reads'),
-				static function () use ($segments): void {
-					foreach ($segments as [$tag, $spans]) {
-						$held = $tag->getExternalData();
-						foreach ($spans as $index => $cuts) {
-							$held[$index] = static::RasterClass::cutSegments($held[$index], $cuts);
-						}
-						$tag->setExternalData($held);
+				self::describeUnread($count, $named[$name][0], $length, $named[$name][1]),
+				static function () use ($fields): void {
+					foreach ($fields as [$tag, $places, $ifd]) {
+						static::RasterClass::cleanBlocks($ifd, $tag, $places);
 					}
 				},
 			];
@@ -1021,38 +1053,42 @@ class TTIFF extends TImageFile
 	 * their picture data.  Zeros there are padding and are left as they are.  What
 	 * follows the rows of an uncompressed block a lazy read left in its source is read
 	 * to see which it is, up to {@see MaxSlackRead} bytes of it, and past that is taken
-	 * to hold something.  The segments of a JPEG stream that are not the picture's are
-	 * found as well, in the strips and tiles of either JPEG and in the stream the older
-	 * one names in JPEGInterchangeFormat (513), the one block of that field.
-	 * @return array{0: array<int, array{0: TTIFFTag, 1: array<int, int>, 2: TTIFFIfd}>, 1: int, 2: int, 3: array<int, array{0: TTIFFTag, 1: array<int, array<int, array{0: int, 1: int}>>}>, 4: int, 5: int}
+	 * to hold something.  What lies inside a block and is not the picture's is counted as
+	 * well: in the strips and tiles, and in the stream the older JPEG names in
+	 * JPEGInterchangeFormat (513), the one block of that field.
+	 * @return array{0: array<int, array{0: TTIFFTag, 1: array<int, int>, 2: TTIFFIfd}>, 1: int, 2: int, 3: array<string, array{0: int, 1: int, 2: array<int, array{0: TTIFFTag, 1: array<int, int>, 2: TTIFFIfd}>}>}
 	 *   For each offsets field with such a block, the field, the length of the picture
 	 *   data of each by its place among the blocks and the directory; how many blocks that is; how many
-	 *   bytes they hold after their picture data; for each offsets field whose JPEG
-	 *   streams hold segments that are not the picture's, the field and where each lies in
-	 *   each block; how many segments that is; and their bytes.  The blocks that could not
-	 *   be measured are counted for {@see getUnreadData()}.
+	 *   bytes they hold after their picture data; and by the name of what lies inside
+	 *   blocks and is not the picture's, how many there are, their bytes, and the fields
+	 *   that hold them, each with the places of its blocks and the directory.  The blocks
+	 *   that could not be measured are counted for {@see getUnreadData()}.
 	 */
 	protected function measureImageData(): array
 	{
 		$slack = [];
 		$count = 0;
 		$bytes = 0;
-		$segments = [];
-		$segmentCount = 0;
-		$segmentBytes = 0;
+		$inside = [];
 		$this->_unmeasured = 0;
 		$this->_overFaxWork = 0;
+		$this->_shortTables = 0;
 		$faxWork = $this->getMaxFaxWork();   // one for the file: every page draws on it
 		foreach ($this->_exif?->getTiff()->getAllIfds() ?? [] as $ifd) {
-			[$used, $missed, $over, $unknown] = static::RasterClass::measureBlocks($ifd, $faxWork);
+			[$used, $missed, $over, $inner] = static::RasterClass::measureBlocks($ifd, $faxWork);
 			$this->_unmeasured += $missed;
 			$this->_overFaxWork += $over;
-			foreach ($unknown as $id => $spans) {
-				$segments[] = [$ifd->getTag($id), $spans];
-				foreach ($spans as $cuts) {
-					$segmentCount += count($cuts);
-					$segmentBytes += array_sum(array_column($cuts, 1));
-				}
+			$this->_shortTables += static::RasterClass::hasTablesCutShort($ifd) ? 1 : 0;
+			$name = match ($ifd->getTag(259)?->getIntegers()[0] ?? 1) {
+				1 => 'bytes of tiles outside the picture',
+				2, 3, 4 => 'bytes between fax-coded rows',
+				default => 'JPEG segments in image data',
+			};
+			foreach ($inner as $id => [$things, $length, $places]) {
+				$inside[$name] ??= [0, 0, []];
+				$inside[$name][0] += $things;
+				$inside[$name][1] += $length;
+				$inside[$name][2][] = [$ifd->getTag($id), $places, $ifd];
 			}
 			foreach ($used as $id => $lengths) {
 				$tag = $ifd->getTag($id);
@@ -1077,7 +1113,7 @@ class TTIFF extends TImageFile
 				}
 			}
 		}
-		return [$slack, $count, $bytes, $segments, $segmentCount, $segmentBytes];
+		return [$slack, $count, $bytes, $inside];
 	}
 
 	/**
@@ -1159,7 +1195,9 @@ class TTIFF extends TImageFile
 	 * rows, whose rows are wider than their changes are held for or that are more than the
 	 * file has measured ({@see setMaxFaxWork()}), those of a raster it does not model, and
 	 * compressed ones a lazy read left in the source that are longer than may be read
-	 * whole ({@see TImageFile::getMaxFileSize()}), which measuring would read whole.  That
+	 * whole ({@see TImageFile::getMaxFileSize()}), which measuring would read whole.  So
+	 * are the ones with a JPEG segment that ends before what its definition gives it, and
+	 * the JPEG tables of an image that end inside a table.  That
 	 * is reported and not removed, being the picture: what such a block holds after its
 	 * picture data, if anything, stays.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
@@ -1174,25 +1212,31 @@ class TTIFF extends TImageFile
 		} finally {
 			$this->_asked = null;
 		}
-		[$unmeasured, $over] = $this->takeUnmeasured();
+		[$unmeasured, $over, $tables] = $this->takeUnmeasured();
+		$what = [];
 		if ($unmeasured > 0) {
-			$unread['image data not measured'] = sprintf('%1$d strip%2$s or tile%2$s whose coding, raster or place does not let the end of the picture data be told without decoding the picture: kept, with whatever follows that end', $unmeasured, $unmeasured === 1 ? '' : 's')
+			$what[] = sprintf('%1$d strip%2$s or tile%2$s whose coding, raster or place does not let the end of the picture data be told without decoding the picture: kept, with whatever follows that end', $unmeasured, $unmeasured === 1 ? '' : 's')
 				. ($over === 0 ? '' : sprintf('; %d of them fax-coded data past the %d bytes and rows of it that are measured in one file, which setMaxFaxWork() raises', $over, $this->getMaxFaxWork()));
 		}
-		return $unread;
+		if ($tables > 0) {
+			$what[] = sprintf('the JPEG tables of %d image%s, which end inside a table: kept, with whatever there is of it', $tables, $tables === 1 ? '' : 's');
+		}
+		return $what === [] ? $unread : $unread + ['image data not measured' => implode('; ', $what)];
 	}
 
 	/**
 	 * Answers how many strips and tiles the last measuring could not measure, and
 	 * forgets it: the count is of one report.
-	 * @return array{0: int, 1: int} The count, and how many of them were fax-coded ones
-	 *   past the work the file is given.
+	 * @return array{0: int, 1: int, 2: int} The count, how many of them were fax-coded ones
+	 *   past the work the file is given, and how many images share JPEG tables that end
+	 *   inside a table.
 	 */
 	private function takeUnmeasured(): array
 	{
-		$counts = [$this->_unmeasured, $this->_overFaxWork];
+		$counts = [$this->_unmeasured, $this->_overFaxWork, $this->_shortTables];
 		$this->_unmeasured = 0;
 		$this->_overFaxWork = 0;
+		$this->_shortTables = 0;
 		return $counts;
 	}
 
@@ -1237,6 +1281,28 @@ class TTIFF extends TImageFile
 	{
 		$bytes = $this->toBinary();
 		return new TFreeSpaceStream(static::streamOf($bytes), $this->getReservedSpaces());
+	}
+
+	/**
+	 * Tells whether the record set lies in the Photoshop block alone: no field of its own
+	 * holds it, and it is the one that was read.
+	 * @return bool Whether it does.
+	 */
+	protected function isIptcInBlock(): bool
+	{
+		return $this->_exif?->getIPTC() === null && $this->_iptcBytes !== null && $this->getIptcDirect()?->toBinary(null, false) === $this->_iptcBytes;
+	}
+
+	/**
+	 * Returns the bytes of the file: those it was read from while nothing in it has been
+	 * changed, and otherwise the file as it would be written now ({@see getIsAsRead()}).
+	 * @throws TIOException When the file cannot be laid out at all
+	 *   ({@see getIsAsRead()}).
+	 * @return string The bytes; an empty string for a file whose picture was left in its source.
+	 */
+	public function getBytes(): string
+	{
+		return $this->getBytesDirect() !== '' && $this->getIsAsRead() ? $this->getBytesDirect() : parent::getBytes();
 	}
 
 	/**

@@ -18,6 +18,7 @@ use Prado\IO\Stream\TCachingStream;
 use Prado\IO\Stream\TStreamDecorator;
 use Prado\IO\TResourceType;
 use Prado\IO\TStream;
+use Prado\IO\TStreamResourceWrapper;
 use Psr\Http\Message\StreamInterface;
 
 /**
@@ -226,7 +227,7 @@ trait TStreamIOTrait
 			throw new TIOException('imagefile_wrapper_unwritten', $path);
 		}
 		$target = self::replaceableFile($name);
-		if ($target !== null && is_file($target) && !is_writable($target)) {
+		if ($target !== null && @is_file($target) && !is_writable($target)) {
 			// Renaming a new file over it asks leave of the directory alone, and so would
 			// replace a file that says it is not to be written to.
 			throw new TIOException('imagefile_read_only', $path);
@@ -284,8 +285,8 @@ trait TStreamIOTrait
 		$directory = dirname($target);
 		// Silenced: given a directory it cannot make a file in, PHP makes one in the
 		// system's temporary directory and says so with a notice, which is no use here.
-		$temp = is_dir($directory) ? (string) @tempnam($directory, '.') : '';
-		$handle = dirname($temp) === realpath($directory) ? @fopen($temp, 'wb') : false;
+		$temp = @is_dir($directory) ? (string) @tempnam($directory, '.') : '';
+		$handle = $temp !== '' && dirname($temp) === realpath($directory) ? @fopen($temp, 'wb') : false;
 		if ($handle === false) {
 			@unlink($temp);   // made elsewhere, or made and not to be opened; or not made at all
 			return [null, false];
@@ -369,18 +370,22 @@ trait TStreamIOTrait
 	private static function replaceableFile(string $path): ?string
 	{
 		// PHP remembers where a link led for two minutes, and a link another process has
-		// pointed elsewhere since would have the file it used to name replaced.
-		clearstatcache(true, $path);
-		$target = realpath($path);
+		// pointed elsewhere since would have the file it used to name replaced.  All it
+		// remembers is let go, since it is each directory on the way that it remembers, and
+		// told of the path alone it forgets only the path.
+		clearstatcache(true);
+		// Silenced here and below: a path open_basedir keeps from the process is answered
+		// with a warning as well as with false, and is refused when it is written beside.
+		$target = @realpath($path);
 		if ($target !== false) {
 			return is_file($target) ? $target : null;
 		}
 		// It names nothing yet: itself, or, through links to nothing, the file they name.
-		for ($hops = 0; $hops < 16 && is_link($path); $hops++) {   // as many as a system follows, about
-			$next = (string) readlink($path);
+		for ($hops = 0; $hops < 16 && @is_link($path); $hops++) {   // as many as a system follows, about
+			$next = (string) @readlink($path);
 			$path = str_starts_with($next, DIRECTORY_SEPARATOR) ? $next : dirname($path) . DIRECTORY_SEPARATOR . $next;
 		}
-		return is_link($path) ? null : $path;
+		return @is_link($path) ? null : $path;
 	}
 
 	/**
@@ -435,22 +440,16 @@ trait TStreamIOTrait
 	 * where the stream says so ({@see StreamInterface::eof()}); one that gives nothing and
 	 * does not is asked again, up to {@see MaxEmptyReads} times running, and then refused:
 	 * nothing is waited on between the reads, so a source that has stalled does not hold
-	 * the caller.
+	 * the caller ({@see TSourceReader::readSome()}).
 	 * @param StreamInterface $source The stream.
 	 * @param int $length The most bytes to read.
 	 * @throws TIOException When the stream gives nothing {@see MaxEmptyReads} times
-	 *   running and does not say it has ended.
+	 *   running and does not say it has ended, or its time ran out.
 	 * @return string What it gave: nothing only at its end.
 	 */
 	protected static function readSome(StreamInterface $source, int $length): string
 	{
-		for ($empty = 0; $empty < self::MaxEmptyReads; $empty++) {
-			$piece = $source->read($length);
-			if ($piece !== '' || $source->eof()) {
-				return $piece;
-			}
-		}
-		throw new TIOException('streamio_source_stalled', self::MaxEmptyReads);
+		return TSourceReader::readSome($source, $length);
 	}
 
 	/**
@@ -459,10 +458,18 @@ trait TStreamIOTrait
 	 * a framework decorator over any of those, on either side.  A file opened lazily
 	 * leaves its picture data in its source and copies it from there as it is written, so
 	 * written over that source it copies bytes it has already overwritten -- and said
-	 * nothing, the file it left being neither the old one nor the new.  A framework
-	 * decorator says which stream it reads and writes ({@see streamIdentities()}); a
-	 * decorator of another make that hides the stream it wraps, over a stream that is not
-	 * a file's, cannot be told from another stream and is not refused.
+	 * nothing, the file it left being neither the old one nor the new.  A file is told by
+	 * its device and number, which PHP gives for any handle that is on one: opened by its
+	 * path, by a link to it, by a descriptor (`php://fd/3`) or through a `php://filter`.  A
+	 * `compress.zlib://` handle has none.  A framework decorator says which stream it reads
+	 * and writes, and so does a resource of {@see TStream::asResource()}
+	 * ({@see streamIdentities()}).  A PSR-7 stream of another make says only the address it
+	 * was opened by, which is followed to the file through all of those
+	 * ({@see TSourceReader::filesOf()}); one opened by a relative path is told by it while
+	 * that path leads to it, and the source is noted when it is measured
+	 * ({@see TSourceReader::noteSource()}) and a target is not.  A decorator of another make that hides the stream it
+	 * wraps, over a stream that is not a file's, cannot be told from another stream and is
+	 * not refused.
 	 * @param mixed $target The write target.
 	 * @param mixed $source The source, or null where there is none.
 	 * @throws TInvalidDataValueException When the target is the source.
@@ -476,12 +483,13 @@ trait TStreamIOTrait
 
 	/**
 	 * Names what a stream is, for {@see assertNotSource()}: the object, the resource it
-	 * holds and, for a file on this machine, the device and the file it is -- and the same
-	 * of every stream a framework decorator under it reads or writes: the stream it
-	 * decorates ({@see TStreamDecorator::getStream()}, which opens a lazily opened
-	 * {@see \Prado\IO\Stream\TLazyOpenStream} as the write it guards would) and the stream a
-	 * {@see TCachingStream} fills its cache from.  Each object is named once, so a chain
-	 * of decorators that comes back on itself ends.
+	 * holds and the file it is on, now and when it was {@see TSourceReader::noteSource()
+	 * noted} -- and the same of every stream a framework decorator under it reads or
+	 * writes: the stream it decorates ({@see TStreamDecorator::getStream()}, which opens a
+	 * lazily opened {@see \Prado\IO\Stream\TLazyOpenStream} as the write it guards would),
+	 * the stream a {@see TCachingStream} fills its cache from, and the stream a resource of
+	 * {@see TStream::asResource()} stands for.  Each object is named once, so a chain of
+	 * decorators that comes back on itself ends.
 	 * @param mixed $stream A {@see StreamInterface} or PHP stream resource.
 	 * @return string[] Its identities; two streams that share one are one.
 	 */
@@ -508,20 +516,19 @@ trait TStreamIOTrait
 				$stream = $stream->getResource();
 			}
 			if (static::isStreamResource($stream)) {
-				// A socket states no wrapper at all.
-				$meta = stream_get_meta_data($stream) + ['wrapper_type' => ''];
-				$stat = $meta['wrapper_type'] === 'plainfile' ? fstat($stream) : false;
 				$ids['resource ' . get_resource_id($stream)] = true;
+				$wrapper = stream_get_meta_data($stream)['wrapper_data'] ?? null;
 			} elseif ($stream instanceof StreamInterface) {
-				$uri = $stream->getMetadata('uri');
-				// Silenced: a file that is gone says so with a warning as well as with false.
-				$stat = $stream->getMetadata('wrapper_type') === 'plainfile' && is_string($uri) ? @stat($uri) : false;
+				$wrapper = $stream->getMetadata('wrapper_data');
 			} else {
 				continue;
 			}
-			if ($stat !== false) {
-				$ids['file ' . $stat['dev'] . ':' . $stat['ino']] = true;
+			// What TStream::asResource() hands out reads and writes the stream it was made of, and
+			// says which that is in the context it was opened with.
+			if ($wrapper instanceof TStreamResourceWrapper) {
+				$pending[] = stream_context_get_options($wrapper->context)[TStreamResourceWrapper::PROTOCOL]['stream'];
 			}
+			$ids += array_fill_keys(TSourceReader::filesOf($stream), true);
 		}
 		return array_keys($ids);
 	}
@@ -541,6 +548,20 @@ trait TStreamIOTrait
 		$bytes = static::sourceBytes($source, $ceiling === null ? null : min($ceiling, PHP_INT_MAX - 1) + 1);
 		TImageFile::assertFileSize(strlen($bytes));
 		return $bytes;
+	}
+
+	/**
+	 * Drains the byte source of a carrier: a string, which is held already, is returned as
+	 * it is, and a stream is read within the {@see TImageFile::getMaxFileSize() file ceiling}
+	 * as a whole file is, since nothing says that it ends.
+	 * @param mixed $source The string, stream, or stream resource.
+	 * @throws TInvalidDataTypeException When the source is none of those.
+	 * @throws TIOException When a stream fails, or is longer than the ceiling.
+	 * @return string The bytes.
+	 */
+	protected static function boundedBytes(mixed $source): string
+	{
+		return is_string($source) ? $source : static::guardStream(static fn (): string => static::fileBytes($source));
 	}
 
 	/**

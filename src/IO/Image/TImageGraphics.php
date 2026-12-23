@@ -129,13 +129,23 @@ class TImageGraphics
 	 * library to {@see decode() decode}.  GD and ImageMagick size the picture from the
 	 * dimensions in its header, before they read a pixel: a JPEG of 693 bytes that states
 	 * 30,000 by 30,000 took between 1.7 and 3.8 gigabytes, in memory PHP's limit does not
-	 * count where the library is the system's own.
+	 * count where the library is the system's own.  The ceiling is one pixel for every
+	 * {@see TImageFile::BudgetBytesPerDecodedPixel four bytes} of the memory budget, which is
+	 * what the picture is held in, or as many as may be decoded in
+	 * {@see TImageFile::getDecodingBudget() what decoding may take}, where that is fewer: a
+	 * form that is decoded through more than six bytes a pixel, as a PNG in full color is,
+	 * is allowed that many fewer
+	 * ({@see IImageGraphicsLibrary::getDecodedCost()}).  A ceiling that was set is
+	 * that many pixels, whatever they cost.
+	 * @param int $bytesPerPixel The bytes each pixel takes to decode. Default four.
 	 * @return int The ceiling, in pixels: the one {@see setMaxDecodedPixels() set}, else
 	 *   the {@see TImageFile::getMemoryBudget() memory budget}'s, else {@see DefaultMaxPixels}.
 	 */
-	public static function getMaxDecodedPixels(): int
+	public static function getMaxDecodedPixels(int $bytesPerPixel = TImageFile::BudgetBytesPerDecodedPixel): int
 	{
-		return self::$_maxDecodedPixels ?? TImageFile::getBudgetCeiling(TImageFile::BudgetBytesPerDecodedPixel) ?? self::DefaultMaxPixels;
+		$held = TImageFile::getBudgetCeiling(TImageFile::BudgetBytesPerDecodedPixel);
+		return self::$_maxDecodedPixels
+			?? ($held === null ? self::DefaultMaxPixels : min($held, intdiv((int) TImageFile::getDecodingBudget(), max(1, $bytesPerPixel))));
 	}
 
 	/**
@@ -154,16 +164,25 @@ class TImageGraphics
 
 	/**
 	 * Refuses a picture whose stated dimensions exceed the
-	 * {@see getMaxDecodedPixels() ceiling on what a graphics library decodes}.
+	 * {@see getMaxDecodedPixels() ceiling on what a graphics library decodes}, or that takes
+	 * more to decode, with what is held beside its pixels, than
+	 * {@see TImageFile::getDecodingBudget() decoding may} beside bytes of its length.  A
+	 * ceiling that was set is one on pixels, and what is beside them is held to as many on
+	 * its own.
 	 * @param int $width The stated width in pixels.
 	 * @param int $height The stated height in pixels.
+	 * @param int $bytesPerPixel The bytes each pixel takes to decode. Default four.
+	 * @param int $beside The bytes decoding takes beside them. Default none.
+	 * @param int $encoded The length of the encoded bytes. Default none.
 	 * @throws TIOException When the picture is over the ceiling.
 	 */
-	public static function assertDecodedPixelCount(int $width, int $height): void
+	public static function assertDecodedPixelCount(int $width, int $height, int $bytesPerPixel = TImageFile::BudgetBytesPerDecodedPixel, int $beside = 0, int $encoded = 0): void
 	{
-		$ceiling = self::getMaxDecodedPixels();
-		if ($width * $height > $ceiling) {
-			throw new TIOException('imagegraphics_picture_too_large', $width, $height, $ceiling);
+		$ceiling = self::getMaxDecodedPixels($bytesPerPixel);
+		$pixels = $width * $height;
+		$room = self::$_maxDecodedPixels === null ? TImageFile::getDecodingBudget($encoded) : null;
+		if ($pixels > $ceiling || ($room === null ? intdiv($beside, $bytesPerPixel) > $ceiling : $pixels * $bytesPerPixel + $beside > $room)) {
+			throw new TIOException('imagegraphics_picture_too_large', $width, $height, $ceiling, $bytesPerPixel, $beside, $encoded);
 		}
 	}
 
@@ -410,15 +429,16 @@ class TImageGraphics
 	 * would decode them reads it and without decoding a pixel.  It is what
 	 * {@see decode()} asks of the library before it decodes, so it tells a caller
 	 * beforehand what that will do: a size over the
-	 * {@see getMaxDecodedPixels() ceiling} is refused there, and bytes that state none
-	 * are not decoded.
+	 * {@see getMaxDecodedPixels() ceiling} is refused there -- a PNG in full color at fewer
+	 * pixels than that, since it takes more to decode, unless the ceiling was set -- and bytes that state none are not decoded.
 	 * @param string $bytes The encoded image bytes.
 	 * @param ?string $mode The {@see TImageGraphicsMode} that would decode; null for the default.
 	 * @throws TInvalidDataValueException When the mode name is not a graphics library.
 	 * @throws TIOException When no graphics library is available.
 	 * @return ?array The [width, height] in pixels, or null when the library cannot tell
-	 *   before it decodes.  ImageMagick decodes every frame of a picture that has several
-	 *   and answers for them together: the width of the widest and the heights added up.
+	 *   before it decodes, or is not given the format.  ImageMagick decodes every frame of
+	 *   a picture that has several and answers for them together: the width of the widest
+	 *   and the heights added up.
 	 */
 	public static function getEncodedSize(string $bytes, ?string $mode = null): ?array
 	{
@@ -426,34 +446,44 @@ class TImageGraphics
 	}
 
 	/**
-	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  The size the bytes
-	 * state is asked first, twice over, and a picture of more pixels than the
-	 * {@see getMaxDecodedPixels() ceiling} is not given to a library to decode at all.
-	 * PHP's own reading of the header needs no library, so what it reads as too large is
-	 * refused the same on every installation.  Then the library that would decode is
-	 * asked ({@see getEncodedSize()}), because it sizes the picture it holds from the
-	 * header as it reads it, which is not always as PHP does; and bytes whose size it
-	 * cannot tell beforehand are not decoded, since what cannot be asked cannot be refused.
+	 * Returns the size a JPEG states, by the walk its decoder makes to the frame header
+	 * ({@see TImageGraphicsGD::jpegSize()}).  It reads the header alone and needs no
+	 * graphics library.
+	 * @param string $bytes The JPEG bytes.
+	 * @return ?array The [width, height] in pixels, or null for bytes that state none.
+	 */
+	public static function getJpegSize(string $bytes): ?array
+	{
+		return static::GdLibraryClass::jpegSize($bytes);
+	}
+
+	/**
+	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  The library that would
+	 * decode is asked first what size the bytes state ({@see getEncodedSize()}), and a
+	 * picture of more pixels than the {@see getMaxDecodedPixels() ceiling} on ones that
+	 * cost as much to decode ({@see IImageGraphicsLibrary::getDecodedCost()}) is not
+	 * given to it at all.  The library is the one asked because it sizes the picture it
+	 * holds from the header as it reads it, which is not always as PHP does; and bytes
+	 * whose size it cannot tell beforehand, or of a format it is not given, are not
+	 * decoded, since what cannot be asked cannot be refused.
 	 * @param string $bytes The encoded image bytes.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to decode in; null for the default.
 	 * @throws TInvalidDataValueException When the mode name is not a graphics library.
 	 * @throws TIOException When no graphics library is available.
-	 * @throws TIOException When the picture states more pixels than the ceiling.
+	 * @throws TIOException When the picture states more pixels than the ceiling, or has more
+	 *   frames than it allows ImageMagick to be given.
 	 * @return false|\GdImage|\Imagick The decoded image, or false when undecodable or of
 	 *   no size the library can tell before decoding.
 	 */
 	public static function decode(string $bytes, ?string $mode = null): false|\GdImage|\Imagick
 	{
-		$size = @getimagesizefromstring($bytes);
-		if ($size !== false) {
-			self::assertDecodedPixelCount($size[0], $size[1]);
-		}
 		$library = static::getLibrary($mode);
 		$size = $library->getEncodedSize($bytes);
 		if ($size === null) {
 			return false;
 		}
-		self::assertDecodedPixelCount($size[0], $size[1]);
+		[$each, $beside] = $library->getDecodedCost($bytes, $size[0], $size[1]);
+		self::assertDecodedPixelCount($size[0], $size[1], $each, $beside, strlen($bytes));
 		return $library->decode($bytes);
 	}
 

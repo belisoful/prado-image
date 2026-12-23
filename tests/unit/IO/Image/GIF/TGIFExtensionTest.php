@@ -1,5 +1,7 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\GIF\TGIFBlockType;
 use Prado\IO\Image\GIF\TGIFExtension;
 use Prado\IO\Image\TGIF;
@@ -85,5 +87,53 @@ class TGIFExtensionTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], TGIFExtension::truncateSubBlocks($blocks, 0));
 		self::assertSame([], TGIFExtension::truncateSubBlocks($blocks, -3));
 		self::assertSame([], TGIFExtension::truncateSubBlocks([], 4));
+	}
+
+	public function testAnExtensionIsRefusedForWhatItCannotBeWrittenWith()
+	{
+		// A graphic control of fewer than its four bytes was written, and no reader opened
+		// the file; a sub-block that is no string was found out only when it was.
+		$control = new TGIFExtension(TGIFBlockType::GraphicControlLabel, ["\x00\x05", "\x00\x00"]);
+		$comment = TGIFExtension::comment('abc');
+		$refused = [];
+		foreach ([
+			static fn () => new TGIFExtension(TGIFBlockType::GraphicControlLabel),
+			static fn () => new TGIFExtension(TGIFBlockType::GraphicControlLabel, ["\x04"]),
+			static fn () => new TGIFExtension(TGIFBlockType::CommentLabel, [['no string']]),
+			static fn () => $control->setSubBlocks(["\x00\x05", "\x00"]),
+			static fn () => $control->setData("\x00\x05"),
+			static fn () => $comment->setLabel(TGIFBlockType::GraphicControlLabel),
+		] as $index => $call) {
+			try {
+				$call();
+			} catch (TInvalidDataTypeException | TInvalidDataValueException $e) {
+				$refused[$index] = $e->getMessage();
+			}
+		}
+		self::assertSame([
+			'A GIF graphic control extension holds four bytes; 0 were given.',
+			'A GIF graphic control extension holds four bytes; 1 were given.',
+			'A GIF sub-block list holds a array; every entry must be a string of bytes.',
+			'A GIF graphic control extension holds four bytes; 3 were given.',
+			'A GIF graphic control extension holds four bytes; 2 were given.',
+			'A GIF graphic control extension holds four bytes; 3 were given.',
+		], $refused);
+		self::assertSame(["\x00\x05", "\x00\x00"], $control->getSubBlocks());
+		self::assertSame([TGIFBlockType::CommentLabel, 'abc'], [$comment->getLabel(), $comment->getData()]);
+		$comment->setData('abcd');
+		$comment->setLabel(TGIFBlockType::GraphicControlLabel);
+		self::assertSame("\x21\xf9\x04abcd\x00", $comment->toBinary());
+	}
+
+	public function testOnlyAnApplicationOfElevenBytesIsWrittenRaw()
+	{
+		// The raw form is told by the eleven bytes of the identity: under any other name, or
+		// another label, it is read as sub-blocks, and the payload's bytes as their lengths.
+		$long = TGIFExtension::rawApplication(TGIF::XmpIdentity, '<x/>');
+		$long->setSubBlocks([TGIF::XmpIdentity . '!', '<x/>']);
+		self::assertSame("\x21\xff\x0c" . TGIF::XmpIdentity . "!\x04<x/>\x00", $long->toBinary());
+		$other = TGIFExtension::rawApplication(TGIF::XmpIdentity, '<x/>');
+		$other->setLabel(TGIFBlockType::CommentLabel);
+		self::assertSame("\x21\xfe\x0b" . TGIF::XmpIdentity . "\x04<x/>\x00", $other->toBinary());
 	}
 }

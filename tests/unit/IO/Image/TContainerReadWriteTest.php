@@ -28,6 +28,11 @@ use Prado\IO\Image\TGIF;
 use Prado\IO\Image\GIF\TGIFBlockType;
 use Prado\IO\Image\GIF\TGIFExtension;
 use Prado\IO\Image\GIF\TGIFFrame;
+use Prado\IO\Image\Meta\TJFXX;
+use Prado\IO\Image\Meta\TPictureInfo;
+use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
+use Prado\IO\Image\TIFF\TTIFFIfd;
+use Prado\IO\Image\TIFF\TTIFFTag;
 
 /**
  * Every supported container reads AND writes each metadata carrier its format defines: a
@@ -1045,6 +1050,442 @@ class TContainerReadWriteTest extends PHPUnit\Framework\TestCase
 	// ─── GIF ─────────────────────────────────────────────────────────────────
 	//
 
+	/**
+	 * A file of every container, holding every carrier it takes, each naming its author.
+	 * @return array<string, array{0: class-string, 1: string}> By container: its class, and
+	 *   the bytes.
+	 */
+	private function filesOfEveryCarrier(): array
+	{
+		$xmp = $this->xmp();
+		$xmp->setProperty(TXMP::NS_DC, 'creator', 'SECRET-xmp');
+		$iptc = $this->iptc();
+		$iptc[TIPTCTags::ByLine] = 'SECRET-iptc';
+		$carriers = ['EXIF' => $this->exif('SECRET-exif'), 'IPTC' => $iptc, 'XMP' => $xmp];
+		$cases = [
+			'JPEG' => [TJPEG::class, $this->jpeg(), ['EXIF', 'IPTC', 'XMP']],
+			'PNG' => [TPNG::class, $this->png(), ['EXIF', 'IPTC', 'XMP']],
+			'GIF' => [TGIF::class, $this->gif(), ['XMP']],
+			'TIFF' => [TTIFF::class, TTIFF::fromImage($this->gdImage())->toBinary(), ['EXIF', 'IPTC', 'XMP']],
+			'AVI' => [TAVI::class, ContainerFixtures::avi(), ['XMP']],
+			'WAVE' => [TEXIFAudio::class, ContainerFixtures::wave(), ['XMP']],
+			'HEIF' => [TBMFF::class, ContainerFixtures::heif(), ['EXIF', 'XMP']],
+			'movie' => [TBMFF::class, ContainerFixtures::movie(), ['XMP']],
+			'JPEG XL' => [TJXL::class, ContainerFixtures::jxl(), ['EXIF', 'XMP']],
+		];
+		if (function_exists('imagewebp')) {
+			$cases['WebP'] = [TWebP::class, $this->webp(), ['EXIF', 'XMP']];
+		}
+		if (!function_exists('gzcompress')) {
+			unset($cases['PNG']);   // which writes a new carrier deflated
+		}
+		$files = [];
+		foreach ($cases as $name => [$class, $bytes, $takes]) {
+			$file = $class::fromString($bytes);
+			foreach ($takes as $carrier) {
+				$file->{"set$carrier"}($carriers[$carrier]);
+			}
+			$files[$name] = [$class, $file->toBinary()];
+		}
+		return $files;
+	}
+
+	public function testACopyOfAFileIsAFileOfItsOwn()
+	{
+		// A copy shared the carriers and the chunks of the file it was made of: scrubbed, it
+		// took the metadata out of the file its caller had kept to go on with.
+		$seen = [];
+		foreach ($this->filesOfEveryCarrier() as $name => [$class, $bytes]) {
+			$readers = ['whole' => static fn () => $class::fromString($bytes)];
+			if (method_exists($class, 'fromStreamLazy')) {
+				$readers['lazily'] = static fn () => $class::fromStreamLazy(TestIOHelper::dataResource($bytes));
+			}
+			foreach ($readers as $how => $open) {
+				$written = static function (object $file): string {
+					$handle = TestIOHelper::memoryResource();
+					$file instanceof TImageFile ? $file->streamTo($handle) : $file->writeTo($handle);
+					return TestIOHelper::contents($handle);
+				};
+				$alone = $open();
+				$count = $alone->clearPrivateData();
+				$scrubbed = $written($alone);
+
+				$file = $open();
+				$file->getUnreadData();     // whatever a file keeps of what it found is not the copy's
+				$read = $written($file);
+				$copy = clone $file;
+				$results = [$copy->clearPrivateData() === $count, $written($copy) === $scrubbed, $written($file) === $read];
+				// The other way about: what is done to the file is not done to its copy.
+				$copy = clone $file;
+				$file->clearPrivateData();
+				$seen["$name read $how"] = [...$results, $written($file) === $scrubbed, $written($copy) === $read, str_contains($read, 'SECRET'), str_contains($scrubbed, 'SECRET')];
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($seen), [true, true, true, true, true, true, false]), $seen);
+	}
+
+	public function testACarrierOfACopyIsNotTheCarrierOfTheFile()
+	{
+		// What a getter hands out live is changed by its caller, and that reached the file
+		// the copy was made of, or the other way about.
+		$seen = [];
+		foreach ($this->filesOfEveryCarrier() as $name => [$class, $bytes]) {
+			$file = $class::fromString($bytes);
+			$copy = clone $file;
+			$copy->getEXIF()?->setValueByName('Artist', 'Someone else');
+			$iptc = $copy->getIPTC();
+			if ($iptc !== null) {
+				$iptc[TIPTCTags::ByLine] = 'Someone else';
+			}
+			$seen[$name] = [$file->getEXIF()?->getValueByName('Artist') ?? 'SECRET-exif', $file->getIPTC()[TIPTCTags::ByLine] ?? ['SECRET-iptc'], $file->toBinary() === $bytes];
+		}
+		self::assertSame(array_fill_keys(array_keys($seen), ['SECRET-exif', ['SECRET-iptc'], true]), $seen);
+	}
+
+	public function testACopyOfAJpegHoldsItsOwnThumbnailsAndBoxes()
+	{
+		$jpeg = TJPEG::fromString($this->jpeg());
+		$jfxx = new TJFXX();
+		$jfxx->setImage($this->gdImage());
+		$jpeg->setJFXX($jfxx);
+		$meta = new TEXIF();
+		$meta->setSignature(TEXIF::MetaSignature);
+		$jpeg->setMeta($meta);
+		$info = new TPictureInfo();
+		$info->setText("Type=X\r\n");
+		$jpeg->setPictureInfo($info);
+		$jpeg->setJumbfBoxes([new TJUMBFBox('free', 'zeros')]);
+		$copy = clone $jpeg;
+		$shared = [];
+		foreach (['getJFIF', 'getJFXX', 'getMeta', 'getPictureInfo'] as $getter) {
+			$shared[$getter] = $jpeg->$getter() === null ? null : $copy->$getter() === $jpeg->$getter();
+		}
+		$shared['getJumbfBoxes'] = $copy->getJumbfBoxes()[0] === $jpeg->getJumbfBoxes()[0];
+		self::assertSame(array_fill_keys(['getJFIF', 'getJFXX', 'getMeta', 'getPictureInfo', 'getJumbfBoxes'], false), $shared);
+		self::assertSame(bin2hex($jpeg->toBinary()), bin2hex($copy->toBinary()));
+	}
+
+	public function testTheMetadataOfATiffFileIsABlockInAnother()
+	{
+		// The metadata of a TIFF file went into another container as it is: its strips with
+		// it, its other pages, and the word that its XMP and IPTC fields are the file's to
+		// read, so that no scrub of the file they were put in reached them.
+		$xmp = $this->xmp();
+		$xmp->setProperty(TXMP::NS_DC, 'creator', 'SECRET-xmp');
+		$tiff = TTIFF::fromImage($this->gdImage(), TTIFF::CompressionNone);
+		$tiff->setXMP($xmp);
+		$tiff->getEXIF()->setValueByName('Artist', 'SECRET-exif');
+		$second = new TTIFFIfd();
+		$tiff->getEXIF()->getTiff()->addIfd($second);
+		$second->setTagValues(270, TTIFFDataType::Ascii, 'SECRET-page');
+		$tiff = TTIFF::fromString($tiff->toBinary());
+		$before = $tiff->toBinary();
+		$picture = str_repeat("\x0A\x78\xC8", 6);
+
+		$cases = [
+			'JPEG' => TJPEG::fromString($this->jpeg()),
+			'PNG' => TPNG::fromString($this->png()),
+			'HEIF' => TBMFF::fromString(ContainerFixtures::heif()),
+			'JPEG XL' => TJXL::fromString(ContainerFixtures::jxl()),
+		];
+		if (function_exists('imagewebp')) {
+			$cases['WebP'] = TWebP::fromString($this->webp());
+		}
+		$seen = [];
+		foreach ($cases as $name => $file) {
+			$file->setEXIF($tiff->getEXIF());
+			$bytes = $file->toBinary();
+			$copied = [str_contains($bytes, 'SECRET-exif'), str_contains($bytes, 'SECRET-xmp'), str_contains($bytes, 'SECRET-page'), str_contains($bytes, $picture)];
+			$file->clearPrivateData();
+			$again = $file::fromString($file->toBinary());
+			$seen[$name] = [...$copied, str_contains($file->toBinary(), 'SECRET'), $again->getUnreadData(), $again->clearPrivateData()];
+		}
+		self::assertSame(array_fill_keys(array_keys($seen), [true, true, false, false, false, [], 0]), $seen);
+		// The TIFF is as it was, and what is no TIFF file's goes in as the object it is.
+		self::assertSame(bin2hex($before), bin2hex($tiff->toBinary()));
+		$exif = $this->exif();
+		self::assertSame($exif, $exif->toBlock());
+		// So with the block a Photoshop resource holds.
+		$irb = new TPhotoshopIRB();
+		$irb->setEXIF($tiff->getEXIF());
+		self::assertStringNotContainsString($picture, $irb->toBinary());
+		self::assertStringContainsString('SECRET-exif', $irb->toBinary());
+		// A thumbnail set in the metadata goes with it, in a directory of its own.
+		$pages = TTIFF::fromString($before)->getEXIF();
+		$pages->setThumbnail("\xFF\xD8\xFF\xD9");
+		$block = $pages->toBlock();
+		self::assertSame(["\xFF\xD8\xFF\xD9", false], [$block->getThumbnail(), str_contains($block->toBinary(), 'SECRET-page')]);
+	}
+
+	public function testACopySharesNoObjectWithTheFile()
+	{
+		// What a file has worked out of itself is kept in it as objects too -- the packet it
+		// has read, the chunks and boxes it has judged -- and a copy that kept those answered
+		// for the file it was made of.
+		$shared = [];
+		$profile = ICCProfileBuilder::sRgb();
+		$chunk = "Raw profile type icc\0\nicc\n" . sprintf("%8d\n", strlen($profile)) . bin2hex($profile);
+		$chunk = pack('N', strlen($chunk)) . 'tEXt' . $chunk . pack('N', crc32('tEXt' . $chunk));
+		$files = $this->filesOfEveryCarrier() + [
+			'PNG with a raw profile' => [TPNG::class, substr_replace($this->png(), $chunk, 33, 0)],
+			'JPEG XL with a compressed box' => [TJXL::class, ContainerFixtures::jxl(pack('N', 13) . 'brobxml ' . '?')],
+		];
+		foreach ($files as $name => [$class, $bytes]) {
+			$file = $class::fromString($bytes);
+			$file->getUnreadData();
+			$file->hasXMP();
+			if ($file instanceof TAVI) {
+				$file->getCanRearrange();
+			}
+			$copy = clone $file;
+			$shared[$name] = array_values(array_intersect_key(self::objectsOf($file), self::objectsOf($copy)));
+		}
+		self::assertSame(array_fill_keys(array_keys($shared), []), $shared);
+	}
+
+	/**
+	 * Gathers every object an object holds, at any depth, but for the nodes of a document.
+	 * @param object $root
+	 * @return array<int, class-string> The class of each, by its number.
+	 */
+	private static function objectsOf(object $root): array
+	{
+		$found = [];
+		$pending = [$root];
+		while ($pending !== []) {
+			$value = array_pop($pending);
+			if (is_object($value)) {
+				if ($value instanceof \DOMNode || isset($found[spl_object_id($value)])) {
+					continue;
+				}
+				$found[spl_object_id($value)] = $value::class;
+				if ($value instanceof \WeakMap) {
+					foreach ($value as $key => $held) {
+						array_push($pending, $key, $held);
+					}
+					continue;
+				}
+				$value = (array) $value;
+			}
+			array_push($pending, ...array_values(array_filter($value, static fn (mixed $held): bool => is_object($held) || is_array($held))));
+		}
+		return $found;
+	}
+
+	/** A TIFF of one page of pixels and a second directory of the fields given, which may name `picture`. */
+	private function tiffWithSecondPage(array $fields, string $picture): string
+	{
+		return ContainerFixtures::tiff([
+			'page' => ['ifd', [[256, 3, "\2\0"], [257, 3, "\1\0"], [258, 3, "\x08\0"], [259, 3, "\1\0"], [262, 3, "\1\0"], [273, 4, ['@', 'pixels']], [277, 3, "\1\0"], [278, 3, "\1\0"], [279, 4, "\2\0\0\0"], [315, 2, "SECRET-exif\0"]], 'second'],
+			'pixels' => ['raw', "\x7F\x3F"],
+			'second' => ['ifd', $fields],
+			'picture' => ['raw', $picture],
+			'sub' => ['ifd', [[270, 2, "SECRET-page\0"]]],
+		]);
+	}
+
+	public function testTheThumbnailOfATiffFileGoesWithItsMetadata()
+	{
+		// It went with nothing: the second directory was left with the pages, whatever it was.
+		$drawn = TJPEG::fromString($this->jpeg());
+		$drawn->setComment(null);   // GD's own
+		$jpeg = $drawn->toBinary();
+		$comment = substr($jpeg, 0, 2) . "\xFF\xFE" . pack('n', 14) . 'SECRET-inner' . substr($jpeg, 2);
+		$reduced = [254, 4, "\1\0\0\0"];
+		$size = static fn (string $picture): string => pack('V', strlen($picture));
+		$stream = static fn (string $picture, array ...$more): array => [$reduced, [259, 3, "\6\0"], ...$more, [513, 4, ['@', 'picture']], [514, 4, $size($picture)], [700, 1, 'SECRET-page']];
+		$strips = static fn (string $picture, int $compression, array ...$more): array => [...$more, [256, 3, pack('v', strlen($picture))], [257, 3, "\1\0"], [259, 3, pack('v', $compression)], [273, 4, ['@', 'picture']], [279, 4, $size($picture)]];
+		$long = $jpeg . str_repeat("\0", TJPEG::MaxSegmentPayload);
+		$pages = [
+			'a JPEG stream' => [$stream($jpeg, [273, 4, ['@', 'pixels']], [279, 4, "\2\0\0\0"], [330, 4, ['@', 'sub']], [519, 4, ['@', 'picture']]), $jpeg],   // stored in strips as well, with a picture under it and a table of the older JPEG
+			'a JPEG stream marked by the older field' => [[[255, 3, "\2\0"], [513, 4, ['@', 'picture']], [514, 4, $size($jpeg)]], $jpeg],
+			'one with a comment of its own' => [$stream($comment), $comment],
+			'uncompressed strips' => [$strips('eight by', 1, $reduced), 'eight by'],
+			'a page of its own' => [[[513, 4, ['@', 'picture']], [514, 4, $size($jpeg)]], $jpeg],
+			'a page of strips' => [$strips('eight by', 1), 'eight by'],
+			'strips of a compression Exif does not have' => [$strips('eight by', 5, $reduced), 'eight by'],
+			'a stream longer than a segment' => [$stream($long), $long],
+			'strips longer than a segment' => [$strips($long, 1, $reduced), $long],
+			'no picture' => [[$reduced, [270, 2, "SECRET-page\0"]], ''],
+		];
+		$seen = [];
+		foreach ($pages as $name => [$fields, $picture]) {
+			$bytes = $this->tiffWithSecondPage($fields, $picture);
+			foreach ([TTIFF::fromString($bytes), TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes))] as $tiff) {
+				$before = $tiff->getEXIF()->getTiff()->getIfd(1)->getTags();
+				$file = TJPEG::fromString($this->jpeg());
+				$file->setEXIF($tiff->getEXIF());
+				$written = $file->toBinary();
+				$read = TJPEG::fromString($written);
+				$answer = [
+					$read->getEXIF()->getThumbnail() === null ? null : $read->getEXIF()->getThumbnail() === $picture,
+					$picture !== '' && str_contains($written, $picture),
+					count($read->getEXIF()->getTiff()->getIfds()),
+					str_contains($written, 'SECRET-exif') && !str_contains($written, 'SECRET-page'),
+					array_keys($file->getUnreadData()),
+					$before === $tiff->getEXIF()->getTiff()->getIfd(1)->getTags(),
+				];
+				$removed = $file->clearPrivateData(TPrivacyCategory::Thumbnail);
+				$answer[] = [$removed > 0, $picture !== '' && str_contains($file->toBinary(), $picture)];
+				$file->clearPrivateData();
+				$answer[] = TJPEG::fromString($file->toBinary())->clearPrivateData();
+				$seen[$name][] = $answer;
+			}
+		}
+		$carried = [true, true, 2, true, [], true, [true, false], 0];
+		$left = [null, false, 1, true, [], true, [false, false], 0];
+		self::assertSame(array_map(static fn (array $answer): array => [$answer, $answer], [
+			'a JPEG stream' => $carried,
+			'a JPEG stream marked by the older field' => $carried,
+			'one with a comment of its own' => [true, true, 2, true, ['EXIF thumbnail holding metadata'], true, [true, false], 0],
+			'uncompressed strips' => [null, true, 2, true, [], true, [true, false], 0],
+			'a page of its own' => $left,
+			'a page of strips' => $left,
+			'strips of a compression Exif does not have' => $left,
+			'a stream longer than a segment' => $left,
+			'strips longer than a segment' => $left,
+			'no picture' => $left,
+		]), $seen);
+
+		// Read as an Exif block and told by its strips, it has the stream for its thumbnail
+		// whatever the directory says, and it is that that goes.
+		$block = TEXIF::fromTiffString($this->tiffWithSecondPage(...$pages['a page of its own']))->toBlock();
+		self::assertSame([true, false], [$block->getThumbnail() === $jpeg, $block->getIfd0()->hasTag(273)]);
+		$block = TEXIF::fromTiffString($this->tiffWithSecondPage(...$pages['a JPEG stream']))->toBlock();
+		self::assertSame([true, [254, 259]], [$block->getThumbnail() === $jpeg, array_map(static fn (TTIFFTag $tag): int => $tag->getId(), array_values($block->getTiff()->getIfd(1)?->getTags() ?? []))]);
+	}
+
+	public function testAScrubCleansARecordSetThatCannotBeWrittenAsItIs()
+	{
+		// A set is laid out before a JPEG is scrubbed, so that the scrub cleans what is
+		// written.  One read unconverted, with text put beside it that its character set
+		// cannot be shown to hold, cannot be: that refused the scrub, which is what takes
+		// the text that stands in the way.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(1, 90, "\x1B.B") . $dataset(2, 0, "\0\4") . $dataset(2, 80, "SECRET-J\xE1n") . $dataset(2, 90, 'SECRET-Praha');
+		$resource = "Photoshop 3.0\0" . '8BIM' . pack('nnN', TPhotoshopResource::IptcNaa, 0, strlen($block)) . $block . (strlen($block) & 1 ? "\0" : '');
+		$jpeg = $this->jpeg();
+		$given = [
+			'a set of the older form' => [$jpeg, true],
+			'a Photoshop block' => [substr($jpeg, 0, 2) . "\xFF\xED" . pack('n', strlen($resource) + 2) . $resource . substr($jpeg, 2), false],
+		];
+		$seen = [];
+		foreach ($given as $name => [$bytes, $set]) {
+			foreach ([TPrivacyCategory::All, TPrivacyCategory::Description | TPrivacyCategory::Author, TPrivacyCategory::Location] as $types) {
+				$file = TBytewiseJpeg::fromString($bytes);
+				if ($set) {
+					$file->setIPTC(TBytewiseIptc::parse($block));
+				}
+				$file->getIPTC()->add(TIPTCTags::CaptionAbstract, 'SECRET-日本');
+				$removed = $file->clearPrivateData($types) > 0;
+				$text = array_intersect_key($file->getIPTC()?->toArray() ?? [], array_flip([TIPTCTags::ByLine, TIPTCTags::City, TIPTCTags::CaptionAbstract]));
+				try {
+					$written = $file->toBinary();
+					$seen[$name][] = [$removed, array_keys($text), substr_count($written, 'SECRET'), $file->clearPrivateData($types)];
+				} catch (TIOException $e) {
+					// What it still holds cannot be written, and is still there.
+					$seen[$name][] = [$removed, array_keys($text), 'refused', $file->clearPrivateData($types)];
+				}
+			}
+		}
+		$cleaned = [[true, [], 0, 0], [true, [TIPTCTags::City], 1, 0], [true, [TIPTCTags::ByLine, TIPTCTags::CaptionAbstract], 'refused', 0]];
+		self::assertSame(['a set of the older form' => $cleaned, 'a Photoshop block' => $cleaned], $seen);
+	}
+
+	public function testAKodakMetaBlockAndTheBytesNoFieldOwnsAreABlockToo()
+	{
+		$bytes = $this->tiffWithSecondPage([[270, 2, "SECRET-page\0"]], '') . 'SECRET-tail';
+		$tiff = TTIFF::fromString($bytes);
+		self::assertSame(['bytes no field owns'], array_keys($tiff->getEXIF()->getUnreadData()));
+		self::assertSame([], $tiff->getEXIF()->toBlock()->getUnreadData());
+		$meta = $tiff->getEXIF();
+		$meta->setIsMeta(true);
+		$file = TJPEG::fromString($this->jpeg());
+		$file->setMeta($meta);
+		$ids = array_map(static fn (TTIFFTag $tag): int => $tag->getId(), array_values(TJPEG::fromString($file->toBinary())->getMeta()->getIfd0()->getTags()));
+		$file->clearPrivateData();
+		self::assertSame([[315], 0], [$ids, TJPEG::fromString($file->toBinary())->clearPrivateData()]);
+	}
+
+	public function testACopyOfAFileThatHoldsNothingYetHoldsNothing()
+	{
+		$holds = [];
+		foreach ([new TJPEG(), new TAVI(), new TWebP(), new TTIFF()] as $file) {
+			$holds[] = (clone $file)->hasXMP();
+		}
+		self::assertSame([false, false, false, false], $holds);
+	}
+
+	public function testTheBytesOfAFileAreTheFileAsItNowIs()
+	{
+		// They were the bytes a file was read from, whatever had been done to it since: a
+		// caller that scrubbed a file and stored its bytes stored what it had scrubbed.
+		$seen = [];
+		foreach ($this->filesOfEveryCarrier() as $name => [$class, $bytes]) {
+			if (!is_subclass_of($class, TImageFile::class)) {
+				continue;
+			}
+			$file = $class::fromString($bytes);
+			$read = $file->getBytes() === $bytes;
+			$file->clearPrivateData();
+			$now = $file->getBytes();
+			$lazy = $class::fromStreamLazy(TestIOHelper::dataResource($bytes));
+			$seen[$name] = [$read, $now === $file->toBinary(), str_contains($now, 'SECRET'), $lazy->getBytes()];
+		}
+		self::assertSame(array_fill_keys(array_keys($seen), [true, true, false, '']), $seen);
+	}
+
+	public function testARecordSetInAPhotoshopBlockIsCountedOnce()
+	{
+		// The set lies in the block, and a scrub of the file counted it with the block and
+		// then once more as the set the file answers with: the name, and the date and the
+		// number of the envelope the set was given.
+		$counts = [];
+		$files = [TJPEG::fromString($this->jpeg()), TTIFF::fromImage($this->gdImage())];
+		if (function_exists('gzcompress')) {
+			$files[] = TPNG::fromString($this->png());
+		}
+		foreach ($files as $file) {
+			$iptc = $this->iptc();
+			$iptc[TIPTCTags::ByLine] = 'SECRET-iptc';
+			$irb = new TPhotoshopIRB();
+			$irb->setIPTC($iptc);
+			$file->setPhotoshopIRB($irb);
+			$read = $file::fromString($file->toBinary());
+			$counts[$file::class] = [$read->clearPrivateData(TPrivacyCategory::Author), $read->clearPrivateData(TPrivacyCategory::Author), str_contains($read->toBinary(), 'SECRET')];
+		}
+		self::assertSame(array_fill_keys(array_keys($counts), [3, 0, false]), $counts);
+	}
+
+	public function testAScrubPutsNothingIntoARecordSetBuiltFromNothing()
+	{
+		// A set built from nothing is completed when it is written, with the date of today, a
+		// number made of it and the name of this library.  In a JPEG with no Photoshop block
+		// that was after the scrub, and the next one found three things to remove.
+		$files = ['JPEG' => TJPEG::fromString($this->jpeg()), 'TIFF' => TTIFF::fromImage($this->gdImage())];
+		$files['JPEG with a Photoshop block'] = TJPEG::fromString($this->jpeg());
+		$files['JPEG with a Photoshop block']->setPhotoshopIRB(new TPhotoshopIRB());
+		$files['JPEG with a set of the older form'] = TJPEG::fromString($this->jpeg());
+		$files['JPEG with a set of the older form']->setIPTC($this->iptc());
+		$files['JPEG with a set of the older form'] = TJPEG::fromString($files['JPEG with a set of the older form']->toBinary());
+		if (function_exists('gzcompress')) {
+			$files['PNG'] = TPNG::fromString($this->png());
+		}
+		$seen = [];
+		foreach ($files as $name => $file) {
+			$iptc = new TIPTC();
+			$iptc[TIPTCTags::City] = 'SECRET-city';
+			$file->setIPTC($iptc);
+			$types = ~TPrivacyCategory::Description;   // GD writes a comment into a JPEG
+			$first = $file->clearPrivateData($types);
+			$again = $file->clearPrivateData($types);
+			$read = $file::fromString($file->toBinary());
+			$set = $read->getIPTC();
+			$seen[$name] = [$first, $again, $set[TIPTCTags::DateSent] ?? null, $set[TIPTCTags::ServiceIdentifier] ?? null, $set[TIPTCTags::City] ?? null, $read->clearPrivateData($types)];
+		}
+		self::assertSame(array_fill_keys(array_keys($files), [4, 0, TIPTC::ScrubbedDate, TIPTC::ScrubbedServiceIdentifier, null, 0]), $seen);
+	}
+
 	private function gif(): string
 	{
 		ob_start();
@@ -1461,6 +1902,26 @@ class TCountedXmp extends TXMP
 		self::$parsed++;
 		return parent::readDocument($xml, $held);
 	}
+}
+
+/** A record set where nothing converts text: an installation without ext-iconv. */
+class TBytewiseIptc extends TIPTC
+{
+	protected static function convertText(string $text, string $charset, bool $toUtf8): string
+	{
+		return $text;
+	}
+}
+
+class TBytewiseIrb extends TPhotoshopIRB
+{
+	public const IptcClass = TBytewiseIptc::class;
+}
+
+class TBytewiseJpeg extends TJPEG
+{
+	public const IptcClass = TBytewiseIptc::class;
+	public const IrbClass = TBytewiseIrb::class;
 }
 
 class TCountedXmpJpeg extends TJPEG

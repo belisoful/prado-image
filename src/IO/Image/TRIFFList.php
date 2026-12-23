@@ -11,6 +11,7 @@
 namespace Prado\IO\Image;
 
 use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TIOException;
 
 /**
  * TRIFFList class.
@@ -146,12 +147,47 @@ class TRIFFList extends TImageChunk
 	}
 
 	/**
-	 * Sets whether the child sizes are written big-endian.
+	 * Sets whether the child sizes are written big-endian, in this list and in every list
+	 * under it.  The payload was read in the order the list has, so the children are read
+	 * out of it first; set for this list alone, the order it was then read in was not the
+	 * one it was written in, and its chunks were lost.
 	 * @param bool $value Whether the sizes are big-endian.
+	 * @throws TIOException When a list holds more chunks than its ceiling allows.
+	 * @throws TIOException When a list under this one cannot be read into chunks, before
+	 *   anything is changed.
 	 */
 	public function setIsBigEndian(bool $value): void
 	{
-		$this->_bigEndian = $value;
+		foreach (static::findNested([$this]) as $list) {
+			$list->_bigEndian = $value;
+		}
+	}
+
+	/**
+	 * Lists every list among chunks and under them, each read into its children, for a
+	 * change of the byte order of them all.  A `LIST` chunk that is no list to read -- one
+	 * left in its source by a lazy read, or lying deeper than {@see MaxDepth} -- holds sizes
+	 * that cannot be turned round.
+	 * @param array<int, TImageChunk> $chunks The chunks.
+	 * @throws TIOException When a list holds more chunks than its ceiling allows.
+	 * @throws TIOException When a list among them cannot be read into chunks.
+	 * @return array<int, TRIFFList> The lists.
+	 */
+	public static function findNested(array $chunks): array
+	{
+		$lists = [];
+		$pending = [$chunks];
+		for ($next = 0; $next < count($pending); $next++) {
+			foreach ($pending[$next] as $chunk) {
+				if ($chunk instanceof self) {
+					$lists[] = $chunk;
+					$pending[] = $chunk->getChunks();
+				} elseif ($chunk->getType() === TRIFFChunkType::RiffList && $chunk->getHeldSize() > 4) {
+					throw new TIOException('riff_list_order_fixed');
+				}
+			}
+		}
+		return $lists;
 	}
 
 	/**
@@ -161,6 +197,22 @@ class TRIFFList extends TImageChunk
 	public function getDepth(): int
 	{
 		return $this->_depth;
+	}
+
+	/**
+	 * Copies the children with the list, where they have been read, so that a change to
+	 * either leaves the other as it was.  The copy and the lists in it count their parts apart
+	 * from the walk that found this one, going on from what it had counted
+	 * ({@see joinPartCount()}).
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		if ($this->_children !== null) {
+			[$this->_children, $this->_unpadded, $this->_cutShort] = static::RiffClass::copyChunks($this->_children, $this->_unpadded, $this->_cutShort);
+		}
+		$count = null;
+		$this->joinPartCount($count);
 	}
 
 	/**
@@ -182,8 +234,27 @@ class TRIFFList extends TImageChunk
 	}
 
 	/**
+	 * Has the list, and every list read out of it, count its parts with others: those of a
+	 * copy of the container that holds them ({@see TRIFF::__clone()}).
+	 * @param ?int &$count The chunks counted so far, or null for none.  It goes on from the
+	 *   greatest count any of the lists had: one made by the caller has counted only its own.
+	 */
+	public function joinPartCount(?int &$count): void
+	{
+		$count = max((int) $count, $this->_partCount);
+		$bytes = $this->_partBytes;
+		$this->_partCount = &$count;
+		$this->_partBytes = &$bytes;   // no longer that of the walk that found it
+		foreach ($this->_children ?? [] as $child) {
+			if ($child instanceof self) {
+				$child->joinPartCount($count);
+			}
+		}
+	}
+
+	/**
 	 * Returns the child chunks in order, walking the payload on the first call.
-	 * @throws \Prado\Exceptions\TIOException When the walk meets more chunks than its ceiling and length allow.
+	 * @throws TIOException When the walk meets more chunks than its ceiling and length allow.
 	 * @return array<int, TImageChunk> The child chunks.
 	 */
 	public function getChunks(): array
@@ -192,10 +263,12 @@ class TRIFFList extends TImageChunk
 			$payload = parent::getData();
 			$this->_listType = substr($payload, 0, 4);
 			$this->_partBytes ??= strlen($payload);
-			[$this->_children, $this->_remainder, $this->_cutShort] = static::RiffClass::parseChunks($payload, 4, strlen($payload), $this->getOffset(), $this->_depth + 1, $this->_bigEndian, [], $this->_partCount, $this->_partBytes, $this->_partLength);
+			[$this->_children, $this->_remainder, $this->_cutShort] = static::RiffClass::parseChunks($payload, 4, strlen($payload), $this->getOffset(), $this->_depth + 1, $this->_bigEndian, [], $this->_partCount, $this->_partBytes, $this->_partLength, parent::getSize() <= strlen($payload));
 			$this->_unpadded = static::RiffClass::findUnpadded($this->_children, $this->getOffset() + strlen($payload));
 			// The children hold the bytes now, and the payload is recomposed from them.
+			$pad = $this->getPad();
 			parent::setData('');
+			$this->setPad($pad);
 		}
 		return $this->_children;
 	}
@@ -329,19 +402,33 @@ class TRIFFList extends TImageChunk
 			return [parent::getData()];
 		}
 		$parts = [$this->_listType];
-		$last = end($this->_children);
-		foreach ($this->_children as $chunk) {
-			$held = $chunk->getHeldSize();
-			$parts[] = $chunk->getType() . TRIFF::packSize(static::RiffClass::statedLength($chunk, $held, $this->_children, $this->_cutShort), $this->_bigEndian);
+		[$stated, $pads] = $this->layChildren();
+		foreach ($this->_children as $i => $chunk) {
+			$parts[] = $chunk->getType() . TRIFF::packSize($stated[$i], $this->_bigEndian);
 			foreach ($chunk instanceof self ? $chunk->toParts() : [$chunk->getData()] as $part) {
 				$parts[] = $part;
 			}
-			// Padded to an even length, but for the last child where the list was read
-			// ending on it unpadded: a list that was only read is written as it was.
-			$parts[] = str_repeat("\0", $chunk === $last && $chunk === $this->_unpadded ? 0 : $held & 1);
+			// Padded to an even length, but for a child that was read with no byte after
+			// it: a list that was only read is written as it was.
+			$parts[] = $pads[$i];
 		}
 		$parts[] = $this->_remainder;
 		return $parts;
+	}
+
+	/**
+	 * Works out the size each child's header states and what pads each
+	 * ({@see TRIFF::padsOf()}).  Each child is measured once, since a list measures
+	 * its own: twice at each depth would be two to the power of it.
+	 * @return array{0: array<int, int>, 1: array<int, string>, 2: array<int, int>} The sizes
+	 *   stated, the byte that pads each or '', and the length each has, by the child's place.
+	 */
+	private function layChildren(): array
+	{
+		$children = $this->getChunks();
+		$held = array_map(static fn (TImageChunk $chunk): int => $chunk->getHeldSize(), $children);
+		$stated = array_map(fn (TImageChunk $chunk, int $length): int => static::RiffClass::statedLength($chunk, $length, $children, $this->_cutShort), $children, $held);
+		return [$stated, static::RiffClass::padsOf($children, $held, $stated, $this->_unpadded, $this->_remainder, $this->_remainder !== '', $this->_bigEndian), $held];
 	}
 
 	/**
@@ -355,13 +442,8 @@ class TRIFFList extends TImageChunk
 		if ($this->_children === null) {
 			return parent::getHeldSize();
 		}
-		$length = strlen($this->_listType) + strlen($this->_remainder);
-		$last = end($this->_children);
-		foreach ($this->_children as $chunk) {
-			$held = $chunk->getHeldSize();
-			$length += 8 + $held + ($chunk === $last && $chunk === $this->_unpadded ? 0 : $held & 1);
-		}
-		return $length;
+		[, $pads, $held] = $this->layChildren();
+		return strlen($this->_listType) + strlen($this->_remainder) + 8 * count($held) + array_sum($held) + strlen(implode('', $pads));
 	}
 
 	/**
@@ -381,11 +463,13 @@ class TRIFFList extends TImageChunk
 	 */
 	public function setData(string $value): void
 	{
+		$pad = strlen($value) === $this->getHeldSize() ? $this->getPad() : null;
 		$this->_children = null;
 		$this->_remainder = '';
 		$this->_unpadded = null;
 		$this->_cutShort = null;
 		$this->_listType = substr($value, 0, 4);
 		parent::setData($value);
+		$this->setPad($pad);
 	}
 }

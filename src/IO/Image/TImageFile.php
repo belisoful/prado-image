@@ -173,11 +173,41 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * @var int The bytes of a memory budget that allow one pixel of a picture a graphics
-	 *   library decodes.  GD holds a picture at 4.1 bytes a pixel, measured -- in memory
+	 *   library decodes.  GD holds a picture at 4.0 bytes a pixel, measured -- in memory
 	 *   that PHP's limit does not count where GD is the system's own, so nothing but this
-	 *   stands between the dimensions a file states and that much of the machine.
+	 *   stands between the dimensions a file states and that much of the machine.  This is
+	 *   the picture as it is handed back; what decoding takes beside it is held to
+	 *   {@see DecodingBudgetShare}.
 	 */
 	public const BudgetBytesPerDecodedPixel = 4;
+
+	/**
+	 * @var float The memory budgets that decoding a picture may take as a whole: the
+	 *   picture, which is within one ({@see BudgetBytesPerDecodedPixel}), and what is held
+	 *   beside it only while the graphics library runs, as a PNG in full color is read
+	 *   whole before it is made a picture
+	 *   ({@see IImageGraphicsLibrary::getDecodedCost()}).  Measured with PHP's bundled GD,
+	 *   the encoded bytes held twice and noise among them, the largest picture of every
+	 *   form, and those of common sizes in the longest file each may have, are decoded
+	 *   under limits of 64M, 128M and 256M.  With every class loaded they peaked at
+	 *   60, 123 and 238 MiB.  Held to one budget, an RGB PNG of 12 megapixels was refused at
+	 *   128M, and held to one and a half, one with alpha.
+	 */
+	public const DecodingBudgetShare = 1.71;
+
+	/**
+	 * @var int The bytes counted for one byte of an encoded picture while it is decoded
+	 *   ({@see getDecodingBudget()}): two for the copies held, and one more for what memory
+	 *   taken in chunks of 2 MiB is rounded to, since with every class loaded little of the
+	 *   {@see BudgetReserve reserve} is left.  Counted at two, a PNG in full color at the
+	 *   ceiling whose encoded bytes were as long as a file may be was a fatal error under
+	 *   limits of 64M, 128M and 256M.  A caller that keeps the bytes it gave to
+	 *   {@see fromString()} holds a third copy while {@see getImage()} decodes, which is
+	 *   not counted here: with every class loaded, that can still be a fatal error for a
+	 *   picture near the ceiling in a file near the {@see getMaxFileSize() longest} there
+	 *   may be.
+	 */
+	public const DecodingBytesPerEncodedByte = 3;
 
 	/**
 	 * @var int The bytes of a memory budget that pay for one byte of a file read whole.
@@ -199,26 +229,27 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	public const DefaultBudgetShare = 0.5;
 
 	/**
-	 * What a share of the memory limit is taken of: the limit less this much, which is
-	 * what PHP, the autoloader, the framework and the classes of this library hold before
-	 * a file is read and while one is.  Measured without opcache on PHP 8.2 and 8.5, the
-	 * classes loaded: 1.4 MiB once the autoloader is in, 5.1 to 5.2 MiB through the read,
-	 * scrub and write of a JPEG, 7.6 to 7.9 MiB of a TIFF, 9.1 to 9.5 MiB of a file of
-	 * each of the nine containers in one process, and 11.7 to 12.1 MiB with every source
-	 * file loaded -- each some 1 MiB over the sibling library, whose reserve is 9 MiB, for
-	 * the framework the classes stand on, and a call costs some 0.6 MiB more again as the
-	 * framework's own classes load during it.  The ratios have no term for it, so under a
-	 * small limit a file at its ceiling otherwise ran out of memory for want of the room
-	 * the framework and the library stand in: with every source file loaded, a reserve of
-	 * 10 MiB left a TIFF of 0.6 MB, within every ceiling, a fatal error at 16 MiB on PHP
-	 * 8.4 and 8.5, and one of 11 MiB at 17 MiB -- PHP takes memory in chunks of 2 MiB, so
-	 * an odd limit holds what the even one under it does while the budget is a share of
-	 * more.  This is the least that left none at 16, 17, 19 and 21 MiB on PHP 8.2, 8.4 and
-	 * 8.5; under 16 MiB, every class loaded is past the limit with nothing read.  Opcache
-	 * keeps the classes in shared memory, where they cost some 0.7 to 1.9 MiB of the
-	 * limit, so there this leaves room to spare.
+	 * What a share of the memory limit is taken of: the limit less this much, which is what
+	 * PHP, the autoloader, the framework and the classes of this library hold before a file
+	 * is read and while one is.  Measured without opcache on PHP 8.2, 8.4 and 8.5: 1.5 MiB
+	 * once the autoloader is in, 5.9 to 6.1 MiB after the read, scrub and write of a JPEG,
+	 * 9.7 to 10.1 MiB after a TIFF, 11.4 to 11.9 MiB after a file of each of the nine
+	 * containers in one process, and 14.2 to 14.8 MiB with every source file loaded -- the
+	 * last some 1 MiB over the sibling library, whose reserve is 11 MiB, for the framework
+	 * the classes stand on.  The ratios have no term for it, so under a small limit a file
+	 * at its ceiling otherwise ran out of memory for want of the room the framework and the
+	 * library stand in: with every source file loaded, a reserve of 14 MiB left a TIFF the
+	 * ceilings allowed a fatal error at 19 MiB on PHP 8.4 and 8.5 -- PHP takes memory in
+	 * chunks of 2 MiB, so an odd limit holds what the even one under it does while the
+	 * budget is a share of more.  This is the least whole number of MiB that left none at
+	 * any limit measured from 18 to 32 MiB.  At 16 and 17 MiB the classes alone leave no
+	 * room for one: with every source file loaded such a TIFF is still a fatal error there,
+	 * as it was with every reserve measured, up to this one; with the classes loaded as
+	 * they are needed there was none from 16 to 19 MiB either.  Opcache keeps the classes
+	 * in shared memory: every source file loaded then holds 2.2 to 2.4 MiB of the limit, so
+	 * there this leaves room to spare.
 	 */
-	public const BudgetReserve = 0xC00000;
+	public const BudgetReserve = 0xF00000;
 
 	/** @var ?int The part ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxParts = null;
@@ -267,11 +298,12 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	private static array $_heldInPass = [];
 
 	/**
-	 * @var array{0: ?string, 1: ?TXMP} The XMP packet last read ({@see readXmp()}): what
+	 * @var array{0: ?string, 1: ?TXMP, 2: ?array<int, null|bool|int>} The XMP packet last read ({@see readXmp()}): what
 	 *   tells its text apart -- the length and a digest, not the text, which would hold
-	 *   the packet once more -- and what it read as, null for text that is no packet.
+	 *   the packet once more -- and what it read as, null for text that is no packet; and
+	 *   the ceilings it was read within, since one that did not read may under others.
 	 */
-	private array $_packet = [null, null];
+	private array $_packet = [null, null, null];
 
 	/**
 	 * Returns the part ceiling: how many structural parts data may hold before its length
@@ -406,6 +438,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * hold and the stated size does, the size is the answer.  A source of which neither
 	 * holds is refused: where it does end could only be found by reading through it,
 	 * which is what the reader of a whole file does and is there for.
+	 *
+	 * Every lazy read comes here with the source it goes on to leave bytes in, so the file
+	 * that is on is {@see TSourceReader::noteSource() noted} here too.
 	 * @param StreamInterface $stream The source.
 	 * @throws TIOException When the source neither seeks to its end nor states a size, or
 	 *   does not end at either place.
@@ -413,6 +448,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public static function sourceEnd(StreamInterface $stream): int
 	{
+		TSourceReader::noteSource($stream);
 		$refusal = null;
 		try {
 			$stream->seek(0, SEEK_END);
@@ -475,7 +511,8 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * - the {@see TImageGraphics::getMaxPixels() pixel ceiling} one pixel for every
 	 *   {@see BudgetBytesPerPixel}, and the
 	 *   {@see TImageGraphics::getMaxDecodedPixels() ceiling on a picture a graphics library
-	 *   decodes} one for every {@see BudgetBytesPerDecodedPixel}.
+	 *   decodes} one for every {@see BudgetBytesPerDecodedPixel}, where decoding it takes
+	 *   no more than {@see getDecodingBudget() what it may}.
 	 *
 	 * Until one is {@see setMemoryBudget() set} the budget is {@see DefaultBudgetShare half}
 	 * of what PHP's `memory_limit` leaves after the {@see BudgetReserve reserve}, read each
@@ -546,6 +583,29 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
+	 * Returns the memory that decoding one picture may take as a whole, the encoded bytes
+	 * not among it: {@see DecodingBudgetShare} budgets, and no more than is left beside
+	 * the encoded bytes ({@see DecodingBytesPerEncodedByte}), which are held twice while a
+	 * picture is decoded -- by the file they were read into, and as they are handed to the
+	 * library.  Together they have two budgets, which is the memory limit less its
+	 * {@see BudgetReserve reserve} where the budget is the default half of that; under a
+	 * budget set to more than half they have what the limit leaves, or the budget where
+	 * that is more.
+	 * @param int $encoded The length of the encoded bytes. Default none.
+	 * @return ?int The memory in bytes, or null when there is no {@see getMemoryBudget() budget}.
+	 */
+	public static function getDecodingBudget(int $encoded = 0): ?int
+	{
+		$budget = self::getMemoryBudget();
+		if ($budget === null) {
+			return null;
+		}
+		$limit = self::memoryLimit();
+		$room = $limit === null ? 2 * $budget : min(2 * $budget, max($budget, $limit - self::BudgetReserve));
+		return (int) max(0, min(PHP_INT_MAX >> 1, self::DecodingBudgetShare * $budget, $room - self::DecodingBytesPerEncodedByte * $encoded));
+	}
+
+	/**
 	 * Reads a budget written as text.
 	 * @param string $text A share (`'25%'`) or a size (`'256M'`).
 	 * @return null|float|int The share as a fraction, the size in bytes, or null when the
@@ -553,7 +613,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	private static function parseBudget(string $text): null|float|int
 	{
-		if (preg_match('/^\s*(\d+(?:\.\d+)?)\s*%\s*$/', $text, $match) === 1) {
+		if (preg_match('/^[\x09-\x0D\x20]*(\d+(?:\.\d+)?)[\x09-\x0D\x20]*%[\x09-\x0D\x20]*$/', $text, $match) === 1) {
 			return (float) $match[1] / 100;
 		}
 		return self::parseSize($text);
@@ -568,7 +628,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	private static function parseSize(string $text): ?int
 	{
-		if (preg_match('/^\s*(\d+)\s*([KMG]?)\s*$/i', $text, $match) !== 1) {
+		if (preg_match('/^[\x09-\x0D\x20]*(\d+)[\x09-\x0D\x20]*([KMG]?)[\x09-\x0D\x20]*$/i', $text, $match) !== 1) {
 			return null;
 		}
 		$unit = 1 << ['' => 0, 'K' => 10, 'M' => 20, 'G' => 30][strtoupper($match[2])];
@@ -735,6 +795,12 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * its definition gives it ({@see TJPEG::definedLength()}; a JFIF header's fourteen bytes
 	 * and its thumbnail, `Adobe_CM`'s ten) is found as well, under
 	 * {@see TPrivacyCategory::UnknownBlock}, and is cut where the segment then states its new length.
+	 * Two kinds of segment that hold something go whole under the same flag, as in the file
+	 * itself: a header that ends before what it states ({@see TJPEG::endsEarly()}), all of
+	 * which was the header's by its definition, and one under a marker no picture is made
+	 * of ({@see TJPEG::isPictureMarker()}; the two of JPEG-LS are a picture's where every
+	 * frame is one of it).  A text in either stayed with nothing said of it.  No reader
+	 * tried showed a preview with a frame header cut short, so none waits on one.
 	 * The walk takes a step for each segment and ends at the first scan, or at what is no
 	 * segment: what follows the end of the picture is no concern of it, and a camera's
 	 * zeros after a thumbnail stay.  Nothing is kept for a segment: what is found is
@@ -789,8 +855,8 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 	/**
 	 * Removes from a preview what {@see findPreviewMetadata()} finds in it: a segment
-	 * whole, and a tail with the segment then stating its new length.  It is made again
-	 * as one string, with the bytes before it as they were.
+	 * whole, and a tail with the segment then stating its new length.  It is made again as
+	 * one string, with the bytes before it as they were.
 	 * @param string $jpeg The bytes the preview lies in.
 	 * @param int $types The {@see TPrivacyCategory} flags asked for.
 	 * @param int $from Where in them the preview begins.
@@ -826,6 +892,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 		$parts = [];
 		$readable = true;
 		$jfif = false;
+		$lossless = null;   // whether the preview is JPEG-LS, asked where a marker of it is met
 		$written = '';
 		$done = 0;
 		$length = strlen($jpeg);
@@ -842,6 +909,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			$payload = substr($jpeg, $at + 4, $size - 2);
 			$defined = null;
 			$goes = false;
+			$whole = false;
 			if ($marker === 0xE0 && str_starts_with($payload, "JFIF\0")) {
 				// Fourteen bytes, then the thumbnail of the width and height the last two
 				// state.  A second is a copy no reader reads, and one too short to state them
@@ -863,7 +931,13 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 				$goes = !static::JpegClass::isPictureSegment($marker, $payload);
 				$defined = $goes ? null : static::JpegClass::definedLength($marker, $payload);
 			} else {
-				$defined = static::JpegClass::definedLength($marker, $payload);
+				$defined = $marker === 0xDC ? 2 : static::JpegClass::definedLength($marker, $payload);   // a number of lines
+				$short = $size - 2 < (int) $defined;
+				$whole = match (true) {
+					$marker === 0xF7, $marker === 0xF8 => !($lossless ??= self::isJpegLsPreview($jpeg, $from)) || $short,
+					$defined === null => !static::JpegClass::isPictureMarker($marker, $size - 2),
+					default => $short && static::JpegClass::endsEarly($marker, $size - 2, $payload),
+				} && trim($payload, "\0") !== '';
 			}
 			$tail = $defined !== null && $defined < $size - 2 ? $size - 2 - $defined : 0;
 			if ($goes && ($types & TPrivacyCategory::UnreadCarrier)) {
@@ -874,12 +948,14 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 					$written .= substr($jpeg, $done, $at - $done);
 					$done = $at + 2 + $size;
 				}
-			} elseif ($tail > 0 && ($types & TPrivacyCategory::UnknownBlock)) {
-				$found[TPrivacyCategory::UnknownBlock] = [($found[TPrivacyCategory::UnknownBlock][0] ?? 0) + 1, ($found[TPrivacyCategory::UnknownBlock][1] ?? 0) + $tail];
+			} elseif (($tail > 0 || $whole) && ($types & TPrivacyCategory::UnknownBlock)) {
+				$found[TPrivacyCategory::UnknownBlock] = [($found[TPrivacyCategory::UnknownBlock][0] ?? 0) + 1, ($found[TPrivacyCategory::UnknownBlock][1] ?? 0) + ($whole ? 2 + $size : $tail)];
 				if ($profileGoes !== null) {
-					$written .= substr($jpeg, $done, $at + 2 - $done);
-					$written .= pack('n', $defined + 2);
-					$written .= substr($payload, 0, (int) $defined);
+					$written .= substr($jpeg, $done, $at - $done);
+					if (!$whole) {
+						$written .= substr($jpeg, $at, 2) . pack('n', $defined + 2);
+						$written .= substr($payload, 0, (int) $defined);
+					}
 					$done = $at + 2 + $size;
 				}
 			}
@@ -897,6 +973,31 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			$written .= substr($jpeg, $done);   // onto the string made, which is not copied again
 		}
 		return [$found, (bool) $profileGoes, $written];
+	}
+
+	/**
+	 * Tells whether a preview is coded in JPEG-LS, as {@see TJPEG::getIsJpegLs()} tells it
+	 * of a file: every frame header before its first scan is one of JPEG-LS.
+	 * @param string $jpeg The bytes the preview lies in.
+	 * @param int $from Where in them the preview begins.
+	 * @return bool Whether it is.
+	 */
+	private static function isJpegLsPreview(string $jpeg, int $from): bool
+	{
+		$lossless = false;
+		$length = strlen($jpeg);
+		for ($at = $from + 2; $at + 4 <= $length && $jpeg[$at] === "\xFF";) {
+			$marker = ord($jpeg[$at + 1]);
+			if ($marker >= 0xD0 && $marker <= 0xDA) {
+				break;
+			}
+			if (static::JpegClass::isStartOfFrameMarker($marker)) {
+				return false;
+			}
+			$lossless = $lossless || $marker === 0xF7;
+			$at += $marker === 0xFF ? 1 : 2 + max(2, unpack('n', $jpeg, $at + 2)[1]);   // fill before a marker, or a segment
+		}
+		return $lossless;
 	}
 
 	/**
@@ -966,7 +1067,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 		}
 		if (isset($found[TPrivacyCategory::UnknownBlock])) {
 			[$count, $bytes] = $found[TPrivacyCategory::UnknownBlock];
-			$described["$name holding bytes past the end of a segment"] = [TPrivacyCategory::UnknownBlock, sprintf('%d segment%s, %d bytes: what a segment of %s holds past the length its definition gives it, where no reader looks', $count, $count === 1 ? '' : 's', $bytes, $what)];
+			$described["$name holding bytes past the end of a segment"] = [TPrivacyCategory::UnknownBlock, sprintf('%d segment%s, %d bytes: what a segment of %s holds past the length its definition gives it, where no reader looks, or a segment that is no picture\'s or ends before what it states', $count, $count === 1 ? '' : 's', $bytes, $what)];
 		}
 		return $described;
 	}
@@ -1173,6 +1274,33 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	protected function setICCProfileDirect(?string $value): void
 	{
 		$this->_iccProfile = $value;
+	}
+
+	/**
+	 * Makes a copy of a file a file of its own: what it holds that can be changed -- each
+	 * carrier, chunk and box -- is copied with it, by this class and by the container that
+	 * holds it, so that a change to either leaves the other as it was.  Shared, a copy that
+	 * was scrubbed took the metadata out of the file it was copied from.  Bytes are not held
+	 * twice, PHP copying a string only once one of the two is changed, and a source that a
+	 * lazy read left data in is not copied: both read from it.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_iptc = $this->_iptc === null ? null : clone $this->_iptc;
+		$this->_packet = [null, null, null];
+	}
+
+	/**
+	 * Tells whether the IPTC record set {@see getIPTC()} answers with lies in the Photoshop
+	 * block and in no place of its own, so that what a scrub takes out of the block it has
+	 * taken out of the set.
+	 * @return bool Whether it does; false for a container that reads the set out of the block
+	 *   each time it is asked, which finds it clean.
+	 */
+	protected function isIptcInBlock(): bool
+	{
+		return false;
 	}
 
 	/**
@@ -1431,7 +1559,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public function setXMP(?TXMP $xmp): void
 	{
-		$this->_packet = [null, null];   // the packet read before is let go before the new text is made
+		$this->_packet = [null, null, null];   // the packet read before is let go before the new text is made
 		$this->setXmpText($xmp?->toPacketText());
 	}
 
@@ -1439,7 +1567,9 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 * Reads the XMP packet the file holds, parsing its text only where it is not the text
 	 * read last: a report and a scrub, and every carrier and format check between them,
 	 * read the packet once.  The text is asked for each time, so whatever changes it -- a
-	 * setter, a scrub, a carrier written over it -- is read anew.  What this answers is
+	 * setter, a scrub, a carrier written over it -- is read anew, and so is a text that did
+	 * not read once the ceilings it was refused within are others ({@see TXMP::getCeilings()}).
+	 * What this answers is
 	 * the packet kept for that and is never handed to a caller ({@see getXMP()} gives a
 	 * copy): it is only read.
 	 * @return ?TXMP The packet, or null when absent or unparsable.
@@ -1451,9 +1581,10 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			return null;
 		}
 		$key = strlen($text) . ':' . hash('xxh128', $text, true);
-		if ($this->_packet[0] !== $key) {
-			$this->_packet = [null, null];
-			$this->_packet = [$key, static::XmpClass::parse($text, $this->getHeldSize()) ?: null];
+		$ceilings = static::XmpClass::getCeilings($this->getHeldSize());
+		if ($this->_packet[0] !== $key || ($this->_packet[1] === null && $this->_packet[2] !== $ceilings)) {
+			$this->_packet = [null, null, null];
+			$this->_packet = [$key, static::XmpClass::parse($text, $this->getHeldSize()) ?: null, $ceilings];
 		}
 		return $this->_packet[1];
 	}
@@ -1525,12 +1656,17 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	}
 
 	/**
-	 * Returns the raw image bytes.
-	 * @return string The image bytes.
+	 * Returns the bytes of the file as it now is: those it would be written as
+	 * ({@see toBinary()}).  For a file nothing was changed in those are the ones it was read
+	 * from: a format is written back as it was read, and so is a TIFF file returned here,
+	 * though a write lays one out afresh ({@see TTIFF::setWriteAsRead()}).  A file that was read lazily is not read
+	 * whole for this: while it has data in its source, nothing is returned for it.
+	 * @throws TIOException When the file cannot be written as it now is.
+	 * @return string The bytes; an empty string for a file that has data in its source.
 	 */
 	public function getBytes(): string
 	{
-		return $this->getBytesDirect();
+		return $this->getDeferredSize() > 0 ? '' : $this->toBinary();
 	}
 
 	//
@@ -1709,6 +1845,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 
 			// The carriers most containers share, reached through their own accessors so a
 			// container's overrides (PNG's 8BIM text chunk, WebP's RIFF chunk) are honored.
+			$counted = $this->isIptcInBlock();   // asked before the block is cleaned
 			foreach (['EXIF', 'Meta', 'XMP', 'PhotoshopIRB'] as $carrier) {
 				$getter = 'get' . $carrier;
 				$setter = 'set' . $carrier;
@@ -1737,13 +1874,14 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 				}
 			}
 
-			// The IPTC record set, which every container answers (some through the IRB).
+			// The IPTC record set, which every container answers (some through the IRB).  One
+			// that lies in the block was cleaned and counted with it.
 			$iptc = $this->getIPTC();
 			if ($iptc !== null) {
 				$count = $iptc->clearPrivateData($types);
 				if ($count > 0) {
 					$this->setIPTC($iptc);
-					$removed += $count;
+					$removed += $counted ? 0 : $count;
 				}
 			}
 

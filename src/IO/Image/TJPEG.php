@@ -21,7 +21,6 @@ use Prado\IO\Image\Meta\JUMBF\TJUMBFBox;
 use Prado\IO\Image\Meta\TPictureInfo;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TIFF\TTIFFDataType;
-use Prado\IO\Stream\TBinaryStream;
 use Prado\IO\TStream;
 use Prado\Prado;
 use Psr\Http\Message\StreamInterface;
@@ -355,8 +354,14 @@ class TJPEG extends TImageFile
 	/** @var string The name a report gives what a segment holds past the end of its definition. */
 	protected const UnreadTails = 'bytes past the end of a segment';
 
+	/** @var string The name a report gives the headers that end before what they state and that the picture is read without. */
+	protected const UnreadHeaders = 'headers cut short';
+
 	/** @var string The name a report gives the tables no part of the picture is decoded with. */
 	protected const UnreadTables = 'tables the picture does not use';
+
+	/** @var string What a report says of a header that {@see findShortHeaders()} says goes. */
+	private const ShortHeader = 'a header that ends before the components or the number it states, which no decoder of the picture needs';
 
 	/** @var string The name a report gives the bytes of a Multi-Picture index that no field of it owns. */
 	protected const UnreadIndexBytes = 'Multi-Picture index: bytes no field owns';
@@ -453,7 +458,7 @@ class TJPEG extends TImageFile
 	 */
 	private array $_scan = [];
 
-	/** @var ?array{end: int, ended: bool, length: int, parts: array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>} What a walk of the scan found, until the scan changes. */
+	/** @var ?array{end: int, ended: bool, cut: ?int, length: int, parts: array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>} What a walk of the scan found, until the scan changes. */
 	private ?array $_scanInfo = null;
 
 	/** @var int[] Where each run of the scan begins in it, and after them where the scan ends. */
@@ -470,6 +475,9 @@ class TJPEG extends TImageFile
 
 	/** @var bool Whether the scan has yet to be asked for the dimensions the segments before it did not give. */
 	private bool $_dimensionsPending = false;
+
+	/** @var int The {@see TPrivacyCategory} flags a scrub or a report is at work with, by which it is told what goes with what. */
+	private int $_types = TPrivacyCategory::All;
 
 	/**
 	 * @var ?int How far the scan begins after the header of the Multi-Picture index, or
@@ -502,6 +510,22 @@ class TJPEG extends TImageFile
 
 	/** @var TJUMBFBox[] The parsed JUMBF boxes (APP11). */
 	private array $_jumbfBoxes = [];
+
+	/**
+	 * Copies the carriers the file holds as objects with the file.  The bytes it was read
+	 * from are never changed and are shared, as the segments that lie in them are.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_irb = $this->_irb === null ? null : clone $this->_irb;
+		$this->_jfif = $this->_jfif === null ? null : clone $this->_jfif;
+		$this->_jfxx = $this->_jfxx === null ? null : clone $this->_jfxx;
+		$this->_exif = $this->_exif === null ? null : clone $this->_exif;
+		$this->_meta = $this->_meta === null ? null : clone $this->_meta;
+		$this->_pictureInfo = $this->_pictureInfo === null ? null : clone $this->_pictureInfo;
+		$this->_jumbfBoxes = array_map(static fn (TJUMBFBox $box): TJUMBFBox => clone $box, $this->_jumbfBoxes);
+	}
 
 	/**
 	 * Indicates whether the bytes begin with the JPEG start-of-image marker.
@@ -984,6 +1008,8 @@ class TJPEG extends TImageFile
 	 * counts it.
 	 * A block under the signature of a Kodak Meta block is refused: written in the APP1
 	 * segment under that signature, nothing read it back.
+	 * The file holds the object it is given, but for the metadata of a TIFF file, of which
+	 * it holds a copy that is a block, without the TIFF's picture ({@see TEXIF::toBlock()}).
 	 * @param ?TEXIF $exif The EXIF, or null to drop it.
 	 * @throws TInvalidDataValueException When the block is a Meta block ({@see TEXIF::getIsMeta()}).
 	 * @throws TIOException When the block is longer than a segment holds; the block
@@ -993,6 +1019,7 @@ class TJPEG extends TImageFile
 	{
 		if ($exif !== null) {
 			self::assertBlockSignature('exif', $exif);
+			$exif = $exif->toBlock();
 			$this->assertBlockFits('exif', $exif);
 		}
 		$this->_exif = $exif;
@@ -1021,6 +1048,7 @@ class TJPEG extends TImageFile
 	{
 		if ($meta !== null) {
 			self::assertBlockSignature('meta', $meta);
+			$meta = $meta->toBlock();
 			$this->assertBlockFits('meta', $meta);
 		}
 		$this->_meta = $meta;
@@ -1535,7 +1563,7 @@ class TJPEG extends TImageFile
 	 * counted, as long as the file let it be.
 	 * @throws TIOException When the segments and stray runs between the
 	 *   scans, with the segments before them, are more than the part ceiling allows.
-	 * @return array{end: int, ended: bool, length: int, parts: array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>}
+	 * @return array{end: int, ended: bool, cut: ?int, length: int, parts: array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>}
 	 *   The offset just past the first top-level EOI, or the length of the scan when it
 	 *   has none, and whether it has one; that length; each segment before the end by its
 	 *   marker, where it begins and its whole length, how many fill bytes stand before its
@@ -1564,11 +1592,15 @@ class TJPEG extends TImageFile
 		if ($state['end'] === null && in_array($state['state'], ['marker', 'marker-ff', 'length'], true) && $length > $state['region']) {
 			$state['parts'][] = [-1, $state['region'], $length - $state['region'], 0, false];   // bytes after the last segment of an image that does not end
 		}
+		$cut = $state['state'] === 'skip' ? $state['at'] : null;
+		if ($cut !== null && $state['marker'] === self::SOS) {
+			$state['scans'][$cut] = $state['prefix'];   // a scan header the file ends inside: what there is of it says what it states
+		}
 		$parts = [];
 		foreach ($state['parts'] as [$marker, $at, $size, $fill, $coded]) {
 			$parts[] = [$marker, $at, min($size, $length - $at), $fill, $coded];
 		}
-		return $this->_scanInfo = ['end' => $state['end'] ?? $length, 'ended' => $state['end'] !== null, 'length' => $length, 'parts' => $parts, 'frames' => $state['frames'], 'scans' => $state['scans']];
+		return $this->_scanInfo = ['end' => $state['end'] ?? $length, 'ended' => $state['end'] !== null, 'cut' => $cut, 'length' => $length, 'parts' => $parts, 'frames' => $state['frames'], 'scans' => $state['scans']];
 	}
 
 	/**
@@ -1702,7 +1734,7 @@ class TJPEG extends TImageFile
 						self::assertPartCount(++$s['count'], $s['held'], $s['source']);
 						$s['parts'][] = [$s['marker'], $s['at'], 2 + $length, $s['fill'], $s['coded']];
 						$s['skip'] = $length - 2;
-						$frame = self::isStartOfFrameMarker($s['marker']) || $s['marker'] === self::DHP || $s['marker'] === self::DNL;
+						$frame = self::isStartOfFrameMarker($s['marker']) || in_array($s['marker'], [self::SOF55, self::DHP, self::DNL], true);
 						// Of a frame, what states its size and how many components it has; of a
 						// scan, which tables it selects.
 						$s['want'] = min($s['skip'], $frame ? 6 : ($s['marker'] === self::SOS ? self::ScanHeaderLength : 0));
@@ -1729,7 +1761,7 @@ class TJPEG extends TImageFile
 	 */
 	private static function endScanSegment(array &$s, int $position): void
 	{
-		if ($s['marker'] === self::SOS) {
+		if ($s['marker'] === self::SOS || $s['marker'] === self::SOF55) {
 			$s['scans'][$s['at']] = $s['prefix'];
 		} elseif (self::isStartOfFrameMarker($s['marker']) || $s['marker'] === self::DHP || $s['marker'] === self::DNL) {
 			$s['frames'][] = [$s['marker'], $s['prefix']];
@@ -1940,8 +1972,14 @@ class TJPEG extends TImageFile
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
-		$removed = $this->clearMultiPictureImages($types);
-		return $removed + parent::clearPrivateData($types);
+		$held = $this->_types;
+		$this->_types = $types;
+		try {
+			$removed = $this->clearMultiPictureImages($types);
+			return $removed + parent::clearPrivateData($types);
+		} finally {
+			$this->_types = $held;
+		}
 	}
 
 	/**
@@ -2035,18 +2073,19 @@ class TJPEG extends TImageFile
 		};
 		$read = $this->findReadCopies();
 		$dead = $this->findDeadTables();
+		$short = $this->findShortHeaders();
 		foreach ($this->getSegmentsDirect() as $place => $segment) {
 			if ($this->isMultiPictureIndex($segment) && ($pictures === null || $place === $pictures['segment'])) {
 				$indexes += $pictures === null ? 1 : 0;   // the one that is read is cleaned field by field
 				continue;
 			}
-			foreach ($this->segmentFindings($segment, isset($read[$place]), $dead[0][$place] ?? null) as $finding) {
+			foreach ($this->segmentFindings($segment, isset($read[$place]), $dead[0][$place] ?? null, isset($short[0][$place])) as $finding) {
 				$tally($finding);
 			}
 		}
 		$heads = $this->scanInfo()['scans'];
 		foreach ($this->scanInfo()['parts'] as [$marker, $at, $size]) {
-			$finding = $this->scanPartFinding($marker, $size, $heads[$at] ?? '');
+			$finding = $this->scanPartFinding($marker, $size, $heads[$at] ?? '', isset($short[1][$at]));
 			if ($finding !== null) {
 				$tally($finding);
 			}
@@ -2061,7 +2100,10 @@ class TJPEG extends TImageFile
 				fn () => $this->removeTrailingData(),
 			];
 		}
-		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
+		// The short headers go first, by what then stands around them: a comment gone ahead
+		// of them made coded data of the stray bytes behind it, which is what they are judged by.
+		foreach (array_intersect_key([self::UnreadHeaders => true], $kinds) + $kinds as $name => $kind) {
+			[$category, $what, $count, $bytes] = $kinds[$name];
 			$found[$name] = [$category, self::describeUnread($count, $name === self::UnreadGaps ? 'run' : 'segment', $bytes, $what), fn () => $this->removeUnread($name)];
 		}
 		// A JFXX thumbnail in JPEG is a JPEG like any other: it stays, without them.
@@ -2094,11 +2136,12 @@ class TJPEG extends TImageFile
 	 * @param array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}} $segment The segment.
 	 * @param bool $read Whether the segment is a {@see findReadCopies() further copy that is read}.
 	 * @param ?array{0: array<int, int>, 1: int, 2: int} $dead What {@see findDeadTables()} found in it.
+	 * @param bool $short Whether it is a header that {@see findShortHeaders()} says goes.
 	 * @return array<int, array{0: string, 1: int, 2: string, 3: int, 4: ?string}> For each:
 	 *   the name of its kind, the {@see TPrivacyCategory::Unread} flag, what it is, how many
 	 *   bytes, and the payload the segment has without it -- null when the segment goes whole.
 	 */
-	protected function segmentFindings(array $segment, bool $read, ?array $dead): array
+	protected function segmentFindings(array $segment, bool $read, ?array $dead, bool $short = false): array
 	{
 		if ($segment['kind'] === 'gap') {
 			return [[self::UnreadGaps, TPrivacyCategory::UnknownBlock, 'bytes that are no segment, and markers that take none, which a reader skips', strlen($segment['payload']), null]];
@@ -2130,6 +2173,9 @@ class TJPEG extends TImageFile
 		if ($kind !== null) {
 			return [[$kind[0], $kind[1], $kind[2], strlen($payload), null]];
 		}
+		if ($short) {
+			return [[self::UnreadHeaders, TPrivacyCategory::UnknownBlock, self::ShortHeader, strlen($payload), null]];
+		}
 		$findings = [];
 		$left = $dead === null ? null : self::withoutTables($payload, $dead);
 		if ($dead !== null) {
@@ -2157,11 +2203,12 @@ class TJPEG extends TImageFile
 	 * @param int $size The whole length of the segment or the run.
 	 * @param string $head The leading bytes of a scan header, a frame header or a DHP
 	 *   segment, as the walk kept them; '' for any other.
+	 * @param bool $short Whether it is a header that {@see findShortHeaders()} says goes.
 	 * @return ?array{0: string, 1: int, 2: string, 3: int, 4: int} The name of its kind, the
 	 *   {@see TPrivacyCategory::Unread} flag, what it is, how many bytes of it, and how many
 	 *   bytes of the segment stay; null for a segment of the picture.
 	 */
-	protected function scanPartFinding(int $marker, int $size, string $head = ''): ?array
+	protected function scanPartFinding(int $marker, int $size, string $head = '', bool $short = false): ?array
 	{
 		if ($marker === -1) {
 			return [self::UnreadGaps, TPrivacyCategory::UnknownBlock, 'bytes that are no segment, and markers that take none, which a reader skips', $size, 0];
@@ -2172,10 +2219,13 @@ class TJPEG extends TImageFile
 		if (!static::isPictureMarker($marker, max(0, $size - 4)) && !$this->isJpegLsMarker($marker)) {
 			return ['segments under a reserved marker', TPrivacyCategory::UnknownBlock, 'a marker the standard defines no segment for, where no decoder looks', $size, 0];
 		}
+		if ($short) {
+			return [self::UnreadHeaders, TPrivacyCategory::UnknownBlock, self::ShortHeader, $size, 0];
+		}
 		$defined = match (true) {
 			$marker === self::DNL => 2,
 			$marker === self::SOS => 4 + 2 * ord($head[0] ?? "\0"),
-			$marker === self::DHP, self::isStartOfFrameMarker($marker) => strlen($head) > 5 ? 6 + 3 * ord($head[5]) : null,
+			$marker === self::DHP, $marker === self::SOF55, self::isStartOfFrameMarker($marker) => strlen($head) > 5 ? 6 + 3 * ord($head[5]) : null,
 			default => null,
 		};
 		if ($defined !== null && $size - 4 > $defined) {
@@ -2216,13 +2266,14 @@ class TJPEG extends TImageFile
 	{
 		$read = $this->findReadCopies();
 		$dead = $name === self::UnreadTables ? $this->findDeadTables() : [[], []];
+		$short = $name === self::UnreadHeaders ? $this->findShortHeaders() : [[], []];
 		$pictures = $this->findMultiPictureImages();
 		$segments = $this->getSegmentsDirect();
 		$drop = [];
 		$fresh = [];
 		foreach ($segments as $place => $segment) {
 			$read[$place] ??= $pictures !== null && $place === $pictures['segment'];   // the index that is read is no unread segment
-			foreach ($this->segmentFindings($segment, $read[$place], $dead[0][$place] ?? null) as [$kind, , , , $left]) {
+			foreach ($this->segmentFindings($segment, $read[$place], $dead[0][$place] ?? null, isset($short[0][$place])) as [$kind, , , , $left]) {
 				if ($kind !== $name) {
 					continue;
 				}
@@ -2239,7 +2290,7 @@ class TJPEG extends TImageFile
 		$runs = [];
 		$info = $this->scanInfo();
 		foreach ($info['parts'] as $number => [$marker, $at, $size]) {
-			$finding = $this->scanPartFinding($marker, $size, $info['scans'][$at] ?? '');
+			$finding = $this->scanPartFinding($marker, $size, $info['scans'][$at] ?? '', isset($short[1][$at]));
 			if ($finding !== null && $finding[0] === $name) {
 				if ($finding[4] > 0) {
 					$runs[] = [$at + 2, 2, pack('n', $finding[4] - 2)];   // the length the segment has without it
@@ -2263,6 +2314,186 @@ class TJPEG extends TImageFile
 		}
 		$this->_fresh += $fresh;
 		$this->setSegmentsDirect(self::withoutSegments($segments, $drop));
+	}
+
+	/**
+	 * Tells whether a segment ends before what its definition gives it: a frame header or
+	 * a DHP segment and a scan header before the components they state, a restart interval
+	 * and a number of lines before their two bytes.
+	 * @param int $marker The marker byte.
+	 * @param int $length The length of its payload.
+	 * @param string $head The leading bytes of the payload, the count of components among them.
+	 * @return bool Whether it does; not of a segment of any other kind.
+	 */
+	protected static function endsEarly(int $marker, int $length, string $head): bool
+	{
+		return $length < match (true) {
+			$marker === self::SOS => 4 + 2 * ord($head[0] ?? "\0"),
+			$marker === self::DRI, $marker === self::DNL => 2,
+			$marker === self::DHP, $marker === self::SOF55, self::isStartOfFrameMarker($marker) => 6 + 3 * ord($head[5] ?? "\0"),
+			default => 0,
+		};
+	}
+
+	/**
+	 * Finds the headers that end before what they state ({@see endsEarly()}) and hold
+	 * something.  Every byte of one was the header's by what it stated, and a text in it
+	 * stayed through every scrub with nothing said of it.
+	 *
+	 * One the picture is read without goes: a DHP segment, a restart interval and a number
+	 * of lines, a frame header where a whole one stands ahead of the first scan, and a
+	 * scan header no coded data follows.  One that the picture hangs on stays, and is
+	 * reported as not measured: the frame header of a file with no whole one, and the
+	 * header of a scan, since a decoder that stops there has shown the scans before it,
+	 * and shows something else once the data of that scan has no header.  The scan header
+	 * the scan begins with goes only where another is what follows it once the same scrub
+	 * is done ({@see scanBeginsAnew()}), since a file read again has its scan begin with
+	 * the first there is.
+	 *
+	 * A frame header or a DHP segment that follows coded data stays as well, and is
+	 * reported the same way, and so is one the file ends inside, whole or not.  Damage to
+	 * the coded data makes such a marker of it, and ImageIO goes on decoding what lies
+	 * behind the marker.  One follows the coded data where nothing stands between the two
+	 * but what goes with the same scrub and other headers of the kind that stay; the data
+	 * of a scan begins right after its header.
+	 *
+	 * What goes with the same scrub is told by the categories asked for: a comment between
+	 * two scans stays through a scrub of unknown blocks alone, and so does what is judged
+	 * by it.  These headers go before anything else in the scan does
+	 * ({@see findUnreadData()}), so what a report says of them is what is done.
+	 * @throws TIOException When the scan holds more parts than the part ceiling allows.
+	 * @return array{0: array<int, true>, 1: array<int, true>, 2: array{0: int, 1: int}} Those
+	 *   that go, before the scan by their place and in it by where each begins; and how
+	 *   many stay, and the bytes they hold.
+	 */
+	protected function findShortHeaders(): array
+	{
+		$gone = [[], []];
+		$kept = [0, 0];
+		$frames = [];
+		$whole = false;
+		foreach ($this->getSegmentsDirect() as $place => $segment) {
+			if ($segment['kind'] !== 'raw') {
+				continue;
+			}
+			$length = strlen($segment['payload']);
+			$frame = $this->isFrameHeader($segment['marker']);
+			if (!$frame && $segment['marker'] === self::SOF55) {
+				continue;   // no frame of this file, which goes whole as the reserved marker it is
+			}
+			if (!self::endsEarly($segment['marker'], $length, $segment['payload'])) {
+				$whole = $whole || $frame;
+			} elseif (strspn($segment['payload'], "\0") < $length) {
+				if ($frame) {
+					$frames[$place] = $length;
+				} else {
+					$gone[0][$place] = true;
+				}
+			}
+		}
+		if ($whole) {
+			$gone[0] += array_fill_keys(array_keys($frames), true);
+		} else {
+			$kept = [count($frames), array_sum($frames)];
+		}
+		$info = $this->scanInfo();
+		$goes = [];       // what goes whole with the same scrub, these headers aside
+		$coded = false;   // whether the part follows coded data, by what will stand between them
+		$empty = false;   // whether the part before is a short scan header with nothing after it
+		foreach ($info['parts'] as $number => [$marker, $at, $size, , $follows]) {
+			$coded = $coded || ($follows && !$empty);
+			$empty = false;
+			$head = $info['scans'][$at] ?? '';
+			$finding = $this->scanPartFinding($marker, $size, $head);
+			if ($finding !== null && $finding[4] === 0) {
+				if ($this->_types & $finding[1]) {
+					$goes[$at] = true;
+				} else {
+					$coded = false;
+				}
+				continue;
+			}
+			$length = max(0, $size - 4);
+			$frame = $marker === self::DHP || $this->isFrameHeader($marker);
+			$cut = $frame && $at === $info['cut'];
+			if (!$cut && !self::endsEarly($marker, $length, $head)) {
+				$coded = false;   // the walk says of what comes after a scan header that it follows coded data
+				continue;
+			}
+			if (strspn($this->readScan($at + 4, $length), "\0") === $length) {
+				$coded = $coded && $frame;   // it holds nothing, and stays
+			} elseif ($frame ? $cut || $coded || ($marker !== self::DHP && !$whole) : $marker === self::SOS && self::headsScan($info, $number)) {
+				$kept = [$kept[0] + 1, $kept[1] + $length];
+			} else {
+				$gone[1][$at] = true;
+				$empty = $marker === self::SOS;
+			}
+		}
+		// What the scan begins with stays, unless a scan header is what then follows.
+		[, $at, $size] = $info['parts'][0] ?? [0, 0, 0];
+		if (isset($gone[1][$at]) && !$this->scanBeginsAnew($gone, $goes)) {
+			unset($gone[1][$at]);
+			$kept = [$kept[0] + 1, $kept[1] + $size - 4];
+		}
+		return [...$gone, $kept];
+	}
+
+	/**
+	 * Tells whether the scan begins with a scan header once a scrub has taken the one it
+	 * begins with, which ends before what it states, and everything else that goes.  What
+	 * stands between the two is judged as it is with that header gone: a table there that
+	 * nothing uses goes, and left out of this it was seen by the next scrub only, which
+	 * then found the header to remove as well.
+	 * @param array{0: array<int, true>, 1: array<int, true>} $gone The headers that go, the first of the scan among them ({@see findShortHeaders()}).
+	 * @param array<int, true> $goes What else of the scan goes whole, by where it begins; the table segments are asked for here.
+	 * @throws TIOException When the scan holds more parts than the part ceiling allows.
+	 * @return bool Whether it does.
+	 */
+	private function scanBeginsAnew(array $gone, array $goes): bool
+	{
+		$dead = null;
+		foreach ($this->scanInfo()['parts'] as [$marker, $at, $size]) {
+			if (isset($gone[1][$at]) || isset($goes[$at])) {
+				continue;
+			}
+			if (!in_array($marker, [self::DQT, self::DHT, self::DAC, self::DRI], true)) {
+				return $marker === self::SOS;
+			}
+			$dead ??= $this->findDeadTables($gone)[1];
+			$payload = $this->readScan($at + 4, max(0, $size - 4));
+			$left = isset($dead[$at]) ? (string) self::withoutTables($payload, $dead[$at]) : $payload;
+			// It goes whole where its tables were all it held, or what it holds is no table.
+			if ($left === '' ? !isset($dead[$at]) : static::definedLength($marker, $left) !== 0) {
+				return false;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Tells whether a segment under a marker is a frame header of this file: that of
+	 * JPEG-LS is one only where every frame is ({@see getIsJpegLs()}).
+	 * @param int $marker The marker byte.
+	 * @return bool Whether it is.
+	 */
+	private function isFrameHeader(int $marker): bool
+	{
+		return self::isStartOfFrameMarker($marker) || ($marker === self::SOF55 && $this->getIsJpegLs());
+	}
+
+	/**
+	 * Tells whether the picture hangs on a scan header: whether coded data follows it.
+	 * @param array{end: int, ended: bool, parts: array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}>} $info What the walk of the scan found ({@see scanInfo()}).
+	 * @param int $number Which of its parts is the header.
+	 * @return bool Whether it does.
+	 */
+	private static function headsScan(array $info, int $number): bool
+	{
+		[, $at, $size] = $info['parts'][$number];
+		$next = $info['parts'][$number + 1] ?? null;
+		// Where the fill before the next marker begins, or the marker that ends the image.
+		$follows = $next !== null ? $next[1] - $next[3] : ($info['ended'] ? $info['end'] - 2 : null);
+		return $follows !== $at + $size;
 	}
 
 	/**
@@ -2542,9 +2773,81 @@ class TJPEG extends TImageFile
 			$marker === self::APP11 => self::xtBoxLength($payload),
 			$marker === self::DRI => 2,
 			$marker === self::DQT, $marker === self::DHT, $marker === self::DAC => self::tablesLength($marker, $payload),
-			$marker === self::DHP, self::isStartOfFrameMarker($marker) => 6 + 3 * ord($payload[5] ?? "\0"),
+			$marker === self::DHP, $marker === self::SOF55, self::isStartOfFrameMarker($marker) => 6 + 3 * ord($payload[5] ?? "\0"),
 			default => null,
 		};
+	}
+
+	/**
+	 * Tells how much of a segment a decoder of the picture reads, for a stream that is not
+	 * a file of its own and is judged by the same rules: a strip or a tile of a TIFF file,
+	 * and the tables its strips share.  It is none of a segment under a marker the picture
+	 * is not made of ({@see isPictureMarker()}, {@see isPictureSegment()}) or of a table
+	 * segment that holds nothing like a table, and of any other what its definition gives
+	 * it ({@see definedLength()}), a scan header being four bytes and two for each of its
+	 * components and the number of lines two.  Whether the picture uses a table is not
+	 * asked, since a strip and the tables it shares are each only part of a stream.
+	 *
+	 * Of a segment that ends before what its definition gives it nothing tells what it
+	 * holds: a header that states more than is there, a restart interval of one byte, and
+	 * a table segment that ends inside a table, the first in it or one after others.  A
+	 * decoder may take what there is of such a table -- ImageIO does of a quantization
+	 * table in a TIFF file, and shows the picture, which was blank without it.  One that
+	 * ends in zeros where a table would begin holds nothing there, and is read to its end.
+	 * @param int $marker The marker byte.
+	 * @param string $payload The segment payload.
+	 * @return ?int The leading bytes of the payload that are read, or null for a segment
+	 *   that ends before what its definition gives it.
+	 */
+	public static function pictureLength(int $marker, string $payload): ?int
+	{
+		$length = strlen($payload);
+		if ($marker === self::COM || (!static::isPictureMarker($marker, $length) && !static::isPictureSegment($marker, $payload))) {
+			return 0;
+		}
+		$defined = match ($marker) {
+			self::DNL => 2,
+			self::SOS => 4 + 2 * ord($payload[0] ?? "\0"),
+			default => static::definedLength($marker, $payload) ?? $length,
+		};
+		if ($defined < $length && in_array($marker, [self::DQT, self::DHT, self::DAC], true)) {
+			if (strspn($payload, "\0", $defined) === $length - $defined) {
+				return $length;
+			}
+			return ord($payload[$defined]) >> 4 > 1 ? $defined : null;   // what begins as a table does is one cut short
+		}
+		return $defined > $length && $marker !== self::APP11 ? null : min($length, $defined);   // a box of JPEG XT may go on in the next segment
+	}
+
+	/**
+	 * Goes through the segments of a stream of JPEG tables, as the JPEGTables field of a
+	 * TIFF file holds one for its strips: table segments and restart intervals, with the
+	 * application segments, comments and numbers of lines among them, which decoders step
+	 * over, to the first segment of any other kind -- a frame and a scan end the tables --
+	 * or one that is not all there.  The fill before a marker is stepped over.
+	 * @param string $tables The stream.
+	 * @return \Generator<int, array{0: int, 1: string}> The marker of each segment and its
+	 *   payload; none of bytes that do not begin a JPEG stream.
+	 */
+	public static function tableSegments(string $tables): \Generator
+	{
+		$length = str_starts_with($tables, "\xFF\xD8") ? strlen($tables) : 0;
+		$size = 0;
+		for ($at = 2; $at + 4 <= $length && $tables[$at] === "\xFF"; $at += 2 + $size) {
+			$marker = ord($tables[$at + 1]);
+			if ($marker === self::MARKER_PREFIX) {
+				$size = -1;   // fill: the next byte is the marker
+				continue;
+			}
+			$size = unpack('n', $tables, $at + 2)[1];
+			if ($size < 2 || $at + 2 + $size > $length) {
+				return;
+			}
+			if (!in_array($marker, [self::DQT, self::DHT, self::DAC, self::DRI, self::DNL, self::COM], true) && ($marker < self::APP0 || $marker > self::APP15)) {
+				return;
+			}
+			yield [$marker, substr($tables, $at + 4, $size - 2)];
+		}
 	}
 
 	/**
@@ -2686,6 +2989,8 @@ class TJPEG extends TImageFile
 	 * the scans are read one at a time, and none is held.  A record of every table was a
 	 * list no ceiling had counted: a file of nothing but two-byte tables ran a report and
 	 * every scrub out of memory at a hundred times its length.
+	 * @param ?array{0: array<int, true>, 1: array<int, true>} $short The short headers to
+	 *   judge as gone, or null for those that go ({@see findShortHeaders()}).
 	 * @throws TIOException When the scan holds more parts than the part ceiling allows.
 	 * @return array{0: array<int, array{0: array<int, int>, 1: int, 2: int}>, 1: array<int, array{0: array<int, int>, 1: int, 2: int}>}
 	 *   For each segment that holds such a table: the runs of its payload that stay of its
@@ -2694,9 +2999,9 @@ class TJPEG extends TImageFile
 	 *   without them).  The segments before the scan by their place, and those between the
 	 *   scans by where each begins in the scan.
 	 */
-	protected function findDeadTables(): array
+	protected function findDeadTables(?array $short = null): array
 	{
-		$picture = $this->tablePicture();
+		$picture = $this->tablePicture($short ?? $this->findShortHeaders());
 		if ($picture === null) {
 			return [[], []];
 		}
@@ -2739,7 +3044,10 @@ class TJPEG extends TImageFile
 	 * Gathers what {@see findDeadTables()} goes through, where the file says which tables
 	 * its picture uses: a file of one frame before its scan and none after it, neither
 	 * hierarchical nor lossless.  Kept apart from the walk so that neither function holds
-	 * more ways through it than a branch run can count.
+	 * more ways through it than a branch run can count.  A header that goes with the same
+	 * scrub is judged as gone: a file it made one of two frames was judged by the next
+	 * scrub, which found more to remove.
+	 * @param array{0: array<int, true>, 1: array<int, true>} $short The headers that go ({@see findShortHeaders()}).
 	 * @throws TIOException When the scan holds more parts than the part ceiling allows.
 	 * @return ?array{0: array<int, array{0: int, 1: int, 2: ?int, 3: ?int}|string>, 1: int, 2: bool, 3: array<int, array<int, true>>, 4: bool}
 	 *   What a decoder meets, in order -- a table segment as its marker, the length of its
@@ -2748,12 +3056,12 @@ class TJPEG extends TImageFile
 	 *   picture is progressive, the quantization tables each component names, by the
 	 *   component, and whether the image reaches its end; or null where nothing is judged.
 	 */
-	private function tablePicture(): ?array
+	private function tablePicture(array $short): ?array
 	{
 		$frames = [];
 		$steps = [];
 		foreach ($this->getSegmentsDirect() as $place => $segment) {
-			$marker = $segment['kind'] === 'raw' ? $segment['marker'] : null;
+			$marker = $segment['kind'] === 'raw' && !isset($short[0][$place]) ? $segment['marker'] : null;
 			if ($marker === self::DHP || in_array($marker, [self::SOF3, self::SOF7, self::SOF11, self::SOF15], true)) {
 				return null;
 			}
@@ -2767,10 +3075,13 @@ class TJPEG extends TImageFile
 			return null;
 		}
 		$info = $this->scanInfo();
-		if (array_diff(array_column($info['frames'], 0), [self::DNL]) !== []) {
-			return null;   // a frame after the first scan: a picture of its own, with scans of its own
-		}
 		foreach ($info['parts'] as [$marker, $at, $size]) {
+			if (isset($short[1][$at])) {
+				continue;
+			}
+			if ($marker === self::DHP || self::isStartOfFrameMarker($marker)) {
+				return null;   // a frame after the first scan: a picture of its own, with scans of its own
+			}
 			if ($marker === self::SOS) {
 				$steps[] = $info['scans'][$at] ?? '';
 			} elseif (in_array($marker, [self::DQT, self::DHT, self::DAC, self::DRI], true)) {
@@ -2998,7 +3309,7 @@ class TJPEG extends TImageFile
 		if (!$stream->isSeekable()) {
 			throw new TIOException('imagefile_stream_not_seekable', 'a JPEG');
 		}
-		$binary = new TBinaryStream($stream);
+		$binary = new TSourceReader($stream);
 		$total = self::sourceEnd($binary);
 		$binary->seek(0);
 		$this->_read = $binary->readBytes(min($total, static::HeadBlockSize));
@@ -3783,6 +4094,48 @@ class TJPEG extends TImageFile
 	}
 
 	/**
+	 * Writes the file's record set into its Photoshop block, where it has one, which is where
+	 * the two are written -- but a resource that did not read as a set stays where it is:
+	 * there being no set to write is then no reason to remove it.
+	 */
+	private function syncIptc(): void
+	{
+		$irb = $this->getPhotoshopIRB();
+		$iptc = $this->getIptcDirect();
+		if ($irb !== null && ($iptc !== null || !$irb->getHasUnreadIptc())) {
+			$irb->setIPTC($iptc);
+		}
+	}
+
+	/**
+	 * Tells whether the record set lies in the Photoshop block, which then holds it as it now
+	 * is: wherever the file has a block.  A set that has none to be written into is laid out
+	 * once here, as the block lays out its own: that completes a set built from nothing, so
+	 * a scrub finds the date, the number and the sender a write gives one.  Left to the
+	 * write, they were put into the file after it had been cleaned.
+	 *
+	 * A set that cannot be written as it is -- text read unconverted, and text put beside
+	 * it that its character set cannot be shown to hold -- is one that was read, which a
+	 * write completes with nothing.  It is left to be cleaned, and can be written once what
+	 * stood in the way is gone: refused here, it kept the whole file from being cleaned.
+	 * What the block holds is then the set as it was read, cleaned and counted by itself.
+	 * @return bool Whether it does.
+	 */
+	protected function isIptcInBlock(): bool
+	{
+		try {
+			$this->syncIptc();
+			if ($this->getPhotoshopIRB() !== null) {
+				return true;
+			}
+			$this->getIptcDirect()?->toBinary(null, false);
+		} catch (TIOException) {
+			// Written, or refused, by the write.
+		}
+		return false;
+	}
+
+	/**
 	 * Gathers what the file is written from, in order: a place in the bytes that were
 	 * read for whatever is as it was read, the bytes of whatever is not, and the runs of
 	 * the scan.  Both writers write these, so what one writes the other does.
@@ -3797,13 +4150,7 @@ class TJPEG extends TImageFile
 	 */
 	protected function composeParts(): array
 	{
-		$irb = $this->getPhotoshopIRB();
-		$iptc = $this->getIptcDirect();
-		// The file's record set goes into the block -- and a resource that did not read as
-		// one stays where it is: there being no set to write is then no reason to remove it.
-		if ($irb !== null && ($iptc !== null || !$irb->getHasUnreadIptc())) {
-			$irb->setIPTC($iptc);
-		}
+		$this->syncIptc();
 		$pieces = [$this->_read === '' ? $this->markerBytes(self::SOI) : [0, 2], $this->composeInjectedHead()];
 		$emitted = [];
 		$asRead = [];
@@ -4742,28 +5089,45 @@ class TJPEG extends TImageFile
 	 * one entry no unread flag removes.  The record of a file's making has a category of
 	 * its own, {@see TPrivacyCategory::ContentCredentials}, so that a caller can scrub
 	 * everything else and keep it; the report is how that caller knows it is there.
+	 *
+	 * The headers of the picture that end before what they state, and those in the scan
+	 * that the file ends inside, are reported as not measured where a picture may be shown
+	 * with them ({@see findShortHeaders()}): a scrub of the kinds the report is asked for
+	 * leaves them.  One of other kinds may not, since which stay hangs on what stands
+	 * beside them: a comment between two scan headers stays through a scrub of unknown
+	 * blocks alone, and the first of the two with it.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name.
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
-		return $this->holdInPass(function () use ($types): array {
-			$unread = parent::getUnreadData($types);
-			$boxes = $this->getJumbfBoxes();
-			if (($types & TPrivacyCategory::UnreadCarrier) && $boxes !== []) {
-				$bytes = 0;
-				foreach ($boxes as $box) {
-					$bytes += array_sum(array_map(strlen(...), $box->toParts()));
+		$held = $this->_types;
+		$this->_types = $types;
+		try {
+			return $this->holdInPass(function () use ($types): array {
+				$unread = parent::getUnreadData($types);
+				[$short, $held] = ($types & TPrivacyCategory::UnknownBlock) ? $this->findShortHeaders()[2] : [0, 0];
+				if ($short > 0) {
+					$unread['image data not measured'] = self::describeUnread($short, 'header', $held, 'a frame header with no whole one ahead of the scan, or the header of a scan, that states more components than it holds, or a frame header in the scan that follows coded data or that the file ends inside: kept, with whatever it holds');
 				}
-				$unread['JUMBF boxes'] = self::describeUnread(count($boxes), 'box', $bytes, 'a record of how the file was made and whatever it embeds, which no category reaches into: removed whole, and with TPrivacyCategory::ContentCredentials alone');
-			}
-			foreach ($this->findMultiPictureImages()['images'] ?? [] as $image => [$start, $length]) {
-				foreach ($this->readMultiPictureImage($start, $length)->getUnreadData($types) as $name => $what) {
-					$unread[sprintf('image %d: %s', $image + 1, $name)] = $what;
+				$boxes = $this->getJumbfBoxes();
+				if (($types & TPrivacyCategory::UnreadCarrier) && $boxes !== []) {
+					$bytes = 0;
+					foreach ($boxes as $box) {
+						$bytes += array_sum(array_map(strlen(...), $box->toParts()));
+					}
+					$unread['JUMBF boxes'] = self::describeUnread(count($boxes), 'box', $bytes, 'a record of how the file was made and whatever it embeds, which no category reaches into: removed whole, and with TPrivacyCategory::ContentCredentials alone');
 				}
-			}
-			return $unread;
-		});
+				foreach ($this->findMultiPictureImages()['images'] ?? [] as $image => [$start, $length]) {
+					foreach ($this->readMultiPictureImage($start, $length)->getUnreadData($types) as $name => $what) {
+						$unread[sprintf('image %d: %s', $image + 1, $name)] = $what;
+					}
+				}
+				return $unread;
+			});
+		} finally {
+			$this->_types = $held;
+		}
 	}
 
 	/**

@@ -306,6 +306,125 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		self::assertCount(1, $reread->getExtensions(TGIFBlockType::ApplicationLabel));
 	}
 
+	public function testTheLoopCountIsTheOneDecodersShow()
+	{
+		$netscape = TGIF::NetscapeIdentity;
+		$count = static fn (int $loops): string => "\x01" . pack('v', $loops);
+		$buffer = "\x02\x00\x10\x00\x00";
+		$files = [
+			// The count in a sub-block of its own, after a buffer size or a block cut short.
+			'after a buffer size' => $this->application($netscape, $buffer, $count(3)),
+			'after a count cut short' => $this->application($netscape, "\x01\x05", $count(3)),
+			'in a longer block' => $this->application($netscape, $count(3) . 'more'),
+			// ImageMagick and ImageIO show the last of several and read ANIMEXTS1.0 not at all.
+			'of two' => $this->application($netscape, $count(9)) . $this->application($netscape, $count(3)),
+			'of two, the first with a buffer size' => $this->application($netscape, $count(3), $buffer) . $this->application($netscape, $count(3)),
+			'the last with no count' => $this->application($netscape, $count(3)) . $this->application($netscape, $buffer),
+			'ahead of the other name' => $this->application($netscape, $count(3)) . $this->application('ANIMEXTS1.0', $count(9)),
+			'by the other name' => $this->application($netscape, $buffer) . $this->application('ANIMEXTS1.0', $count(3)),
+			'by the other name alone' => $this->application('ANIMEXTS1.0', $buffer, $count(3)),
+			'by the other name, beside one of nothing' => $this->application($netscape, 'more') . $this->application('ANIMEXTS1.0', $count(3)),
+			'twice in one' => $this->application($netscape, $count(3), $count(9)),
+			// None states one.
+			'none' => $this->application($netscape, $buffer),
+			'a block split in two' => $this->application($netscape, "\x01", "\x05\x00"),
+		];
+		$read = [];
+		$kept = [];
+		$set = [];
+		foreach ($files as $what => $blocks) {
+			$gif = TGIF::fromString($this->file($blocks . $this->image()));
+			$read[$what] = $gif->getLoopCount();
+			// A scrub keeps the one count that was read, and no other statement of it.
+			$gif->clearPrivateData();
+			$kept[$what] = count($gif->getExtensions(TGIFBlockType::ApplicationLabel));
+			self::assertSame([$read[$what], 0], [$gif->getLoopCount(), $gif->clearPrivateData()], $what);
+			// Set, no extension states another, the last NETSCAPE2.0 one states it ahead of
+			// all else, where ImageIO reads it, and again after a buffer size, where
+			// ImageMagick does; and what else they hold is as it was.
+			$gif = TGIF::fromString($this->file($blocks . $this->image()));
+			$gif->setLoopCount(7);
+			$set[$what] = array_map(static fn (TGIFExtension $extension): string => bin2hex($extension->getApplicationData()), $gif->getExtensions(TGIFBlockType::ApplicationLabel));
+			self::assertSame(7, TGIF::fromString($gif->toBinary())->getLoopCount(), $what);
+			// Set again, it is what the file states already, and nothing changes.
+			$bytes = $gif->toBinary();
+			$gif->setLoopCount(7);
+			self::assertSame($bytes, $gif->toBinary(), $what);
+			// And removed, none is left to say anything of it.
+			$gif->setLoopCount(null);
+			self::assertSame($this->file($this->image()), $gif->toBinary(), $what);
+		}
+		self::assertSame(['after a buffer size' => 3, 'after a count cut short' => 3, 'in a longer block' => 3, 'of two' => 3, 'of two, the first with a buffer size' => 3, 'the last with no count' => 3, 'ahead of the other name' => 3, 'by the other name' => 3, 'by the other name alone' => 3, 'by the other name, beside one of nothing' => 3, 'twice in one' => 3, 'none' => null, 'a block split in two' => null], $read);
+		self::assertSame([
+			'after a buffer size' => ['0107000200100000010700'],
+			'after a count cut short' => ['0107000105'],
+			'in a longer block' => ['010700' . bin2hex('more')],
+			'of two' => ['010700', '010700'],
+			'of two, the first with a buffer size' => ['0107000200100000', '010700'],
+			'the last with no count' => ['010700', '0107000200100000010700'],
+			'ahead of the other name' => ['010700', '010700'],
+			'by the other name' => ['0107000200100000010700', '010700'],
+			'by the other name alone' => ['0200100000010700', '010700'],
+			'by the other name, beside one of nothing' => ['010700' . bin2hex('more'), '010700'],
+			'twice in one' => ['010700010700'],
+			'none' => ['0107000200100000010700'],
+			'a block split in two' => ['010700010500'],
+		], $set);
+		// The buffer size ImageIO takes for a count stays beside a count it does not read:
+		// without it the animation would play once there.
+		self::assertSame(['by the other name' => 2], array_filter($kept, static fn (int $extensions): bool => $extensions !== 1));
+	}
+
+	public function testALoopCountStatedAgainAfterTheBufferSizeIsKeptByAScrubAndAnotherIsNot()
+	{
+		$count = static fn (int $loops): string => "\x01" . pack('v', $loops);
+		$buffer = "\x02\x00\x10\x00\x00";
+		$again = [$count(3), $buffer, $count(3)];
+		// What the file holds, how much of it is more than the loop, and what a scrub leaves.
+		$cases = [
+			'the count again' => [$again, 0, $again],
+			'more after it' => [[$count(3), $buffer, $count(3) . 'SECRET'], 6, $again],
+			'and once more' => [[...$again, $count(3)], 3, $again],
+			'another count' => [[$count(3), $buffer, $count(9)], 3, [$count(3), $buffer]],
+			'the count again before the buffer size' => [[$count(3), $count(3), $buffer], 3, [$count(3), $buffer]],
+			'the count again and no buffer size' => [[$count(3), $count(3)], 3, [$count(3)]],
+		];
+		$expected = [];
+		$found = [];
+		foreach ($cases as $what => [$blocks, $excess, $left]) {
+			$gif = TGIF::fromString($this->file($this->application(TGIF::NetscapeIdentity, ...$blocks) . $this->image()));
+			$expected[$what] = [$excess, (int) ($excess > 0), 3, $this->file($this->application(TGIF::NetscapeIdentity, ...$left) . $this->image())];
+			$report = $gif->getUnreadData()['loop extensions holding more than the loop'] ?? '1 extension, 0 bytes: ';
+			$found[$what] = [(int) substr($report, 13), $gif->clearPrivateData(), $gif->getLoopCount(), $gif->toBinary()];
+		}
+		self::assertSame($expected, $found);
+
+		// A scrub takes nothing of a count that was set.
+		$gif = TGIF::fromString($this->file($this->application(TGIF::NetscapeIdentity, ...$cases['another count'][0]) . $this->image()));
+		$gif->setLoopCount(5);
+		self::assertSame([0, $this->file($this->application(TGIF::NetscapeIdentity, $count(5), $buffer, $count(5)) . $this->image())], [$gif->clearPrivateData(), $gif->toBinary()]);
+	}
+
+	public function testAScrubKeepsTheLastBufferSizeBesideACountOfTheOtherName()
+	{
+		// ImageIO reads the last NETSCAPE2.0 extension, so of two it is that one that stays.
+		$last = $this->application(TGIF::NetscapeIdentity, "\x02\x00\x20\x00\x00");
+		$count = $this->application('ANIMEXTS1.0', "\x01\x03\x00");
+		$gif = TGIF::fromString($this->file($this->application(TGIF::NetscapeIdentity, "\x02\x00\x10\x00\x00") . $last . $count . $this->image()));
+		self::assertSame(1, $gif->clearPrivateData());
+		self::assertSame($this->file($last . $count . $this->image()), $gif->toBinary());
+	}
+
+	public function testALoopCountInALongerBlockIsKeptByAScrubAndTheRestCut()
+	{
+		// The count is read from a sub-block that begins as one, so a scrub that dropped the
+		// sub-block for its length would have an animation that loops play once.
+		$gif = TGIF::fromString($this->file($this->application(TGIF::NetscapeIdentity, "\x01\x03\x00SECRET") . $this->image()));
+		self::assertStringStartsWith('1 extension, 6 bytes: ', $gif->getUnreadData()['loop extensions holding more than the loop']);
+		self::assertSame(1, $gif->clearPrivateData());
+		self::assertSame($this->file($this->application(TGIF::NetscapeIdentity, "\x01\x03\x00") . $this->image()), $gif->toBinary());
+	}
+
 	//
 	// ─── Privacy ─────────────────────────────────────────────────────────────
 	//
@@ -1288,18 +1407,78 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 			$gif->toBinary()
 		);
 
-		// It is not written ahead of an image, a plain text extension or another control,
-		// each of which would make it something else's: a block that is no longer among
-		// the extensions before the image is no place for it.
+		// It is not written ahead of an image or another control, either of which would
+		// make it something else's: a block that is no longer among the extensions before
+		// the image is no place for it.
 		$gif = TGIF::fromString($this->file("\x21\xfe\x01a\x00" . $this->image() . $this->control(10) . "\x21\xfe\x01b\x00" . $this->image()));
 		$gif->getFrame(1)->setGraphicControlAnchor($gif->getBlocks()[0]);
 		self::assertSame($this->file("\x21\xfe\x01a\x00" . $this->image() . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()), $gif->toBinary());
-		$plain = "\x21\x01\x0c" . str_repeat("\x00", 12) . "\x02hi\x00";
-		$gif = TGIF::fromString($this->file("\x21\xfe\x01a\x00" . $plain . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()));
+		$gif = TGIF::fromString($this->file("\x21\xfe\x01a\x00" . $this->control(5) . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()));
 		$gif->getFrame(0)->setGraphicControlAnchor($gif->getBlocks()[0]);
-		self::assertSame($this->file("\x21\xfe\x01a\x00" . $plain . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()), $gif->toBinary());
+		self::assertSame($this->file("\x21\xfe\x01a\x00" . $this->control(5) . "\x21\xfe\x01b\x00" . $this->control(10) . $this->image()), $gif->toBinary());
 		$gif->getFrame(0)->setGraphicControlAnchor($gif->getBlocks()[2]);
-		self::assertSame($this->file("\x21\xfe\x01a\x00" . $plain . $this->control(10) . "\x21\xfe\x01b\x00" . $this->image()), $gif->toBinary());
+		self::assertSame($this->file("\x21\xfe\x01a\x00" . $this->control(5) . $this->control(10) . "\x21\xfe\x01b\x00" . $this->image()), $gif->toBinary());
+	}
+
+	public function testAGraphicControlBeforeAPlainTextExtensionIsTheNextImages()
+	{
+		// The format gives the control to the text, which no decoder draws: each shows the
+		// next image by it.  Kept with the text as no image's, a scrub took both and the
+		// frame was shown for no time.  What the file holds, the delays of its frames, what
+		// is reported and what a scrub leaves.
+		$plain = "\x21\x01\x0c" . str_repeat("\x00", 12) . "\x02hi\x00";
+		$note = "\x21\xfe\x04note\x00";
+		$shown = $this->control(10) . $this->image();
+		$text = ['plain text extensions'];
+		$both = ['graphic control extensions with no image', 'plain text extensions'];
+		$cases = [
+			'the text' => [$this->control(10) . $plain . $this->image(), [10], $text, $shown],
+			'two of them' => [$this->control(10) . $plain . $plain . $this->image(), [10], $text, $shown],
+			'and a comment' => [$this->control(10) . $plain . $note . $this->image(), [10], $text, $note . $shown],
+			'a comment and the text' => [$this->control(10) . $note . $plain . $this->image(), [10], $text, $this->control(10) . $note . $this->image()],
+			'an image with its own' => [$this->control(5) . $plain . $shown, [10], $both, $shown],
+			'the text ahead of both' => [$plain . $shown, [10], $text, $shown],
+			'two images' => [$this->control(10) . $plain . $this->image() . $this->image(), [10, 0], $text, $shown . $this->image()],
+			'no image' => [$this->image() . $this->control(10) . $plain, [0], $both, $this->image()],
+		];
+		$expected = [];
+		$found = [];
+		foreach ($cases as $what => [$blocks, $delays, $unread, $left]) {
+			$bytes = $this->file($blocks);
+			$expected[$what] = [$bytes, $delays, $unread, $this->file($left), $delays, true];
+			$gif = TGIF::fromString($bytes);
+			$delay = static fn (TGIFFrame $frame): int => $frame->getDelayTime();
+			$found[$what] = [$gif->toBinary(), array_map($delay, $gif->getFrames()), array_keys($gif->getUnreadData())];
+			$gif->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			array_push($found[$what], $gif->toBinary(), array_map($delay, $gif->getFrames()));
+
+			$source = fopen('php://memory', 'w+');
+			fwrite($source, $bytes);
+			$lazy = TGIF::fromStreamLazy($source);
+			$read = $lazy->toBinary() === $bytes;
+			$lazy->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$found[$what][] = $read && $lazy->toBinary() === $gif->toBinary();
+		}
+		self::assertSame($expected, $found);
+	}
+
+	public function testACopyKeepsAGraphicControlWhereItStood()
+	{
+		// The control of a frame stands ahead of a block it knows by the object, which in a
+		// copy is another: it was then written behind the comment, before its image.
+		$bytes = $this->file($this->control(10) . "\x21\xfe\x04note\x00" . $this->image() . $this->control(20) . $this->image());
+		$gif = TGIF::fromString($bytes);
+		$copy = clone $gif;
+		self::assertSame($bytes, $copy->toBinary());
+		self::assertSame($copy->getBlocks()[0], $copy->getFrame(0)->getGraphicControlAnchor());
+		$copy->getFrame(1)->setDelayTime(99);
+		$copy->clearPrivateData();
+		self::assertSame($bytes, $gif->toBinary());
+		// One whose block has gone from the file has none in a copy of it either.
+		$gif->setBlocks(array_slice($gif->getBlocks(), 1));
+		$copy = clone $gif;
+		self::assertNull($copy->getFrame(0)->getGraphicControlAnchor());
+		self::assertSame($gif->toBinary(), $copy->toBinary());
 	}
 
 	public function testAGraphicControlThatNoImageFollowsStaysABlockOfItsOwn()
@@ -1361,11 +1540,13 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		self::assertSame(TGIFFrame::DisposalNone, $gif->getFrame(2)->getDisposalMethod());
 
 		// The two bytes no decoder reads are reported, and removed by a scrub of them.
+		// So is the index that names no transparent color, a byte of anything.
 		$unread = $gif->getUnreadData();
-		self::assertSame(['graphic control extensions longer than the format defines'], array_keys($unread));
+		self::assertSame(['graphic control extensions longer than the format defines', 'transparent color indexes that name no color'], array_keys($unread));
 		self::assertStringStartsWith('1 extension, 2 bytes: ', $unread['graphic control extensions longer than the format defines']);
-		self::assertSame(1, $gif->clearPrivateData(TPrivacyCategory::UnknownBlock));
-		self::assertSame(str_replace('XY', '', str_replace("\x21\xf9\x06", "\x21\xf9\x04", $bytes)), $gif->toBinary());
+		self::assertSame('1 extension, 1 bytes: in a control that states there is no transparent color', $unread['transparent color indexes that name no color']);
+		self::assertSame(2, $gif->clearPrivateData(TPrivacyCategory::UnknownBlock));
+		self::assertSame(str_replace(['XY', "\x21\xf9\x06", "\x09\x00\x2c"], ['', "\x21\xf9\x04", "\x00\x00\x2c"], $bytes), $gif->toBinary());
 		self::assertSame([], $gif->getUnreadData());
 
 		// A control shorter than its four bytes is no control.
@@ -1503,6 +1684,7 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 			// The loop count, a second loop count, a block the application does not
 			// define, the buffer size and a block of its kind that is too long.
 			$this->application(TGIF::NetscapeIdentity . 'SECRET-identity', "\x01\x05\x00", "\x01\x09\x00", 'SECRET-block', "\x02\x00\x00\x01\x00", "\x02SECRET-buffer")
+			. $this->application(TGIF::NetscapeIdentity, "\x02\x00\x00\x01\x00", 'SECRET-second')
 			. $this->application('ANIMEXTS1.0', "\x01\x00\x00", 'SECRET-animexts')
 			// A profile, and bytes after the length it states.
 			. $this->application(TGIF::ICCIdentity . 'SECRET-icc-identity', ...str_split($profile . 'SECRET-after-the-profile', 255))
@@ -1514,9 +1696,10 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		self::assertSame($bytes, $gif->toBinary());
 
 		$unread = $gif->getUnreadData();
-		self::assertSame(['bytes after an application identity', 'loop extensions holding more than the loop', 'bytes after the color profile'], array_keys($unread));
+		self::assertSame(['loop extensions the loop count is not read from', 'bytes after an application identity', 'loop extensions holding more than the loop', 'bytes after the color profile'], array_keys($unread));
+		self::assertSame('2 extensions, 58 bytes: a further statement of how the animation loops', $unread['loop extensions the loop count is not read from']);
 		self::assertSame('2 extensions, 34 bytes: in the sub-block that names the application, past the eleven bytes of its name', $unread['bytes after an application identity']);
-		self::assertSame('2 extensions, 44 bytes: sub-blocks the application does not define', $unread['loop extensions holding more than the loop']);
+		self::assertSame('1 extension, 29 bytes: sub-blocks the application does not define', $unread['loop extensions holding more than the loop']);
 		self::assertSame('1 extension, 24 bytes: past the length the profile states', $unread['bytes after the color profile']);
 		self::assertSame($unread, $gif->getUnreadData(TPrivacyCategory::UnknownBlock));
 
@@ -1524,11 +1707,10 @@ class TGIFTest extends PHPUnit\Framework\TestCase
 		// loop, the buffer size and the profile, and nothing else.
 		self::assertSame(0, $gif->clearPrivateData(TPrivacyCategory::Location));
 		self::assertSame($bytes, $gif->toBinary());
-		self::assertSame(3, $gif->clearPrivateData());
+		self::assertSame(4, $gif->clearPrivateData());
 		self::assertSame(
 			$this->file(
 				$this->application(TGIF::NetscapeIdentity, "\x01\x05\x00", "\x02\x00\x00\x01\x00")
-				. $this->application('ANIMEXTS1.0', "\x01\x00\x00")
 				. $this->application(TGIF::ICCIdentity, ...str_split($profile, 255))
 				. $this->image()
 			),

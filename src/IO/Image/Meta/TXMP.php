@@ -543,6 +543,21 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * Returns what a packet is read within ({@see parse()}): the part allowance of the bytes
+	 * held, the memory budget, the file ceiling, whether the bytes held are paid for out of
+	 * the budget, and those bytes.  A holder that keeps the
+	 * answer of a reading keeps a refusal only while these are what they were, so that a
+	 * packet refused under a lower ceiling is read once the caller has raised it.
+	 * @param ?int $held The bytes held that the packet is read out of, as {@see parse()}
+	 *   takes them.
+	 * @return array<int, null|bool|int> The ceilings.
+	 */
+	public static function getCeilings(?int $held = null): array
+	{
+		return [TImageFile::getPartAllowance((int) $held), TImageFile::getMemoryBudget(), TImageFile::getMaxFileSize(), TImageFile::allowsCost(0, PHP_INT_MAX), $held];
+	}
+
+	/**
 	 * Says how many bytes longer a packet is as UTF-8 than as it was stored, at the most,
 	 * from what it opens with and without rewriting any of it.  Latin-1 grows by a byte
 	 * for each byte over 127, and those are counted.  UTF-16 grows by a byte for each unit
@@ -792,11 +807,13 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * Parses an XMP packet from a PSR-7 stream or stream resource, reading from the
 	 * current position to the end.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
+	 * @throws TIOException When the stream holds more than the
+	 *   {@see \Prado\IO\Image\TImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|static The parsed XMP, or false when the XML does not parse.
 	 */
 	public static function fromStream(mixed $stream): false|static
 	{
-		return static::parse(static::sourceBytes($stream));
+		return static::parse(static::boundedBytes($stream));
 	}
 
 	/**
@@ -2252,18 +2269,22 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 		if (($types & TPrivacyCategory::UnknownBlock) === 0) {
 			return $report;
 		}
-		$count = $this->findLooseMarkup();
+		// Counted as a scrub of them counts them: a property once however often it is
+		// stated, and not what lies in one that goes.
+		$unknown = [];
 		$overfull = [];
-		foreach ($this->classifyNodes() as $found) {
-			if ($found[1] !== TPrivacyCategory::UnknownBlock) {
+		foreach ($this->classifyNodes() as $index => $found) {
+			if ($found[1] !== TPrivacyCategory::UnknownBlock || (($found['within'] ?? 0) & TPrivacyCategory::UnknownBlock) !== 0) {
 				continue;
 			}
 			if (isset($found[3])) {
 				$overfull[$found[2]] = true;
 			} else {
-				$count++;
+				$unknown[$found[2] ?? $index] = true;
 			}
 		}
+		$overfull = array_diff_key($overfull, $unknown);
+		$count = count($unknown) + $this->findLooseMarkup();
 		if ($count > 0) {
 			$report['properties of unknown purpose'] = sprintf('%d item%s: properties this library does not know, or markup that is no property', $count, $count === 1 ? '' : 's');
 		}
@@ -2773,12 +2794,27 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			}
 			$place++;
 		}
+		$text = self::rewriteDeclarations($xml, $places);
+		return static::isReadable($text) ? $text : null;
+	}
+
+	/**
+	 * Writes the namespace declarations in text as libxml writes it so that each reads
+	 * back as the namespace it is, and leaves some of them out
+	 * ({@see writeWithoutDeclarations()}).
+	 * @param string $xml The text, of no document type.
+	 * @param array<int, array<string, true>> $leave The prefixes whose declarations are
+	 *   left out, by the place of the element that makes them in document order.
+	 * @return string The text.
+	 */
+	private static function rewriteDeclarations(string $xml, array $leave): string
+	{
 		$text = '';
 		$from = 0;
 		$place = 0;
 		foreach (static::readStartTags($xml) as $tag) {
 			foreach ($tag as [$prefix, $namespace, $start, $end]) {
-				if (isset($places[$place][$prefix])) {
+				if (isset($leave[$place][$prefix])) {
 					$text .= substr($xml, $from, $start - $from);
 					$from = $end;
 				} elseif (strpbrk($namespace, "<\t\n\r") !== false) {
@@ -2789,8 +2825,35 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			}
 			$place++;
 		}
-		$text .= substr($xml, $from);
-		return static::isReadable($text) ? $text : null;
+		return $text . substr($xml, $from);
+	}
+
+	/**
+	 * Copies a document that is not a packet, with the declarations that are to be left
+	 * out of it when it is written ({@see writeWithoutDeclarations()}): each of the copy
+	 * is that of the element in the same place.
+	 * @param \DOMDocument $document The document.
+	 * @param array<int, array{0: \DOMElement, 1: string}> $declarations The declarations,
+	 *   each as its element and its prefix.
+	 * @return array{0: \DOMDocument, 1: array<int, array{0: \DOMElement, 1: string}>} The
+	 *   copy, and its declarations.
+	 */
+	public static function copyDocument(\DOMDocument $document, array $declarations): array
+	{
+		$copy = clone $document;
+		if ($declarations === []) {
+			return [$copy, []];
+		}
+		$elements = [];
+		$copies = static::elementsOf($copy->documentElement);
+		foreach (static::elementsOf($document->documentElement) as $element) {
+			$elements[spl_object_id($element)] = [$element, $copies->current()];   // the first held, so that its id is its alone
+			$copies->next();
+		}
+		foreach ($declarations as $index => [$element, $prefix]) {
+			$declarations[$index] = [$elements[spl_object_id($element)][1], $prefix];
+		}
+		return [$copy, $declarations];
 	}
 
 	/**
@@ -3050,13 +3113,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * that made it longer by, so that it still fits where it lay.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
 	 * @return int The number of properties and pieces of markup removed; a property
-	 *   stated in more than one `rdf:Description` is one.
+	 *   stated in more than one `rdf:Description` is one, and so is one that leaves the
+	 *   declaration of its namespace with nothing that uses it.
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
 	{
 		$removed = [];
 		$previews = 0;
 		$whole = 0;
+		$loose = ($types & TPrivacyCategory::UnknownBlock) === 0 ? 0 : $this->findLooseMarkup();   // as it is reported
 		foreach (($types & TPrivacyCategory::Thumbnail) ? [] : $this->findPreviewMetadata($types) as [$node, $segments]) {
 			// The thumbnail stays, without them; one that goes with its category is not
 			// counted again.  One that cannot be made again within the memory budget has
@@ -3085,8 +3150,7 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 			}
 		}
 		// After the nodes have gone: a namespace is loose once nothing is left that uses it.
-		$loose = ($types & TPrivacyCategory::UnknownBlock) === 0 ? 0 : $this->findLooseMarkup();
-		if ($loose > 0) {
+		if (($types & TPrivacyCategory::UnknownBlock) !== 0 && $this->findLooseMarkup() > 0) {
 			$length = strlen($this->serialize());
 			$this->rebuild();
 			$this->_packetPadding = max(0, $this->_packetPadding - max(0, strlen($this->serialize()) - $length));
@@ -3385,21 +3449,25 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * still does not read is not written at all, since a file given it holds metadata no
 	 * reader can open and no later scrub can reach: a name or a value the parser has a
 	 * limit for, or what a caller put in the {@see getDom() DOM} with its own hands.  The
-	 * cost is one parse of the packet for each time it is written.
+	 * cost is one parse of the packet for each time it is written.  A tab, a line feed or
+	 * a carriage return in a declaration, which the library writes as itself as well, reads
+	 * back as a space, so that the packet reads and the namespace is another: it is
+	 * written as a reference ({@see rewriteDeclarations()}), and the text is gone through
+	 * for one only where a pattern finds that it may hold any.
 	 * @param string $xml The text as it was serialized.
 	 * @throws TIOException When it cannot be made XML that reads back.
-	 * @return string The text, as it was or with its declarations escaped.
+	 * @return string The text, as it was or with its declarations written to read back.
 	 */
 	protected static function assertReadable(string $xml): string
 	{
-		if (static::isReadable($xml)) {
-			return $xml;
-		}
-		$xml = static::escapeDeclarations($xml);
 		if (!static::isReadable($xml)) {
-			throw new TIOException('xmp_packet_unreadable');
+			$xml = static::escapeDeclarations($xml);
+			if (!static::isReadable($xml)) {
+				throw new TIOException('xmp_packet_unreadable');
+			}
 		}
-		return $xml;
+		$spaced = preg_match('/ xmlns[^ \t\r\n=\/>]*+=(?:"[^"\t\r\n]*+[\t\r\n]|\'[^\'\t\r\n]*+[\t\r\n])/', $xml);
+		return $spaced === 0 ? $xml : self::rewriteDeclarations($xml, []);
 	}
 
 	/**

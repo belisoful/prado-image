@@ -626,7 +626,7 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertStringNotContainsString('uuid:1234', $out);
 		self::assertStringContainsString('rdf:about=""', $out, 'the attribute stays, and names nothing');
 		[$count, $out] = $scrub(TPrivacyCategory::UnknownBlock);
-		self::assertSame($unknown + 2, $count, 'and the property that held a field not its own, and the namespace nothing uses any more');
+		self::assertSame($unknown + 1, $count, 'and the property that held a field not its own: what is reported, the namespace nothing uses any more going with its property');
 		foreach (['before', 'stray', 'in the wrapper', 'u:other', 'in rdf', 'a typed node', 'an id', 'an owner', 'in the description', 'vendor inside', 'a serial', 'in a property', 'after', 'its own', 'vendor.example', 'xml:lang'] as $gone) {
 			self::assertStringNotContainsString($gone, $out, $gone);
 		}
@@ -635,7 +635,7 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 
 		// Everything: what describes the picture is what is left, and a second scrub finds nothing.
 		$xmp = TXMP::parse($text);
-		self::assertSame($unknown + 2 + 5, $xmp->clearPrivateData());
+		self::assertSame($unknown + 1 + 5, $xmp->clearPrivateData());
 		$round = TXMP::parse($xmp->toPacketText());
 		self::assertSame('1/60', $round->getProperty(TXMP::NS_EXIF, 'ExposureTime'));
 		self::assertSame([], $round->getUnreadData());
@@ -1478,12 +1478,12 @@ class TXMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $round->getUnreadData());
 		self::assertSame(0, $round->clearPrivateData(TPrivacyCategory::UnknownBlock));
 		self::assertSame($out, $round->toPacketText(), 'a second scrub changes nothing');
-		self::assertSame(4, $round->clearPrivateData(), 'the creator, the toolkit, and the two namespaces only the creator used');
+		self::assertSame(2, $round->clearPrivateData(), 'the creator, with the two namespaces only it used, and the toolkit');
 		self::assertSame(0, $round->clearPrivateData());
 
 		// Everything at once: what was declared where the creator was goes with it.
 		$xmp = TXMP::parse($text);
-		self::assertSame(12 + 2, $xmp->clearPrivateData());
+		self::assertSame(13 + 2, $xmp->clearPrivateData(), 'what was reported, the creator and the toolkit');
 		self::assertSame('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/">'
 			. '<rdf:Description rdf:about=""><exif:ExposureTime>1/60</exif:ExposureTime><tiff:Orientation>1</tiff:Orientation></rdf:Description></rdf:RDF></x:xmpmeta>', $xmp->toXml());
 		self::assertSame(0, TXMP::parse($xmp->toPacketText())->clearPrivateData());

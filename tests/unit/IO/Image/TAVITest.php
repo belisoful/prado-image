@@ -9,6 +9,7 @@ use Prado\IO\Image\TImageChunk;
 use Prado\IO\Image\TImageFile;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\TRIFFChunkType;
+use Prado\IO\Image\TRIFF;
 use Prado\IO\Image\TRIFFList;
 use Prado\IO\TStream;
 
@@ -94,6 +95,17 @@ class TAVITest extends PHPUnit\Framework\TestCase
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * The payload of an OpenDML index: its header, then its entries.
+	 * @param string $names The id of the chunks it names.
+	 * @param string $entries Its entries, of eight bytes each.
+	 * @param int $type What kind of index it is: 1 for a standard index, 0 for one of indexes.
+	 */
+	private function openDmlIndex(string $names, string $entries = '', int $type = 1): string
+	{
+		return pack('vCCV', 2, 0, $type, intdiv(strlen($entries), 8)) . $names . str_repeat("\0", 12) . $entries;
 	}
 
 	/** The byte offset the media list sits at, which no metadata write may change. */
@@ -901,7 +913,7 @@ class TAVITest extends PHPUnit\Framework\TestCase
 			. $this->chunk(TRIFFChunkType::Junk, str_repeat("\0", 6))
 			. $this->chunk('note', 'SECRET-movi.note');
 		$record = $this->riffList('rec ', $this->chunk('00dc', 'FRAME1..'), $this->chunk('note', 'SECRET-rec.note'), $this->chunk('01wb', 'SOUND1..'));
-		$movi = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('ix00', 'INDEX0..'), $this->chunk('00dc', 'FRAME0..'), $between, $record, 'SECR');
+		$movi = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('ix00', $this->openDmlIndex('00dc', 'INDEX0..')), $this->chunk('00dc', 'FRAME0..'), $between, $record, 'SECR');
 		$index = $this->chunk(TRIFFChunkType::Index, '00dc' . pack('V3', 0x10, 0x7000, 8) . 'rec ' . pack('V3', 0x10, 0x7100, 8) . 'SECRET-idx1.slack');
 		return $this->riff(
 			TAVI::FormType,
@@ -1188,12 +1200,13 @@ class TAVITest extends PHPUnit\Framework\TestCase
 		);
 		self::assertSame([], TAVI::fromString($out)->getUnreadData());
 
-		// With one stream the sound is no stream's either; with ten, only the hundredth is not.
+		// With one stream the sound is no stream's either; with ten, only the hundredth and what is no index are not.
 		$count = fn (int $streams): string => TAVI::fromString($this->riff(TAVI::FormType, $hdrl($streams), $movi))->getUnreadData()[TAVI::StrayMediaChunks];
 		self::assertStringStartsWith('4 chunks, ', $count(1));
-		self::assertStringStartsWith('2 chunks, ', $count(10), 'digits that are a decimal number are read as one');
-		// A header that lists no stream says nothing about which chunks are one's.
-		self::assertSame([], TAVI::fromString($this->riff(TAVI::FormType, $hdrl(0), $movi))->getUnreadData());
+		self::assertStringStartsWith('3 chunks, ', $count(10), 'digits that are a decimal number are read as one, and an index that is none is no stream\'s');
+		// A header that lists no stream says nothing about which chunks are one's, and what
+		// is no index is none in any movie.
+		self::assertSame([TAVI::StrayMediaChunks => '1 chunk, 8 bytes: not a frame, an index or padding'], TAVI::fromString($this->riff(TAVI::FormType, $hdrl(0), $movi))->getUnreadData());
 	}
 
 	public function testTheChunksOfAStreamPastTheNinetyNinthAreItsUnderEitherNaming(): void
@@ -1213,7 +1226,7 @@ class TAVITest extends PHPUnit\Framework\TestCase
 			$this->chunk('00dc', 'FRAME0..'),
 			$this->chunk(':0wb', 'SOUND100'),   // FFmpeg's stream 100
 			$this->chunk('64wb', 'SOUND-64'),   // stream 100 in hex, stream 64 in decimal
-			$this->chunk('ix:0', 'INDEX100'),
+			$this->chunk('ix:0', $this->openDmlIndex(':0wb', 'INDEX100')),
 			$this->chunk('J0wb', 'SECRET-a'),   // FFmpeg's stream 260
 			$this->chunk(':0dc', 'SECRET-b'),   // stream 100 is sound
 		);
@@ -1282,7 +1295,7 @@ class TAVITest extends PHPUnit\Framework\TestCase
 		// index, and an OpenDML index in the header, in a stream list or beside one.  The
 		// digits of a stream are the same stream in either case of a letter.
 		$super = $this->chunk(TRIFFChunkType::OpenDmlIndex, pack('vCCV', 4, 0, 0, 0) . '01wb' . str_repeat("\0", 12));
-		$beside = $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::HeaderList, $super, $this->riffList('strl', $this->chunk('strh', $this->strh()))), $this->riffList(TRIFFChunkType::MovieList, $this->chunk('01wb', 'SOUND-0.'), $this->chunk('ix01', 'SOUND-1.')));
+		$beside = $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::HeaderList, $super, $this->riffList('strl', $this->chunk('strh', $this->strh()))), $this->riffList(TRIFFChunkType::MovieList, $this->chunk('01wb', 'SOUND-0.'), $this->chunk('ix01', str_repeat("\0", 8))));
 		$named = [
 			$this->unlistedSoundAvi(2, null),
 			$this->unlistedSoundAvi(1, $entries),
@@ -1304,7 +1317,7 @@ class TAVITest extends PHPUnit\Framework\TestCase
 		$unnamed = [
 			$this->unlistedSoundAvi(1, null),
 			$this->unlistedSoundAvi(2, null, '', '01wb', 36),
-			$this->unlistedSoundAvi(1, '00dc' . pack('V3', 0x10, 4, 8) . str_repeat("\0", 16) . '01wb' . pack('V3', 0x10, 20, 8)),
+			$this->unlistedSoundAvi(1, '00dc' . pack('V3', 0x10, 4, 8) . 'SECRET-no-entry.' . '01wb' . pack('V3', 0x10, 20, 8)),
 		];
 		$reports = [];
 		foreach ($unnamed as $movie) {
@@ -1320,7 +1333,7 @@ class TAVITest extends PHPUnit\Framework\TestCase
 		// header says what its chunks may be: frames and palette changes of pictures, sound
 		// of sound, text of text.  Taken by its digits alone, a chunk of any name was kept
 		// as the stream's, and a scrub of everything left it.
-		$stream = fn (string $kind, bool $header = true): string => $this->riffList('strl', ...[...($header ? [$this->chunk('strh', $this->strh($kind))] : []), $this->chunk('strf', $this->strf())]);
+		$stream = fn (string $kind, bool $header = true): string => $this->riffList('strl', ...($header ? [$this->chunk('strh', $this->strh($kind)), $this->chunk('strf', $this->strf())] : []));
 		$hdrl = $this->riffList(
 			TRIFFChunkType::HeaderList,
 			$this->chunk(TRIFFChunkType::AviHeader, pack('V14', 40000, 0, 0, 0x10, 12, 0, 5, 0, 320, 240, 0, 0, 0, 0)),
@@ -1344,7 +1357,7 @@ class TAVITest extends PHPUnit\Framework\TestCase
 			$this->chunk('02wb', 'SECRET-c'),
 			$this->chunk('03md', 'midi....'),
 			$this->chunk('04zz', 'unknown.'),
-			$this->chunk('01ix', 'index...'),
+			$this->chunk('01ix', $this->openDmlIndex('01wb')),
 			$this->chunk('00zz', 'NAMED-0.'),
 		);
 		// The index names one chunk in no form of its stream: what it names is what it says.
@@ -1665,5 +1678,643 @@ class TAVITest extends PHPUnit\Framework\TestCase
 		} finally {
 			TImageFile::setMaxParts(null);
 		}
+	}
+
+	//
+	// ─── The index ───────────────────────────────────────────────────────────
+	//
+
+	/**
+	 * What both readers report of a movie, how many fields a scrub of everything removes, and
+	 * whether they write the same file, of the length it had.
+	 * @param string $bytes
+	 * @return array{0: array<string, string>, 1: int, 2: string} The report, the count and the file.
+	 */
+	private function scrubTwice(string $bytes): array
+	{
+		$results = [];
+		foreach ([TAVI::fromString($bytes), TAVI::fromStreamLazy(TestIOHelper::dataResource($bytes))] as $avi) {
+			$results[] = [$avi->getUnreadData(), $avi->clearPrivateData(), $this->streamed($avi)];
+		}
+		self::assertSame($results[0], $results[1], 'media left in its source is gone through the same way');
+		$round = TAVI::fromString($results[0][2]);
+		self::assertSame([[], 0], [$round->getUnreadData(), $round->clearPrivateData()], 'a second scrub finds nothing');
+		return $results[0];
+	}
+
+	public function testAnEntryOfPaddingDoesNotEndTheIndex(): void
+	{
+		// An index was taken to end at the first entry that names no chunk of a stream.  A
+		// writer that indexes the padding of its media as well lost every entry after it to
+		// a scrub, and the movie no longer played past the first frame.
+		$media = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'), $this->chunk('JUNK', str_repeat("\0", 8)), $this->chunk('00dc', 'FRAME1..'), $this->chunk('00dc', 'FRAME2..'));
+		$header = $this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih()), $this->riffList('strl', $this->chunk('strh', $this->strh())));
+		$entry = static fn (string $id, int $at, int $length = 8): string => $id . pack('V3', 0x10, $at, $length);
+		$blank = str_repeat("\0", 16);
+		$from = 12 + strlen($header) + 8;   // where the media list lies: an index may measure from the start of the file
+		$end = $entry('00dc', 36) . $entry('00dc', 52);
+		$cases = [
+			'padding' => [$entry('00dc', 4) . $entry('JUNK', 20) . $end, null],
+			'padding, from the start of the file' => [$entry('00dc', $from + 4) . $entry('JUNK', $from + 20) . $entry('00dc', $from + 36) . $entry('00dc', $from + 52), null],
+			'a blank entry' => [$entry('00dc', 4) . $blank . $end, null],
+			'another id' => [$entry('00dc', 4) . $entry('SEC?', 20) . $end, [$entry('00dc', 4) . $blank . $end, '16 bytes of the index that name no chunk of the media']],
+			'another id and a tail' => [$entry('00dc', 4) . $entry('SEC?', 20) . $end . 'SECRET-no-entry.' . $end, [$entry('00dc', 4) . $blank . $end . $blank . $blank . $blank, '64 bytes of the index that name no chunk of the media']],
+			'padding that is not there' => [$entry('00dc', 4) . $entry('JUNK', 60) . $end, [$entry('00dc', 4) . $blank . $blank . $blank, '48 bytes after the last entry of the index that names a chunk of the media']],
+			'a frame that is not there, after padding' => [$entry('00dc', 4) . $entry('JUNK', 20) . $entry('00dc', 0x54434553) . $end, [$entry('00dc', 4) . $entry('JUNK', 20) . $blank . $blank . $blank, '48 bytes after the last entry of the index that names a chunk of the media']],
+			'another id with nothing after it' => [$entry('00dc', 4) . $entry('SEC?', 20), [$entry('00dc', 4) . $blank, '16 bytes after the last entry of the index that names a chunk of the media']],
+		];
+		$expected = [];
+		$found = [];
+		foreach ($cases as $name => [$index, $cleaned]) {
+			[$report, $removed, $out] = $this->scrubTwice($this->riff(TAVI::FormType, $header, $media, $this->chunk(TRIFFChunkType::Index, $index)));
+			$expected[$name] = $cleaned === null ? [[], 0, bin2hex($index)] : [['index bytes that are no entry' => $cleaned[1]], 1, bin2hex($cleaned[0])];
+			$found[$name] = [$report, $removed, bin2hex(substr($out, -strlen($index)))];
+		}
+		self::assertSame($expected, $found);
+	}
+
+	public function testWhatAnIndexNamesIsHeldAsMarksAndNotAsIds(): void
+	{
+		// Each different id was an entry of an array: an index of nine hundred thousand of
+		// them, in a file of fourteen megabytes, was a fatal error.
+		$letters = range('a', 'z');
+		$index = '';
+		foreach (['00', '01'] as $digits) {
+			foreach ($letters as $first) {
+				foreach ($letters as $second) {
+					$index .= $digits . $first . $second . pack('V3', 0x10, 4, 8);
+				}
+			}
+		}
+		$avi = TAviOfIndexes::fromString($this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..')), $this->chunk(TRIFFChunkType::Index, $index . 'ix02' . pack('V3', 0x10, 4, 8))));
+		[$whole, $marks, $among] = $avi->index();
+		self::assertSame([strlen($index) + 16, 0, ['00', '01', '02']], [$whole, $among, array_map('strval', array_keys($marks))]);
+		self::assertSame([[2809, 676], [2809, 676], [2809, 0]], array_map(static fn (string $mark): array => [strlen($mark), substr_count($mark, "\1")], array_values($marks)));
+	}
+
+	public function testAnIndexAfterTheFirstAndASizeTableOutOfItsPlaceAreOfUnknownPurpose(): void
+	{
+		$entry = '00dc' . pack('V3', 0x10, 4, 8);
+		$media = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'));
+		[$report, $removed, $out] = $this->scrubTwice($this->riff(TAVI::FormType, $media, $this->chunk(TRIFFChunkType::Index, $entry), $this->chunk(TRIFFChunkType::Index, 'SECRET-second-index')));
+		self::assertSame([['indexes after the first' => '1 chunk, 19 bytes: a second index, where only the first is read'], 1, $this->riff(TAVI::FormType, $media, $this->chunk(TRIFFChunkType::Index, $entry))], [$report, $removed, $out]);
+
+		$table = $this->chunk('ds64', pack('P', 4 + 36 + strlen($media) + 20) . str_repeat("\0", 20));
+		$wide = 'RF64' . substr($this->riff(TAVI::FormType, $table, $media, $this->chunk('ds64', 'SECRET-table')), 4);
+		$avi = TAVI::fromString($wide);
+		self::assertSame(['chunks of unknown purpose' => '1 chunk, 12 bytes: not a chunk this library knows'], $avi->getUnreadData());
+		$avi->clearPrivateData();
+		self::assertStringNotContainsString('SECRET', $avi->toBinary());
+	}
+
+	public function testAStandardIndexInTheMediaIsHeldToItsForm(): void
+	{
+		$entries = pack('V2', 100, 8);
+		$index = $this->openDmlIndex('00dc', $entries);
+		$cases = [
+			'an index' => [$index, $index],
+			'room for more entries' => [$index . str_repeat("\0", 16), $index . str_repeat("\0", 16)],
+			'not written yet' => [str_repeat("\0", 32), str_repeat("\0", 32)],
+			'text after its entries' => [$index . 'SECRET-tail.', $index . str_repeat("\0", 12)],
+			'text after an index not written yet' => [str_repeat("\0", 24) . 'SECRET-t', str_repeat("\0", 32)],
+			'text' => ['SECRET-in-an-index-of-the-media.', null],
+			'too short' => ['SECRET', null],
+			'entries that are not there' => [substr_replace($index, pack('V', 5000), 4, 4), null],
+			'entries of one number' => [substr_replace($index, pack('v', 1), 0, 2), null],
+			'entries of five numbers' => [substr_replace($index, pack('v', 5), 0, 2), null],
+			'of no chunk of the media' => [substr_replace($index, 'note', 8, 4), null],
+		];
+		$expected = [];
+		$found = [];
+		foreach ($cases as $name => [$payload, $cleaned]) {
+			$bytes = $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'), $this->chunk('ix00', $payload), $this->chunk('00ix', $index), $this->chunk('00dc', 'FRAME1..')));
+			[$report, , $out] = $this->scrubTwice($bytes);
+			$chunk = $cleaned === null ? $this->chunk('JUNK', str_repeat("\0", strlen($payload))) : $this->chunk('ix00', $cleaned);
+			$expected[$name] = [$cleaned === $payload, bin2hex(str_replace($this->chunk('ix00', $payload), $chunk, $bytes))];
+			$found[$name] = [$report === [], bin2hex($out)];
+		}
+		self::assertSame($expected, $found);
+
+		// One too short for its header, and the last of the media.
+		$file = fn (string $last): string => $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'), $last));
+		self::assertSame($file($this->chunk('JUNK', str_repeat("\0", 6))), $this->scrubTwice($file($this->chunk('ix00', 'SECRET')))[2]);
+	}
+
+	//
+	// ─── The header ──────────────────────────────────────────────────────────
+	//
+
+	public function testAHeaderChunkIsKnownByItsPlaceAndOnce(): void
+	{
+		// A chunk was known by its name alone: a format chunk in the OpenDML header, a
+		// second one of a stream or one of a stream with no header was kept and reported by nothing.
+		$avih = $this->chunk(TRIFFChunkType::AviHeader, $this->avih());
+		$strh = $this->chunk('strh', $this->strh());
+		$strf = $this->chunk('strf', $this->strf());
+		$secret = $this->chunk('strf', $this->strf() . 'SECRET-format');
+		$unknown = 'header chunks of unknown purpose';
+		$cases = [
+			'beside the streams' => [[$avih, $secret], [$unknown]],
+			'in the OpenDML header' => [[$avih, $this->riffList('odml', $this->chunk('dmlh', pack('V', 1)), $secret)], [$unknown]],
+			'the second of a stream' => [[$avih, $this->riffList('strl', $strh, $strf, $secret)], [$unknown]],
+			'of a stream with no header' => [[$avih, $this->riffList('strl', $secret)], [$unknown]],
+			'before the header of its stream' => [[$avih, $this->riffList('strl', $strf, $strh)], []],
+			'a second main header' => [[$avih, $this->chunk('avih', 'SECRET-second-main-header')], [$unknown]],
+			'a second stream header' => [[$avih, $this->riffList('strl', $strh, $strf, $this->chunk('strh', 'SECRET-second'))], [$unknown]],
+			'stream data beside the streams' => [[$avih, $this->chunk('strd', 'SECRET-data')], [$unknown]],
+			'the OpenDML length in a stream' => [[$avih, $this->riffList('strl', $strh, $strf, $this->chunk('dmlh', 'SECR'))], [$unknown]],
+			'an index that is none' => [[$avih, $this->riffList('strl', $strh, $strf, $this->chunk('indx', 'SECRET-in-an-index-of-indexes'))], [$unknown]],
+			'an index of either kind' => [[$avih, $this->riffList('strl', $strh, $strf, $this->chunk('indx', $this->openDmlIndex('00dc', '', 0))), $this->riffList('strl', $strh, $strf, $this->chunk('indx', $this->openDmlIndex('01dc', str_repeat("\1", 8))))], []],
+		];
+		$found = [];
+		foreach ($cases as $name => [$header]) {
+			$bytes = $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::HeaderList, ...$header), $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..')));
+			$avi = TAVI::fromString($bytes);
+			$found[$name] = [$header, array_keys($avi->getUnreadData())];
+			$avi->clearPrivateData();
+			$out = $avi->toBinary();
+			if (str_contains($out, 'SECR') || strlen($out) !== strlen($bytes) || TAVI::fromString($out)->getUnreadData() !== []) {
+				$found[$name][] = 'not cleaned';
+			}
+		}
+		self::assertSame($cases, $found);
+	}
+
+	public function testWhatACodecIsCountedForInABitmapHeaderIsTheCodecs(): void
+	{
+		// A writer counts what it keeps for the codec in the length of the bitmap header, and
+		// the palette follows that.  The length was taken at its word, so none of it was
+		// reported by getStreamDataLength(), and asked for it was not removed.  It is made
+		// zeros where it lies: a decoder finds the palette by the length that counts it.
+		$bitmap = static fn (int $size, int $bits, string $compression, int $colors = 0): string => pack('VVVvv', $size, 64, 48, 1, $bits) . $compression . str_repeat("\0", 12) . pack('VV', $colors, 0);
+		$codec = 'SECRET-codec-data';
+		$palette = str_repeat("\1\2\3\0", 4);
+		$cases = [
+			'counted' => [$bitmap(40 + 17, 24, 'H264') . $codec, 17, $bitmap(40 + 17, 24, 'H264') . str_repeat("\0", 17)],
+			'counted, a palette after it' => [$bitmap(40 + 17, 2, 'MSVC') . $codec . $palette, 17, $bitmap(40 + 17, 2, 'MSVC') . str_repeat("\0", 17) . $palette],
+			'counted, the palette and more after it' => [$bitmap(40 + 17, 2, 'MSVC') . $codec . $palette . $codec, 34, $bitmap(40 + 17, 2, 'MSVC') . str_repeat("\0", 17) . $palette . str_repeat("\0", 17)],
+			'counted, and more after it' => [$bitmap(40 + 17, 24, 'H264') . $codec . $codec, 34, $bitmap(40 + 17, 24, 'H264') . str_repeat("\0", 34)],
+			'a palette counted' => [$bitmap(40 + 16, 2, 'MRLE') . $palette, 0, null],
+			'a palette counted behind the codec\'s' => [$bitmap(40 + 17 + 16, 2, 'MSVC') . $codec . $palette, 17, $bitmap(40 + 17 + 16, 2, 'MSVC') . str_repeat("\0", 17) . $palette],
+			'a palette counted ahead of the codec\'s' => [$bitmap(40 + 16 + 17, 2, 'MSVC') . $palette . $codec, 17, $bitmap(40 + 16 + 17, 2, 'MSVC') . $palette . str_repeat("\0", 17)],
+			'a palette of more than its count of colors' => [$bitmap(40 + 17 + 16, 2, 'MSVC', 2) . $codec . $palette, 17, $bitmap(40 + 17 + 16, 2, 'MSVC', 2) . str_repeat("\0", 17) . $palette],
+			'a palette of its count of colors' => [$bitmap(40 + 17 + 8, 2, 'MSVC', 2) . $codec . substr($palette, 8), 17, $bitmap(40 + 17 + 8, 2, 'MSVC', 2) . str_repeat("\0", 17) . substr($palette, 8)],
+			'a palette where no depth is stated' => [$bitmap(40 + 17 + 8, 0, 'MSVC', 2) . $codec . substr($palette, 8), 17, $bitmap(40 + 17 + 8, 0, 'MSVC', 2) . str_repeat("\0", 17) . substr($palette, 8)],
+			'a palette in a header longer than its chunk' => [$bitmap(0x7FFFFFFF, 2, 'MSVC') . $codec . $palette, 17, $bitmap(0x7FFFFFFF, 2, 'MSVC') . str_repeat("\0", 17) . $palette],
+			'counted, and no palette by its form' => [$bitmap(40 + 16, 2, 'MSVC') . 'SECRET-codec-16.', 16, $bitmap(40 + 16, 2, 'MSVC') . str_repeat("\0", 16)],
+			'at the length of a longer header' => [$bitmap(52, 24, 'H264') . 'SECRET-codec', 12, $bitmap(52, 24, 'H264') . str_repeat("\0", 12)],
+			'a bitmap at a length none has' => [$bitmap(44, 24, "\0\0\0\0") . 'SECR', 4, $bitmap(44, 24, "\0\0\0\0") . "\0\0\0\0"],
+			'zeros counted' => [$bitmap(56, 24, 'H264') . str_repeat("\0", 16), 0, null],
+			'four masks' => [$bitmap(40, 32, "\6\0\0\0") . str_repeat("\1", 16), 0, null],
+			'a longer header of a bitmap' => [$bitmap(56, 32, "\3\0\0\0") . str_repeat("\1", 16), 0, null],
+		];
+		$expected = [];
+		$found = [];
+		foreach ($cases as $name => [$format, $length, $cleaned]) {
+			$file = fn (string $format): string => $this->riff(
+				TAVI::FormType,
+				$this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih()), $this->riffList('strl', $this->chunk('strh', $this->strh()), $this->chunk('strf', $format))),
+				$this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..')),
+			);
+			$avi = TAVI::fromString($file($format));
+			$held = [$avi->getStreamDataLength(), $avi->clearPrivateData(), $avi->toBinary() === $file($format)];
+			$avi->setRemoveStreamData(true);
+			$avi->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$expected[$name] = [$length, 0, true, 0, bin2hex($file($cleaned ?? $format))];
+			$found[$name] = [...$held, $avi->getStreamDataLength(), bin2hex($avi->toBinary())];
+		}
+		self::assertSame($expected, $found);
+	}
+
+	public function testBytesAStreamListAfterTheHeaderEndsWithAreMadeZeros(): void
+	{
+		$stream = fn (string $kind, string $rest = ''): string => $this->riffList('strl', $this->chunk('strh', $this->strh($kind)), $rest);
+		$bytes = $this->riff(
+			TAVI::FormType,
+			$this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih()), $stream('vids')),
+			$stream('auds', 'SECRET'),
+			$this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..')),
+		);
+		[$report, $removed, $out] = $this->scrubTwice($bytes);
+		self::assertSame([[TAVI::ListRemainders => '6 bytes after the last chunk of a list'], 1, str_replace('SECRET', str_repeat("\0", 6), $bytes)], [$report, $removed, $out]);
+	}
+
+	public function testAHeaderChunkMadeZerosPastItsEndIsPaddedWithAZero(): void
+	{
+		// The chunk is made again, and the byte that padded it was one of those a scrub removes.
+		$file = fn (string $header): string => $this->riff(
+			TAVI::FormType,
+			$this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih()), $this->riffList('strl', $header)),
+			$this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..')),
+		);
+		$strh = 'strh' . pack('V', 57) . $this->strh();
+		[$report, $removed, $out] = $this->scrubTwice($file($strh . 'SE'));
+		self::assertSame([['bytes after the end of a header chunk', TRIFF::PaddedName], 2, $file($strh . "\0\0")], [array_keys($report), $removed, $out]);
+		// One that had no such byte has none after it either: the header keeps its length.
+		$format = $this->chunk('strf', pack('V3v2V6', 40, 2, 2, 1, 24, 0, 12, 0, 0, 0, 0));
+		[$report, $removed, $out] = $this->scrubTwice($file($strh . 'S' . $format));
+		self::assertSame([['bytes after the end of a header chunk'], 1, $file($strh . "\0" . $format)], [array_keys($report), $removed, $out]);
+	}
+
+	public function testAPacketWithNoWrapperIsWrittenWithoutOneWhereItMustKeepItsPlace(): void
+	{
+		// Wrapped, the cleaned packet was longer than the one it replaces, and a movie of
+		// further segments has no other place for it: the scrub threw.
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:format="video/avi" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="SECRET"/></rdf:RDF></x:xmpmeta>';
+		$media = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'));
+		$bytes = $this->riff(TAVI::FormType, $this->chunk(TRIFFChunkType::XmpRiff, $packet), $media) . $this->riff('AVIX', $media);
+		$avi = TAVI::fromString($bytes);
+		$removed = $avi->clearPrivateData(TPrivacyCategory::Software);
+		$out = $avi->toBinary();
+		$round = TAVI::fromString($out);
+		self::assertSame(
+			[1, strlen($bytes), false, true, 'video/avi', 0],
+			[$removed, strlen($out), str_contains($out, 'SECRET'), str_starts_with((string) $round->getXmpText(), '<x:xmpmeta'), $round->getXMP()?->getProperty('http://purl.org/dc/elements/1.1/', 'format'), $round->clearPrivateData()],
+		);
+		// Shorter by less than a padding chunk takes, it is followed by spaces.
+		$lengths = [];
+		foreach ([1, 7] as $less) {
+			$fresh = TAVI::fromString($bytes);
+			$text = str_repeat('x', strlen($packet) - $less);
+			$fresh->setXmpText($text);
+			$lengths[] = [strlen($fresh->toBinary()) - strlen($bytes), $fresh->getXmpText() === $text . str_repeat(' ', $less)];
+		}
+		self::assertSame([[0, true], [0, true]], $lengths);
+		// One that does not fit without it either is refused.
+		$refused = false;
+		try {
+			$round->setXmpText('<?xpacket begin="" id="x"?>' . $packet . $packet . '<?xpacket end="w"?>');
+		} catch (TIOException) {
+			$refused = $round->toBinary() === $out;
+		}
+		self::assertTrue($refused);
+	}
+
+	public function testATimeThatCannotBeWrittenLeavesTheOnesInTheHeader(): void
+	{
+		$bytes = $this->riff(
+			TAVI::FormType,
+			$this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih()), $this->chunk(TRIFFChunkType::DigitizationTime, "Mon Jan 1\0")),
+			$this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..')),
+		) . $this->riff('AVIX', $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME1..')));
+		$avi = TAVI::fromString($bytes);
+		$thrown = false;
+		try {
+			$avi->setDigitizationTime('Monday the first of January, in the morning');
+		} catch (TIOException) {
+			$thrown = true;
+		}
+		self::assertSame([true, 'Mon Jan 1', true], [$thrown, $avi->getDigitizationTime(), $avi->toBinary() === $bytes]);
+	}
+
+	//
+	// ─── A movie nothing in may move ─────────────────────────────────────────
+	//
+
+	public function testATagCutByLessThanAPaddingChunkKeepsItsLengthWhereTheListMustStay(): void
+	{
+		// Cut by two bytes, the list no longer filled its slot and left too little for a
+		// padding chunk; a movie of further segments has no end to append it to, and the
+		// scrub of everything threw.
+		$list = fn (string ...$tags): string => $this->riffList('exif', ...$tags);
+		$segment = $this->riff('AVIX', $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME1..')));
+		$media = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'));
+		$found = [];
+		$none = static fn (string $id, string $payload): string => $id . pack('V', strlen($payload)) . $payload;   // no byte pads it
+		foreach ([$segment, ''] as $after) {
+			foreach (['SE', 'SEC', 'SECRE', 'SECRET', ''] as $more) {
+				$ever = $more === '' ? $none : $this->chunk(...);
+				$more = $more === '' ? 'SEC' : $more;
+				$tags = fn (string $held): string => $list($ever('ever', '0230' . $held), $this->chunk('etim', "12:00:00\0"));
+				$bytes = $this->riff(TAVI::FormType, $tags($more), $media) . $after;
+				$avi = TAVI::fromStreamLazy(TestIOHelper::dataResource($bytes));   // media that was not read proves nothing, so nothing is moved
+				$removed = $avi->clearPrivateData(TPrivacyCategory::UnknownBlock);
+				$zeros = str_repeat("\0", strlen($more));
+				$found[] = [$removed, $this->streamed($avi) === $this->riff(TAVI::FormType, $tags($zeros), $media) . $after, TAVI::fromString($this->streamed($avi))->getUnreadData()];
+			}
+		}
+		self::assertSame(array_fill(0, 10, [1, true, []]), $found);
+	}
+
+	public function testAMovieWhoseLastSegmentIsCutShortOrStandsAfterZerosIsKeptWhole(): void
+	{
+		// Neither was seen for a segment, so more of the movie was data after its end: a
+		// scrub removed it, and an edit moved it from where the indexes say it lies.
+		$first = $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..')));
+		$segment = $this->riff('AVIX', $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME1..'), $this->chunk('note', 'SECRET-1'), $this->chunk('00dc', 'FRAME2..')));
+		$found = [];
+		foreach ([substr($segment, 0, -4), str_repeat("\0", 8) . $segment, str_repeat("\0", 8) . $segment . str_repeat("\0", 6) . substr($segment, 0, -6)] as $rest) {
+			$bytes = $first . $rest;
+			[$report, $removed, $out] = $this->scrubTwice($first . $rest);
+			$avi = TAVI::fromString($bytes);
+			$refused = false;
+			try {
+				$avi->setInfoValue('INAM', 'a title, for which there is no room');
+			} catch (TIOException) {
+				$refused = $avi->toBinary() === $bytes;
+			}
+			$found[] = [$avi->getHasMovieSegments(), $avi->getCanRearrange(), $refused, array_keys($report), $removed, $out === str_replace($this->chunk('note', 'SECRET-1'), $this->chunk('JUNK', str_repeat("\0", 8)), $bytes)];
+		}
+		self::assertSame(array_fill(0, 3, [true, false, true, [TAVI::StrayMediaChunks], 1, true]), $found);
+	}
+
+	public function testMediaPaddedWithOtherThanZerosIsReadAsOftenAsAnyOther(): void
+	{
+		// What follows an odd frame was asked of the source a dozen times where the byte
+		// after it was not a zero: a movie of a third of a megabyte took seconds to report on.
+		$reads = [];
+		foreach (["\0", '~', 'L'] as $pad) {
+			$frames = str_repeat('00dc' . pack('V', 5) . 'FRAME' . $pad, 3000);
+			$record = 'LIST' . pack('V', 4 + 14 * 50) . 'rec ' . str_repeat('01wb' . pack('V', 5) . 'SOUND' . $pad, 50);
+			$bytes = $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih())), $this->riffList(TRIFFChunkType::MovieList, $frames, $record));
+			$source = new TAviReadCountingStream($bytes);
+			$avi = TAVI::fromStreamLazy($source);
+			$source->reads = $source->bytes = 0;
+			self::assertSame([], $avi->getUnreadData());
+			$reads[$pad] = [$source->reads, $source->bytes];
+		}
+		self::assertSame([$reads["\0"], $reads["\0"]], [$reads['~'], $reads['L']]);
+	}
+
+	public function testASizeTableLongerThanMayBeHeldIsNotRead(): void
+	{
+		$source = new TAviReadCountingStream('RF64' . pack('V', 0xFFFFFFFF) . 'WAVEds64' . pack('V', 200000) . str_repeat("\0", 200000));
+		TImageFile::setMaxFileSize(100000);
+		try {
+			TRIFF::fromStreamLazy($source, []);
+			self::fail('a table longer than the ceiling was read');
+		} catch (TIOException) {
+			self::assertLessThan(100000, $source->bytes);
+		} finally {
+			TImageFile::setMaxFileSize(null);
+		}
+	}
+
+	public function testAnIndexShorterThanItsHeaderIsJudgedByItsOwnBytes(): void
+	{
+		// One of a single zero is no more than padding, and stays; the header of an index was
+		// read past its end, so whether it did hung on the frame that follows it.
+		$media = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('ix00', "\0"), $this->chunk('00dc', 'FRAME0..'), 'ix00' . pack('V', 1) . "\0L", $this->chunk('ix00', 'S'));
+		$bytes = $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih())), $media);
+		[$report, $removed, $out] = $this->scrubTwice($bytes);
+		self::assertSame([[TAVI::StrayMediaChunks => '1 chunk, 1 bytes: not a frame, an index or padding'], 1, str_replace($this->chunk('ix00', 'S'), $this->chunk('JUNK', "\0\0"), $bytes)], [$report, $removed, $out]);
+	}
+
+	public function testThePaddingIsMarkedOnlyWhereItsMarkSaysSomething(): void
+	{
+		// The mark is for padding after a chunk with no pad byte.  A packet that is written
+		// shorter has one, and the padding after it then held a byte of data: the next scrub
+		// found it.  After any other chunk such a byte is data from the start.
+		$none = static fn (string $id, string $payload): string => $id . pack('V', strlen($payload)) . $payload;
+		$packet = str_replace('</rdf:Description>', '<dc:creator><rdf:Seq><rdf:li>SECRET</rdf:li></rdf:Seq></dc:creator></rdf:Description>', '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:format>video/avi</dc:format></rdf:Description></rdf:RDF></x:xmpmeta>');
+		$packet .= str_repeat(' ', 40 + (strlen($packet) + 1) % 2);
+		$header = fn (string ...$more): string => $this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih()), ...$more);
+		$media = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'));
+		$segment = $this->riff('AVIX', $media);
+		$marked = $this->chunk('JUNK', TAVI::PaddingMark . str_repeat("\0", 7));
+		$held = fn (string ...$parts): string => $this->riff(TAVI::FormType, ...$parts);
+		$found = [];
+		foreach ([
+			'a packet in its slot' => $held($header(), $none('_PMX', $packet), $marked, $media) . $segment,
+			'a packet past the media' => $held($header(), $media, $none('_PMX', $packet), $marked),
+			'data that is made padding' => $held($header(), $none('_PMX', $packet), $this->chunk('JUNK', 'SECRET..'), $media) . $segment,
+		] as $name => $bytes) {
+			$movie = TAVI::fromString($bytes);
+			$same = $movie->toBinary() === $bytes;
+			[, , $out] = $this->scrubTwice($bytes);
+			$found[$name] = [$same, str_contains($out, 'SECRET'), str_contains($out, TAVI::PaddingMark), str_contains($bytes, 'AVIX') === (strlen($out) === strlen($bytes))];
+		}
+		// In its slot the packet leaves an odd length, so the padding that fills it has no pad byte either.
+		self::assertSame(['a packet in its slot' => [true, false, true, true], 'a packet past the media' => [true, false, false, true], 'data that is made padding' => [true, false, true, true]], $found);
+
+		// Where nothing is without its pad byte the mark is what it is: a byte of data, which
+		// an edit leaves as any other data in padding.
+		$movie = TAVI::fromString($held($header($marked), $marked, $media, $none('_PMX', $packet), $this->chunk('JUNK', 'xSECRET.')));
+		self::assertSame('3 chunks, 24 bytes: bytes left where padding is declared', $movie->getUnreadData()['padding that holds data'] ?? null);
+		$movie->setXmpText('short');
+		self::assertSame($held($header($marked), $marked, $media, $this->chunk('_PMX', 'short'), $this->chunk('JUNK', 'xSECRET.')), $movie->toBinary());
+		$marked = $this->chunk('JUNK', TAVI::PaddingMark . 'SECRET.');
+		$movie = TAVI::fromString($held($header(), $media, $none('_PMX', $packet), $marked));
+		$movie->setXmpText('short');
+		self::assertSame($held($header(), $media, $this->chunk('_PMX', 'short'), $marked), $movie->toBinary());
+
+		// Chunks of the header that become padding keep their places, and those after them.
+		$bytes = $held($header($none('note', 'SECRET!'), $none('JUNK', 'SECRET!'), $this->chunk('note', 'SECRET..')), $media) . $segment;
+		[, $removed, $out] = $this->scrubTwice($bytes);
+		$padding = $none('JUNK', str_repeat("\0", 7)) . $none('JUNK', TAVI::PaddingMark . str_repeat("\0", 6)) . $this->chunk('JUNK', TAVI::PaddingMark . str_repeat("\0", 7));
+		self::assertSame([2, $held($header($padding), $media) . $segment], [$removed, $out]);
+	}
+
+	public function testNoByteAScrubMakesZeroMovesTheMedia(): void
+	{
+		// After a chunk with no pad byte, the byte past the header that follows says so.  Made
+		// a zero, it had a pad byte put in on the next write, and the frames moved from where
+		// the indexes say they lie: bytes that are no chunk after an empty one, or the first
+		// entry of an index.
+		$none = static fn (string $id, string $payload): string => $id . pack('V', strlen($payload)) . $payload;
+		$list = static fn (string $type, string $body): string => $none('LIST', $type . $body) . (strlen($body) & 1 ? "\0" : '');
+		$header = fn (string $more = ''): string => $list('hdrl', $this->chunk('avih', $this->avih()) . $more);
+		$media = $this->riffList('movi', $this->chunk('00dc', 'FRAME0..'));
+		$bare = $none('LIST', 'movi' . $this->chunk('00dc', 'FRAME0..') . $none('01wb', 'SOUND'));
+		$segment = $this->riff('AVIX', $media);
+		$stream = fn (string $end): string => $header($list('strl', $this->chunk('strh', 'vids' . str_repeat("\0", 52)) . $none('vprp', 'SECRET!') . $end));
+		$gone = $none('JUNK', str_repeat("\0", 7));
+		$blank = static fn (int $length): string => $none('JUNK', TAVI::PaddingMark . str_repeat("\0", $length - 1));
+		$entry = static fn (string $id): string => $id . pack('VVV', 0, 4, 8);
+		$empty = str_repeat("\0", 16);
+		$cases = [
+			'the header' => [$header($none('note', 'SECRET!') . $none('JUNK', '') . 'x') . $media, $header($gone . $blank(1)) . $media],
+			'a stream' => [$stream($none('strd', '') . 'SECRET') . $media, str_replace($none('vprp', 'SECRET!'), $gone, $stream($blank(6))) . $media],
+			'the movie' => [$header() . $media . $none('note', 'SECRET!') . $none('IDIT', '') . 'SEC', $header() . $media . $gone . $blank(3)],
+			'a chunk that is not empty' => [$header($none('note', 'SECRET!') . $this->chunk('JUNK', 'SECRET..') . 'x') . $media, $header($gone . $this->chunk('JUNK', TAVI::PaddingMark . str_repeat("\0", 7)) . "\0") . $media],
+			'a chunk after a pad byte' => [$header($this->chunk('note', 'SECRET..') . $none('JUNK', '') . 'x') . $media, $header($this->chunk('JUNK', str_repeat("\0", 8)) . $none('JUNK', '') . "\0") . $media],
+			'the index' => [$header() . $bare . $this->chunk('idx1', $entry('note') . $entry('00dc')), $header() . $bare . $this->chunk('idx1', TAVI::PaddingMark . substr($empty, 1) . $entry('00dc'))],
+			'an index with a mark past its entries' => [$header() . $bare . $this->chunk('idx1', $entry('00dc') . TAVI::PaddingMark . "\0"), $header() . $bare . $this->chunk('idx1', $entry('00dc') . "\0\0")],
+			'an index with a mark and no need of it' => [$header() . $media . $this->chunk('idx1', TAVI::PaddingMark . substr($empty, 1) . $entry('00dc')), $header() . $media . $this->chunk('idx1', $empty . $empty)],
+			'an index of nothing' => [$header() . $bare . $this->chunk('idx1', 'SECRET, and more'), $header() . $bare . $this->chunk('idx1', TAVI::PaddingMark . substr($empty, 1))],
+		];
+		$found = [];
+		foreach ($cases as $name => [$before, $after]) {
+			[, , $out] = $this->scrubTwice($this->riff(TAVI::FormType, $before) . $segment);
+			$found[$name] = $out === $this->riff(TAVI::FormType, $after) . $segment;
+		}
+		self::assertSame(array_fill_keys(array_keys($cases), true), $found);
+
+		// The bytes after the last chunk are zeros whatever else a scrub is asked for.
+		$movie = TAVI::fromString($this->riff(TAVI::FormType, $cases['the movie'][0]) . $segment);
+		$movie->clearPrivateData(TPrivacyCategory::TrailingData);
+		self::assertSame($this->riff(TAVI::FormType, $header() . $media . $none('note', 'SECRET!') . $blank(3)) . $segment, $movie->toBinary());
+
+		// Where the chunk before it goes, an index has nothing to say, and no mark.
+		$movie = TAVI::fromString($this->riff(TAVI::FormType, $header(), $media, $none('_PMX', 'SECRET!'), $this->chunk('idx1', TAVI::PaddingMark . substr($empty, 1) . $entry('00dc'))));
+		$movie->setXmpText(null);
+		self::assertSame($this->riff(TAVI::FormType, $header(), $media, $this->chunk('idx1', $empty . $entry('00dc'))), $movie->toBinary());
+		$index = $this->chunk('idx1', $entry('note') . $entry('00dc'));
+		[, , $out] = $this->scrubTwice($this->riff(TAVI::FormType, $header(), $media, $none('note', 'SECRET!'), $index));
+		self::assertSame($this->riff(TAVI::FormType, $header(), $media, $this->chunk('idx1', $empty . $entry('00dc'))), $out);
+	}
+
+	public function testBytesAListOfTagsEndsWithGoThoughItsTagsStay(): void
+	{
+		// An empty tag has no byte to say that the one before it has no pad byte, and becomes
+		// padding with the bytes after it, which goes with the tags no one knows.  A list cut by too little to fit padding is made again, and
+		// took the bytes with it as they were.
+		$none = static fn (string $id, string $payload): string => $id . pack('V', strlen($payload)) . $payload;
+		$list = static fn (string $type, string $body): string => $none('LIST', $type . $body) . (strlen($body) & 1 ? "\0" : '');
+		$media = $this->riffList('movi', $this->chunk('00dc', 'FRAME0..'));
+		$segment = $this->riff('AVIX', $media);
+		$cases = [
+			[$list('INFO', $none('ISFT', 'abc') . $none('INAM', '') . 'S'), $none('LIST', 'INFO' . $none('ISFT', 'abc')) . "\0" . $none('JUNK', '')],
+			[$list('INFO', $none('ISFT', 'abc') . $none('INAM', '') . 'SEC'), $none('LIST', 'INFO' . $none('ISFT', 'abc')) . "\0" . $this->chunk('JUNK', "\0\0")],
+			[$list('exif', $this->chunk('ever', '0230xy') . 'SEC'), $list('exif', $this->chunk('ever', "0230\0\0") . "\0\0\0")],
+		];
+		$found = [];
+		foreach ($cases as [$before, $after]) {
+			$avi = TAVI::fromString($this->riff(TAVI::FormType, $before, $media) . $segment);
+			$avi->clearPrivateData(TPrivacyCategory::UnknownBlock);
+			$out = $avi->toBinary();
+			$found[] = [$out === $this->riff(TAVI::FormType, $after, $media) . $segment, TAVI::fromString($out)->getUnreadData()];
+		}
+		self::assertSame(array_fill(0, 3, [true, []]), $found);
+	}
+
+	public function testATagThatHasNoRoomChangesNoByteOfThePaddingOfABigEndianMovie(): void
+	{
+		// The padding was marked before it was known that nothing could take the tag.  A
+		// mark also does nothing for a size stated high byte first, so there is none there.
+		$chunk = static fn (string $id, string $payload, string $pad = "\0"): string => $id . pack('N', strlen($payload)) . $payload . (strlen($payload) & 1 ? $pad : '');
+		$stray = $chunk('note', 'SECRET!!');
+		$media = $chunk('LIST', 'movi' . $chunk('00dc', 'FRAME', '') . $stray . $chunk('00dc', 'FRAME0.', ''));
+		$riff = static fn (string $body): string => 'RIFX' . pack('N', strlen($body)) . $body;
+		$bytes = $riff('AVI ' . $chunk('LIST', 'hdrl' . $chunk('avih', str_repeat("\0", 56))) . $chunk('LIST', 'INFO' . $chunk('INAM', "abc\0")) . $chunk('note', 'SECRET!', '') . $chunk('JUNK', str_repeat("\0", 40)) . $media) . $riff('AVIX' . $media);
+		$movie = TAVI::fromString($bytes);
+		$refused = null;
+		try {
+			$movie->setInfoValue('INAM', str_repeat('x', 100));
+		} catch (TIOException $error) {
+			$refused = $error->getMessage();
+		}
+		self::assertSame([true, true], [$refused !== null, $movie->toBinary() === $bytes]);
+		[, $removed, $out] = $this->scrubTwice($bytes);
+		$gone = $chunk('LIST', 'INFO' . $chunk('INAM', "abc\0")) . $chunk('note', 'SECRET!', '');
+		self::assertSame([3, strtr($bytes, [$gone => $chunk('JUNK', str_repeat("\0", strlen($gone) - 8), ''), $stray => $chunk('JUNK', str_repeat("\0", 8))])], [$removed, $out]);
+	}
+
+	public function testAChunkIsPaddedAsTheSlotItIsGivenAndNotAsTheLastThatWasTried(): void
+	{
+		// The first padding is the one the packet fills, without a pad byte; the longer one
+		// that was tried after it would have it padded.
+		$first = 'JUNK' . pack('V', 29) . TAVI::PaddingMark . str_repeat("\0", 28);
+		$media = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'));
+		$parts = [$this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih())), $first, $this->infoList('INAM', 'name'), $this->chunk('JUNK', str_repeat("\0", 60)), $media];
+		$bytes = $this->riff(TAVI::FormType, ...$parts) . $this->riff('AVIX', $media);
+		$movie = TAVI::fromString($bytes);
+		$movie->setXmpText(str_repeat('y', 29));
+		self::assertSame(str_replace($first, '_PMX' . pack('V', 29) . str_repeat('y', 29), $bytes), $movie->toBinary());
+	}
+
+	public function testMediaThatWasCutOffIsReadAsPadded(): void
+	{
+		// A chunk that runs past the end is a sign that a byte is no pad only where the end
+		// is the one the file states: in the whole list each frame is read, and in one that
+		// was cut off the byte after the first is its pad, as other readers have it.
+		$frames = '00dc' . pack('V', 5) . 'FRAME' . '00db' . pack('V', 3) . 'abc';
+		$cut = strlen($frames) + 100;
+		$movie = fn (string $media, string $after = ''): string => $this->riff(TAVI::FormType, $this->riffList(TRIFFChunkType::HeaderList, $this->chunk(TRIFFChunkType::AviHeader, $this->avih())), $media) . $after;
+		$whole = $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME0..'));
+		$found = [];
+		foreach ([
+			'a list' => [$movie('LIST' . pack('V', 4 + strlen($frames)) . 'movi' . $frames), $movie('LIST' . pack('V', 4 + $cut) . 'movi' . $frames)],
+			'a record' => [$movie($this->riffList(TRIFFChunkType::MovieList, 'LIST' . pack('V', 4 + strlen($frames)) . 'rec ' . $frames)), $movie($this->riffList(TRIFFChunkType::MovieList, 'LIST' . pack('V', 4 + $cut) . 'rec ' . $frames))],
+			'a segment' => [$movie($whole, $this->riff('AVIX', 'LIST' . pack('V', 4 + strlen($frames)) . 'movi' . $frames)), $movie($whole, 'RIFF' . pack('V', 100) . 'AVIXnote' . pack('V', 5) . 'FRAMEnote' . pack('V', 0))],
+		] as $name => $files) {
+			$found[$name] = array_map(static fn (string $bytes): array => TAVI::fromString($bytes)->getUnreadData(), $files);
+		}
+		$stray = static fn (string $what): array => [[], [TAVI::StrayMediaChunks => $what . ' bytes: not a frame, an index or padding']];
+		self::assertSame(['a list' => $stray('1 chunk, 2'), 'a record' => $stray('1 chunk, 2'), 'a segment' => $stray('2 chunks, 12')], $found);
+	}
+
+	public function testNothingMovesWhereChunksHaveNoPadByte(): void
+	{
+		// The slot of a chunk written without its pad byte is of an odd length.  Whatever
+		// takes its place -- another chunk, padding, a chunk with padding after it -- fills it exactly.
+		$none = static fn (string $id, string $payload): string => $id . pack('V', strlen($payload)) . $payload;
+		$media = $this->riffList(TRIFFChunkType::MovieList, $none('00dc', 'FRAME'), $none('note', 'SECRET-strays'), $none('00dc', 'FRAMES!'), $this->chunk('ix00', $this->openDmlIndex('00dc')));
+		$header = $this->riffList(TRIFFChunkType::HeaderList, $none('IDIT', "Mon Jan 1 2024\0"), $none('note', 'SECRET-in-the-header'), $this->chunk(TRIFFChunkType::AviHeader, $this->avih()));
+		$segment = $this->riff('AVIX', $this->riffList(TRIFFChunkType::MovieList, $this->chunk('00dc', 'FRAME1..')));
+		$bytes = $this->riff(TAVI::FormType, $header, $none('_PMX', str_repeat('x', 41)), $none('IDIT', "Mon Jan 1 2024, noon\0"), $none('JUNK', TAVI::PaddingMark . str_repeat("\0", 30)), $none('note', 'SECRET!'), $media) . $segment;
+		$edits = [
+			'nothing' => static fn (TAVI $avi) => null,
+			'the same length' => static fn (TAVI $avi) => $avi->setXmpText(str_repeat('y', 41)),
+			'shorter, padding after it' => static fn (TAVI $avi) => $avi->setXmpText(str_repeat('y', 20)),
+			'shorter by an odd length' => static fn (TAVI $avi) => $avi->setXmpText(str_repeat('y', 11)),
+			'removed' => static fn (TAVI $avi) => $avi->setXmpText(null),
+			'two removed, and one of an odd length in the place of the first' => static function (TAVI $avi): void {
+				$avi->setXmpText(null);
+				$avi->setDigitizationTime(null);
+				$avi->setInfoValue('INAM', str_repeat('z', 17));
+			},
+			'the padding filled' => static fn (TAVI $avi) => $avi->setInfoValue('INAM', 'zzz'),
+			'a time in the header' => static function (TAVI $avi): void {
+				$avi->setDigitizationTime(null);
+				$avi->setDigitizationTime('Tue');
+			},
+			'a scrub of everything' => static fn (TAVI $avi) => $avi->clearPrivateData(),
+		];
+		$found = [];
+		foreach ($edits as $name => $edit) {
+			$files = [];
+			foreach ([TAVI::fromString($bytes), TAVI::fromStreamLazy(TestIOHelper::dataResource($bytes))] as $avi) {
+				$edit($avi);
+				$files[] = $this->streamed($avi);
+			}
+			$round = TAVI::fromString($files[0]);
+			$found[$name] = [$files[0] === $files[1], $files[0] === $avi->toBinary(), strlen($files[0]) - strlen($bytes), strpos($files[0], 'movi') - strpos($bytes, 'movi'), $round->getRIFF()->getList('movi')?->getChunks()[0]->getData(), $round->toBinary() === $files[0]];
+		}
+		self::assertSame(array_fill_keys(array_keys($edits), [true, true, 0, 0, 'FRAME', true]), $found);
+		self::assertStringNotContainsString('SECRET', $files[0]);
+		self::assertStringContainsString('FRAMES!', $files[0]);
+
+		// Padding is not joined past a chunk with no pad byte: what follows is then found
+		// where it lies whatever it is, here a list and a frame of ids no format defines.
+		$media = $this->riffList(TRIFFChunkType::MovieList, $none('00dc', 'FRAME'), $this->chunk('note', 'SECRET-1'), $none('note', 'SECRET2'), $this->chunk('note', 'SECRET-3'), $this->chunk('00dc', 'FRAME2..'));
+		$joined = $this->riff(TAVI::FormType, $none('_PMX', str_repeat('x', 41)), $this->chunk('note', str_repeat('n', 30)), $this->chunk('LIST', 'zzzzabcd'), $media) . $segment;
+		foreach ([TAVI::fromString($joined), TAVI::fromStreamLazy(TestIOHelper::dataResource($joined))] as $avi) {
+			$avi->clearPrivateData();
+			$round = TAVI::fromString($this->streamed($avi));
+			$left = array_map(static fn (TImageChunk $chunk): string => $chunk->getType() === TRIFFChunkType::Junk ? 'JUNK' : $chunk->getData(), $round->getRIFF()->getList('movi')?->getChunks() ?? []);
+			self::assertSame(
+				[strlen($joined), strpos($joined, 'movi'), ['FRAME', 'JUNK', 'JUNK', 'FRAME2..'], [], 0],
+				[strlen($round->toBinary()), strpos($round->toBinary(), 'movi'), $left, $round->getUnreadData(), $round->clearPrivateData()],
+			);
+		}
+
+		// A standard index behind a chunk with no pad byte is found where it lies.
+		self::assertFalse(TAVI::fromString(substr($bytes, 0, -strlen($segment)))->getCanRearrange());
+	}
+}
+
+/** A stream that counts how often it is read, and how much. */
+class TAviReadCountingStream extends TestPsr7Stream
+{
+	public int $reads = 0;
+	public int $bytes = 0;
+
+	public function read(int $length): string
+	{
+		$bytes = parent::read($length);
+		$this->reads++;
+		$this->bytes += strlen($bytes);
+		return $bytes;
+	}
+}
+
+/** An AVI that hands out what it reads of its index. */
+class TAviOfIndexes extends TAVI
+{
+	/** @return array{0: int, 1: array<int|string, string>, 2: int, 3: string} */
+	public function index(): array
+	{
+		return $this->readIndex();
 	}
 }

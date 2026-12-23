@@ -43,11 +43,11 @@ Every format here is supported in both directions — reading and writing.
   palettes survive a round trip unchanged.
 - **ISO BMFF** — HEIF, AVIF, MP4 and QuickTime, told apart by the `ftyp` brand. Exif and XMP
   ride `meta` items on a still and the Adobe `uuid` box on a movie, the ICC profile rides a
-  `colr` item property, and movie user data is read and written in both the QuickTime `udta`
-  text-atom and the iTunes `ilst` conventions. Nothing in the file moves: an item's new bytes
-  are written over its old ones when they fit and into a fresh `mdat` when they do not, and the
-  old bytes are zeroed either way, so what was removed is gone from the file and not merely
-  unreferenced.
+  `colr` item property, and movie user data is read and written in the QuickTime and 3GPP
+  `udta` text atoms and the iTunes `ilst` convention. Nothing in the file moves: an item's new
+  bytes are written over its old ones when they fit and into a fresh `mdat` when they do not,
+  and the old bytes are zeroed either way, so what was removed is gone from the file and not
+  merely unreferenced.
 - **JPEG XL** — `Exif`, `xml ` (XMP) and `jumb` boxes over the container's box grammar, with
   the pixel dimensions read out of the codestream's bit-packed `SizeHeader`. A bare codestream
   is promoted to a container on the first write rather than refusing the write.
@@ -107,64 +107,71 @@ it removes whole by default, and `getUnreadData()` lists it for a caller who ask
 ranges and bridged to the framework's reserved-space streams, so a consumer can edit around
 them with the same protection the writer itself applies.
 
-Files from strangers get four ceilings, because a parser that takes a file at its word can
-be made to ask for gigabytes by a file of a few hundred bytes. A compressed PNG chunk inflates
-to at most `TPNG::getMaxInflatedSize()` (`setMaxInflatedSize()` moves it) and reads as absent
-past it. The pure-PHP raster decoders refuse a TIFF or GIF frame that declares more pixels than
-`TImageGraphics::getMaxPixels()` (`setMaxPixels()` moves it); reading and rewriting metadata never
-decodes the pixels, so that one does not apply there. And every parser counts the parts it
-makes a record of — segments, chunks, boxes, blocks, directories and their entries, the strips
-and tiles of a TIFF, the items of a HEIF and the rows of its tables — against
+Files from strangers get four ceilings, because a parser that takes a file at its word can be
+made to ask for gigabytes by a file of a few hundred bytes. A compressed PNG chunk inflates to
+at most `TPNG::getMaxInflatedSize()` (`setMaxInflatedSize()` moves it) and reads as absent past
+it. The pure-PHP raster decoders refuse a TIFF or GIF frame that declares more pixels than
+`TImageGraphics::getMaxPixels()` (`setMaxPixels()` moves it); reading and rewriting metadata
+never decodes the pixels, so that one does not apply there. And every parser counts the parts
+it makes a record of — segments, chunks, boxes, blocks, directories and their entries, the
+strips and tiles of a TIFF, the items of a HEIF and the rows of its tables — against
 `TImageFile::getMaxParts()` (`setMaxParts()` moves it), so a file of nothing but empty parts is
-refused. The boxes of a JUMBF box count with the file that holds it — a JPEG's APP11
-segments, a JPEG XL file's `jumb` boxes — and one the file has no room left for is not read:
-`getUnreadData()` names it, a rewrite keeps it, and the default scrub removes it.
-The parts are paid for out of the same budget as the bytes the file is held in
-(`getPartAllowance()`): a file of ordinary parts gives up almost nothing for them, and one made
-as long as a file may be has no room left to be made of small parts as well. And a file longer than `TImageFile::getMaxFileSize()` is not read whole (`setMaxFileSize()`
-moves it): reading one and writing it back holds three to four times its length — four where
-the file is one XMP packet that a scrub keeps and writes back, and five, measured in a movie,
-where that packet is set to a longer one — so
-`fromFile()` and `fromStream()` stop a byte past the ceiling and throw, where the alternative
-is running out of memory, which no caller can catch. A longer file is opened with a lazy reader
-(`fromStreamLazy()`, which every container has), which leaves the picture data where it is —
-for a HEIF, an AVIF or a movie the payload of every top-level `mdat` box, for a JPEG XL file
-its codestream; what it reads whole beside that — a text chunk, an extension, a profile, a
-movie box, an item of a HEIF once it is asked for — counts against the same ceiling, so a file
-that is all one of those is refused as it would be read whole. Such a file is written with
-`streamTo()` or `save()`, which copy the picture data through; `toBinary()` would hold it, and
-throws where it is longer than the ceiling, as `getImage()` does for a picture too long to
-read whole.
+refused. The boxes of a JUMBF box count with the file that holds it — a JPEG's APP11 segments,
+a JPEG XL file's `jumb` boxes — and one the file has no room left for is not read:
+`getUnreadData()` names it, a rewrite keeps it, and the default scrub removes it. The parts are
+paid for out of the same budget as the bytes the file is held in (`getPartAllowance()`): a file
+of ordinary parts gives up almost nothing for them, and one made as long as a file may be has
+no room left to be made of small parts as well. And a file longer than
+`TImageFile::getMaxFileSize()` is not read whole (`setMaxFileSize()` moves it): reading one and
+writing it back holds three to four times its length — four where the file is one XMP packet
+that a scrub keeps and writes back, and five, measured in a movie, where that packet is set to
+a longer one — so `fromFile()` and `fromStream()` stop a byte past the ceiling and throw, where
+the alternative is running out of memory, which no caller can catch. A longer file is opened
+with a lazy reader (`fromStreamLazy()`, which every container has), which leaves the picture
+data where it is — for a HEIF, an AVIF or a movie the payload of every top-level `mdat` or
+`imda` box, for a JPEG XL file its codestream; what it reads whole beside that — a text chunk,
+an extension, a profile, a movie box, an item of a HEIF once it is asked for — counts against
+the same ceiling, so a file that is all one of those is refused as it would be read whole. Such
+a file is written with `streamTo()` or `save()`, which copy the picture data through;
+`toBinary()` would hold it, and throws where it is longer than the ceiling, as `getImage()`
+does for a picture too long to read whole.
 
-The ceilings count what a file can multiply as well as what it states: a raster's samples
-and tiles, not only its pixels; the bytes a TIFF's fields and strips claim, since a thousand
-of them may name the same ones; and what a decoder may produce, which is what its strip or
-frame has room for and no more. A picture handed to GD or ImageMagick is sized first, by PHP
-and then by the library that is to decode it (`TImageGraphics::getEncodedSize()`), against
-`TImageGraphics::getMaxDecodedPixels()`; bytes the library cannot state the size of are not
-decoded, and `TImageGraphics::decode()` answers false. ImageMagick is handed only the formats
-`TImageGraphicsImagick::DecodedFormats` names (JPEG, PNG, GIF, WebP), each read by its own
-coder; bytes of any other format are not decoded. An XMP packet in Latin-1, UTF-16 or
-UTF-32 is rewritten as UTF-8 to be read, and is opened only where the budget has room for
-what it grows by beside the file it lies in (`TXMP::allowsOpening()`); one that is not reads
-as absent, and a scrub reports it as `XMP packet not read` and removes it whole when asked.
-And the Brotli-compressed boxes of a JPEG XL file are measured within one budget for the
+The ceilings count what a file can multiply as well as what it states: a raster's samples and
+tiles, not only its pixels; the bytes a TIFF's fields and strips claim, since a thousand of
+them may name the same ones; and what a decoder may produce, which is what its strip or frame
+has room for and no more. A picture handed to GD or ImageMagick is sized first, by the library
+that is to decode it (`TImageGraphics::getEncodedSize()`), against
+`TImageGraphics::getMaxDecodedPixels()`, at what its form takes to decode: four bytes a pixel
+for most, seven for an RGB PNG, eight for one with alpha. The picture may take the memory
+budget and decoding it 1.71 times that, less where the encoded bytes are long, so a limit of
+128 MB allows about 15 megapixels of JPEG and 12.5 of PNG in full color, with alpha or without.
+Bytes the library cannot state the size of are not decoded, and `TImageGraphics::decode()`
+answers false. Each library is handed only the formats its `DecodedFormats` names, told by
+their first bytes: JPEG, PNG, GIF and WebP for ImageMagick, each read by its own coder, and
+those with BMP, GD2 and WBMP for GD. AVIF is not among them, since its container may state
+another size than the picture coded in it; a subclass may name it. ImageMagick is given no
+picture of more frames than one for every 4,096 pixels of that ceiling. An XMP packet in
+Latin-1, UTF-16 or UTF-32 is rewritten as UTF-8 to be read, and is opened only where the budget
+has room for what it grows by beside the file it lies in (`TXMP::allowsOpening()`); one that is
+not reads as absent, and a scrub reports it as `XMP packet not read` and removes it whole when
+asked. And the Brotli-compressed boxes of a JPEG XL file are measured within one budget for the
 file, no more than `TJXL::MaxOpenedBoxes` of them.
 
-All four are sized from one number, the memory budget, which unless one is set is half of
-what PHP's `memory_limit` leaves after the 12 MiB that PHP, the framework and the library's
-own classes stand in (`TImageFile::BudgetReserve`): under the stock 128M that is a file of
-14.5 MiB or 29,696 parts — four bytes of the budget for a byte held and 2,048 for a part, so
-7.25 MiB of file with 14,848 parts — 7.25 MiB inflated and some 3.8 million pixels (a
-1856 by 2048 raster), and a larger limit allows more in proportion. A ceiling set under zero
-is refused, and the one already set kept. A file that opens, made of every part its length left
-room for, was measured at seven eighths of the budget or under, read, scrubbed and written back. A process with no memory limit has no budget: a file may then be any length, and
-the other ceilings are 65,536 parts, 16 MiB and 2^28 pixels. `TImageFile::setMemoryBudget()` takes
-a number of bytes, a size in PHP's own shorthand (`'256M'`, `'1G'`) or a share of the limit
-(`'25%'`); a ceiling moved by its own setter keeps that value whatever the budget, until the
-setter is given `null`. The ratios behind it are measured peaks, not a meter — the limit is
-configuration and nothing watches memory while a file is read, so a file opens or is refused
-the same way whatever else the application holds.
+All four are sized from one number, the memory budget, which unless one is set is half of what
+PHP's `memory_limit` leaves after the 15 MiB that PHP, the framework and the library's own
+classes stand in (`TImageFile::BudgetReserve`): under the stock 128M that is a file of 14.125
+MiB or 28,928 parts — four bytes of the budget for a byte held and 2,048 for a part, so 7.0625
+MiB of file with 14,464 parts — 7.0625 MiB inflated and some 3.7 million pixels (a 1808 by 2048
+raster), and a larger limit allows more in proportion. A ceiling set under zero is refused, and
+the one already set kept. A file that opens, made of every part its length left room for, was
+measured at seven eighths of the budget or under, read, scrubbed and written back. A process
+with no memory limit has no budget: a file may then be any length, and the other ceilings are
+65,536 parts, 16 MiB and 2^28 pixels. `TImageFile::setMemoryBudget()` takes a number of bytes,
+a size in PHP's own shorthand (`'256M'`, `'1G'`) or a share of the limit (`'25%'`); a ceiling
+moved by its own setter keeps that value whatever the budget, until the setter is given `null`.
+The ratios behind it are measured peaks, not a meter — the limit is configuration and nothing
+watches memory while a file is read, so a file opens or is refused the same way whatever else
+the application holds.
 
 ## Streams
 
@@ -514,6 +521,9 @@ $exif->clearPrivateData(TPrivacyCategory::MakerNote | TPrivacyCategory::Thumbnai
 $jpeg->setEXIF($exif);
 ```
 
+`setEXIF()` with a TIFF file's EXIF stores a copy: change it before you set it, or through
+`$jpeg->getEXIF()`.
+
 The categories are one bit each: `Location` (the GPS IFD, XMP GPS and place names, IPTC
 city/state/country), `Author` (artist, copyright, credit, contact, `xmpRights`, IRB URLs),
 `Description` (titles, captions, keywords, comments, JPEG/GIF comments, PNG text),
@@ -545,30 +555,33 @@ listed at [the end of this section](#what-a-scrub-leaves), the description and c
 inside an ICC profile, which software tells profiles apart by, among it.
 
 What is kept is held to its definition. A field kept because it describes the picture is kept
-for what it is defined to hold: an Exif field stored in a type, at a length or in a layout
-its tag does not have (text where it takes a number; `fields holding other than they are
-defined to`), an XMP
-property holding more than its definition has a place for, a Photoshop resource of a length
-or form its number does not have, a PNG chunk of a length its type does not have in this
-picture or that this picture has no use for (removed whole, since a decoder passes over such a
-chunk and, cut, it would apply), the frames of an animated PNG that no decoder plays, a JPEG
-segment longer than its definition or a table the picture does not use (a table no scan selects
-or takes up among them, and a restart interval defined again before a scan uses it; a JPEG
-whose table use cannot be told — lossless, hierarchical, of several frames or none before its
-scan — is not judged), image data after the end of a GIF
-frame or a PNG's compressed stream, the colors of a GIF's table that no pixel uses
-(`colors no pixel uses`, zeroed where they lie), what a TIFF strip or tile holds after its
-picture data, in uncompressed, LZW, PackBits, Deflate, fax-coded and JPEG data (`bytes after
-the image data`), and the application segments and comments of a JPEG-coded strip or tile
-(`JPEG segments in image data`), the bytes of a color profile's chunk, segment or extension past where the profile
-ends, a tag of a color profile that the profile specification does not define, in a type or
-at a length its signature does not take, and the bytes no tag holds (`ICC profile data of
-unknown purpose`: they are removed from the profile, which stays), an alpha plane of a WebP
-that is not compressed and holds more than its one byte a pixel, a key of a movie kept for
-the number it says that holds anything else, an item property of a HEIF longer than its
-form, and what a Brotli-compressed box of a JPEG XL file holds after the end of its stream
-— each is reported as an unknown block, and a scrub of
-everything cuts it back to what the picture uses.
+for what it is defined to hold: an Exif field stored in a type, at a length or in a layout its
+tag does not have (text where it takes a number;
+`fields holding other than they are defined to`), an XMP property holding more than its
+definition has a place for, a Photoshop resource of a length or form its number does not have,
+a PNG chunk of a length its type does not have in this picture or that this picture has no use
+for (removed whole, since a decoder passes over such a chunk and, cut, it would apply), the
+frames of an animated PNG that no decoder plays, a JPEG segment longer than its definition or a
+table the picture does not use (a table no scan selects or takes up among them, and a restart
+interval defined again before a scan uses it; a JPEG whose table use cannot be told — lossless,
+hierarchical, of several frames or none before its scan — is not judged), image data after the
+end of a GIF frame or a PNG's compressed stream, the colors of a GIF's table or a PNG's palette
+that no pixel uses (`colors no pixel uses`, zeroed where they lie), what a TIFF strip or tile
+holds after its picture data, in uncompressed, LZW, PackBits, Deflate, fax-coded and JPEG data
+(`bytes after the image data`), and the application segments and comments of a JPEG-coded strip
+or tile (`JPEG segments in image data`), what a tile that is not compressed holds past the edge
+of the picture (`bytes of tiles outside the picture`), what lies between fax-coded rows
+(`bytes between fax-coded rows`), a JPEG header that ends before what it states and that the
+picture is read without (`headers cut short`), the bytes of a color profile's chunk, segment or
+extension past where the profile ends, a tag of a color profile that the profile specification
+does not define, in a type or at a length its signature does not take, and the bytes no tag
+holds (`ICC profile data of unknown purpose`: they are removed from the profile, which stays),
+an alpha plane of a WebP that is not compressed and holds more than its one byte a pixel, what
+its `VP8X` and `ANIM` chunks hold past their ten and six bytes, a pad byte of a RIFF file that
+is not zero (`pad bytes that are not zeros`), a key of a movie kept for the number it says that
+holds anything else, an item property of a HEIF longer than its form, and what a
+Brotli-compressed box of a JPEG XL file holds after the end of its stream — each is reported as
+an unknown block, and a scrub of everything cuts it back to what the picture uses.
 
 A field of an XMP structure is removed by its own category wherever it lies: the software
 agent of a history event goes with `Software` and its time with `Timestamp`, whatever the
@@ -640,16 +653,18 @@ Seven things are left by decision, and a scrub of everything does not take them:
   the same of every file that holds it and is told apart by its header, so clearing it there
   costs the picture its colors in some software and hides nothing. The platform is always
   kept.
-- **A reference a movie makes to media in another file**: a data reference (`dref`) entry
-  that does not say its media is in this file. It holds a path or a URL, and it is what
-  plays that track, so a scrubbed movie keeps it. A caller has the say:
-  `TBMFF::getDataReferenceLength()` says how many bytes of such references a file holds,
-  and `TBMFF::setRemoveDataReferences(true)` has a scrub report them as
-  `references to media in other files` and zero them where they lie as an unknown block.
-  An entry that says its media is in this file holds nothing by definition, and what one
-  holds is zeroed by a scrub of everything.
+- **A reference a movie makes to media in another file**: a data reference (`dref`) entry that
+  does not say its media is in this file. It holds a path or a URL, and it is what plays that
+  track, so a scrubbed movie keeps it. A caller has the say: `TBMFF::getDataReferenceLength()`
+  says how many bytes of such references a file holds, the names in a QuickTime reference movie
+  (`rdrf`) and the URL of an `iods` box among them, and `TBMFF::setRemoveDataReferences(true)`
+  has a scrub report them as `references to media in other files` and zero them where they lie
+  as an unknown block. An entry that says its media is in this file holds nothing by
+  definition, and what one holds is zeroed by a scrub of everything.
 - **A `PLTE` chunk in a truecolor PNG**, which is the suggested palette the PNG specification
-  defines, and is kept as it is where it holds whole colors and no more than 256 of them.
+  defines, and is kept as it is where it holds whole colors and no more than 256 of them. The
+  palette of a palette picture is judged, up to `TPNG::MaxPaletteWork`, which
+  `setMaxPaletteWork()` moves; past it the colors are reported as `colors not judged` and kept.
 - **Fax-coded TIFF data past what one file has measured.** Where the picture data of a
   fax-coded strip or tile ends is found by passing over its rows, which takes longer than
   any other coding does. A block is counted as its bytes and its rows together, and one
@@ -661,21 +676,21 @@ Seven things are left by decision, and a scrub of everything does not take them:
   The pixels of the picture do not come into it: the rows are passed over through the
   lists of their changes of color and no picture is held.
 - **GIF image data past what one file has measured.** Where the picture of a frame ends, and
-  which colors it is drawn in, is found by passing over the codes of its data, and only for
-  a report or scrub of unknown blocks. One such report or scrub measures `TGIF::MaxLzwWork`
-  bytes of image data (2^24), three seconds at the worst. A frame past it is reported as
-  `image data not measured` and kept, with whatever follows its picture, and the colors of
-  its table are taken to be in use; `TGIF::setMaxLzwWork()` gives a file more, `PHP_INT_MAX`
-  for any amount.
+  which colors it is drawn in, is found by passing over the codes of its data, and only for a
+  report or scrub of unknown blocks. One such report or scrub measures `TGIF::MaxLzwWork` bytes
+  of image data (2^24), four to five seconds at the worst. A frame past it is reported as
+  `image data not measured` and kept, with whatever follows its picture, and the colors of its
+  table are taken to be in use; `TGIF::setMaxLzwWork()` gives a file more, `PHP_INT_MAX` for
+  any amount.
 - **What an AVI stream holds for its codec**: a `strd` chunk, and whatever its format chunk
-  (`strf`) holds after the format's own header — a bitmap header with its masks and palette,
-  or a wave format with what it adds — which is the codec's to define. Nothing here reads
-  either and some codecs cannot play the stream without them, so a scrubbed movie keeps both.
-  A caller has the say: `TAVI::getStreamDataLength()` says how much a file holds, and
+  (`strf`) holds after the format's own header — a bitmap header with its masks and palette, or
+  a wave format with what it adds — which is the codec's to define. Nothing here reads either
+  and some codecs cannot play the stream without them, so a scrubbed movie keeps both. A caller
+  has the say: `TAVI::getStreamDataLength()` says how much a file holds, and
   `TAVI::setRemoveStreamData(true)` has a scrub report it and remove it as an unknown block,
-  the `strf` chunk's part zeroed where it lies.
-  Stream data that begins as a camera's does (Fujifilm's, Casio's, Samsung's) is not the
-  codec's and goes with the maker notes.
+  the `strf` chunk's part zeroed where it lies, a palette among it staying where it has the
+  form of one. Stream data that begins as a camera's does (Fujifilm's, Casio's, Samsung's) is
+  not the codec's and goes with the maker notes.
 - **AVI media of a stream the header does not list.** A chunk of the media is named for its
   stream, and the header has a list for every stream. Where a chunk is named for a stream with
   no list, and the count of streams in the main header or an index says the movie has that
@@ -699,46 +714,73 @@ What a scrub does not reach, and `getUnreadData()` does not report:
 - bytes no field owns in a TIFF that was **opened lazily**, which is not held to be looked
   through. They are not written either: such a file is always laid out afresh;
 - bytes inside the **coded data of a JPEG scan**, before its end-of-image marker: telling them
-  from the picture means decoding it, which nothing here does;
+  from the picture means decoding it, which nothing here does. A whole frame header that states
+  more components than a picture has (200, say, in 600 bytes) is taken as the header it states
+  to be, and what it holds is neither reported nor removed;
+- the padding of a TIFF's **tiles in a compressed coding**: what such a tile holds past the
+  edge of the picture is part of its coded data. Nor the up to seven bits that end a row, the
+  bits after a Modified Huffman row up to its byte boundary, and the lumas of a subsampled unit
+  past the edge;
 - what lies inside a PNG's **compressed image stream**, which is not decoded either;
 - what follows the picture inside a WebP's **`VP8 ` or `VP8L` chunk or a compressed `ALPH`
-  chunk**, whose end only a decoder can tell. An alpha plane that is not compressed is held
-  to its one byte a pixel, in a still and in a frame that a lossy picture follows;
+  chunk**, whose end only a decoder can tell. An alpha plane that is not compressed is held to
+  its one byte a pixel, in a still and in a frame that a lossy picture follows; a frame holds
+  one picture, and a plane beside a lossless one goes whole;
+- the **byte that pads a chunk** of an odd length in an AVI's media (its `movi` and `rec `
+  lists and its `AVIX` segments, the segments' own included) or in a frame of an animated WebP;
 - in a HEIF or a movie, the contents of the scheme information and grouping boxes (`schi`,
   `grpl`), what follows the last entry of a reference box or of a list of keys, and the version
   and flag bytes of a `meta` box; what the configuration box of a coding holds, an item
   property of a known type that no item is associated with (but for the name of an auxiliary
-  picture, which goes), and the samples of a track that is kept — pictures, sound and
-  timecode; positions a movie writes as subtitles, which go with `Description` and not with
-  `Location`; the compatible brands of the `ftyp` box of a HEIF, a movie or a JPEG XL
-  file, which are four-character codes a reader chooses by and are held to no list; in a
-  JPEG XL file, what a Brotli stream holds that it does not open to.
-  An item property of no known type that an item marks essential is kept, since a reader
-  cannot show that item without it.
+  picture, which goes), and the samples of a track that is kept — pictures, sound and timecode;
+  positions a movie writes as subtitles, which go with `Description` and not with `Location`;
+  the compatible brands of the `ftyp` box of a HEIF, a movie or a JPEG XL file, which are
+  four-character codes a reader chooses by and are held to no list; in a JPEG XL file, what a
+  Brotli stream holds that it does not open to, and bytes after the end of the codestream,
+  inside its box, in its last part or appended to a bare codestream, since only decoding tells
+  where it ends;
+- what the **boxes a movie is played by** hold in their proper form, such as a palette, a
+  clipping rectangle, partial sync samples, or up to 4,096 bytes of sample groups; data that
+  follows a picture whose extent states no length, in the same box, since the picture runs to
+  the end of it; and metadata of a HEIF's JPEG item that lies in the bytes of a picture stored
+  inside it, which the scrub reports and the file read again cannot. An item property of no
+  known type that an item marks essential is kept, since a reader cannot show that item without
+  it.
 
 Image data that cannot be measured to its end is the case that is reported, as
 `image data not measured`, and kept: a PNG's with a stream that has no end or more than a
 gibibyte of picture; and the strips or tiles of a TIFF in the older JPEG coding (6) that are
-not whole JPEG streams or in a coding with no decoder here, of a raster not modelled,
-fax-coded ones that do not decode to their rows or are past what one file has measured
+not whole JPEG streams or in a coding with no decoder here, of a raster not modelled, fax-coded
+ones that do not decode to their rows or are past what one file has measured
 (`setMaxFaxWork()`), and compressed ones a lazy read left in the source that are longer than
-the file ceiling, the others being read one at a time to be measured; and the
-frames of a GIF past what one file has measured
-(`setMaxLzwWork()`). A movie track whose samples the tables do not locate — in
-fragments, in another file, or behind a table cut short — is kept whole the same way and
-reported as `tracks whose samples are not located`. So is the sound of an Exif WAVE file kept
-in a wave list (`LIST wavl`) that a lazy read left in its source
-(`TRIFF::fromStreamLazy()`), reported as `sound not looked into`: what it holds
-besides the sound is not looked for. So is the ICC profile of a JPEG XL codestream, reported
-as `ICC profile in the codestream`, an unread carrier: it is coded with the picture and cannot
-be taken out without encoding the picture again.
-The data a second movie box, or a `meta` box of items in a movie, locates stays where the
-tables do not say where all of it lies: the box goes, and the data is reported as
-`data of boxes not read that is not located`. An item of a HEIF stored in more extents than
-the part ceiling leaves room for is reported as
-`items whose extents are past the part ceiling`, an unread carrier; a scrub of those takes it
-out of a still whose other items are all located, and otherwise refuses with `TIOException`
-before anything is changed.
+the file ceiling, the others being read one at a time to be measured; and the frames of a GIF
+past what one file has measured (`setMaxLzwWork()`), or holding a code that stands for nothing
+and not saying where their picture ends. The colors of a table used by a frame that is measured
+but ends before its last pixel, or holds such a code, are reported as `colors not judged` and
+kept. TIFF pictures of a depth other than 1, those with tables or headers cut short and
+subsampled YCbCr outside JPEG are kept and reported the same way, and so is a JPEG file's
+header that ends before what it states where the picture may hang on it. A movie track whose
+samples the tables do not locate — in fragments, in another file, or behind a table cut short —
+is kept whole the same way and reported as `tracks whose samples are not located`. So is the
+sound of an Exif WAVE file kept in a wave list (`LIST wavl`) that a lazy read left in its
+source (`TRIFF::fromStreamLazy()`), reported as `sound not looked into`: what it holds besides
+the sound is not looked for. So is the ICC profile of a JPEG XL codestream, reported as
+`ICC profile in the codestream`, an unread carrier: it is coded with the picture and cannot be
+taken out without encoding the picture again. So is a gain map (`jhgm`), reported as
+`gain map not read` with the parts it holds, and kept unless `setRemoveGainMap(true)` asks for
+it. How many bytes its numbers take is not checked. So are the boxes of a movie or a HEIF that
+are not looked into, reported as `boxes that are not looked into`: a compressed movie header, a
+`mini` image box, `imda` data no item names, `kmat`, a `crgn` with rows, a `senc` that does not
+read, the data of a protection system, unknown boxes in `trgr`, `tapt` and `gmhd`, and lists of
+samples (`csgp`, and `sdtp` in fragments) of more than 4,096 bytes in one file. The data a
+second movie box, or a `meta` box of items in a movie, locates stays where the tables do not
+say where all of it lies: the box goes, and the data is reported as
+`data of boxes not read that is not located`. An item of a HEIF stored in more extents than the
+part ceiling leaves room for is reported as `items whose extents are past the part ceiling`, an
+unread carrier; a scrub of those takes it out of a still whose other items are all located, and
+otherwise refuses with `TIOException` before anything is changed. A HEIF whose JPEG items lie
+after the last box and share bytes with another picture cannot be scrubbed: the call throws,
+and the file is as it was.
 
 Bytes of a TIFF file or an Exif block that no directory, value, strip or tile accounts for —
 what a vendor's private pointer leads to, or what an editor left when it removed a field by
@@ -1140,6 +1182,7 @@ $jxl->getUnreadData();        // ['compressed boxes not opened' => '1 box, 425 b
 | more than a compressed box may open to | `TJXL::BrotliOverCeiling` | the file's, or `TPNG::setMaxInflatedSize()` to raise |
 | not a whole Brotli stream | `TJXL::BrotliNotAStream` | the file's |
 | past what the compressed boxes of one file are measured to | `TJXL::BrotliOverBudget` | the file's: its boxes are measured within one inflation ceiling together, and no more than `TJXL::MaxOpenedBoxes` (64) of them |
+| no room to write what it opens to, cleaned | `TJXL::BrotliNoRoom` | the file's, or `TImageFile::setMaxFileSize()` to raise. Ask the object that was scrubbed: a file saved and opened again reports such a box only after another scrub |
 
 What a compressed box holds after the end of its stream is no part of the box it stands for:
 it is reported as `bytes after the end of a compressed stream` and cut off the box where it

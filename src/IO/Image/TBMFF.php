@@ -18,6 +18,7 @@ use Prado\IO\Image\BMFF\TBMFFFileBox;
 use Prado\IO\Image\BMFF\TBMFFItem;
 use Prado\IO\Image\ICC\TICCProfile;
 use Prado\IO\Image\Meta\TEXIF;
+use Prado\IO\Image\Meta\TEXIFTags;
 use Prado\IO\Image\Meta\TIPTC;
 use Prado\IO\Stream\TBinaryStream;
 use Prado\IO\TStream;
@@ -229,6 +230,15 @@ class TBMFF extends TImageFile
 	 */
 	public const MinimumBox = 8;
 
+	/**
+	 * @var string The box that holds media data under an identifier of its own
+	 *   (ISO/IEC 14496-12), which the fragments of a movie name it by.
+	 */
+	public const IdentifiedMediaDataBox = 'imda';
+
+	/** @var string[] The top-level boxes that hold the media: nothing in them is looked for as a box. */
+	public const MediaDataTypes = [self::MediaDataBox, self::IdentifiedMediaDataBox];
+
 	/** The other free-space box, which QuickTime writes instead. */
 	public const SkipBox = 'skip';
 
@@ -341,7 +351,17 @@ class TBMFF extends TImageFile
 	 *   layer, a mask.  A reference of any other type says an item describes another, or
 	 *   something this class does not know.
 	 */
-	public const PictureReferences = ['dimg', 'auxl', self::ThumbnailReference, 'base', 'tbas', 'exbl', 'prem', 'mask'];
+	public const PictureReferences = [self::DerivedFromReference, 'auxl', self::ThumbnailReference, 'base', 'tbas', 'exbl', 'prem', 'mask'];
+
+	/** @var string The item reference that says what pictures a picture is derived from: the tiles of a grid, the layers of an overlay. */
+	public const DerivedFromReference = 'dimg';
+
+	/**
+	 * @var string[] The item references that say the item they are from cannot be shown
+	 *   without the items they are to: what a picture is derived from, the base layers of a
+	 *   layered coding, the plane its colors were multiplied by, a mask.
+	 */
+	public const NeedingReferences = [self::DerivedFromReference, 'base', 'tbas', 'exbl', 'prem', 'mask'];
 
 	/**
 	 * @var string[] The item properties this class knows: how each coding is configured
@@ -363,11 +383,77 @@ class TBMFF extends TImageFile
 	 * @var string[] The boxes a file holds at its top level that this class knows: what
 	 *   the format defines there.  One of any other type is of unknown purpose -- a
 	 *   preview picture, a vendor's own -- and a `uuid` box is judged by its identifier.
+	 *   One that holds the picture in a form this class does not look into is known, kept
+	 *   and reported ({@see OpaqueBoxes}).
 	 */
 	public const KnownBoxes = [
 		self::FileTypeBox, 'styp', self::MovieBox, 'moof', 'mfra', self::MediaDataBox, self::MetaBox,
-		self::FreeBox, self::SkipBox, 'wide', 'sidx', 'ssix', 'pdin', 'prft', 'uuid',
+		self::FreeBox, self::SkipBox, 'wide', 'sidx', 'ssix', 'pdin', 'prft', 'uuid', self::IdentifiedMediaDataBox, 'mini',
 	];
+
+	/**
+	 * @var array<string, string> The boxes that are the picture or the movie in a form this
+	 *   class does not look into, each with what it is: the minimized form of a still, which
+	 *   packs what `meta` and `mdat` say into one box; the movie box of a QuickTime movie,
+	 *   compressed; media data under an identifier, which items and fragments may count from
+	 *   and not from the file, as far as no item names it; the shape a track is shown in, as
+	 *   a compressed picture, or as a region that is no rectangle.  Taken for boxes of
+	 *   unknown purpose they were made free space, and the picture was gone.  And the data a
+	 *   protection system hands its player, in a form only that system knows, and what each
+	 *   sample is decrypted by where it is not in the form that has, without which nothing is
+	 *   played.  Each stays, and is reported ({@see OpaqueData}), since it may hold metadata
+	 *   as well.
+	 */
+	public const OpaqueBoxes = [
+		'mini' => 'a still in its minimized form',
+		'cmov' => 'the compressed header of a movie',
+		self::IdentifiedMediaDataBox => 'media data under an identifier of its own that no item names',
+		'pssh' => 'the data of a protection system',
+		'crgn' => 'a region that is no rectangle',
+		'kmat' => 'the shape of a track as a compressed picture',
+		self::SampleEncryptionBox => 'what samples are decrypted by, in no form this library knows',
+	];
+
+	/**
+	 * @var array<string, string[]> The boxes that say how a track is played or grouped, and
+	 *   may hold more kinds of boxes than this class knows, each with those it does know:
+	 *   the groups a track is of, the sizes it is shown at, the header of QuickTime's own
+	 *   media.  A box of another kind in one is kept, since a player may need it, and
+	 *   reported ({@see OpaqueData}).
+	 */
+	public const OpenBoxes = [
+		'trgr' => ['msrc', 'ster', 'cstg'],
+		'tapt' => ['clef', 'prof', 'enof'],
+		'gmhd' => ['gmin', 'text', 'tmcd', 'gpmd'],
+	];
+
+	/** @var string The type of the data reference that is to media data under an identifier. */
+	private const IdentifiedReference = 'imdt';
+
+	/** @var string[] The types of the reference a movie makes to another it may be played from: an address, and the two ways of a Macintosh. */
+	private const ReferenceTypes = ['url ', 'alis', 'rsrc'];
+
+	/** @var string The box that states what each sample of a protected track is decrypted by. */
+	public const SampleEncryptionBox = 'senc';
+
+	/**
+	 * @var string[] The boxes that are kept for what a movie is played by, and only in the
+	 *   form their format gives them ({@see isInForm()}): one that is not in it is no such
+	 *   box, and of unknown purpose.
+	 */
+	private const FormBoxes = ['rmda', self::MovieReferenceBox, 'rmdr', 'rmcs', 'rmvc', 'rmcd', 'rmqu', 'ctab', 'crgn', 'stps', 'csgp'];
+
+	/** @var string What {@see getUnreadData()} calls the boxes a picture or a movie is shown by that are in a form that is not looked into. */
+	public const OpaqueData = 'boxes that are not looked into';
+
+	/** @var string What {@see getUnreadData()} calls the JPEG pictures among the items that a scrub does not open. */
+	public const UnreadPictures = 'JPEG items that are not looked into';
+
+	/** @var string What {@see getUnreadData()} calls the pictures that are stored in the bytes of a JPEG item, and keep those bytes when it is cleaned. */
+	public const SharedPictures = 'pictures stored in the bytes of a JPEG item';
+
+	/** @var string The type of the items that are whole JPEG files, with the segments such a file has. */
+	public const JpegItemType = 'jpeg';
 
 	/**
 	 * @var array<string, string[]> The boxes each box that holds boxes may hold, by its
@@ -375,23 +461,32 @@ class TBMFF extends TImageFile
 	 *   box of any other type is of unknown purpose where it lies, at any depth.  Padding
 	 *   may lie anywhere and a `uuid` box is judged by its identifier, so neither is
 	 *   named.  A box not listed here holds entries its own reader judges ({@see ListBoxes}),
-	 *   or holds what this class does not look into.
+	 *   or boxes that are kept whatever they are ({@see OpenBoxes}), or what this class does
+	 *   not look into.
 	 */
 	public const KnownChildren = [
 		'' => self::KnownBoxes,
-		self::MovieBox => ['mvhd', 'iods', self::TrackBox, 'mvex', self::UserDataBox, self::MetaBox, 'pssh', self::GpsListBox],
-		self::TrackBox => ['tkhd', 'tref', 'trgr', 'edts', 'mdia', self::UserDataBox, self::MetaBox, 'tapt', 'load'],
+		self::MovieBox => [
+			'mvhd', 'iods', self::TrackBox, 'mvex', self::UserDataBox, self::MetaBox, 'pssh', self::GpsListBox,
+			'cmov', 'rmra', 'ctab', 'clip',
+		],
+		self::TrackBox => ['tkhd', 'tref', 'trgr', 'edts', 'mdia', self::UserDataBox, self::MetaBox, 'tapt', 'load', 'clip', 'matt', self::SampleEncryptionBox],
+		'clip' => ['crgn'],
+		'matt' => ['kmat'],
+		// The other files a QuickTime movie may be played from, each by what a player needs for it.
+		'rmra' => ['rmda'],
+		'rmda' => [self::MovieReferenceBox, 'rmdr', 'rmcs', 'rmvc', 'rmcd', 'rmqu'],
 		'edts' => ['elst'],
 		'mdia' => ['mdhd', self::HandlerBox, 'elng', 'minf'],
 		'minf' => ['vmhd', 'smhd', 'hmhd', 'sthd', 'nmhd', 'gmhd', self::HandlerBox, 'dinf', 'stbl'],
 		'dinf' => ['dref'],
 		'stbl' => [
 			'stsd', 'stts', 'ctts', 'cslg', 'stsc', 'stsz', 'stz2', 'stco', 'co64', 'stss', 'stsh',
-			'padb', 'stdp', 'sdtp', 'sbgp', 'sgpd', 'subs', 'saiz', 'saio',
+			'padb', 'stdp', 'sdtp', 'sbgp', 'sgpd', 'subs', 'saiz', 'saio', 'stps', 'csgp', self::SampleEncryptionBox,
 		],
 		'mvex' => ['mehd', 'trex', 'leva', 'trep'],
 		'moof' => ['mfhd', 'traf', self::MetaBox, self::UserDataBox, 'pssh'],
-		'traf' => ['tfhd', 'tfdt', 'trun', 'sbgp', 'sgpd', 'subs', 'saiz', 'saio', 'senc', self::MetaBox, self::UserDataBox],
+		'traf' => ['tfhd', 'tfdt', 'trun', 'sbgp', 'sgpd', 'subs', 'saiz', 'saio', self::SampleEncryptionBox, 'sdtp', 'csgp', self::MetaBox, self::UserDataBox],
 		'mfra' => ['tfra', 'mfro'],
 		self::MetaBox => [
 			self::HandlerBox, self::PrimaryItemBox, self::ItemLocationBox, self::ItemInfoBox, self::ItemReferenceBox,
@@ -407,7 +502,8 @@ class TBMFF extends TImageFile
 	 */
 	public const RepeatableBoxes = [
 		self::TrackBox, self::MediaDataBox, 'moof', 'styp', 'sidx', 'ssix', 'prft', 'traf', 'trun', 'trex', 'tfra',
-		'pssh', 'sbgp', 'sgpd', 'subs', 'saiz', 'saio', self::ItemPropertyAssociationBox,
+		'pssh', 'sbgp', 'sgpd', 'subs', 'saiz', 'saio', 'csgp', self::ItemPropertyAssociationBox, self::IdentifiedMediaDataBox,
+		'msrc', 'ster', 'cstg',
 		self::FreeBox, self::SkipBox, 'wide', TBMFFBox::UuidBox,
 	];
 
@@ -500,12 +596,53 @@ class TBMFF extends TImageFile
 	 *   four bytes or of eight; the headers of a picture's and a sound's media; the
 	 *   duration of a fragmented movie, the defaults of its tracks, the number of a
 	 *   fragment, the time it begins at, and the wall-clock time a fragment's media was
-	 *   produced at.  QuickTime gives some of them other names and the same lengths.
+	 *   produced at; the headers of hint, subtitle and other media; how composition times
+	 *   relate to decoding times; the length of the index of fragments; the sizes a track
+	 *   is shown at; the groups a track is of; the primary item.  QuickTime gives some of
+	 *   them other names and the same lengths.
 	 */
 	public const HeaderLengths = [
 		'mvhd' => [100, 112], 'tkhd' => [84, 96], 'mdhd' => [24, 36],
 		'vmhd' => [12], 'smhd' => [8],
 		'mehd' => [8, 12], 'trex' => [24], 'mfhd' => [8], 'tfdt' => [8, 12], 'prft' => [20, 24],
+		'hmhd' => [20], 'sthd' => [4], 'nmhd' => [4], 'cslg' => [24, 44], 'mfro' => [8],
+		'clef' => [12], 'prof' => [12], 'enof' => [12], 'gmin' => [16],
+		'msrc' => [8], 'ster' => [12], 'cstg' => [8],
+		self::PrimaryItemBox => [6, 8],
+	];
+
+	/**
+	 * @var array<string, int> The boxes of QuickTime of one fixed form that state no
+	 *   version, each with the length of its payload: how a track is to be loaded, and what
+	 *   a player needs to play one of the files a movie names.
+	 */
+	public const PlainLengths = ['load' => 16, 'rmdr' => 8, 'rmcs' => 6, 'rmvc' => 18, 'rmcd' => 28, 'rmqu' => 4];
+
+	/** @var array<string, int> The boxes inside the media header of QuickTime's own media (`gmhd`), each with the length of its payload. */
+	public const MediaHeaderLengths = ['text' => 36, 'gpmd' => 8];
+
+	/**
+	 * @var array<string, int> The descriptions of groups of samples of one fixed form, each
+	 *   with its length: a `sgpd` box of version 0 does not state it.
+	 */
+	public const SampleGroupLengths = ['roll' => 2, 'prol' => 2, 'rap ' => 1, 'tele' => 1, 'sync' => 1, 'tsas' => 0, 'stsa' => 0];
+
+	/** @var int The most files a movie names to be played in its place ({@see MovieReferenceBox}) that are taken for such; the rest are what no reader looks at. */
+	public const MaxMovieReferences = 16;
+	/**
+	 * @var int The most bytes the lists a file has of its samples hold together without a
+	 *   word of it: their groups in the compact form (`csgp`) and, in a fragment, what each
+	 *   depends on (`sdtp`).  Each is as long as the samples it is for, and those a fragment
+	 *   may state without a byte to show for them.  Lists of more are kept as well, and
+	 *   reported ({@see OpaqueData}).
+	 */
+	public const MaxSampleLists = 4096;
+	/** @var int The most groups of samples a track says how to begin again from (`assp` in `trep`) in a box that is taken for one. */
+	private const MaxStartupGroups = 16;
+	/** @var string[] The boxes whose length is found by going through what they say ({@see measureTable()}). */
+	private const MeasuredBoxes = [
+		'stsz', 'trun', 'tfhd', 'stz2', 'sdtp', 'stdp', 'padb', 'stsh', 'tfra', 'sidx', 'ssix', 'leva', 'subs', 'saiz', 'saio',
+		'sbgp', 'sgpd', 'trep', 'elng', 'iods', 'pssh', 'styp', 'ctab', 'crgn', 'csgp',
 	];
 
 	/**
@@ -515,7 +652,7 @@ class TBMFF extends TImageFile
 	 *   and the samples in each, of a track's samples.
 	 */
 	public const TableLengths = [
-		'elst' => [12, 20], 'stts' => [8], 'ctts' => [8, 8], 'stss' => [4], 'stco' => [4], 'co64' => [8], 'stsc' => [12],
+		'elst' => [12, 20], 'stts' => [8], 'ctts' => [8, 8], 'stss' => [4], 'stps' => [4], 'stco' => [4], 'co64' => [8], 'stsc' => [12],
 	];
 
 	/**
@@ -525,6 +662,9 @@ class TBMFF extends TImageFile
 	 *   property is defined to hold nothing.
 	 */
 	public const AuxiliarySubtypes = ['urn:mpeg:hevc:2015:auxid:', 'urn:mpeg:avc:2015:auxid:'];
+
+	/** @var string The box in which a QuickTime movie names another file it may be played from. */
+	public const MovieReferenceBox = 'rdrf';
 
 	/** @var string The box that lists where the media of a track or of the items lies. */
 	public const DataReferenceBox = 'dref';
@@ -711,6 +851,25 @@ class TBMFF extends TImageFile
 	/** @var string The box of keyed metadata that names its keys. */
 	public const KeysBox = 'keys';
 
+	/**
+	 * @var string[] The user data atoms 3GPP defines as text (TS 26.244, 8): the title, the
+	 *   author, the description, the copyright, the performer, the genre and the album of a
+	 *   recording.  Each opens with a version and flags, all of them zero, then states the
+	 *   language in two bytes and holds the text to a zero that ends it, in UTF-8, or in
+	 *   UTF-16 behind a byte order mark; an album may state the number of the track after
+	 *   it.  An atom of one of these types that opens with a length is QuickTime's form, as
+	 *   some writers use it, and is read as that ({@see readAtomText()}).
+	 */
+	public const ThreeGppText = ['titl', 'auth', 'dscp', 'cprt', 'perf', 'gnre', 'albm'];
+
+	/**
+	 * @var string[] The user data atoms 3GPP defines as more than a text: a year, a rating
+	 *   and a classification behind who gives them, a list of keywords, and a place with its
+	 *   position.  One that opens with a version and flags of zero is in that form, and is
+	 *   neither read as text nor written as it: a text in its place is no such atom.
+	 */
+	public const ThreeGppRecords = ['yrrc', 'rtng', 'clsf', 'kywd', 'loci'];
+
 	/** @var string[] The children of a user data box that are no text atom: the lists and packets read as what they are, padding, and a `uuid` box, which is whose its identifier says. */
 	public const KnownUserData = [self::MetaBox, self::QuickTimeXmpAtom, self::FreeBox, self::SkipBox, TBMFFBox::UuidBox];
 
@@ -741,6 +900,15 @@ class TBMFF extends TImageFile
 	 */
 	private array $_pastCeiling = [];
 
+	/** @var array<int, TBMFFItem> The items by id ({@see idKey()}), as long as they are held. */
+	private array $_byId = [];
+
+	/**
+	 * @var array<int, int> The lengths of the pictures whose one extent states a length of
+	 *   none, by {@see idKey()}: what it lies in from there on ({@see readItemLocations()}).
+	 */
+	private array $_toEnd = [];
+
 	/** @var int The boxes the file was read as, at every depth: its share of the part ceiling. */
 	private int $_boxParts = 0;
 
@@ -768,6 +936,13 @@ class TBMFF extends TImageFile
 	/** @var bool Whether an item's old bytes are overwritten where another extent shares them. */
 	private bool $_overwriteShared = false;
 
+	/**
+	 * @var array<int, true> The pictures that kept bytes of a JPEG item a scrub cleaned and
+	 *   wrote elsewhere, by {@see idKey()}: read again, the file no longer says that they
+	 *   were that item's.
+	 */
+	private array $_keptShared = [];
+
 	/** @var bool Whether a scrub is running, which puts an item's cleaned bytes elsewhere where another item shares its old ones. */
 	private bool $_scrubbing = false;
 
@@ -786,6 +961,17 @@ class TBMFF extends TImageFile
 
 	/** @var ?array<string, array> What a pass that changes nothing has found so far, by what found it; null outside one ({@see inPass()}). */
 	private ?array $_pass = null;
+
+	/**
+	 * Copies the boxes with the file.  Its items are read again, out of the copies.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_boxes = array_map(static fn (TBMFFBox $box): TBMFFBox => clone $box, $this->_boxes);
+		$this->_items = $this->_pass = null;
+		$this->_byId = $this->_toEnd = $this->_keptShared = [];   // found again with the items of the copy
+	}
 
 	/**
 	 * Returns the format name, from the `ftyp` brand.
@@ -882,8 +1068,30 @@ class TBMFF extends TImageFile
 			$this->_boxes[] = new (static::BoxClass)(self::FreeBox, substr($this->_remainder, self::MinimumBox));
 			$this->_remainder = '';
 		}
+		$this->stateOpenLengths();
 		$this->_boxes = static::BoxClass::boundSequence([...$this->_boxes, $box]);
 		$this->_heldBeside += self::lengthOf($box);
+	}
+
+	/**
+	 * Makes each picture stored to the end of what it lies in state its length, before a
+	 * box is added after it: a reader that takes a length of none for the rest of the file
+	 * would have the new box for a part of the picture.  One whose field cannot state it is
+	 * left as it is.
+	 */
+	private function stateOpenLengths(): void
+	{
+		$this->getItems();
+		$open = array_filter($this->_toEnd);
+		$iloc = $open === [] ? null : $this->getMetaBox()?->getChild(self::ItemLocationBox);
+		$table = (string) $iloc?->getPayload();
+		foreach ($open as $key => $length) {
+			$item = $this->_byId[$key];
+			if ($item->fits($item->getOffset(), $length)) {
+				$item->writeLocationInto($table, $item->getOffset(), $length);
+			}
+		}
+		$iloc?->setPayload($table);
 	}
 
 	/**
@@ -961,22 +1169,20 @@ class TBMFF extends TImageFile
 	 * Tells whether an item is stored in the bytes after the last box, by what the item
 	 * location table says.
 	 * @return ?bool Whether one is; null for a table that does not say where everything
-	 *   lies ({@see readExtents()}), which shows nothing either way.
+	 *   lies ({@see walkExtents()}), which shows nothing either way.
 	 */
 	protected function getIsRemainderNamed(): ?bool
 	{
 		$iloc = $this->getBox(self::MetaBox)?->getChild(self::ItemLocationBox);
-		$extents = $iloc === null ? [] : $this->readExtents($iloc->getPayload());
-		if ($extents === null) {
-			return null;
-		}
 		$from = array_sum(array_map([self::class, 'lengthOf'], $this->_boxes));
-		foreach ($extents as [, $construction, , $to]) {
-			if ($construction === TBMFFItem::FileConstruction && $to > $from) {
-				return true;
+		$isNamed = false;
+		foreach ($iloc === null ? [] : $this->walkExtents($iloc->getPayload(), false) as $extent) {
+			if ($extent === null) {
+				return null;
 			}
+			$isNamed = $isNamed || ($extent[1] === TBMFFItem::FileConstruction && $extent[3] > $from);
 		}
-		return false;
+		return $isNamed;
 	}
 
 	/**
@@ -1018,6 +1224,9 @@ class TBMFF extends TImageFile
 	{
 		if ($this->_items === null) {
 			$this->_items = $this->readItems();
+			if ($this->_toEnd !== []) {
+				$this->findOpenLengths();
+			}
 		}
 		return $this->_items;
 	}
@@ -1040,16 +1249,35 @@ class TBMFF extends TImageFile
 	/**
 	 * Returns the bytes an item locates, reading them from the file as it would be written.
 	 * Of a file opened lazily they are read from its source, those bytes and no others.
+	 * An item is the item of its id: one held from before the file was changed -- a scrub,
+	 * a profile set -- is found where it now lies, and not where it lay then.
 	 * @param TBMFFItem $item The item.
 	 * @throws TIOException When the bytes were left in the source of a lazy read and are
 	 *   more than the {@see getMaxFileSize() file ceiling} lets be read whole, or that
 	 *   source can no longer be read.
-	 * @return ?string The bytes, or null when the location cannot be resolved.
+	 * @return ?string The bytes, or null when the location cannot be resolved, or the file
+	 *   holds no such item any more.
 	 */
 	public function getItemData(TBMFFItem $item): ?string
 	{
+		$current = $this->findCurrentItem($item);
 		$layout = null;
-		return $this->readItemData($item, $layout);
+		return $current === null ? null : $this->readItemData($current, $layout);
+	}
+
+	/**
+	 * Finds the item of the file that one stands for: the item of the same id and type.
+	 * The items are read again whenever the file changes, and one read before that states
+	 * where its bytes lay then: written through it, a picture stored there since was
+	 * written over, and the item itself left as it was.
+	 * @param TBMFFItem $item The item.
+	 * @return ?TBMFFItem The item as the file holds it now; null for one it does not hold.
+	 */
+	private function findCurrentItem(TBMFFItem $item): ?TBMFFItem
+	{
+		$this->getItems();
+		$current = $this->_byId[self::idKey($item->getId())] ?? null;
+		return $current?->getType() === $item->getType() ? $current : null;
 	}
 
 	/**
@@ -1127,8 +1355,10 @@ class TBMFF extends TImageFile
 	private function findData(array $layout, int $from, int $length): ?int
 	{
 		$to = min($layout[2], $from + $length);
-		for (; $from < $to; $from += TBMFFBox::BlockLength) {
-			$block = $this->readRange($layout, $from, min(TBMFFBox::BlockLength, $to - $from));
+		// No more at a time than may be read whole, which a caller may set below a block.
+		$step = max(1, min(TBMFFBox::BlockLength, TImageFile::getMaxFileSize() ?? TBMFFBox::BlockLength));
+		for (; $from < $to; $from += $step) {
+			$block = $this->readRange($layout, $from, min($step, $to - $from));
 			$zeros = strspn($block, "\0");
 			if ($zeros < strlen($block)) {
 				return $from + $zeros;
@@ -1287,15 +1517,35 @@ class TBMFF extends TImageFile
 	}
 
 	/**
+	 * Makes free space of the boxes that were where an item was stored as a scrub began and
+	 * are of unknown purpose, or free space that holds data, now that no item is: left, each
+	 * was found by the next scrub.
+	 * @param TBMFFBox[] $boxes The boxes an item was stored in ({@see findStorageBoxes()}).
+	 * @return int How many boxes were removed.
+	 */
+	private function removeEmptiedStorage(array $boxes): int
+	{
+		$kinds = $boxes === [] ? ['unknown' => [], 'uuid' => [], 'free' => []] : $this->classifyBoxes();
+		$strange = array_fill_keys(array_map('spl_object_id', [...$kinds['unknown'], ...$kinds['uuid'], ...$kinds['free']]), true);
+		$gone = array_filter($boxes, static fn (TBMFFBox $box): bool => isset($strange[spl_object_id($box)]));
+		array_map([$this, 'blankBox'], $gone);
+		return count($gone);
+	}
+
+	/**
 	 * Removes identifying information from the whole file by category
 	 * ({@see TImageFile::clearPrivateData()}).  For as long as the scrub runs, an item that
 	 * is cleaned leaves none of its own bytes behind, nor any it shares with a picture;
 	 * where an item the scrub reads as a carrier of its own takes in some of them, those
 	 * are that carrier's and are kept, and the cleaned bytes are written elsewhere
-	 * ({@see setItemData()}).
+	 * ({@see setItemData()}).  A scrub that is refused puts the file back as it was, whatever
+	 * it had removed by then: which of its writes the file cannot take is known only when it
+	 * comes to it.
 	 * @param int $types The {@see TPrivacyCategory} flags to remove. Default {@see TPrivacyCategory::All}.
-	 * @throws TIOException When an item that was cleaned holds bytes that cannot be taken
-	 *   out of the file.
+	 * @throws TIOException When an item that was cleaned, or one that is removed, holds
+	 *   bytes that cannot be taken out of the file, or be told from those of an item that stays;
+	 *   or a picture that shares its bytes with another is stored after the last box, where the
+	 *   file can take no box for what is written of it.  The file is then as it was.
 	 * @return int The number of fields, records, resources, and directories removed across every carrier.
 	 */
 	public function clearPrivateData(int $types = TPrivacyCategory::All): int
@@ -1306,8 +1556,17 @@ class TBMFF extends TImageFile
 		$this->_scrubbing = true;
 		$this->_scrubTypes = $types;
 		$this->_revealed = 0;
+		$boxes = $this->_boxes;
+		$storage = $types & TPrivacyCategory::UnknownBlock ? $this->findStorageBoxes() : [];
+		$before = $this->keepBoxes();
+		$shared = $this->_keptShared;
 		try {
-			return parent::clearPrivateData($types) + $this->_revealed;
+			$removed = parent::clearPrivateData($types) + $this->_revealed;
+			return $removed + $this->removeEmptiedStorage(array_filter($boxes, static fn (TBMFFBox $box): bool => isset($storage[spl_object_id($box)])));
+		} catch (\Throwable $e) {
+			$this->restoreBoxes($before);
+			$this->_keptShared = $shared;
+			throw $e;
 		} finally {
 			$this->_scrubbing = false;
 			$this->_scrubTypes = 0;
@@ -1332,26 +1591,57 @@ class TBMFF extends TImageFile
 	 * Exif block, an XMP packet, content credentials -- which it cleans as what it is: it
 	 * then appends the new bytes and zeroes those of the old that no other item is stored
 	 * in, wherever they lie after the last box or in a media data box, and refuses the
-	 * write where it cannot.
+	 * write where it cannot.  It does the same for a picture it cleaned that shares bytes
+	 * with another ({@see mayOverwrite()}); one stored in the item data box is then stored
+	 * in the file.
+	 *
+	 * An Exif item that runs into a picture, and is the same block without what it has of
+	 * the picture, ends where the picture begins once a scrub cleans it
+	 * ({@see endAheadOfPicture()}), and the picture stays as it is.
 	 *
 	 * An item stored in more than one extent keeps its extents and their lengths, since
 	 * an extent stated as holding nothing is read by some as holding all of what it lies
 	 * in: new bytes no longer than the old are written over them in order, followed by
 	 * zeros, and longer ones are appended, the extents laid end to end over them with the
-	 * lengths they had, the last taking the rest.
-	 * @param TBMFFItem $item The item to repoint.
+	 * lengths they had, the last taking the rest.  A picture in one extent that is given no
+	 * bytes is written as one zero, since a length of none says it goes on to the end of the
+	 * file; an item of any other kind is written as holding none.
+	 * @param TBMFFItem $item The item to repoint: the item of its id, as in
+	 *   {@see getItemData()}.
 	 * @param string $data The new bytes.
-	 * @throws TIOException When the item cannot be repointed in place, the new offset or
-	 *   length would not fit the field widths `iloc` already uses, or the old bytes were to
-	 *   be overwritten and cannot be.
+	 * @throws TIOException When the file holds no such item, the item cannot be
+	 *   repointed in place or is stored elsewhere by its data reference -- in another file, or
+	 *   counted from the identifier of a media data box -- the new offset or length would not
+	 *   fit the field widths `iloc` already uses, or the old bytes were to be overwritten and
+	 *   cannot be.
 	 */
 	public function setItemData(TBMFFItem $item, string $data): void
 	{
+		if ($this->_scrubbing) {
+			$this->endAheadOfPicture($item);
+		}
+		$held = $item;
+		$item = $this->findCurrentItem($item);
+		if ($item === null) {
+			throw new TIOException('bmff_item_absent', $held->getType());
+		}
+		if (!$this->_scrubbing && $this->isStoredElsewhere($item)) {
+			throw new TIOException('bmff_item_elsewhere', $item->getType());
+		}
 		$meta = $this->getMetaBox();
 		$iloc = $meta?->getChild(self::ItemLocationBox);
 		$idat = $meta?->getChild(self::ItemDataBox);
 		$extents = $item->getExtents();
-		if ($item->getConstructionMethod() === TBMFFItem::IdatConstruction && $idat !== null) {
+		if ($data === '' && count($extents) === 1 && $this->isStoredPicture($item, $this->findPictureItems())) {
+			$data = "\0";
+		}
+		$with = [];
+		$shared = $iloc !== null && $this->isExtentShared($item, $iloc->getPayload(), $with);
+		// A scrub overwrites what a carrier shares with a picture, and keeps what a carrier
+		// of its own is stored in: that is the carrier's to keep or to clean.
+		$overwrite = $this->_overwriteShared || ($this->_scrubbing && $this->mayOverwrite($item, $with));
+		$isInside = $item->getConstructionMethod() === TBMFFItem::IdatConstruction && $idat !== null;
+		if ($isInside && (!$shared || $overwrite || !$this->_scrubbing)) {
 			// The slot in the item data box is what the box holds from each extent's offset,
 			// however long the extent says it is: the length is a number in the file, and
 			// padding new bytes out to it built two gigabytes for an item that claimed them.
@@ -1367,14 +1657,12 @@ class TBMFF extends TImageFile
 				return;
 			}
 		}
-		if ($meta === null || $iloc === null || !$item->getIsWritable()) {
+		// What a scrub cannot write over in the item data box, since a picture that stays is
+		// stored in the same bytes, is stored in the file from then on.
+		$isMoved = $isInside && $shared && !$overwrite && $this->_scrubbing;
+		if ($meta === null || $iloc === null || !$item->getIsWritable($isMoved)) {
 			throw new TIOException('bmff_item_not_writable', $item->getType());
 		}
-		$with = [];
-		$shared = $this->isExtentShared($item, $iloc->getPayload(), $with);
-		// A scrub overwrites what it shares with a picture, and keeps what a carrier of
-		// its own is stored in: that is the carrier's to keep or to clean.
-		$overwrite = $this->_overwriteShared || ($this->_scrubbing && !$this->isCarrierAmong($with));
 		$end = 0;
 		$media = $this->findMediaData($end, $this->findStorageBoxes());
 		// What each extent reaches of the file.  A length is a number in the file: padding
@@ -1391,8 +1679,13 @@ class TBMFF extends TImageFile
 		$room = array_sum(array_column($slots, 1));
 		// Extents that name the same bytes cannot each be written over with a part of the
 		// new bytes, since the later part is then what all of them hold.
-		$overlaps = array_sum(array_map(static fn (array $range): int => $range[1] - $range[0], self::mergeRanges(array_map(static fn (array $slot): array => [$slot[0], $slot[0] + $slot[1]], $slots)))) < $room;
-		$homes = array_map(fn (array $extent): ?array => $this->findRangeHome($media, $extent[0], $extent[0] + $extent[1]), $extents);
+		$ranges = self::mergeRanges(array_map(static fn (array $slot): array => [$slot[0], $slot[0] + $slot[1]], $slots));
+		$overlaps = array_sum(array_map(static fn (array $range): int => $range[1] - $range[0], $ranges)) < $room;
+		// What lies after the last box is no box's, and is written where it lies all the same.
+		$homes = [];
+		foreach ($extents as $e => [$offset, $length]) {
+			$homes[$e] = $offset >= $end && $slots[$e][1] > 0 ? [null, $offset - $end] : $this->findRangeHome($media, $offset, $offset + $length);
+		}
 		$isPlaced = !in_array(null, array_intersect_key($homes, array_filter(array_column($slots, 1))), true);
 		if ((!$shared || $overwrite) && !$overlaps && $isPlaced && strlen($data) <= $room) {
 			// Written where the old bytes were: the slots keep their size, so nothing moves.
@@ -1407,7 +1700,8 @@ class TBMFF extends TImageFile
 				if ($slots[$e][1] === 0) {
 					continue;
 				}
-				$boxes[$id = spl_object_id($homes[$e][0])] = $homes[$e][0];
+				$id = $homes[$e][0] === null ? 0 : spl_object_id($homes[$e][0]);
+				$boxes[$id] = $homes[$e][0];
 				$runs[$id][] = [$homes[$e][1], $piece];
 			}
 			// What is held beside the source is what the runs come to once written, each
@@ -1415,12 +1709,12 @@ class TBMFF extends TImageFile
 			// for each time, and the fifty-ninth of two hundred was refused.
 			$beside = 0;
 			foreach ($runs as $id => $list) {
-				$beside += $boxes[$id]->getPatchedLength($list) - $boxes[$id]->getPatchedLength();
+				$beside += (int) $boxes[$id]?->getPatchedLength($list) - (int) $boxes[$id]?->getPatchedLength();
 			}
 			TImageFile::assertHeldSize($this->getHeldSize() + $beside);
 			$this->_heldBeside += $beside;
 			foreach ($runs as $id => $list) {
-				$boxes[$id]->patchPayload($list);
+				$boxes[$id] === null ? $this->patchRemainder($list) : $boxes[$id]->patchPayload($list);
 			}
 			if (count($extents) === 1) {
 				$iloc->setPayload($item->writeLocation($iloc->getPayload(), $item->getOffset(), strlen($data)));
@@ -1441,7 +1735,7 @@ class TBMFF extends TImageFile
 			$spans = [];
 			foreach ($homes as $e => $home) {
 				if ($home !== null) {
-					$spans[spl_object_id($home[0])][] = [$home[0], $home[1], $extents[$e][1]];
+					$spans[$home[0] === null ? 0 : spl_object_id($home[0])][] = [$home[0], $home[1], $extents[$e][1]];
 				} elseif (($this->_overwriteShared || $this->_scrubbing) && $this->findData($layout, ...$extents[$e]) !== null) {
 					throw new TIOException('bmff_item_bytes_stay', $item->getType());
 				}
@@ -1460,9 +1754,21 @@ class TBMFF extends TImageFile
 		}
 		// Added before anything else is changed: a file that cannot take a box after its
 		// last one is left as it was.
+		$after = strlen($this->_remainder);
 		$this->appendBox(new (static::BoxClass)(self::MediaDataBox, count($extents) === 1 ? $data : str_pad($data, $stored, "\0")));
+		if (isset($spans[0]) && strlen($this->_remainder) < $after) {
+			// What followed the last box is now the payload of the box before the new one,
+			// but for the zeros its header was written over.
+			$free = $this->_boxes[count($this->_boxes) - 2];
+			foreach ($spans[0] as $i => [, $at, $length]) {
+				$spans[0][$i] = [$free, max(0, $at - self::MinimumBox), $length];
+			}
+		}
 		$this->zeroSpans($spans);
 		$table = $iloc->getPayload();
+		if ($isMoved) {
+			$item->moveIntoFile($table);
+		}
 		$item->writeExtentsInto($table, $located);
 		$iloc->setPayload($table);
 	}
@@ -1499,11 +1805,11 @@ class TBMFF extends TImageFile
 	{
 		$meta = $this->getMetaBox();
 		$ids = [self::idKey($item->getId()) => true];
-		$extents = $this->readExtents((string) $meta?->getChild(self::ItemLocationBox)?->getPayload(), only: $ids);
-		if ($extents === null) {
+		$spans = $this->findOwnSpans((string) $meta?->getChild(self::ItemLocationBox)?->getPayload(), $ids, $meta?->getChild(self::ItemDataBox));
+		if ($spans === null) {
 			throw new TIOException('bmff_item_bytes_unlocated', $item->getType());
 		}
-		return $this->findOwnSpans($extents, $ids, $meta?->getChild(self::ItemDataBox));
+		return $spans;
 	}
 
 	/**
@@ -1518,12 +1824,26 @@ class TBMFF extends TImageFile
 	 * @param string $data The item's bytes.
 	 * @param string $name The item name.
 	 * @param string $contentType The content type, for a {@see TBMFFItem::MimeType} item.
+	 * @throws TInvalidDataValueException When the type is not four characters, the name or the
+	 *   content type holds the zero byte that ends it in the file, or a content type is given
+	 *   to an item of another type, which has no place for one.
 	 * @throws TIOException When the file has no `meta` box, is not a still, or has no item id
 	 *   left that an entry can describe.
 	 * @return TBMFFItem The item that was added.
 	 */
 	public function addItem(string $type, string $data, string $name = '', string $contentType = ''): TBMFFItem
 	{
+		// The entry holds its fields one after the other: a type of another length and a zero
+		// inside a name each moved what follows into the field after it.
+		if (strlen($type) !== 4) {
+			throw new TInvalidDataValueException('bmff_item_type_invalid', addcslashes($type, "\0..\37\177..\377"));
+		}
+		if (str_contains($name . $contentType, "\0")) {
+			throw new TInvalidDataValueException('bmff_item_text_invalid');
+		}
+		if ($contentType !== '' && $type !== TBMFFItem::MimeType) {
+			throw new TInvalidDataValueException('bmff_item_content_type_unsupported', $type, TBMFFItem::MimeType);
+		}
 		$id = $this->nextItemId();
 		$primary = $this->getPrimaryItemId();
 		$this->resizeMeta(function () use ($type, $name, $contentType, $id, $primary): void {
@@ -1559,12 +1879,8 @@ class TBMFF extends TImageFile
 	 */
 	public function getItemById(int $id): ?TBMFFItem
 	{
-		foreach ($this->getItems() as $item) {
-			if ($item->getId() === $id) {
-				return $item;
-			}
-		}
-		return null;
+		$this->getItems();
+		return $this->_byId[self::idKey($id)] ?? null;
 	}
 
 	//
@@ -1655,7 +1971,8 @@ class TBMFF extends TImageFile
 		$found = parent::findUnreadProfile();
 		if (count($others) < count($unread)) {
 			// The first is the one the accessor reads, and what the base class found.
-			$found = array_map(fn (array $entry): array => [$entry[0], $entry[1], fn () => $this->removeColourInPlace($first)], $found);
+			$remove = fn () => $this->removeColourInPlace($first);
+			$found = array_map(static fn (array $entry): array => [$entry[0], $entry[1], $remove], $found);
 		}
 		if ($others !== []) {
 			$found['ICC profiles of other pictures not read'] = [
@@ -1741,6 +2058,11 @@ class TBMFF extends TImageFile
 				$found["ICC profile of property $place"] = $fields;
 			}
 		}
+		foreach ($this->findJpegItems()[0] as $item) {
+			foreach ($this->openJpegItem($item)?->getProfileHeaderFields($types) ?? [] as $place => $fields) {
+				$found[sprintf('image of item %d: %s', $item->getId(), $place)] = $fields;
+			}
+		}
 		return $found;
 	}
 
@@ -1795,7 +2117,10 @@ class TBMFF extends TImageFile
 			}
 		}
 		$item = $this->findPacketItem();
-		return $item === null ? null : $this->getItemData($item);
+		$packet = $item === null ? null : $this->getItemData($item);
+		// An item of more extents than one keeps their lengths when its packet is removed, and
+		// one of nothing but zeros holds none.
+		return trim((string) $packet, "\0") === '' ? null : $packet;
 	}
 
 	/**
@@ -1835,7 +2160,18 @@ class TBMFF extends TImageFile
 	{
 		$item = $this->getItem(TBMFFItem::ExifType);
 		$payload = $item === null || !$this->allowsOpeningItem($item) ? null : $this->getItemData($item);
-		if ($payload === null || strlen($payload) < 4) {
+		return $payload === null ? null : $this->parseExifItem($payload);
+	}
+
+	/**
+	 * Parses the bytes of an `Exif` item, stepping over the four-byte offset that precedes
+	 * the TIFF header.
+	 * @param string $payload The bytes.
+	 * @return ?TEXIF The EXIF, or null when they are none.
+	 */
+	private function parseExifItem(string $payload): ?TEXIF
+	{
+		if (strlen($payload) < 4) {
 			return null;
 		}
 		$tiff = substr($payload, 4 + (int) unpack('N', substr($payload, 0, 4))[1]);
@@ -1884,6 +2220,7 @@ class TBMFF extends TImageFile
 		if ($item === null && $exif === null) {
 			return;
 		}
+		$exif = $exif?->toBlock();
 		$exif?->setSignature('');
 		$payload = $exif === null ? '' : pack('N', 0) . $exif->toBinary();
 		if ($item === null) {
@@ -1898,9 +2235,11 @@ class TBMFF extends TImageFile
 	//
 
 	/**
-	 * Returns the classic QuickTime user-data text atoms of `moov`/`udta`, each keyed by its
-	 * four-character type.  An atom's payload is one or more `[length][language][text]`
-	 * entries; the first is read.
+	 * Returns the user-data text atoms of `moov`/`udta`, each keyed by its four-character
+	 * type.  An atom of QuickTime's form holds one or more `[length][language][text]`
+	 * entries, of which the first is read; one of the form 3GPP gives the types of
+	 * {@see ThreeGppText} holds a language and a text that a zero ends.  Which of the two an
+	 * atom is in is told by its bytes.
 	 * @return array<string, string> The atoms, empty when there are none.
 	 */
 	public function getUserDataAtoms(): array
@@ -1910,45 +2249,153 @@ class TBMFF extends TImageFile
 			if (in_array($atom->getType(), self::KnownUserData, true)) {
 				continue;   // the iTunes list, a packet or padding, not a text atom
 			}
-			$payload = $atom->getPayload();
-			if (strlen($payload) >= 4) {
-				$length = (int) unpack('n', substr($payload, 0, 2))[1];
-				$atoms[$atom->getType()] = substr($payload, 4, $length);
+			$text = self::readAtomText($atom->getType(), $atom->getPayload());
+			if ($text !== null) {
+				$atoms[$atom->getType()] = $text;
 			}
 		}
 		return $atoms;
 	}
 
 	/**
-	 * Sets (or removes, when null) one QuickTime user-data text atom, keeping the language of
-	 * an atom that is already there.
+	 * Tells whether a user data atom is in the form 3GPP gives its type
+	 * ({@see ThreeGppText}): it opens with a version and flags of zero, where QuickTime's
+	 * form states the length of its text, and has room for the language and the zero that
+	 * ends the text.
+	 * @param string $type The atom type.
+	 * @param string $payload The payload of the atom.
+	 * @return bool Whether it is.
+	 */
+	private static function isThreeGppText(string $type, string $payload): bool
+	{
+		return in_array($type, self::ThreeGppText, true) && strlen($payload) >= 6 && str_starts_with($payload, "\0\0\0\0");
+	}
+
+	/**
+	 * Reads the text of a user data atom, in whichever of its two forms it is stored.
+	 * @param string $type The atom type.
+	 * @param string $payload The payload of the atom.
+	 * @return ?string The text; null for an atom too short to hold any or that holds more
+	 *   than a text ({@see ThreeGppRecords}), and for UTF-16 that does not decode, or cannot
+	 *   be decoded here without the iconv extension.
+	 */
+	private static function readAtomText(string $type, string $payload): ?string
+	{
+		if (strlen($payload) < 4 || self::isThreeGppRecord($type, $payload)) {
+			return null;
+		}
+		if (!self::isThreeGppText($type, $payload)) {
+			return substr($payload, 4, (int) unpack('n', $payload)[1]);
+		}
+		if (substr($payload, 6, 2) !== "\xFE\xFF") {
+			return substr($payload, 6, self::threeGppTextLength($payload));
+		}
+		// Up to the first unit of zero, and turned round: the decoder reads the order Windows writes.
+		$units = str_split(substr($payload, 8, self::threeGppTextLength($payload) - 2), 2);
+		return TEXIFTags::decodeUtf16String(implode('', array_map('strrev', $units)));
+	}
+
+	/**
+	 * Tells whether a user data atom is in the form 3GPP gives a type that is more than a
+	 * text ({@see ThreeGppRecords}).
+	 * @param string $type The atom type.
+	 * @param string $payload The payload of the atom.
+	 * @return bool Whether it is.
+	 */
+	private static function isThreeGppRecord(string $type, string $payload): bool
+	{
+		return in_array($type, self::ThreeGppRecords, true) && str_starts_with($payload, "\0\0\0\0");
+	}
+
+	/**
+	 * Measures the text of an atom in 3GPP's form, a byte order mark included, up to the
+	 * zero that ends it: of one byte, or of two in UTF-16.
+	 * @param string $payload The payload of the atom.
+	 * @return int The length of the text.
+	 */
+	private static function threeGppTextLength(string $payload): int
+	{
+		if (substr($payload, 6, 2) !== "\xFE\xFF") {
+			return strcspn($payload, "\0", 6);
+		}
+		$last = (strlen($payload) & ~1) - 1;
+		for ($at = 8; $at < $last && ($payload[$at] !== "\0" || $payload[$at + 1] !== "\0"); $at += 2);
+		return min($at, strlen($payload)) - 6;
+	}
+
+	/**
+	 * Refuses what is no type of a user data entry: one that is not four bytes long, which
+	 * was padded or cut to four and then found by no name, and one that names a box user
+	 * data holds beside its text ({@see KnownUserData}), which no accessor reads as an
+	 * entry -- set, the text was dropped without a word, and removed, the whole list of
+	 * tags went with it.
+	 * @param string $type What was given as the type.
+	 * @throws TInvalidDataValueException When it is none.
+	 */
+	private static function assertUserDataType(string $type): void
+	{
+		if (strlen($type) !== 4 || in_array($type, self::KnownUserData, true)) {
+			throw new TInvalidDataValueException('bmff_user_data_type_invalid', addcslashes($type, "\0..\37\177..\377"));
+		}
+	}
+
+	/**
+	 * Sets (or removes, when null) one user-data text atom, keeping the form and the
+	 * language of an atom that is already there.  A new one of a type 3GPP defines
+	 * ({@see ThreeGppText}) is written in its form, in UTF-8, unless the file is a QuickTime
+	 * movie; any other is QuickTime's `[length][language][text]`.
 	 * @param string $type The four-character atom type (e.g. {@see KeyTitle}).
 	 * @param ?string $value The text, or null to remove the atom.
-	 * @throws TInvalidDataValueException When the text is longer than an atom can state.
+	 * @throws TInvalidDataValueException When the type is not one of a user data entry, or
+	 *   the atom cannot hold the text: longer than QuickTime's form can state, or, in
+	 *   3GPP's, not UTF-8 or holding the zero that ends it; or a text is given for an atom
+	 *   that holds more than one ({@see ThreeGppRecords}).
 	 * @throws TIOException When the file has no movie box, or the size change cannot be
 	 *   absorbed without moving the media.
 	 */
 	public function setUserDataAtom(string $type, ?string $value): void
 	{
-		if (strlen((string) $value) > self::MaxAtomText) {
+		self::assertUserDataType($type);
+		$isThreeGpp = in_array($type, self::ThreeGppText, true) && $this->getBrand() !== 'qt  ';
+		$isRecord = in_array($type, self::ThreeGppRecords, true) && $this->getBrand() !== 'qt  ';
+		$language = self::UndefinedLanguage;
+		$track = '';
+		foreach ($this->getUserDataBox()?->getChildren() ?? [] as $atom) {
+			$payload = $atom->getType() === $type ? $atom->getPayload() : '';
+			if (strlen($payload) >= 4) {
+				$isThreeGpp = self::isThreeGppText($type, $payload);
+				$language = (int) unpack('n', $payload, $isThreeGpp ? 4 : 2)[1];
+				if ($isThreeGpp && $type === 'albm') {
+					// The number of the track an album may state after the zero that ends it.
+					$end = 6 + self::threeGppTextLength($payload) + (substr($payload, 6, 2) === "\xFE\xFF" ? 2 : 1);
+					$track = strlen($payload) === $end + 1 ? substr($payload, -1) : '';
+				}
+				$isRecord = self::isThreeGppRecord($type, $payload);
+			}
+		}
+		if ($isRecord && $value !== null) {
+			throw new TInvalidDataValueException('bmff_atom_no_text', $type);
+		}
+		if (!$isThreeGpp && strlen((string) $value) > self::MaxAtomText) {
 			// The length is sixteen bits: one more byte wrote it as zero, and the text read back empty.
 			throw new TInvalidDataValueException('bmff_atom_text_too_long', self::MaxAtomText, strlen((string) $value));
 		}
-		$this->rewriteMovie(function () use ($type, $value): void {
+		if ($isThreeGpp && (str_contains((string) $value, "\0") || preg_match('//u', (string) $value) !== 1)) {
+			throw new TInvalidDataValueException('bmff_atom_text_invalid', $type);
+		}
+		$written = $isThreeGpp
+			? "\0\0\0\0" . pack('n', $language) . $value . "\0" . $track
+			: pack('n', strlen((string) $value)) . pack('n', $language) . $value;
+		$this->rewriteMovie(function () use ($type, $value, $written): void {
 			$udta = $this->requireUserDataBox();
-			$language = self::UndefinedLanguage;
 			$children = [];
 			foreach ($udta->getChildren() as $atom) {
 				if ($atom->getType() !== $type) {
 					$children[] = $atom;
-					continue;
-				}
-				if (strlen($atom->getPayload()) >= 4) {
-					$language = (int) unpack('n', substr($atom->getPayload(), 2, 2))[1];
 				}
 			}
 			if ($value !== null) {
-				$children[] = new (static::BoxClass)($type, pack('n', strlen($value)) . pack('n', $language) . $value);
+				$children[] = new (static::BoxClass)($type, $written);
 			}
 			$udta->setChildren($children);
 		});
@@ -1994,11 +2441,13 @@ class TBMFF extends TImageFile
 	 * when the file has none.
 	 * @param string $key The four-character key (e.g. {@see KeyTitle}).
 	 * @param ?string $value The text, or null to remove the key.
+	 * @throws TInvalidDataValueException When the key is not one of a user data entry.
 	 * @throws TIOException When the file has no movie box, or the size change cannot be
 	 *   absorbed without moving the media.
 	 */
 	public function setItunesTag(string $key, ?string $value): void
 	{
+		self::assertUserDataType($key);
 		$this->rewriteMovie(function () use ($key, $value): void {
 			$ilst = $this->requireItemListBox();
 			$children = array_values(array_filter($ilst->getChildren(), fn ($k) => $k->getType() !== $key));
@@ -2028,12 +2477,15 @@ class TBMFF extends TImageFile
 	 * value cannot survive in the convention that was not chosen.
 	 * @param string $key The four-character key (e.g. {@see KeyTitle}).
 	 * @param ?string $value The text, or null to remove it.
+	 * @throws TInvalidDataValueException When the key is not one of a user data entry, or
+	 *   the atom the file uses for it cannot hold the text ({@see setUserDataAtom()}).
 	 * @throws TIOException When the file has no movie box, or the size change cannot be
 	 *   absorbed without moving the media.
 	 */
 	public function setUserDataValue(string $key, ?string $value): void
 	{
-		$hasAtom = isset($this->getUserDataAtoms()[$key]);
+		self::assertUserDataType($key);
+		$hasAtom = $this->getUserDataBox()?->getChild($key) !== null;   // of whatever form, read as text or not
 		$hasTag = isset($this->getItunesTags()[$key]);
 		if ($value === null) {
 			if ($hasAtom) {
@@ -2096,10 +2548,14 @@ class TBMFF extends TImageFile
 	}
 
 	/**
-	 * Returns the ICC profile of the `colr` item property.  A `colr` box holding `nclx`
+	 * Returns the ICC profile of the picture: that of the `colr` item property associated
+	 * with the primary item, or, where it has none, of an item it is derived from -- the
+	 * tiles of a grid -- or one that no item is associated with ({@see findOwnColourBoxes()}).
+	 * The profile of another picture of the file is not the file's, and is reported and
+	 * cleaned as that ({@see findUnreadProfile()}).  A `colr` box holding `nclx`
 	 * describes a colour space by its coefficients rather than carrying a profile, so it
 	 * reads as none.
-	 * @return ?string The profile bytes, or null when the file carries no profile.
+	 * @return ?string The profile bytes, or null when the picture has no profile.
 	 */
 	public function getICCProfile(): ?string
 	{
@@ -2109,7 +2565,10 @@ class TBMFF extends TImageFile
 
 	/**
 	 * Sets (or removes, when null) the ICC profile, writing a `colr` box of the unrestricted
-	 * `prof` type among the item properties and associating it with the primary item.
+	 * `prof` type among the item properties and associating it with the primary item.  Where
+	 * the picture has one, that is the one written over, for every item that shares the
+	 * property; the profile of a picture that is not the primary one stays as it is.
+	 * Removed, every profile {@see getICCProfile()} would read goes.
 	 *
 	 * A profile of exactly the length the file already holds is written in place and nothing
 	 * moves.  Any other change resizes `meta`, which shifts the media — so it is allowed only
@@ -2122,13 +2581,11 @@ class TBMFF extends TImageFile
 	 */
 	public function setICCProfile(?string $profile): void
 	{
-		$colr = $this->findColourBox();
 		if ($profile === null) {
-			if ($colr !== null) {
-				$this->removeColourInPlace($colr);
-			}
+			$this->removeColoursInPlace($this->findOwnColourBoxes());
 			return;
 		}
+		$colr = $this->findColourBox();
 		if ($this->fitColourInPlace($colr, $profile)) {
 			return;
 		}
@@ -2187,7 +2644,7 @@ class TBMFF extends TImageFile
 			if (!$stream->isSeekable()) {
 				throw new TIOException('imagefile_stream_not_seekable', 'an ISO base media file');
 			}
-			$binary = new TBinaryStream($stream);
+			$binary = new TSourceReader($stream);
 			$length = TImageFile::sourceEnd($binary);
 			$binary->seek(0);
 			$head = $binary->readBytes(min(16, $length));
@@ -2214,7 +2671,7 @@ class TBMFF extends TImageFile
 	 */
 	private function readSource(StreamInterface $stream, TBinaryStream $binary, int $length): void
 	{
-		[$this->_boxes, $this->_remainder, $this->_boxParts, $this->_length] = static::BoxClass::parseSource($stream, $binary, $length, [self::MediaDataBox]);
+		[$this->_boxes, $this->_remainder, $this->_boxParts, $this->_length] = static::BoxClass::parseSource($stream, $binary, $length, self::MediaDataTypes);
 		$this->_sourceLength = $length;
 		$this->_items = null;
 	}
@@ -2409,17 +2866,27 @@ class TBMFF extends TImageFile
 		$storage = $this->findStorageBoxes();
 		$hasPacket = false;
 		$pending = [[$this->_boxes, '']];
+		$inMovie = null;
 		while ($pending !== []) {
 			[$boxes, $parent] = array_pop($pending);
 			$known = self::KnownChildren[$parent] ?? null;
 			$isList = in_array($parent, self::ListBoxes, true);
 			$seen = [];
+			// Each is counted once for the boxes that lie here, where one of them asks.
+			$samples = $allowed = $groups = null;
+			$told = [];
 			foreach ($boxes as $box) {
 				$type = $box->getType();
 				$isPacket = $parent === '' && $box->getUserType() === self::XmpUuid;
-				$isFurther = $isPacket ? $hasPacket : (isset($seen[$type]) && in_array($type, $known ?? [], true) && !in_array($type, self::RepeatableBoxes, true));
+				$isFurther = $isPacket ? $hasPacket : (isset($seen[$type]) && in_array($type, $known ?? [], true) && !in_array($type, self::RepeatableBoxes, true)
+					&& $seen[$type] >= (($allowed ??= self::countAllowed($boxes))[$type] ?? 1));
 				$hasPacket = $hasPacket || $isPacket;
-				$seen[$type] = true;
+				$seen[$type] = ($seen[$type] ?? 0) + 1;
+				if ($type === 'csgp') {
+					// Those the samples of a fragment may be of are described in the movie box, and
+					// in the fragment itself; and each kind of them is told once.
+					$groups ??= $parent === 'traf' ? [$inMovie ??= $this->countMovieGroups(), self::countGroups($boxes)] : [self::countGroups($boxes), []];
+				}
 				$isEntry = $isList && $type !== self::MetaBox;
 				$kind = match (true) {
 					isset($storage[spl_object_id($box)]) => null,   // where an item is stored, and judged as media data
@@ -2429,9 +2896,11 @@ class TBMFF extends TImageFile
 					in_array($type, self::PaddingBoxes, true) => $box->holdsData(0, $box->getPayloadLength()) ? 'free' : null,
 					$isEntry => null,
 					$known !== null && !in_array($type, $known, true),
+					(in_array($type, self::FormBoxes, true) || ($type === 'sdtp' && $parent === 'traf')) && !self::isInForm($box, $samples ??= self::countSamples($boxes)),
+					$type === 'csgp' && !self::namesGroups($box->getPayload(), $groups[0], $groups[1], $told),
 					$type === 'pdin' && $box->getPayloadLength() % 8 !== 4,   // a version and flags, then pairs of numbers
 					static::BoxClass::isContainerType($type) && !$box->getIsContainer(),
-					$box->getChildren() === [] && trim($box->getRemainder(), "\0") !== '' => 'unknown',   // a box of boxes that holds none, and bytes
+					$box->getChildren() === [] && trim($box->getRemainder(), "\0") !== '' && !isset(self::OpenBoxes[$type]) => 'unknown',   // a box of boxes that holds none, and bytes
 					default => null,
 				};
 				if ($kind !== null) {
@@ -2510,7 +2979,7 @@ class TBMFF extends TImageFile
 	{
 		$count = 0;
 		[$boxes, $remainder] = static::BoxClass::parseSequence($bytes, 0, $count);
-		$cut = substr($remainder, 4, 4) === self::MediaDataBox ? static::BoxClass::parseCutShort($remainder) : null;
+		$cut = in_array(substr($remainder, 4, 4), self::MediaDataTypes, true) ? static::BoxClass::parseCutShort($remainder) : null;
 		if ($cut !== null) {
 			TImageFile::assertPartCount(++$count, strlen($bytes));
 			$boxes[] = $cut;
@@ -2540,6 +3009,17 @@ class TBMFF extends TImageFile
 	}
 
 	/**
+	 * Tells whether the file may be read for rows beside the boxes and the items it is
+	 * held as, where one that may not is no reason to refuse the file ({@see assertRows()}).
+	 * @param int $rows The rows.
+	 * @return bool Whether it may.
+	 */
+	private function allowsRows(int $rows): bool
+	{
+		return TImageFile::allowsPartCount($this->_boxParts + $this->_itemParts + $rows, $this->_length, $this->_sourceLength);
+	}
+
+	/**
 	 * Returns the `meta` box, which HEIF puts at the top level and a movie puts inside
 	 * `moov`/`udta`.
 	 * @return ?TBMFFBox The `meta` box, or null when absent.
@@ -2558,6 +3038,8 @@ class TBMFF extends TImageFile
 	 * what is left over must hold a `free` box's own header.
 	 * @param string $userType The 16-byte user type.
 	 * @param ?string $payload The content after the user type, or null to drop the box.
+	 * @throws TIOException When no box can be added after the last one ({@see appendBox()});
+	 *   the file is then as it was, the box it held in it.
 	 */
 	protected function setUuidBox(string $userType, ?string $payload): void
 	{
@@ -2587,10 +3069,16 @@ class TBMFF extends TImageFile
 		}
 		// It outgrew its own slot, so the slot becomes free space and the box looks for room
 		// among the file's other free space before resorting to the end.
-		$this->_boxes[$index] = $this->freeBox($slot - self::MinimumBox);
-		$this->mergeAdjacentFreeSpace();
-		if ($replacement !== null && !$this->placeInFreeSpace($replacement)) {
-			$this->appendBox($replacement);
+		$before = $this->keepBoxes();
+		try {
+			$this->_boxes[$index] = $this->freeBox($slot - self::MinimumBox);
+			$this->mergeAdjacentFreeSpace();
+			if ($replacement !== null && !$this->placeInFreeSpace($replacement)) {
+				$this->appendBox($replacement);
+			}
+		} catch (\Throwable $e) {
+			$this->restoreBoxes($before);   // the box that was there, and not a slot made free for one that has no place
+			throw $e;
 		}
 	}
 
@@ -2598,7 +3086,8 @@ class TBMFF extends TImageFile
 	 * Writes a box into the file's existing free space, if any of it is the right size.  A
 	 * `free` box is space the file has already set aside, so filling it moves nothing: every
 	 * byte before and after stays exactly where it was.  The smallest run that can take the
-	 * box is used, leaving the larger ones for a larger write later.
+	 * box is used, leaving the larger ones for a larger write later.  A `free` box an item
+	 * is stored in is no free space ({@see findFreeSpace()}).
 	 * @param TBMFFBox $box The box to place.
 	 * @return bool Whether a free run took it.
 	 */
@@ -2607,8 +3096,9 @@ class TBMFF extends TImageFile
 		$want = self::lengthOf($box);
 		$best = null;
 		$bestGap = null;
+		$free = $this->findFreeSpace();
 		foreach ($this->_boxes as $i => $candidate) {
-			if (!in_array($candidate->getType(), [self::FreeBox, self::SkipBox], true)) {
+			if (!isset($free[spl_object_id($candidate)])) {
 				continue;
 			}
 			$gap = self::slotGap(self::lengthOf($candidate), $want);
@@ -2630,7 +3120,8 @@ class TBMFF extends TImageFile
 	/**
 	 * Joins neighbouring free-space boxes into one.  Two adjacent `free` boxes occupy the same
 	 * bytes as a single one of their combined length, so merging them moves nothing and turns
-	 * two runs too small to be useful into one that may not be.
+	 * two runs too small to be useful into one that may not be.  One an item is stored in
+	 * ({@see findFreeSpace()}) keeps its bytes, and is joined with nothing.
 	 */
 	protected function mergeAdjacentFreeSpace(): void
 	{
@@ -2639,8 +3130,9 @@ class TBMFF extends TImageFile
 		$merged = [];
 		$run = [];
 		$length = 0;
+		$free = $this->findFreeSpace();
 		foreach ([...$this->_boxes, null] as $box) {
-			if ($box !== null && in_array($box->getType(), [self::FreeBox, self::SkipBox], true)) {
+			if ($box !== null && isset($free[spl_object_id($box)])) {
 				$run[] = $box;
 				$length += self::lengthOf($box);
 				continue;
@@ -2693,6 +3185,8 @@ class TBMFF extends TImageFile
 		$meta = $this->getMetaBox();
 		$this->_itemParts = 0;
 		$this->_pastCeiling = [];
+		$this->_toEnd = [];
+		$this->_byId = [];
 		if ($meta === null) {
 			return [];
 		}
@@ -2847,10 +3341,9 @@ class TBMFF extends TImageFile
 	 *   {@see readFurtherExtents()} counts them, the rows having been counted as the table
 	 *   was read ({@see readLocationTable()}); of any other row, every one, since no item
 	 *   paid for them.
-	 * @param ?array<int, true> $only Where given, only the rows that locate items are read,
-	 *   and the rows of the ids it names ({@see idKey()}): a row of an id no entry
-	 *   describes, or one after the first of its id, names nothing, and is then neither read
-	 *   nor counted, as the items were not counted for it.
+	 * @param bool $ofItems Whether only the rows that locate items are read: a row of an id
+	 *   no entry describes, or one after the first of its id, names nothing, and is then
+	 *   neither read nor counted, as the items were not counted for it.
 	 * @return ?array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}> For each extent
 	 *   that holds anything: the item id, its construction method, where the extent begins,
 	 *   where it ends, and whether it is an item's: of the first row of its id, which is
@@ -2859,7 +3352,7 @@ class TBMFF extends TImageFile
 	 *   runs to the end of what it lies in, it is cut short, it names a place that is none
 	 *   in any file, or it holds more extents than a file of its length is read for.
 	 */
-	private function readExtents(string $payload, array $without = [], int &$counted = 0, ?array $only = null): ?array
+	private function readExtents(string $payload, array $without = [], int &$counted = 0, bool $ofItems = false): ?array
 	{
 		[$offsetSize, $lengthSize, , $indexSize, $rows, , $count] = $this->readLocationTable($payload);
 		if ($lengthSize === 0 || count($rows) < $count) {
@@ -2877,9 +3370,9 @@ class TBMFF extends TImageFile
 			$key = self::idKey($id);
 			$isItem = isset($described[$key]) && !isset($located[$key]);
 			$located[$key] = true;
-			$skipped = isset($without[$key]) || ($only !== null && !$isItem && !isset($only[$key]));
+			$skipped = isset($without[$key]) || ($ofItems && !$isItem);
 			$counted += $skipped ? 0 : ($isItem ? max(0, $extentCount - 1) : $extentCount);
-			if ($pos + $extentCount * $step > strlen($payload) || !TImageFile::allowsPartCount($this->_boxParts + $this->_itemParts + $counted, $this->_length, $this->_sourceLength)) {
+			if ($pos + $extentCount * $step > strlen($payload) || !$this->allowsRows($counted)) {
 				return null;
 			}
 			if ($skipped) {
@@ -2892,12 +3385,56 @@ class TBMFF extends TImageFile
 				if (!TBMFFItem::isLocatable($base, $offset, $length)) {
 					return null;
 				}
+				$length = $length === 0 && $isItem && $extentCount === 1 ? ($this->_toEnd[$key] ?? 0) : $length;
 				if ($length > 0) {
 					$extents[] = [$id, $construction, $base + $offset, $base + $offset + $length, $isItem];
 				}
 			}
 		}
 		return $extents;
+	}
+
+	/**
+	 * Goes through every extent the item location table names, holding none of them: what
+	 * a question about where the items lie is answered by.  {@see readExtents()} hands them
+	 * all back, and so answers nothing where one item is stored in more of them than the
+	 * file may be read for; a picture stored in a box of no known type, or after the last
+	 * box, was then taken for what no item names, and went.  Each step moves forward in the
+	 * table, so the walk costs what the table holds.
+	 * @param string $payload The `iloc` payload.
+	 * @param bool $ofItems Whether only the rows that locate items are gone through.
+	 * @param array<int, true> $whole The items every row of whose id is gone through all the
+	 *   same, by {@see idKey()}.
+	 * @return \Generator<int, ?array{0: int, 1: int, 2: int, 3: int, 4: bool}> For each extent
+	 *   that holds anything: the item id, its construction method, where it begins, where
+	 *   it ends, and whether it is the first of its row, which was counted with it.  Null,
+	 *   and nothing after it, where the table does not say where everything lies.
+	 */
+	private function walkExtents(string $payload, bool $ofItems = true, array $whole = []): \Generator
+	{
+		[$offsetSize, $lengthSize, , $indexSize, $rows, , $count] = $this->readLocationTable($payload);
+		$isWhole = $lengthSize > 0 && count($rows) >= $count;
+		$this->getItems();
+		$located = [];
+		foreach ($isWhole ? $rows : [] as [$id, $construction, $base, , $extentCount, $pos]) {
+			$key = self::idKey($id);
+			$isItem = isset($this->_byId[$key]) && !isset($located[$key]);
+			$located[$key] = true;
+			$isWhole = $isWhole && $pos + $extentCount * ($indexSize + $offsetSize + $lengthSize) <= strlen($payload);
+			for ($e = 0; $isWhole && $e < $extentCount && ($isItem || !$ofItems || isset($whole[$key])); $e++) {
+				$pos += $indexSize;
+				$offset = $this->readField($payload, $pos, $offsetSize);
+				$length = $this->readField($payload, $pos, $lengthSize);
+				$isWhole = TBMFFItem::isLocatable($base, $offset, $length);
+				$length = $length === 0 && $isItem && $extentCount === 1 ? ($this->_toEnd[$key] ?? 0) : $length;
+				if ($isWhole && $length > 0) {
+					yield [$id, $construction, $base + $offset, $base + $offset + $length, $e === 0];
+				}
+			}
+		}
+		if (!$isWhole) {
+			yield null;
+		}
 	}
 
 	/**
@@ -2977,6 +3514,12 @@ class TBMFF extends TImageFile
 	 * reads as having no data rather than as an error, or as the part of its bytes that
 	 * the first extent holds.  An item is located by the first row of its id, as a reader
 	 * that looks its row up finds it.
+	 *
+	 * One extent that states a length of none says the item goes on to the end of what it
+	 * lies in (ISO/IEC 14496-12, 8.11.3), and that is what a picture is read as and kept by
+	 * ({@see findOpenLengths()}): taken as holding nothing, its bytes were media data no item
+	 * names, and a scrub zeroed the picture.  An item of any other kind holds nothing then:
+	 * it is how this class, and others, write one that was emptied.
 	 * @param string $payload The `iloc` payload.
 	 * @param array<int, TBMFFItem> $items The items.
 	 * @throws TIOException When the table holds more rows than the file may.
@@ -2987,6 +3530,8 @@ class TBMFF extends TImageFile
 		foreach ($items as $item) {
 			$byId[self::idKey($item->getId())] = $item;
 		}
+		$this->_byId = $byId;
+		$linked = null;
 		[$offsetSize, $lengthSize, $baseOffsetSize, $indexSize, $rows] = $this->readLocationTable($payload);
 		$located = [];
 		$recorded = 0;
@@ -3011,6 +3556,9 @@ class TBMFF extends TImageFile
 			if (!TBMFFItem::isLocatable($base, $offset, $length) || !is_array($further)) {
 				continue;
 			}
+			if ($length === 0 && $lengthSize > 0 && $extentCount === 1 && $this->isStoredPicture($byId[$key], $linked ??= $this->findPictureItems())) {
+				$this->_toEnd[$key] = 0;   // how far it goes on is found once every item is located
+			}
 			$byId[$key]->setFurtherExtents($further);
 			$byId[$key]->setLocation(
 				$construction,
@@ -3025,6 +3573,96 @@ class TBMFF extends TImageFile
 				$lengthSize,
 				$extentCount === 1,
 			);
+		}
+	}
+
+	/**
+	 * Tells whether an item is a picture that is stored in the file: a picture or a part of
+	 * one ({@see itemCategory()}), and no carrier, but for one that is another picture as it
+	 * is (`iden`), which the format gives no bytes of its own.
+	 * @param TBMFFItem $item The item.
+	 * @param array<int, true> $linked The items that are parts of a picture ({@see findPictureItems()}).
+	 * @return bool Whether it is.
+	 */
+	private function isStoredPicture(TBMFFItem $item, array $linked): bool
+	{
+		return $this->itemCategory($item, $linked) === 0 && !in_array($item->getType(), [TBMFFItem::ExifType, 'iden'], true) && !$item->getIsXmp();
+	}
+
+	/**
+	 * Lists the places a picture can go on to the end of: each top-level box that is no
+	 * box of the file's own -- media data, padding, a box of no type the format defines at
+	 * the top -- the bytes after the last box, and the item data box.  To the end of the
+	 * box and not of the file: what follows the box is no picture data, and judged by what
+	 * it is.
+	 * @return array<int, array<int, array{0: int, 1: int}>> By the construction method, where
+	 *   the payload of each begins and where it ends, in order.
+	 */
+	private function findOpenPlaces(): array
+	{
+		$places = [];
+		$at = 0;
+		foreach ($this->_boxes as $box) {
+			$at += $box->getLength();
+			$type = $box->getType();
+			if (in_array($type, [...self::MediaDataTypes, ...self::PaddingBoxes], true) || !in_array($type, self::KnownBoxes, true)) {
+				$places[] = [$at - $box->getPayloadLength(), $at];
+			}
+		}
+		$places[] = [$at, $at + strlen($this->_remainder)];
+		$idat = $this->getMetaBox()?->getChild(self::ItemDataBox);
+		return [TBMFFItem::FileConstruction => $places, TBMFFItem::IdatConstruction => [[0, (int) $idat?->getPayloadLength()]]];
+	}
+
+	/**
+	 * Finds how far each picture whose one extent states no length goes on: to the end of
+	 * the place it lies in ({@see findOpenPlaces()}), or to where another item begins, whose
+	 * bytes are stated and so are not the picture's.  One that begins inside another item
+	 * holds nothing, as it is taken to where the table does not say where everything lies.
+	 * The table is gone through once for all of them.
+	 */
+	private function findOpenLengths(): void
+	{
+		// Where they begin, each place once and in order.
+		$begins = [];
+		foreach (array_keys($this->_toEnd) as $key) {
+			$begins[$this->_byId[$key]->getConstructionMethod()][] = $this->_byId[$key]->getOffset();
+		}
+		$starts = [];
+		foreach ($begins as $construction => $offsets) {
+			sort($offsets);
+			foreach ($offsets as $i => $offset) {
+				if ($offset !== ($offsets[$i - 1] ?? null)) {
+					$starts[$construction][] = [$offset, $offset + 1];
+				}
+			}
+		}
+		$stops = [];
+		$inside = [];
+		foreach ($this->walkExtents((string) $this->getMetaBox()?->getChild(self::ItemLocationBox)?->getPayload()) as $extent) {
+			if ($extent === null) {
+				return;
+			}
+			[, $construction, $from, $to] = $extent;
+			$open = $starts[$construction] ?? [];
+			$inside[$construction] ??= [];
+			$at = self::findRangeAfter($open, $from);
+			$stops[$construction][$at - 1] = min($from, $stops[$construction][$at - 1] ?? $from);
+			for ($at = self::findOpenRun($inside[$construction], $at); ($open[$at][0] ?? $to) < $to; $at = self::findOpenRun($inside[$construction], $at + 1)) {
+				$inside[$construction][$at] = $at + 1;
+			}
+		}
+		$places = $this->findOpenPlaces();
+		foreach (array_keys($this->_toEnd) as $key) {
+			$item = $this->_byId[$key];
+			$offset = $item->getOffset();
+			$construction = $item->getConstructionMethod();
+			$at = self::findRangeAfter($starts[$construction], $offset);
+			$place = $places[$construction] ?? [];
+			[$from, $to] = $place[self::findRangeAfter($place, $offset)] ?? [$offset, $offset];
+			$to = min($to, $stops[$construction][$at] ?? $to, $starts[$construction][$at + 1][0] ?? $to);
+			$this->_toEnd[$key] = $from > $offset || isset($inside[$construction][$at]) ? 0 : max(0, $to - $offset);
+			$item->setLength($this->_toEnd[$key]);
 		}
 	}
 
@@ -3052,7 +3690,7 @@ class TBMFF extends TImageFile
 		}
 		// Only what is recorded counts: an item past the ceiling is not, and an item after
 		// it that the ceiling has room for is read as any other.
-		if ($count > 0 && !TImageFile::allowsPartCount($this->_boxParts + $this->_itemParts + $recorded + $count, $this->_length, $this->_sourceLength)) {
+		if ($count > 0 && !$this->allowsRows($recorded + $count)) {
 			return false;
 		}
 		$recorded += $count;
@@ -3144,7 +3782,7 @@ class TBMFF extends TImageFile
 			}
 		}
 		$read = [];
-		if (!TImageFile::allowsPartCount($this->_boxParts + $this->_itemParts + $kept + $runs, $this->_length, $this->_sourceLength)) {
+		if (!$this->allowsRows($kept + $runs)) {
 			$read = array_values(array_filter($touched, static fn (TBMFFBox $box): bool => $box->getIsDeferred()));
 			$bytes = array_sum(array_map(static fn (TBMFFBox $box): int => $box->getPayloadLength(), $read));
 			// Read whole, the media data is held with all the file holds already.
@@ -3247,7 +3885,7 @@ class TBMFF extends TImageFile
 				if ($from >= $start && $to <= $stop) {
 					$done[$construction][$at] = $at + 1;
 				}
-				if ($count > 0 && !TImageFile::allowsPartCount($this->_boxParts + $this->_itemParts + $kept + $count + 1, $this->_length, $this->_sourceLength)) {
+				if ($count > 0 && !$this->allowsRows($kept + $count + 1)) {
 					yield $found;
 					[$found, $count] = [[], 0];
 				}
@@ -3263,6 +3901,8 @@ class TBMFF extends TImageFile
 	 * Goes through where the extents of items lie, without recording them: each read where
 	 * it is stated, and one that follows on from the one before it, or lies over it, joined
 	 * to it.  An extent of no length, or at a place that is none in any file, names nothing.
+	 * Nor does a row after the first of its id, which locates no item: what it names is
+	 * media data no item names, and goes with that.
 	 * @param string $payload The `iloc` payload.
 	 * @param array<int, true> $ids The items, by id ({@see idKey()}).
 	 * @return \Generator<int, array{0: int, 1: int, 2: int}> For each range of their bytes:
@@ -3276,6 +3916,7 @@ class TBMFF extends TImageFile
 			if (!isset($ids[self::idKey($id)])) {
 				continue;
 			}
+			unset($ids[self::idKey($id)]);
 			// The table was read to its end before ({@see planItemsPastCeiling()}).
 			for ($e = 0; $e < $extentCount; $e++) {
 				$pos += $indexSize;
@@ -3326,8 +3967,9 @@ class TBMFF extends TImageFile
 	/**
 	 * Indicates whether any other extent in the item location table overlaps the bytes an
 	 * item locates, in any of its extents.  Those bytes are then not the item's alone, and
-	 * must be neither reused nor blanked.  Every extent of every file-located row but the
-	 * item's own is compared; an empty extent overlaps nothing.
+	 * must be neither reused nor blanked.  Every extent of every row but the item's own that
+	 * is located the way the item is -- in the file, or in the item data box -- is compared;
+	 * an empty extent overlaps nothing.
 	 * @param TBMFFItem $item The item.
 	 * @param string $payload The `iloc` payload.
 	 * @param array<int, true> &$with Set to the ids of the rows whose extents overlap, for
@@ -3340,13 +3982,14 @@ class TBMFF extends TImageFile
 		$own = self::mergeRanges(array_map(static fn (array $extent): array => [$extent[0], $extent[0] + $extent[1]], $item->getExtents()));
 		$with = [];
 		foreach ($rows as [$id, $construction, $base, , $extentCount, $pos]) {
-			if ($construction !== TBMFFItem::FileConstruction || $pos === $item->getOffsetField() - $indexSize) {
+			if ($construction !== $item->getConstructionMethod() || $pos === $item->getOffsetField() - $indexSize) {
 				continue;   // the item's own extents begin where its first is stated
 			}
 			for ($e = 0; $e < $extentCount && $pos < strlen($payload); $e++) {
 				$pos += $indexSize;
 				$offset = $this->readField($payload, $pos, $offsetSize);
 				$length = $this->readField($payload, $pos, $lengthSize);
+				$length = $length === 0 && $extentCount === 1 ? ($this->_toEnd[self::idKey($id)] ?? 0) : $length;
 				if ($length === 0 || !TBMFFItem::isLocatable($base, $offset, $length)) {
 					continue;   // one that locates nothing
 				}
@@ -3376,6 +4019,89 @@ class TBMFF extends TImageFile
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * Tells whether an item is stored elsewhere than by its place in this file: its data
+	 * reference names another file, or counts it from the identifier of a media data box
+	 * ({@see IdentifiedMediaDataBox}).  A write that kept the reference put the new bytes
+	 * where no reader of it looks, and left the old ones.  A reference that is not there
+	 * says nothing.
+	 * @param TBMFFItem $item The item.
+	 * @return bool Whether it is.
+	 */
+	private function isStoredElsewhere(TBMFFItem $item): bool
+	{
+		$meta = $this->getMetaBox();
+		$index = $item->readDataReference((string) $meta?->getChild(self::ItemLocationBox)?->getPayload());
+		$references = $index === 0 ? '' : (string) $meta?->getChild('dinf')?->getChild(self::DataReferenceBox)?->getPayload();
+		foreach (static::BoxClass::scan($references, min(8, strlen($references))) as [$type, , $at]) {
+			if (--$index === 0) {
+				return $type === self::IdentifiedReference || (self::numberIn($references, $at, 4) & 1) === 0;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Ends an Exif item where a picture it runs into begins, where what lies ahead of that is
+	 * the whole of its block: read without the rest it is the same, but for bytes that none
+	 * of its fields own.  Those are the picture's, and were zeroed with the item's.  An item
+	 * that begins in a picture, is stored in more than one extent, or holds something of its
+	 * block in the picture stays as it is.  What the item holds and no other item does is
+	 * zeroed first, since nothing names what lies behind the picture once the item is shorter.
+	 * @param TBMFFItem $item The item, which a scrub is about to write.
+	 * @throws TIOException When those bytes lie where they cannot be zeroed.
+	 */
+	private function endAheadOfPicture(TBMFFItem $item): void
+	{
+		$with = [];
+		$item = $this->findCurrentItem($item);
+		$extents = $item?->getExtents() ?? [];
+		$iloc = $this->getMetaBox()?->getChild(self::ItemLocationBox);
+		if ($item?->getType() !== TBMFFItem::ExifType || count($extents) !== 1 || !$this->isExtentShared($item, (string) $iloc?->getPayload(), $with)) {
+			return;
+		}
+		[$from, $length] = $extents[0];
+		$ahead = $length;
+		$linked = $this->findPictureItems();
+		foreach (array_intersect_key($this->_byId, $with) as $other) {
+			foreach ($this->isStoredPicture($other, $linked) ? $other->getExtents() : [] as [$at, $size]) {
+				$ahead = $at < $from + $length && $at + $size > $from ? max(0, min($ahead, $at - $from)) : $ahead;
+			}
+		}
+		$layout = null;
+		$data = $ahead > 0 && $ahead < $length && $this->allowsOpeningItem($item) ? (string) $this->readItemData($item, $layout) : '';
+		$block = $data === '' ? null : $this->parseExifItem($data)?->toBinary();
+		if ($block !== null && $block === $this->parseExifItem(substr($data, 0, $ahead))?->toBinary()) {
+			$this->zeroSpans($this->findOwnBytes($item));
+			$iloc?->setPayload($item->writeLocation($iloc->getPayload(), $from, $ahead));
+		}
+	}
+
+	/**
+	 * Tells whether an item that is cleaned may be written over bytes it shares with
+	 * others.  A carrier may, but where one of the others is a carrier of its own: what
+	 * they share is that one's to keep or to clean.  A picture may not, but where each of
+	 * the others is a JPEG file of the very same bytes, which is then cleaned with it: a
+	 * picture stored inside another, as the thumbnail of its Exif block is, was written over
+	 * by the shorter file and gone.
+	 * @param TBMFFItem $item The item.
+	 * @param array<int, true> $with The items it shares bytes with, by id.
+	 * @return bool Whether it may.
+	 */
+	private function mayOverwrite(TBMFFItem $item, array $with): bool
+	{
+		if ($item->getType() !== self::JpegItemType) {
+			return !$this->isCarrierAmong($with);
+		}
+		foreach (array_keys($with) as $key) {
+			$other = $this->_byId[$key] ?? $item;   // a row no item is described by names nothing
+			if ($other->getType() !== self::JpegItemType || $other->getExtents() !== $item->getExtents()) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -3422,14 +4148,34 @@ class TBMFF extends TImageFile
 	{
 		$media = [];
 		$end = 0;
+		$types = $this->countsFromIdentifier() ? [self::MediaDataBox] : self::MediaDataTypes;
 		foreach ($this->_boxes as $box) {
 			$whole = $box->getLength();
-			if ($box->getType() === self::MediaDataBox || isset($storage[spl_object_id($box)])) {
+			if (in_array($box->getType(), $types, true) || isset($storage[spl_object_id($box)])) {
 				$media[] = [$end + $whole - $box->getPayloadLength(), $end + $whole, $box];
 			}
 			$end += $whole;
 		}
 		return $media;
+	}
+
+	/**
+	 * Finds the top-level boxes that are free space a box may be written into, or that may
+	 * change their length: none an item is stored in ({@see findStorageBoxes()}), and, where
+	 * the item location table does not say where everything lies, none that holds anything.
+	 * @return array<int, true> The boxes, by object id.
+	 */
+	private function findFreeSpace(): array
+	{
+		$isKnown = true;
+		$storage = $this->findStorageBoxes($isKnown);
+		$free = [];
+		foreach ($this->_boxes as $box) {
+			if (in_array($box->getType(), [self::FreeBox, self::SkipBox], true) && !isset($storage[spl_object_id($box)]) && ($isKnown || !$box->holdsData(0, $box->getPayloadLength()))) {
+				$free[spl_object_id($box)] = true;
+			}
+		}
+		return $free;
 	}
 
 	/**
@@ -3443,11 +4189,14 @@ class TBMFF extends TImageFile
 	 * picture stored after them was lost to a scrub of everything; so were the bytes that
 	 * zeroing what came before the picture made a box of.  A box that holds boxes is
 	 * judged as what it is.
+	 * @param bool $isKnown Set to whether the table says where everything lies, for a caller
+	 *   that must know that a box it was not told of is none.
 	 * @return array<int, true> The boxes, by object id; none where the item location table
 	 *   does not say where everything lies.
 	 */
-	private function findStorageBoxes(): array
+	private function findStorageBoxes(bool &$isKnown = true): array
 	{
+		$isKnown = true;
 		// Every scrub asks, many times over, and a length is the box composed: the boxes
 		// that could be such a place, and the items stored in the file, are found first, and
 		// where either is none, nothing is measured.
@@ -3459,25 +4208,30 @@ class TBMFF extends TImageFile
 			}
 		}
 		$iloc = $loose === [] ? null : $this->getBox(self::MetaBox)?->getChild(self::ItemLocationBox);
-		$named = [];
-		// A row that locates no item names nothing, and is not read ({@see readExtents()}).
-		foreach (($iloc === null ? null : $this->readExtents($iloc->getPayload(), only: [])) ?? [] as [, $construction, $from, $to]) {
-			if ($construction === TBMFFItem::FileConstruction) {
-				$named[] = [$from, $to];
-			}
-		}
-		if ($named === []) {
-			return [];
-		}
-		$named = self::mergeRanges($named);
 		$found = [];
+		$places = [];
+		$done = [];
 		$at = 0;
-		foreach ($this->_boxes as $index => $box) {
-			$end = $at + $box->getLength();
-			if (isset($loose[$index]) && ($named[self::findRangeAfter($named, $at)][0] ?? $end) < $end) {
-				$found[spl_object_id($box)] = true;
+		// A row that locates no item names nothing, and is not gone through ({@see walkExtents()}).
+		foreach ($iloc === null ? [] : $this->walkExtents($iloc->getPayload()) as $extent) {
+			if ($extent === null) {
+				$isKnown = false;
+				return [];
 			}
-			$at = $end;
+			[, $construction, $from, $to] = $extent;
+			if ($construction !== TBMFFItem::FileConstruction) {
+				continue;
+			}
+			foreach ($places === [] ? $this->_boxes : [] as $box) {
+				$places[] = [$at, $at += $box->getLength()];
+			}
+			// A box is come to once, however many extents lie over it.
+			for ($i = self::findOpenRun($done, self::findRangeAfter($places, $from)); $i < count($places) && $places[$i][0] < $to; $i = self::findOpenRun($done, $i + 1)) {
+				$done[$i] = $i + 1;
+				if (isset($loose[$i])) {
+					$found[spl_object_id($this->_boxes[$i])] = true;
+				}
+			}
 		}
 		return $found;
 	}
@@ -3507,12 +4261,11 @@ class TBMFF extends TImageFile
 		foreach ($items as $item) {
 			$ids[self::idKey($item->getId())] = true;
 		}
-		$extents = $this->readExtents($table, only: $ids);
-		if ($extents === null) {
+		// Found before anything is changed, so that a refusal leaves the file as it was.
+		$spans = $this->findOwnSpans($table, $ids, $meta?->getChild(self::ItemDataBox));
+		if ($spans === null) {
 			throw new TIOException('bmff_items_unlocated');
 		}
-		// Found before anything is changed, so that a refusal leaves the file as it was.
-		$spans = $this->findOwnSpans($extents, $ids, $meta?->getChild(self::ItemDataBox));
 		foreach ($items as $item) {
 			$item->writeLocationInto($table, $item->getOffset(), 0);
 		}
@@ -3537,7 +4290,7 @@ class TBMFF extends TImageFile
 			// Two items may name the same bytes: the runs may overlap, and are zeros either way.
 			$runs = array_map(static fn (array $span): array => [$span[1], $span[2]], $held);
 			if ($held[0][0] === null) {
-				$this->zeroRemainder($runs);
+				$this->patchRemainder($runs);
 			} else {
 				// Zeros written over bytes held beside the source take their place.
 				$was = $held[0][0]->getPatchedLength();
@@ -3548,23 +4301,29 @@ class TBMFF extends TImageFile
 	}
 
 	/**
-	 * Writes zeros over runs of the bytes after the last box, which keep their length.
-	 * Eight zero bytes are no box ({@see TBMFFBox::ZeroType}), and fewer, with what follows
-	 * them, are bytes that are no box or a box an item is stored in
+	 * Writes over runs of the bytes after the last box, which keep their length.  Where it
+	 * writes zeros, eight of them are no box ({@see TBMFFBox::ZeroType}), and fewer, with
+	 * what follows them, are bytes that are no box or a box an item is stored in
 	 * ({@see findStorageBoxes()}): either way the item's bytes stay where they are and
 	 * are the item's, and nothing is left there that a scrub would find again.
-	 * @param array<int, array{0: int, 1: int}> $runs Where each run begins after the last
-	 *   box, and its length; the part of one that lies past those bytes is none of them.
+	 * @param array<int, array{0: int, 1: int|string}> $runs Where each run begins, counted from
+	 *   the first byte after the last box, and its bytes or how many zeros; of two that
+	 *   overlap, the one that begins first is written.
 	 */
-	private function zeroRemainder(array $runs): void
+	private function patchRemainder(array $runs): void
 	{
+		usort($runs, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
 		$length = strlen($this->_remainder);
 		$parts = [];
 		$at = 0;
-		foreach (self::mergeRanges(array_map(static fn (array $run): array => [$run[0], $run[0] + $run[1]], $runs)) as [$from, $to]) {
-			$to = min($to, $length);
-			$parts[] = substr($this->_remainder, $at, max(0, $from - $at)) . str_repeat("\0", max(0, $to - max($from, $at)));
-			$at = max($at, $to);
+		foreach ($runs as [$from, $bytes]) {
+			$to = min($length, $from + (is_int($bytes) ? $bytes : strlen($bytes)));
+			$start = max($at, $from);
+			if ($to > $start) {
+				$parts[] = substr($this->_remainder, $at, $start - $at);
+				$parts[] = is_int($bytes) ? str_repeat("\0", $to - $start) : substr($bytes, $start - $from, $to - $start);
+				$at = $to;
+			}
 		}
 		$parts[] = substr($this->_remainder, $at);
 		$this->_remainder = implode('', $parts);
@@ -3611,7 +4370,9 @@ class TBMFF extends TImageFile
 	 * Finds the items that are thumbnails: each one a `thmb` reference says is a small
 	 * copy of another, and with it whatever refers to thumbnails and to nothing else --
 	 * the alpha plane of one, an Exif block that describes one.  The primary item is
-	 * never one, nor is an item that has a thumbnail of its own.
+	 * never one, nor is an item that has a thumbnail of its own, nor one that a picture
+	 * which stays is made of ({@see NeedingReferences}): a tile of a grid that the file also
+	 * says is its thumbnail is the picture, and shows nothing the picture does not.
 	 * @return int[] The item ids.
 	 */
 	protected function findThumbnailItems(): array
@@ -3621,8 +4382,12 @@ class TBMFF extends TImageFile
 		$pictures = [self::idKey((int) $this->getPrimaryItemId()) => true];
 		$pending = [];
 		$referrers = [];
+		$needs = [];
 		foreach ($this->readReferences($this->getMetaBox()?->getChild(self::ItemReferenceBox)) as [$box, $from, $to]) {
 			$key = self::idKey($from);
+			if (in_array($box->getType(), self::NeedingReferences, true)) {
+				$needs[$key][] = $to;
+			}
 			if ($box->getType() === self::ThumbnailReference) {
 				$thumbnails[$key] = $from;
 				foreach ($to as $id) {
@@ -3635,6 +4400,7 @@ class TBMFF extends TImageFile
 			}
 		}
 		$thumbnails = array_diff_key($thumbnails, $pictures);
+		$named = $thumbnails;
 		// Each item is come to once for every reference it makes: the last of them that
 		// leads to a thumbnail is what says the item refers to nothing else.
 		$queue = array_values($thumbnails);
@@ -3643,6 +4409,24 @@ class TBMFF extends TImageFile
 				$key = self::idKey($from);
 				if (--$pending[$key] === 0 && !isset($pictures[$key])) {
 					$thumbnails[$key] = $from;
+					$queue[] = $from;
+				}
+			}
+		}
+		// What an item that stays is made of stays, with what that is made of in turn, and
+		// with whatever went only because it describes one of those.  An item leaves the
+		// list once, and its references are gone through as it does.
+		$queue = array_merge([], ...array_merge([], ...array_values(array_diff_key($needs, $thumbnails))));
+		while ($queue !== []) {
+			$key = self::idKey(array_pop($queue));
+			if (!isset($thumbnails[$key])) {
+				continue;
+			}
+			$id = $thumbnails[$key];
+			unset($thumbnails[$key]);
+			array_push($queue, ...array_merge([], ...$needs[$key] ?? []));
+			foreach ($referrers[self::idKey($id)] ?? [] as $from) {
+				if (!isset($named[self::idKey($from)])) {
 					$queue[] = $from;
 				}
 			}
@@ -3672,11 +4456,11 @@ class TBMFF extends TImageFile
 		}
 		$was = self::lengthOf($meta);
 		$table = (string) $meta->getChild(self::ItemLocationBox)?->getPayload();
-		$extents = $this->readExtents($table, only: $ids);
-		if ($extents === null && $table !== '') {
+		$spans = $table === '' ? [] : $this->findOwnSpans($table, $ids, $meta->getChild(self::ItemDataBox), true);
+		if ($spans === null) {
 			throw new TIOException('bmff_thumbnail_unlocated');
 		}
-		$this->zeroSpans($this->findOwnSpans($extents ?? [], $ids, $meta->getChild(self::ItemDataBox)));
+		$this->zeroSpans($spans);
 		foreach ($meta->getChildren() as $child) {
 			match ($child->getType()) {
 				self::ItemInfoBox => $this->removeInfoEntries($child, $ids),
@@ -3695,25 +4479,56 @@ class TBMFF extends TImageFile
 
 	/**
 	 * Finds the bytes that are items' own: what their extents name and no extent of any
-	 * other item does.
-	 * @param array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}> $extents Every extent
-	 *   ({@see readExtents()}).
+	 * other item does.  The table is gone through twice, for theirs and then for those of
+	 * other items that lie over them, and no other is held: an item stored in more extents
+	 * than the file may be read for keeps its bytes from these like any other.
+	 * @param string $table The `iloc` payload.
 	 * @param array<int, true> $ids The items, by id.
 	 * @param ?TBMFFBox $idat The item data box, or null for a file with none.
+	 * @param bool $isWhole Whether the items leave the table with every row of their ids, and
+	 *   what the later rows name goes with them.  Of an item that is only emptied, a later
+	 *   row locates nothing, and what it names is media data no item names.
 	 * @throws TIOException When bytes in the file are held by no media data box and
 	 *   do not follow the last box.
-	 * @return array<int, array<int, array{0: ?TBMFFBox, 1: int, 2: int}>> The spans, by box
-	 *   ({@see zeroSpans()}); those after the last box under none.
+	 * @return ?array<int, array<int, array{0: ?TBMFFBox, 1: int, 2: int}>> The spans, by box
+	 *   ({@see zeroSpans()}); those after the last box under none.  Null where the table does
+	 *   not say where every item lies, or the extents that have to be held for this are more
+	 *   than the file may be read for.
 	 */
-	private function findOwnSpans(array $extents, array $ids, ?TBMFFBox $idat): array
+	private function findOwnSpans(string $table, array $ids, ?TBMFFBox $idat, bool $isWhole = false): ?array
 	{
 		$theirs = [];
 		$others = [];
-		foreach ($extents as [$id, $construction, $from, $to, $isItem]) {
+		$counted = 0;
+		foreach ($this->walkExtents($table, whole: $isWhole ? $ids : []) as $extent) {
+			if ($extent === null) {
+				return null;
+			}
+			[$id, $construction, $from, $to, $isFirst] = $extent;
 			if (isset($ids[self::idKey($id)])) {
 				$theirs[$construction][] = [$from, $to];
-			} elseif ($isItem) {
-				$others[$construction][] = [$from, $to];   // a row that locates no item keeps nothing
+				$counted += $isFirst ? 0 : 1;
+			}
+			if (!$this->allowsRows($counted)) {
+				return null;
+			}
+		}
+		$theirs = array_map([self::class, 'mergeRanges'], $theirs);
+		foreach ($this->walkExtents($table) as [$id, $construction, $from, $to, $isFirst]) {
+			$near = $theirs[$construction] ?? [];
+			if (isset($ids[self::idKey($id)]) || ($near[self::findRangeAfter($near, $from)][0] ?? PHP_INT_MAX) >= $to) {
+				continue;
+			}
+			// One that follows on from the one before it is joined to it, and is none more.
+			$last = count($others[$construction] ?? []) - 1;
+			if ($last >= 0 && $from <= $others[$construction][$last][1] && $to >= $others[$construction][$last][0]) {
+				$others[$construction][$last] = [min($from, $others[$construction][$last][0]), max($to, $others[$construction][$last][1])];
+				continue;
+			}
+			$others[$construction][] = [$from, $to];
+			$counted += $isFirst ? 0 : 1;
+			if (!$this->allowsRows($counted)) {
+				return null;
 			}
 		}
 		$last = 0;
@@ -3721,7 +4536,7 @@ class TBMFF extends TImageFile
 		$spans = [];
 		foreach ($theirs as $construction => $ranges) {
 			$kept = self::mergeRanges($others[$construction] ?? []);
-			foreach (self::mergeRanges($ranges) as [$begin, $end]) {
+			foreach ($ranges as [$begin, $end]) {
 				foreach (self::findGaps($kept, $begin, $end) as [$from, $to]) {
 					if ($construction === TBMFFItem::FileConstruction) {
 						// What lies after the last box is no box's: zeroed where it lies.
@@ -3868,7 +4683,9 @@ class TBMFF extends TImageFile
 	 * else ({@see walkChunks()}), and nothing is said of its media data.  The
 	 * item data box is addressed by the table alone in any file, and so is a box that is
 	 * none of the file's own and that an item is stored in ({@see findStorageBoxes()}):
-	 * it would otherwise be removed whole, in a movie as in a still.  A row of the table that
+	 * it would otherwise be removed whole, in a movie as in a still.  Of media data under
+	 * an identifier nothing is found here: what no item names there is reported and kept
+	 * ({@see findUnnamedIdentified()}).  A row of the table that
 	 * locates no item -- of an id no entry describes, or one after the first of its id --
 	 * names nothing.  Nothing is said of a file whose table does not say where everything
 	 * lies ({@see readExtents()}), nor of one with no `meta` box at its top.
@@ -3882,7 +4699,7 @@ class TBMFF extends TImageFile
 			foreach ($runs as [$from, $to, $box, $begin]) {
 				// Media data left in the source of a lazy read is looked through there, a
 				// block at a time.
-				if ($box->holdsData($from - $begin, $to - $from)) {
+				if ($box->getType() !== self::IdentifiedMediaDataBox && $box->holdsData($from - $begin, $to - $from)) {
 					$found[spl_object_id($box)][] = [$box, $from - $begin, $to - $from];
 				}
 			}
@@ -3910,7 +4727,7 @@ class TBMFF extends TImageFile
 		$named = [TBMFFItem::FileConstruction => [], TBMFFItem::IdatConstruction => []];
 		$meta = $this->getBox(self::MetaBox);
 		$iloc = $meta?->getChild(self::ItemLocationBox);
-		$extents = $iloc === null ? [] : $this->readExtents($iloc->getPayload(), $without, $counted, []);
+		$extents = $iloc === null ? [] : $this->readExtents($iloc->getPayload(), $without, $counted, true);
 		if ($meta === null || $extents === null) {
 			return null;
 		}
@@ -3919,11 +4736,10 @@ class TBMFF extends TImageFile
 		}
 		$named = array_map([self::class, 'mergeRanges'], $named);
 		$places = [];
-		$storage = $this->findStorageBoxes();
 		$isStill = $this->getIsStill();
 		$last = 0;
-		foreach ($this->findMediaData($last, $storage) as [$begin, $end, $box]) {
-			if ($isStill || isset($storage[spl_object_id($box)])) {
+		foreach ($this->findMediaData($last, $this->findStorageBoxes()) as [$begin, $end, $box]) {
+			if ($isStill || $box->getType() !== self::MediaDataBox) {
 				$places[TBMFFItem::FileConstruction][] = [$begin, $end, $box];
 			}
 		}
@@ -4557,16 +5373,14 @@ class TBMFF extends TImageFile
 			$removed += $this->overwriteItemText(null, false);
 			// What a user wrote of an item: a name, a description and tags, or the text that
 			// stands for the picture where it is not shown, each held as a property.
-			foreach ($this->getPropertyContainer()?->getChildren() ?? [] as $property) {
-				if ($property->getType() === 'udes' || $property->getType() === 'altt') {
-					$this->blankBox($property);   // the property keeps its place, so none is numbered again
-					$removed++;
-				}
-			}
+			$texts = array_filter($this->getPropertyContainer()?->getChildren() ?? [], static fn (TBMFFBox $property): bool => in_array($property->getType(), ['udes', 'altt'], true));
+			$this->removePropertiesInPlace($texts);   // each keeps its place, so none is numbered again
+			$removed += count($texts);
 		}
 		if ($types & TPrivacyCategory::Thumbnail) {
 			$removed += $this->removeThumbnailItems();
 		}
+		$removed += $this->clearJpegItems($types);
 		$credentials = $types & TPrivacyCategory::ContentCredentials ? $this->findItemsOf(TPrivacyCategory::ContentCredentials) : [];
 		$this->blankItems($credentials);
 		return $removed + count($credentials) + $this->clearKeyedMetadata($types & ~TPrivacyCategory::Unread);
@@ -4729,6 +5543,28 @@ class TBMFF extends TImageFile
 			$this->_items = null;   // read again, with the names they now have
 		}
 		return $changed;
+	}
+
+	/**
+	 * Lists the items of unknown purpose that hold no data and whose entry says something
+	 * after the name all the same: what kind of data the item held, the encoding of it, or
+	 * the address of what defines it, each of them text of a writer's choosing.
+	 * @param array<int, true> $holding The items that hold data, by {@see idKey()}: found already.
+	 * @return TBMFFItem[] The items.
+	 */
+	private function findEmptyStrangers(array $holding): array
+	{
+		$linked = $this->findPictureItems();
+		$found = [];
+		foreach ($this->walkInfoEntries((string) $this->getMetaBox()?->getChild(self::ItemInfoBox)?->getPayload()) as [, , , $entry]) {
+			$says = $entry === null ? '' : implode('', array_slice($entry[3], 1));
+			$item = trim($says) === '' ? null : $this->getItemById($entry[0]);
+			$key = self::idKey($item?->getId() ?? 0);
+			if ($item !== null && !isset($holding[$key]) && $this->itemCategory($item, $linked) === TPrivacyCategory::UnknownBlock) {
+				$found[$key] = $item;
+			}
+		}
+		return array_values($found);
 	}
 
 	/**
@@ -5058,16 +5894,22 @@ class TBMFF extends TImageFile
 		$size = static fn (array $list): int => array_sum(array_map([self::class, 'lengthOf'], $list));
 		// Lengths are numbers in the file, and some of them together pass the integers: the
 		// sum stops at the largest.
-		$length = static fn (array $items): int => array_reduce($items, static fn (int $total, TBMFFItem $item): int => min(PHP_INT_MAX - $item->getLength(), $total) + $item->getLength(), 0);
+		$sum = static fn (int $total, TBMFFItem $item): int => min(PHP_INT_MAX - $item->getLength(), $total) + $item->getLength();
+		$length = static fn (array $items): int => array_reduce($items, $sum, 0);
 		$add = static function (string $name, int $flag, array $parts, string $noun, int $bytes, string $what, \Closure $remove) use (&$found): void {
 			if ($parts !== []) {
 				$found[$name] = [$flag, self::describeUnread(count($parts), $noun, $bytes, $what), $remove];
 			}
 		};
-		$blank = fn (array $list): \Closure => fn () => array_map([$this, 'blankBox'], $list);
+		$blank = fn (array $list): \Closure =>
+			fn () => array_map([$this, 'blankBox'], $list);
 		// An item is the item of its id, whatever has been read again since it was found.
-		$held = fn (array $items): array => array_filter($this->getItems(), static fn (TBMFFItem $item): bool => isset($items[self::idKey($item->getId())]));
-		$ids = static fn (array $items): array => array_fill_keys(array_map(static fn (TBMFFItem $item): int => self::idKey($item->getId()), $items), true);
+		$held = fn (array $items): array => array_filter(
+			$this->getItems(),
+			static fn (TBMFFItem $item): bool => isset($items[self::idKey($item->getId())])
+		);
+		$key = static fn (TBMFFItem $item): int => self::idKey($item->getId());
+		$ids = static fn (array $items): array => array_fill_keys(array_map($key, $items), true);
 
 		[[$further, $furtherData], [$movie, $movieData]] = $this->locateUnreadBoxes();
 		$add('boxes after the first of their kind', TPrivacyCategory::UnreadCarrier, $further, 'box', $size($further), 'a box the format has once where it lies, found again', fn () => $this->blankWithData($further, $furtherData));
@@ -5094,25 +5936,29 @@ class TBMFF extends TImageFile
 		$atoms = $this->findUnknownUserData();
 		$add('user data of unknown purpose', TPrivacyCategory::UnknownBlock, $atoms, 'atom', $size($atoms), 'not an atom this library knows', $blank($atoms));
 		$strangers = $this->findItemsOf(TPrivacyCategory::UnknownBlock);
+		array_push($strangers, ...$this->findEmptyStrangers($ids($strangers)));
 		$strange = $ids($strangers);
 		$add('items of unknown purpose', TPrivacyCategory::UnknownBlock, $strangers, 'item', $length($strangers), 'not an item this library knows', function () use ($held, $strange): void {
-			$this->blankItems($held($strange));
+			$this->blankItems(array_filter($held($strange), static fn (TBMFFItem $item): bool => $item->getLength() > 0));
 			$this->overwriteItemText($strange, true);
 		});
 		$properties = $this->findUnknownProperties();
-		$add('item properties of unknown purpose', TPrivacyCategory::UnknownBlock, $properties, 'property', $size($properties), 'not a property this library knows, and none an item needs to be read', $blank($properties));
+		$add('item properties of unknown purpose', TPrivacyCategory::UnknownBlock, $properties, 'property', $size($properties), 'not a property this library knows, and none an item needs to be read', fn () => $this->removePropertiesInPlace($properties));
 		$spanned = static fn (array $spans): array => array_merge(...array_values($spans));
 		$gone = $this->findBoxesThatGo($boxes, $movie);
 		[$excess, $elsewhere] = $this->findDataReferences($gone);
 		$excess += $this->findPropertyTails() + $this->findHeaderTails($gone);
-		$add(self::DefinedExcess, TPrivacyCategory::UnknownBlock, $spanned($excess), 'run', array_sum(array_column($spanned($excess), 2)), 'what an item property, a header or a table of a movie, or a reference to media in this file holds past its form', fn () => $this->zeroSpans($excess));
+		// Found again when they go: an association that is removed before then moves them.
+		$tails = $this->findAssociationTails();
+		$add(self::DefinedExcess, TPrivacyCategory::UnknownBlock, $spanned($excess + $tails), 'run', array_sum(array_column($spanned($excess + $tails), 2)), 'what an item property, a header or a table of a movie, or a reference to media in this file holds past its form', fn () => $this->zeroSpans($excess + $this->findAssociationTails()));
 		$reserved = $this->findReservedHeaderData();
 		$add(self::ReservedData, TPrivacyCategory::UnknownBlock, $spanned($reserved), 'run', array_sum(array_column($spanned($reserved), 2)), 'what the header of a movie holds where its format reserves the bytes, or QuickTime times that lie outside the movie', fn () => $this->zeroSpans($reserved));
 		$add(self::DataReferences, TPrivacyCategory::UnknownBlock, $this->_removeDataReferences ? $spanned($elsewhere) : [], 'reference', array_sum(array_column($spanned($elsewhere), 2)), 'where a track says its media lies outside this file', fn () => $this->zeroSpans($elsewhere));
 		$entries = $this->findSampleEntryStrangers($gone);
 		$add(self::SampleEntryStrangers, TPrivacyCategory::UnknownBlock, array_merge(...array_column($entries, 1)), 'box', array_sum(array_column(array_merge(...array_column($entries, 1)), 1)), 'not a box this library knows in the description of a track\'s samples, or bytes there that are no box', fn () => $this->blankSampleEntryRuns($entries));
 		$tails = $this->findEntryTails();
-		$add('item entries that hold more than they describe', TPrivacyCategory::UnknownBlock, $tails, 'run', array_sum(array_map(static fn (array $run): int => $run[1] - $run[0], $tails)), 'bytes of the item information that describe no item', fn () => $this->clearEntryTails());
+		$bytes = array_sum(array_map(static fn (array $run): int => $run[1] - $run[0], $tails));
+		$add('item entries that hold more than they describe', TPrivacyCategory::UnknownBlock, $tails, 'run', $bytes, 'bytes of the item information that describe no item', fn () => $this->clearEntryTails());
 		$prefix = $this->findExifPrefix();
 		$add('bytes before the Exif block', TPrivacyCategory::UnknownBlock, $prefix === null ? [] : [$prefix], 'run', strlen((string) $prefix), 'what an Exif item holds between its offset and the block', fn () => $this->clearExifPrefix());
 		$add('free space that holds data', TPrivacyCategory::UnknownBlock, $boxes['free'], 'box', $size($boxes['free']), 'bytes left where free space is declared', static function () use ($boxes): void {
@@ -5124,7 +5970,8 @@ class TBMFF extends TImageFile
 		$add('media data no item names', TPrivacyCategory::UnknownBlock, $unnamed, 'run', array_sum(array_column($unnamed, 2)), 'bytes of a media data box, of the item data box or of another box an item is stored in, that no item is stored in', fn () => $this->zeroSpans($this->findUnnamedMediaData()));
 		$add('boxes of unknown purpose', TPrivacyCategory::UnknownBlock, $boxes['unknown'], 'box', $size($boxes['unknown']), 'not a box this library knows where it lies, or one that does not read as its type says', $blank($boxes['unknown']));
 		$add('uuid boxes of unknown purpose', TPrivacyCategory::UnknownBlock, $boxes['uuid'], 'box', $size($boxes['uuid']), 'not a box this library knows', $blank($boxes['uuid']));
-		$add('bytes in a box that are no box', TPrivacyCategory::UnknownBlock, $boxes['tails'], 'box', array_sum(array_map(static fn (TBMFFBox $box): int => strlen($box->getRemainder()), $boxes['tails'])), 'what a box that holds boxes ends in after the last of them', fn () => $this->clearTails($boxes['tails']));
+		$bytes = array_sum(array_map(static fn (TBMFFBox $box): int => strlen($box->getRemainder()), $boxes['tails']));
+		$add('bytes in a box that are no box', TPrivacyCategory::UnknownBlock, $boxes['tails'], 'box', $bytes, 'what a box that holds boxes ends in after the last of them', fn () => $this->clearTails($boxes['tails']));
 		if ($this->getTrailingLength() > 0) {
 			$found['data after the last box'] = [
 				TPrivacyCategory::TrailingData,
@@ -5168,7 +6015,211 @@ class TBMFF extends TImageFile
 		if ($lost !== []) {
 			$unread[self::UnlocatedData] = self::describeUnread(count($lost), 'box', array_sum(array_map([self::class, 'lengthOf'], $lost)), 'a track or item table of a box not read, whose data the file does not say where all of lies: a scrub takes the box out, and leaves that data where it is');
 		}
+		if ($types & TPrivacyCategory::UnreadCarrier) {
+			[$opaque, $kinds] = $this->findOpaqueBoxes();
+			if ($opaque !== []) {
+				$unread[self::OpaqueData] = self::describeUnread(count($opaque), 'box', array_sum(array_map([self::class, 'lengthOf'], $opaque)), implode(', ', $kinds) . ': kept, since nothing is shown without it, with whatever else it holds');
+			}
+		}
+		[$pictures, $closed] = $this->findJpegItems();
+		foreach ($pictures as $item) {
+			foreach ($this->openJpegItem($item)?->getUnreadData($types) ?? [] as $name => $what) {
+				$unread[sprintf('image of item %d: %s', $item->getId(), $name)] = $what;
+			}
+		}
+		$inside = $types & TPrivacyCategory::UnreadCarrier ? $this->findPicturesInside($pictures) + $this->_keptShared : [];
+		if ($inside !== []) {
+			$shared = array_filter($this->getItems(), static fn (TBMFFItem $item): bool => isset($inside[self::idKey($item->getId())]));
+			$unread[self::SharedPictures] = self::describeUnread(count($shared), 'item', array_sum(array_map(static fn (TBMFFItem $item): int => $item->getDataLength(), $shared)), 'pictures that are not looked into, stored in the bytes of a JPEG item: what that item holds there of its own stays with them');
+		}
+		if ($closed !== [] && $types & TPrivacyCategory::UnreadCarrier) {
+			$unread[self::UnreadPictures] = self::describeUnread(count($closed), 'item', array_sum(array_map(static fn (TBMFFItem $item): int => $item->getDataLength(), $closed)), 'pictures that are kept, each a JPEG file with whatever metadata it holds of its own: more of them than are opened, longer than may be read, or not read as one');
+		}
 		return $unread;
+	}
+
+	/**
+	 * Finds the boxes a picture or a movie is shown by that are in a form that is not
+	 * looked into ({@see OpaqueBoxes}), at any depth, but in the boxes that go whole; and
+	 * the lists of samples that together hold more than {@see MaxSampleLists} bytes.
+	 * @return array{0: TBMFFBox[], 1: string[]} The boxes, and what each kind of them is.
+	 */
+	private function findOpaqueBoxes(): array
+	{
+		$found = [];
+		$kinds = [];
+		$vectors = null;
+		$identified = $this->findUnnamedIdentified();
+		$gone = $this->findBoxesThatGo();
+		$lists = [];
+		foreach ($this->walkBoxes($gone) as $box) {
+			$type = $box->getType();
+			foreach ($type === 'stbl' || $type === 'traf' ? $box->getChildren() : [] as $child) {
+				if (!isset($gone[spl_object_id($child)]) && ($child->getType() === 'csgp' || ($type === 'traf' && $child->getType() === 'sdtp'))) {
+					$lists[] = $child;
+				}
+			}
+			foreach (isset(self::OpenBoxes[$type]) ? $box->getChildren() : [] as $child) {
+				$isKnown = in_array($child->getType(), [...self::OpenBoxes[$type], ...self::PaddingBoxes, TBMFFBox::UuidBox], true);
+				if (!$isKnown || ($child->getType() === 'tmcd' && $child->getPayload() !== '' && self::mediaHeaderLength($child) === null)) {
+					$found[] = $child;
+					$kinds['open'] = 'a box of a kind this library does not know in what says how a track is played';
+				}
+			}
+			$isOpaque = isset(self::OpaqueBoxes[$type]) && match ($type) {
+				self::IdentifiedMediaDataBox => isset($identified[spl_object_id($box)]),
+				// After the system's identifier and its keys, the length of the data.
+				'pssh' => self::numberIn($box->getPayload(), self::numberIn($box->getPayload(), 0, 1) === 0 ? 20 : 24 + 16 * self::numberIn($box->getPayload(), 20, 4), 4) > 0,
+				'crgn' => self::numberIn($box->getPayload(), 0, 2) > 10,
+				self::SampleEncryptionBox => ($vectors ??= $this->measureSampleEncryption())[spl_object_id($box)] === null,
+				default => true,
+			};
+			if ($isOpaque) {
+				$found[] = $box;
+				$kinds[$type] = self::OpaqueBoxes[$type];
+			}
+		}
+		if (array_sum(array_map(static fn (TBMFFBox $box): int => $box->getPayloadLength(), $lists)) > self::MaxSampleLists) {
+			$found = [...$found, ...$lists];
+			$kinds['lists'] = 'what samples are grouped by or depend on, for more samples than are passed over';
+		}
+		return [$found, array_values($kinds)];
+	}
+
+	/**
+	 * Tells whether items of the file may count from the identifier of a media data box
+	 * ({@see IdentifiedMediaDataBox}) and not from the file, which their data reference says.
+	 * Where they do, the places the item location table states are none in such a box: taken
+	 * for some, bytes of the picture were zeroed for those of the item that describes it.
+	 * @return bool Whether they may.
+	 */
+	private function countsFromIdentifier(): bool
+	{
+		$references = $this->getBox(self::MetaBox)?->getChild('dinf')?->getChild(self::DataReferenceBox);
+		return $references !== null && str_contains($references->getPayload(), self::IdentifiedReference);
+	}
+
+	/**
+	 * Finds the media data under an identifier ({@see IdentifiedMediaDataBox}) that holds
+	 * anything that no item of the file names, the identifier among it where none names any.  Items and fragments
+	 * may count from the identifier and not from the file, and which do is not read, so
+	 * what no item names there may be a picture's all the same.
+	 * @return array<int, true> The boxes, by object id.
+	 */
+	private function findUnnamedIdentified(): array
+	{
+		$identified = array_filter($this->_boxes, static fn (TBMFFBox $box): bool => $box->getType() === self::IdentifiedMediaDataBox);
+		$runs = $identified === [] ? [] : ($this->countsFromIdentifier() ? null : $this->readUnnamedRuns());
+		$found = [];
+		foreach ($runs === null ? $identified : [] as $box) {
+			$runs[TBMFFItem::FileConstruction][] = [0, $box->getPayloadLength(), $box, 0];
+		}
+		foreach ($runs[TBMFFItem::FileConstruction] ?? [] as [$from, $to, $box, $begin]) {
+			// The identifier is what an item is stored under, where one is.
+			$isNamed = $from > $begin || $to - $begin < $box->getPayloadLength();
+			$start = $isNamed ? max($from - $begin, 4) : 0;
+			if ($box->getType() === self::IdentifiedMediaDataBox && $to - $begin > $start && $box->holdsData($start, $to - $begin - $start)) {
+				$found[spl_object_id($box)] = true;
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Lists the items that are JPEG files, which have segments of their own for all the
+	 * metadata such a file holds: the ones a report and a scrub open, one at a time, and
+	 * the ones they do not.  No more than {@see MaxFurtherCopies} are opened, so items that
+	 * share their bytes cost no more than that many readings of the file.  How many bytes
+	 * they are together sets no bound: a scrub may put the clean copy of one elsewhere, and
+	 * the next scrub of the longer file then opened one more.
+	 * @return array{0: TBMFFItem[], 1: TBMFFItem[]} The items that are opened, and the others.
+	 */
+	private function findJpegItems(): array
+	{
+		$layout = null;
+		$items = $this->findItemsHoldingData(array_filter($this->getItems(), static fn (TBMFFItem $item): bool => $item->getType() === self::JpegItemType), $layout);
+		$opened = [];
+		$closed = [];
+		foreach ($items as $item) {
+			$isRead = count($opened) < static::MaxFurtherCopies && $this->openJpegItem($item) !== null;
+			$isRead ? $opened[] = $item : $closed[] = $item;
+		}
+		return [$opened, $closed];
+	}
+
+	/**
+	 * Opens an item that is a JPEG file.  Zeros after the end of its image are none of it:
+	 * an item of several extents is written with them where it became shorter.
+	 * @param TBMFFItem $item The item.
+	 * @throws TIOException When the source of a lazy read can no longer be read.
+	 * @return ?TJPEG The file; null for one that does not read as one, or that there is
+	 *   no room for ({@see allowsOpeningItem()}).
+	 */
+	private function openJpegItem(TBMFFItem $item): ?TJPEG
+	{
+		if (!$this->allowsOpeningItem($item) || $item->getDataLength() > (TImageFile::getMaxFileSize() ?? PHP_INT_MAX)) {
+			return null;
+		}
+		$bytes = (string) $this->getItemData($item);
+		$image = rtrim($bytes, "\0");
+		$bytes = str_ends_with($image, "\xFF\xD9") ? $image : $bytes;
+		try {
+			$picture = static::JpegClass::isJPEG($bytes) ? static::JpegClass::fromString($bytes) : null;
+		} catch (TIOException) {
+			return null;   // no JPEG file
+		}
+		$picture?->setClearProfileHeader($this->getClearProfileHeader());
+		return $picture;
+	}
+
+	/**
+	 * Cleans the items that are JPEG files with the flags of the scrub, each written back
+	 * where it lies: its segments are the picture's metadata as much as an Exif item is.
+	 * One another picture is stored in the bytes of is written elsewhere, and only the bytes
+	 * that are its alone are zeroed ({@see setItemData()}); what stays because the other
+	 * picture is stored there is that picture's, and is reported ({@see SharedPictures})
+	 * where it is no JPEG file, which is opened and cleaned as one.
+	 * @param int $types The {@see TPrivacyCategory} flags to remove.
+	 * @return int What was removed from them together.
+	 */
+	private function clearJpegItems(int $types): int
+	{
+		$removed = 0;
+		foreach ($this->findJpegItems()[0] as $item) {
+			$picture = $this->openJpegItem($item);
+			$count = (int) $picture?->clearPrivateData($types);
+			if ($picture !== null && $count > 0) {
+				$this->_keptShared += $this->findPicturesInside([$item]);
+				$this->setItemData($item, $picture->toBinary());
+				$removed += $count;
+			}
+		}
+		return $removed;
+	}
+
+	/**
+	 * Finds the pictures that are no JPEG files and are stored in the bytes of items that
+	 * are, which are not looked into: what such an item holds there of its own stays with
+	 * the picture.
+	 * @param TBMFFItem[] $items The items that are JPEG files.
+	 * @return array<int, true> The pictures, by id ({@see idKey()}).
+	 */
+	private function findPicturesInside(array $items): array
+	{
+		$table = (string) $this->getMetaBox()?->getChild(self::ItemLocationBox)?->getPayload();
+		$with = [];
+		foreach ($items as $item) {
+			$among = [];
+			$this->isExtentShared($item, $table, $among);
+			$with += $among;
+		}
+		$linked = $with === [] ? [] : $this->findPictureItems();
+		foreach (array_intersect_key($this->_byId, $with) as $key => $item) {
+			if ($item->getType() === self::JpegItemType || !$this->isStoredPicture($item, $linked)) {
+				unset($with[$key]);
+			}
+		}
+		return array_intersect_key($with, $this->_byId);
 	}
 
 	/**
@@ -5187,7 +6238,8 @@ class TBMFF extends TImageFile
 	 * with the folders it lay in and the name of its disk.  It does not unless this is
 	 * asked for.  The reference is what plays the track: without it a player looks for the
 	 * samples in this file, where they are not, and shows nothing of that track or what
-	 * happens to lie at those offsets.  It may as well be the name of whoever made the
+	 * happens to lie at those offsets.  So does the name of another file a QuickTime movie
+	 * is played from (`rdrf`), which is all such a movie may hold.  It may as well be the name of whoever made the
 	 * movie, as a folder is, so {@see getDataReferenceLength()} says how much of it a file
 	 * holds.  Asked for, it is an unknown block like any other: {@see getUnreadData()}
 	 * reports it and a scrub of {@see TPrivacyCategory::UnknownBlock} zeroes it where it
@@ -5244,7 +6296,10 @@ class TBMFF extends TImageFile
 	 * Goes through the entries of every data reference box.  An entry opens with a version
 	 * and flags, the lowest of which says the media is in this file; such an entry is
 	 * defined to hold nothing more, and what it does hold, like what follows the last
-	 * entry of the box, is nobody's.  Any other entry says where the media is.
+	 * entry of the box, is nobody's.  Any other entry says where the media is, and so does
+	 * the box in which a QuickTime movie names another file to be played in its place
+	 * ({@see MovieReferenceBox}): the same flag, a type, a length and the name, after which
+	 * the box holds nothing; and the object descriptor of a movie that says where it is.
 	 * @param array<int, true> $gone The boxes that are not looked into ({@see findBoxesThatGo()}).
 	 * @throws TIOException When the boxes hold more such runs than the file may have parts.
 	 * @return array{0: array<int, array<int, array{0: TBMFFBox, 1: int, 2: int}>>, 1: array<int, array<int, array{0: TBMFFBox, 1: int, 2: int}>>}
@@ -5257,11 +6312,31 @@ class TBMFF extends TImageFile
 		$found = [[], []];
 		$runs = 0;
 		foreach ($this->walkBoxes($gone) as $box) {
-			if ($box->getType() !== self::DataReferenceBox) {
+			$type = $box->getType();
+			if (!in_array($type, [self::DataReferenceBox, self::MovieReferenceBox, 'iods'], true)) {
 				continue;
 			}
 			$payload = $box->getPayload();
 			$length = strlen($payload);
+			if ($type !== self::DataReferenceBox) {
+				// The name of the file, as long as the box says it is, and what follows it; or
+				// the address of the descriptor, what follows which is found with the headers.
+				$from = $type === 'iods' ? 0 : 12;
+				$end = $type === 'iods' ? self::measureDescriptor($payload, $from) : min($length, 12 + self::numberIn($payload, 8, 4));
+				if ($type === self::MovieReferenceBox) {
+					// A length past the box is no length, and a type none knows no type.
+					$from = $length - 12 < self::numberIn($payload, 8, 4) ? 8 : $from;
+					$from = in_array(substr($payload, 4, 4), self::ReferenceTypes, true) ? $from : 4;
+				}
+				$isHere = $type === self::MovieReferenceBox && self::numberIn($payload, 3, 1) & 1;
+				$parts = [[$from, $from === 0 ? 0 : $end, $isHere ? 0 : 1], [$end, $type === 'iods' ? $end : $length, 0]];
+				foreach ($parts as [$begin, $to, $kind]) {
+					if (strspn($payload, "\0", $begin, $to - $begin) < $to - $begin) {
+						$found[$kind][spl_object_id($box)][] = [$box, $begin, $to - $begin];
+					}
+				}
+				continue;
+			}
 			$last = min(8, $length);   // past the version, the flags and the count of entries
 			foreach (static::BoxClass::scan($payload, $last) as [, , $at, $end]) {
 				$from = min($at + 4, $end);
@@ -5312,6 +6387,24 @@ class TBMFF extends TImageFile
 	}
 
 	/**
+	 * Finds what the tables of associations hold after the last item they state.
+	 * @return array<int, array<int, array{0: TBMFFBox, 1: int, 2: int}>> By table: the box,
+	 *   where the run begins in its payload and its length, for the runs that hold anything
+	 *   but zeros.
+	 */
+	private function findAssociationTails(): array
+	{
+		$spans = [];
+		foreach ($this->findAssociationBoxes() as $ipma) {
+			$rest = $this->readAssociations($ipma->getPayload())[3];
+			if (trim($rest, "\0") !== '') {
+				$spans[spl_object_id($ipma)][] = [$ipma, strlen($ipma->getPayload()) - strlen($rest), strlen($rest)];
+			}
+		}
+		return $spans;
+	}
+
+	/**
 	 * Finds what the item properties hold past the length each is defined to have
 	 * ({@see definedPropertyLength()}), but for the ones that go whole
 	 * ({@see findUnknownProperties()}).
@@ -5340,12 +6433,13 @@ class TBMFF extends TImageFile
 	 * an entry in each version ({@see TableLengths}), after a count of their entries; a
 	 * table of sample sizes holds one only where it states no size for all of them, and
 	 * the runs of a fragment and the header of a fragment's track hold the fields their
-	 * flags say they hold.
+	 * flags say they hold; and the other tables are gone through ({@see measureTable()}).
 	 * @param TBMFFBox $box The box.
+	 * @param int $samples How many samples the track or the fragment the box is of has.
 	 * @return ?int The length; null for a box of no form this class knows, or of a version
 	 *   its type does not have.
 	 */
-	protected static function definedHeaderLength(TBMFFBox $box): ?int
+	protected static function definedHeaderLength(TBMFFBox $box, int $samples = 0): ?int
 	{
 		$type = $box->getType();
 		$payload = $box->getPayload();
@@ -5375,7 +6469,591 @@ class TBMFF extends TImageFile
 			// flags its samples have unless their run says otherwise.
 			return 8 + ($flags & 0x1 ? 8 : 0) + 4 * substr_count(decbin($flags & 0x3A), '1');
 		}
-		return null;
+		return self::PlainLengths[$type] ?? self::measureTable($type, $payload, $version, $flags, $samples);
+	}
+
+	/**
+	 * Measures a table of a movie whose length is found by going through what it says: the
+	 * sizes of samples in fewer bits than bytes, what samples depend on, how many bits pad
+	 * them, their groups, their parts and where what protects them lies; the indexes of
+	 * fragments; the language, the object descriptor, the protection systems and the colors
+	 * of a movie.  Each step of a walk moves on in the table, and stops at the last entry
+	 * that is whole.
+	 * @param string $type The type of the box.
+	 * @param string $payload What it holds.
+	 * @param int $version Its version.
+	 * @param int $flags Its flags.
+	 * @param int $samples How many samples the track or the fragment the box is of has.
+	 * @return ?int The length; null for a box of no form this class knows.
+	 */
+	private static function measureTable(string $type, string $payload, int $version, int $flags, int $samples): ?int
+	{
+		$length = strlen($payload);
+		$number = static fn (int $at, int $width): int => self::numberIn($payload, $at, $width);
+		$count = $number(4, 4);
+		switch ($type) {
+			case 'stz2':
+				return in_array($number(7, 1), [4, 8, 16], true) ? 12 + intdiv($number(8, 4) * $number(7, 1) + 7, 8) : null;
+			case 'sdtp':
+				return 4 + $samples;
+			case 'stdp':
+				return 4 + 2 * $samples;
+			case 'padb':
+				return 8 + intdiv($count + 1, 2);
+			case 'stsh':
+				return 8 + 8 * $count;
+			case 'tfra':
+				// The widths of the numbers of a fragment, a run and a sample, in two bits each.
+				$sizes = $number(11, 1);
+				return 16 + $number(12, 4) * (($version === 1 ? 16 : 8) + ($sizes >> 4 & 3) + ($sizes >> 2 & 3) + ($sizes & 3) + 3);
+			case 'sidx':
+				$at = $version === 0 ? 24 : 32;
+				return $length < $at ? 4 : $at + 12 * $number($at - 2, 2);
+			case 'saiz':
+				$at = $flags & 1 ? 12 : 4;
+				return $at + 5 + ($number($at, 1) === 0 ? $number($at + 1, 4) : 0);
+			case 'saio':
+				$at = $flags & 1 ? 12 : 4;
+				return $at + 4 + $number($at, 4) * ($version === 0 ? 4 : 8);
+			case 'sbgp':
+				$at = $version === 1 ? 12 : 8;
+				return $at + 4 + 8 * $number($at, 4);
+			case 'styp':
+				return 8 + intdiv(max(0, $length - 8), 4) * 4;   // brands, of four characters each
+			case 'ctab':
+				return 8 + 8 * ($number(6, 2) + 1);
+			case 'crgn':
+				return $number(0, 2);   // its length, then a rectangle, and rows where it is none
+			case 'csgp':
+				return $version === 0 ? self::measureCompactGroups($payload, $flags, $samples) : null;
+			case 'elng':
+				// A tag of BCP 47, or one with the underscore QuickTime writes in it, as long as
+				// the longest that standard counts on (RFC 5646, 4.4.1).
+				$end = 4 + strcspn($payload, "\0", min(4, $length));
+				return $end <= 39 && preg_match('/^[A-Za-z]{2,3}([-_][A-Za-z0-9]{1,8})*$/D', substr($payload, 4, $end - 4)) === 1 ? $end + 1 : 4;
+			case 'pssh':
+				// A system's identifier, its keys in version 1, and its data with the length before it.
+				$at = 20 + ($version === 0 ? 0 : 4 + 16 * $number(20, 4));
+				return $length < $at + 4 ? 4 : $at + 4 + $number($at, 4);
+			case 'iods':
+				return self::measureDescriptor($payload);
+			case 'sgpd':
+				return self::measureGroups($payload, $version);
+			case 'trep':
+			case 'ssix':
+			case 'subs':
+			case 'leva':
+				return self::measureEntries($type, $payload, $version);
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * Measures the tables whose entries are not all of one length: the parts of samples,
+	 * the levels a file is laid out by, and the properties of a fragmented movie's tracks.
+	 * @param string $type The type of the box.
+	 * @param string $payload What it holds.
+	 * @param int $version Its version.
+	 * @return int The length.
+	 */
+	private static function measureEntries(string $type, string $payload, int $version): int
+	{
+		$length = strlen($payload);
+		if ($type === 'trep') {
+			// The track, then how its samples may begin again: one number, or for each of a
+			// few groups of them two.
+			$within = static::BoxClass::scan($payload, min(8, $length));
+			[$child, , $from, $end] = $within->valid() ? $within->current() : ['', 0, 0, 0];
+			$groups = self::numberIn($payload, $from, 1) === 0 ? 0 : self::numberIn($payload, $from + 4, 4);
+			return $child === 'assp' && $groups <= self::MaxStartupGroups && $end === $from + 8 + 8 * $groups ? $end : 8;
+		}
+		$count = $type === 'leva' ? self::numberIn($payload, 4, 1) : self::numberIn($payload, 4, 4);
+		$at = $type === 'leva' ? 5 : 8;
+		// The lengths of what a level is told by, by the kind of it: a group of samples, one
+		// with a parameter, tracks, or a part of a track.  Of another kind, it is no level.
+		$levels = [4, 8, 0, 0, 4];
+		for (; $count > 0; $count--) {
+			$next = $at + match ($type) {
+				'ssix' => 4 + 4 * self::numberIn($payload, $at, 4),
+				'subs' => 6 + ($version === 0 ? 8 : 10) * self::numberIn($payload, $at + 4, 2),
+				default => 5 + ($levels[self::numberIn($payload, $at + 4, 1) & 0x7F] ?? $length),
+			};
+			if ($next > $length) {
+				break;
+			}
+			$at = $next;
+		}
+		return $at;
+	}
+
+	/**
+	 * Measures the descriptions of the groups of samples: the kind, the length every
+	 * description has, or none, where each states its own, and how many there are.
+	 * @param string $payload What the `sgpd` box holds.
+	 * @param int $version Its version.
+	 * @return ?int The length; null where the box is of a version that does not state the
+	 *   lengths and its kind is none of {@see SampleGroupLengths}, or is past version 1,
+	 *   whose fields the editions of the format do not agree on.
+	 */
+	private static function measureGroups(string $payload, int $version): ?int
+	{
+		$each = $version === 0 ? self::SampleGroupLengths[substr($payload, 4, 4)] ?? null : self::numberIn($payload, 8, 4);
+		if ($each === null || $version > 1) {
+			return null;
+		}
+		$at = $version === 0 ? 12 : 16;
+		$count = self::numberIn($payload, $at - 4, 4);
+		if ($version === 0 || $each > 0) {
+			// Both are numbers of four bytes, and their product may be none of eight.
+			return $at + ($each > strlen($payload) ? strlen($payload) : $each * $count);
+		}
+		for (; $count > 0 && $at < strlen($payload); $count--) {
+			$at += 4 + self::numberIn($payload, $at, 4);
+		}
+		return $at;
+	}
+
+	/**
+	 * Measures the groups of samples in their compact form (ISO/IEC 14496-12, 8.9.5): the
+	 * kind, a parameter where the flags say so, and patterns, each with how many samples it
+	 * covers, followed by the group of each place in each pattern.  The flags say in how
+	 * many bits each of the three numbers is stated.
+	 * @param string $payload What the `csgp` box holds.
+	 * @param int $flags Its flags.
+	 * @param int $samples How many samples there are to be of a group.
+	 * @param int &$from Set to where the groups begin.
+	 * @return ?int The length; null where the numbers are in no such bits, the patterns run
+	 *   past the box, one is longer than the samples it is for, or they are for more samples
+	 *   than there are.
+	 */
+	private static function measureCompactGroups(string $payload, int $flags, int $samples, int &$from = 0): ?int
+	{
+		[$group, $count, $pattern] = array_map(static fn (int $shift): int => 4 << ($flags >> $shift & 3), [0, 2, 4]);
+		$at = $flags & 0x40 ? 12 : 8;
+		$patterns = self::numberIn($payload, $at, 4);
+		$at += 4;
+		$step = intdiv($pattern + $count, 8);
+		if ($flags > 0xFF || ($pattern + $count) % 8 !== 0 || $at + $patterns * $step > strlen($payload)) {
+			return null;
+		}
+		$places = 0;
+		for ($end = $at + $patterns * $step; $at < $end; $at += $step) {
+			$byte = ord($payload[$at]);
+			$length = $pattern === 4 ? $byte >> 4 : self::numberIn($payload, $at, intdiv($pattern, 8));
+			$covered = $pattern === 4 ? $byte & 15 : self::numberIn($payload, $at + intdiv($pattern, 8), intdiv($count, 8));
+			if ($length > $covered) {
+				return null;   // places no sample is at
+			}
+			$places += $length;
+			$samples -= $covered;
+		}
+		$from = $at;
+		return $samples < 0 ? null : $at + intdiv($places * $group + 7, 8);
+	}
+
+	/**
+	 * Tells whether a compact table of the groups of samples ({@see measureCompactGroups()})
+	 * names groups that are described, and is the first of its kind where it lies.  A group
+	 * is named by its place among the descriptions of its kind, or by none; one described in
+	 * the fragment is told from one described in the movie box by the highest bit of the
+	 * number, where the flags say so, and is otherwise counted from past 65,536.  Any number
+	 * was a group once, and the table then held a text as well as groups.
+	 * @param string $payload What the `csgp` box holds, whose length can be measured.
+	 * @param array<int, int> $described How many groups are described of each kind, by the
+	 *   kind ({@see countGroups()}).
+	 * @param array<int, int> $inFragment How many the fragment describes itself.
+	 * @param array<int, true> &$told The kinds told where the table lies, this one's added.
+	 * @return bool Whether it is.
+	 */
+	private static function namesGroups(string $payload, array $described, array $inFragment, array &$told): bool
+	{
+		$kind = self::idKey(self::numberIn($payload, 4, 4));
+		$flags = self::numberIn($payload, 0, 4);
+		$from = 0;
+		$end = (int) self::measureCompactGroups($payload, $flags, PHP_INT_MAX, $from);
+		$width = 4 << ($flags & 3);
+		// One bit of the number, or its being past what two bytes state, says where to look.
+		$split = $flags & 0x80 ? 1 << ($width - 1) : 0x10000;
+		$groups = substr($payload, $from, $end - $from);
+		// Numbers of a byte or less are looked at once each, however many samples name them.
+		$numbers = $width <= 8 ? array_keys(count_chars($groups, 1)) : self::readNumbers($groups, intdiv($width, 8));
+		$isFirst = !isset($told[$kind]);
+		$told[$kind] = true;
+		foreach ($isFirst ? $numbers : [] as $number) {
+			foreach ($width === 4 ? [$number >> 4, $number & 15] : [$number] as $group) {
+				$isKnown = $group < $split ? $group <= ($described[$kind] ?? 0) : $group > $split && $group - $split <= ($inFragment[$kind] ?? 0);
+				if (!$isKnown) {
+					return false;
+				}
+			}
+		}
+		return $isFirst;
+	}
+
+	/**
+	 * Goes through the numbers of a table of them.
+	 * @param string $bytes The table.
+	 * @param int $width How many bytes state each.
+	 * @return \Generator<int, int> The numbers.
+	 */
+	private static function readNumbers(string $bytes, int $width): \Generator
+	{
+		for ($at = 0; $at < strlen($bytes); $at += $width) {
+			yield self::numberIn($bytes, $at, $width);
+		}
+	}
+
+	/**
+	 * Counts the groups of samples that are described among some boxes, by their kind: as
+	 * many as a table states, and no more than what it holds has room for.
+	 * @param TBMFFBox[] $boxes The tables of a track or the boxes of the fragment of one.
+	 * @return array<int, int> The groups, by the kind as {@see idKey()} gives it.
+	 */
+	private static function countGroups(array $boxes): array
+	{
+		$groups = [];
+		foreach ($boxes as $box) {
+			if ($box->getType() === 'sgpd') {
+				$payload = $box->getPayload();
+				$version = self::numberIn($payload, 0, 1);
+				$at = $version === 0 ? 12 : 16;   // the count is the last number ahead of the descriptions
+				$count = self::numberIn($payload, $at - 4, 4);
+				// In version 1 each is as long as is said for all, or says its own length.
+				$least = $version === 1 ? (self::numberIn($payload, 8, 4) ?: 4) : 1;
+				$kind = self::idKey(self::numberIn($payload, 4, 4));
+				$groups[$kind] = max($groups[$kind] ?? 0, min($count, intdiv(max(0, strlen($payload) - $at), $least)));
+			}
+		}
+		return $groups;
+	}
+
+	/**
+	 * Counts the groups of samples the movie box describes, by their kind: of each, the most
+	 * any track describes.
+	 * @return array<int, int> The groups, as {@see countGroups()} gives them.
+	 */
+	private function countMovieGroups(): array
+	{
+		$groups = [];
+		foreach ($this->getBox(self::MovieBox)?->getChildren() ?? [] as $track) {
+			$tables = $track->getChild('mdia')?->getChild('minf')?->getChild('stbl')?->getChildren() ?? [];
+			foreach (self::countGroups($tables) as $kind => $count) {
+				$groups[$kind] = max($groups[$kind] ?? 0, $count);
+			}
+		}
+		return $groups;
+	}
+
+	/**
+	 * Says how many boxes of a type may lie among some boxes, for the types that may be there
+	 * more than once and not without end: the files a movie names to be played in its place,
+	 * and the properties of a track, for each track the fragments are of, once however many
+	 * boxes name it.
+	 * @param TBMFFBox[] $boxes The boxes.
+	 * @return array<string, int> The most of each such type.
+	 */
+	private static function countAllowed(array $boxes): array
+	{
+		$tracks = [];
+		foreach ($boxes as $box) {
+			if ($box->getType() === 'trex') {
+				$tracks[self::idKey(self::numberIn($box->getPayload(), 4, 4))] = true;
+			}
+		}
+		return ['rmda' => self::MaxMovieReferences, 'trep' => count($tracks)];
+	}
+
+	/**
+	 * Tells whether a box that is kept for what a movie is played by is in the form its
+	 * format gives it ({@see FormBoxes}): as long as it says it is, with zeros where its
+	 * flags are defined to be none, and the numbers it can hold.  Such a box is known for
+	 * its form alone, and text in the place of it is no such box.
+	 * @param TBMFFBox $box The box.
+	 * @param int $samples How many samples the boxes that lie where it does are for
+	 *   ({@see countSamples()}).
+	 * @return bool Whether it is.
+	 */
+	private static function isInForm(TBMFFBox $box, int $samples): bool
+	{
+		$type = $box->getType();
+		if ($type === 'rmda') {
+			// A file named to be played: without the name, nothing else in it says anything.
+			$names = array_filter($box->getChildren(), static fn (TBMFFBox $child): bool => $child->getType() === self::MovieReferenceBox && self::isInForm($child, 0));
+			return $names !== [];
+		}
+		$payload = $box->getPayload();
+		if ($type === self::MovieReferenceBox) {
+			return strlen($payload) >= 12 && self::numberIn($payload, 0, 4) <= 1;   // the flags, a type and the length of the reference
+		}
+		$isOpen = match ($type) {
+			'rmdr', 'rmcs', 'rmcd' => str_starts_with($payload, "\0\0\0\0"),
+			// The version is asked for as it is, or behind a mask.
+			'rmvc' => str_starts_with($payload, "\0\0\0\0") && self::numberIn($payload, 16, 2) <= 1,
+			'crgn' => self::numberIn($payload, 0, 2) >= 10,
+			'ctab' => self::isColorTable($payload),
+			'stps' => self::isSampleList($payload, $samples),
+			'sdtp' => self::isDependencyList(substr($payload, 4, $samples)),
+			default => true,
+		};
+		return $isOpen && (self::definedHeaderLength($box, $samples) ?? PHP_INT_MAX) <= strlen($payload);
+	}
+
+	/**
+	 * Tells whether bytes are the color table of a QuickTime movie: a seed of zero, flags,
+	 * and colors, no more than a screen of eight bits a pixel shows, each a number that is
+	 * zero or the place of the color in the table, and three intensities.
+	 * @param string $payload What the `ctab` box holds.
+	 * @return bool Whether they are.
+	 */
+	private static function isColorTable(string $payload): bool
+	{
+		$last = self::numberIn($payload, 6, 2);
+		if (self::numberIn($payload, 0, 4) !== 0 || !in_array(self::numberIn($payload, 4, 2), [0, 0x8000], true) || $last > 0xFF) {
+			return false;
+		}
+		$count = min($last + 1, intdiv(strlen($payload), 8));
+		for ($i = 0; $i < $count && in_array(self::numberIn($payload, 8 + 8 * $i, 2), [0, $i], true); $i++);
+		return $i === $count;
+	}
+
+	/**
+	 * Tells whether a table names samples of its track, each after the one before it.
+	 * @param string $payload What the box holds: a version and flags, a count and numbers.
+	 * @param int $samples How many samples the track has.
+	 * @return bool Whether it does, as far as the count goes.
+	 */
+	private static function isSampleList(string $payload, int $samples): bool
+	{
+		$count = min(self::numberIn($payload, 4, 4), intdiv(strlen($payload), 4) - 2);
+		$last = 0;
+		for ($i = 0; $i < $count; $i++) {
+			$number = self::numberIn($payload, 8 + 4 * $i, 4);
+			if ($number <= $last || $number > $samples) {
+				return false;
+			}
+			$last = $number;
+		}
+		return true;
+	}
+
+	/**
+	 * Tells whether bytes say what samples depend on, one for each: whether others depend
+	 * on it, whether it depends on others and whether it is coded twice, each a number of
+	 * two bits that is never three.
+	 * @param string $bytes The bytes.
+	 * @return bool Whether they do.
+	 */
+	private static function isDependencyList(string $bytes): bool
+	{
+		foreach (array_keys(count_chars($bytes, 1)) as $byte) {
+			if (($byte & 0x03) === 0x03 || ($byte & 0x0C) === 0x0C || ($byte & 0x30) === 0x30) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Measures what the samples of each protected track are decrypted by (`senc`, ISO/IEC
+	 * 23001-7, 7.2), in the tables of a track, in the track itself and in a fragment of
+	 * one: for no more samples than are there, and with the vectors its description states
+	 * the length of ({@see findVectorLengths()}).
+	 * @return array<int, ?int> By box: how long what it is defined to hold is, null for a
+	 *   box in no form of this.
+	 */
+	private function measureSampleEncryption(): array
+	{
+		$found = [];
+		$inMovie = null;
+		foreach ($this->walkBoxes() as $holder) {
+			$isFragment = $holder->getType() === 'traf';
+			if ((!$isFragment && $holder->getType() !== self::TrackBox) || !$holder->getIsContainer()) {
+				continue;
+			}
+			$table = $isFragment ? $holder : $holder->getChild('mdia')?->getChild('minf')?->getChild('stbl');
+			$tables = $table?->getChildren() ?? [];
+			$boxes = array_filter($isFragment ? $tables : [...$holder->getChildren(), ...$tables], static fn (TBMFFBox $box): bool => $box->getType() === self::SampleEncryptionBox);
+			if ($boxes === []) {
+				continue;
+			}
+			$samples = self::countSamples($tables);
+			$vectors = $isFragment ? ($inMovie ??= $this->findVectorLengths()) : self::readVectorLengths($table);
+			$isStated = $vectors !== null && !self::isGroupedByKey($tables);
+			foreach ($boxes as $box) {
+				$found[spl_object_id($box)] = self::measureVectors($box->getPayload(), $samples, $isStated ? $vectors : [0, 8, 16], $isStated);
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Measures a list of what samples are decrypted by: how many samples there are, and for
+	 * each its initialization vector and, where the flags say so, the parts of it that are
+	 * protected.
+	 * @param string $payload What the `senc` box holds.
+	 * @param int $samples How many samples there are.
+	 * @param int[] $vectors The lengths a vector may have.
+	 * @param bool $isStated Whether the file states those lengths.  Where it does not, only a
+	 *   list that ends where the box does is one: what follows a shorter one may be vectors.
+	 * @return ?int The length, the longest within the box; null for a box in no form of this.
+	 */
+	private static function measureVectors(string $payload, int $samples, array $vectors, bool $isStated): ?int
+	{
+		$length = strlen($payload);
+		$flags = self::numberIn($payload, 0, 4);
+		$count = self::numberIn($payload, 4, 4);
+		$found = null;
+		foreach ($flags & ~2 || $count > $samples ? [] : $vectors as $vector) {
+			$at = 8 + ($flags === 0 ? $count * $vector : 0);
+			for ($i = $flags === 0 ? $count : 0; $i < $count && $at <= $length; $i++) {
+				// Its vector, how many parts it has, and six bytes for each: two at least.
+				$at += $vector + 2 + 6 * self::numberIn($payload, $at + $vector, 2);
+			}
+			$found = $at === $length || ($isStated && $at < $length) ? max($found ?? 0, $at) : $found;
+		}
+		return $found;
+	}
+
+	/**
+	 * Tells whether samples are given a key, and vectors of a length, of their own by the
+	 * group they are in (`seig`).
+	 * @param TBMFFBox[] $tables The boxes that lie beside what the samples are decrypted by.
+	 * @return bool Whether any are.
+	 */
+	private static function isGroupedByKey(array $tables): bool
+	{
+		foreach ($tables as $box) {
+			if ($box->getType() === 'sgpd' && substr($box->getPayload(), 4, 4) === 'seig') {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Reads how long the initialization vectors of the samples of a track are, from the
+	 * descriptions of them (`tenc`).
+	 * @param ?TBMFFBox $table The tables of the track (`stbl`).
+	 * @return int[] The lengths; none for a track no description of which states one.
+	 */
+	private static function readVectorLengths(?TBMFFBox $table): array
+	{
+		$found = [];
+		$payload = (string) $table?->getChild('stsd')?->getPayload();
+		for ($at = strpos($payload, 'tenc'); $at !== false; $at = strpos($payload, 'tenc', $at + 4)) {
+			$found[self::numberIn($payload, $at + 11, 1)] = true;
+		}
+		return array_values(array_intersect([0, 8, 16], array_keys($found)));
+	}
+
+	/**
+	 * Finds how long the initialization vectors of the samples in the fragments of the
+	 * movie are.
+	 * @return ?int[] The lengths its tracks state; null for a file that holds the fragments
+	 *   and not the movie box they are of, or one whose tracks give samples keys by group.
+	 */
+	private function findVectorLengths(): ?array
+	{
+		$movie = $this->getBox(self::MovieBox);
+		$found = [];
+		foreach ($movie?->getChildren() ?? [] as $trak) {
+			$table = $trak->getIsContainer() ? $trak->getChild('mdia')?->getChild('minf')?->getChild('stbl') : null;
+			if (self::isGroupedByKey($table?->getChildren() ?? [])) {
+				return null;
+			}
+			array_push($found, ...self::readVectorLengths($table));
+		}
+		return $movie === null ? null : array_unique($found);
+	}
+
+	/**
+	 * Measures the object descriptor of a movie (ISO/IEC 14496-1): a tag, a length of up to
+	 * four bytes, an identifier with its flags, the profiles the movie is of, and then the
+	 * tracks it is made of, each a descriptor of its own.
+	 * @param string $payload What the `iods` box holds.
+	 * @param int &$address Set to where the address begins, of one that says where it is
+	 *   and not what it is.
+	 * @return int The length of what is one, version and flags included; those alone where
+	 *   there is none.
+	 */
+	private static function measureDescriptor(string $payload, int &$address = 0): int
+	{
+		$read = static function (int $at) use ($payload): array {
+			$size = 0;
+			$from = $at + 1;
+			do {
+				$byte = self::numberIn($payload, $from++, 1);
+				$size = $size << 7 | $byte & 0x7F;
+			} while ($byte & 0x80 && $from < $at + 5);
+			return [self::numberIn($payload, $at, 1), $from, min($from + $size, strlen($payload))];
+		};
+		[$tag, $at, $end] = $read(4);
+		$hasProfiles = in_array($tag, [0x02, 0x10], true);
+		if ((!$hasProfiles && !in_array($tag, [0x01, 0x11], true)) || $end < $at + 2) {
+			return 4;
+		}
+		if (self::numberIn($payload, $at + 1, 1) & 0x20) {
+			// One that says where it is, in place of the profiles: a length and the address.
+			$address = min($end, $at + 3);
+			return $end < $at + 3 ? 4 : min($end, $address + self::numberIn($payload, $at + 2, 1));
+		}
+		$at += $hasProfiles ? 7 : 2;
+		while ($at < $end) {
+			[$tag, $body, $next] = $read($at);
+			if ($tag !== 0x0E || $next !== $body + 4) {
+				break;
+			}
+			$at = $next;
+		}
+		return $at;
+	}
+
+	/**
+	 * Reads a big-endian number where it lies.
+	 * @param string $bytes The bytes.
+	 * @param int $at Where it begins.
+	 * @param int $width How many bytes state it, four at most.
+	 * @return int The number; what is past the end of the bytes is read as zeros.
+	 */
+	private static function numberIn(string $bytes, int $at, int $width): int
+	{
+		return (int) unpack('N', str_pad(str_pad(substr($bytes, $at, $width), $width, "\0"), 4, "\0", STR_PAD_LEFT))[1];
+	}
+
+	/**
+	 * Counts the samples of a track, or of the fragment of one.
+	 * @param TBMFFBox[] $tables The tables of the track (what `stbl` holds) or the runs of
+	 *   the fragment (what `traf` holds).
+	 * @return int The samples.
+	 */
+	private static function countSamples(array $tables): int
+	{
+		$samples = 0;
+		foreach ($tables as $box) {
+			$samples += match ($box->getType()) {
+				'stsz', 'stz2' => self::numberIn($box->getPayload(), 8, 4),
+				'trun' => self::numberIn($box->getPayload(), 4, 4),
+				default => 0,
+			};
+		}
+		return $samples;
+	}
+
+	/**
+	 * Says how long a box in the header of QuickTime's own media is ({@see MediaHeaderLengths}):
+	 * that of a timecode holds one box, which ends in the name of the font it is shown in,
+	 * behind its length.
+	 * @param TBMFFBox $box The box.
+	 * @return ?int The length; null for a box of no form this class knows.
+	 */
+	private static function mediaHeaderLength(TBMFFBox $box): ?int
+	{
+		$payload = $box->getPayload();
+		if ($box->getType() === 'tmcd' && strlen($payload) > 32 && substr($payload, 4, 4) === 'tcmi') {
+			return 33 + ord($payload[32]);
+		}
+		return self::MediaHeaderLengths[$box->getType()] ?? null;
 	}
 
 	/**
@@ -5389,10 +7067,25 @@ class TBMFF extends TImageFile
 	protected function findHeaderTails(array $gone): array
 	{
 		$spans = [];
-		$types = [...array_keys(self::HeaderLengths), ...array_keys(self::TableLengths), 'stsz', 'trun', 'tfhd'];
+		$types = array_fill_keys([...array_keys(self::HeaderLengths), ...array_keys(self::TableLengths), ...array_keys(self::PlainLengths), ...self::MeasuredBoxes], true);
+		$samples = 0;
+		$vectors = null;
 		foreach ($this->walkBoxes($gone) as $box) {
+			// A box of boxes is come to ahead of those in it: what follows a table of samples
+			// is of that table's samples.
+			$samples = in_array($box->getType(), ['stbl', 'traf'], true) ? self::countSamples($box->getChildren()) : $samples;
+			foreach ($box->getType() === 'gmhd' ? $box->getChildren() : [] as $child) {
+				$defined = self::mediaHeaderLength($child) ?? PHP_INT_MAX;
+				$length = strlen($child->getPayload());
+				if ($defined < $length && strspn($child->getPayload(), "\0", $defined) < $length - $defined) {
+					$spans[spl_object_id($child)][] = [$child, $defined, $length - $defined];
+				}
+			}
 			// Asked of the boxes of a known form alone: a media data box may be left in its source.
-			$defined = in_array($box->getType(), $types, true) && !$box->getIsContainer() ? self::definedHeaderLength($box) : null;
+			$defined = isset($types[$box->getType()]) && !$box->getIsContainer() ? self::definedHeaderLength($box, $samples) : null;
+			if ($box->getType() === self::SampleEncryptionBox) {
+				$defined = ($vectors ??= $this->measureSampleEncryption())[spl_object_id($box)];
+			}
 			$length = $defined === null ? 0 : strlen($box->getPayload());
 			if ($defined !== null && $defined < $length && strspn($box->getPayload(), "\0", $defined) < $length - $defined) {
 				$spans[spl_object_id($box)][] = [$box, $defined, $length - $defined];
@@ -5450,6 +7143,25 @@ class TBMFF extends TImageFile
 	}
 
 	/**
+	 * Measures the palette a picture's description of samples may hold ahead of its boxes:
+	 * where the last of its fields, the number of a color table, is zero, the table follows
+	 * -- a seed, flags, the index of the last color, and eight bytes a color, as QuickTime
+	 * lays out one of the pictures of 8 bits and fewer.  Read as boxes, its colors were
+	 * taken for some of unknown purpose and zeroed, and the picture was shown black.
+	 * @param string $payload What the `stsd` box holds.
+	 * @param int $at Where the fields of the description end.
+	 * @param int $end Where the description ends.
+	 * @return int The length of the palette; none where there is none.
+	 */
+	private static function paletteLength(string $payload, int $at, int $end): int
+	{
+		$length = 8 + 8 * (self::numberIn($payload, $at + 6, 2) + 1);
+		// The flags lie where the type of a box begins, and are no two characters of one.
+		$isStated = self::numberIn($payload, $at - 2, 2) === 0 && in_array(self::numberIn($payload, $at + 4, 2), [0, 0x8000], true);
+		return $isStated && $at + $length <= $end ? $length : 0;
+	}
+
+	/**
 	 * Finds what the descriptions of a track's samples hold that no codec has there: after
 	 * its own fields a description is boxes -- how the coding is configured, how the
 	 * picture is sized and coloured -- and a writer can put one of any type among them.  A
@@ -5487,8 +7199,9 @@ class TBMFF extends TImageFile
 				if ($size < 16 || $at + $size > strlen($payload)) {
 					break;
 				}
-				$last = $at + self::sampleEntryFieldsLength($handler, $payload, $at);
 				$end = $at + $size;
+				$last = $at + self::sampleEntryFieldsLength($handler, $payload, $at);
+				$last += in_array($handler, self::PictureHandlers, true) ? self::paletteLength($payload, $last, $end) : 0;
 				$held = [];
 				foreach ($last > $end ? [] : static::BoxClass::scan($payload, $last, $end) as [$type, $begin, $bodyAt, $boxEnd]) {
 					if (!in_array($type, $known, true)) {
@@ -5565,7 +7278,8 @@ class TBMFF extends TImageFile
 	 * is stored where an extent of the row it is located by lies in the file; a row that
 	 * locates no item, and an extent in the item data box, names nothing here, and a row
 	 * that locates no item is not read: wherever it says, it cannot make a picture stored
-	 * there trailing data.
+	 * there trailing data.  Where the extents that lie there are more than the file may be
+	 * read for, what lies between them is taken to be named as well.
 	 * @return array<int, array{0: int, 1: int}> Where each run begins and ends, counted
 	 *   from the first byte after the last box: the whole of them in a file that is not a
 	 *   still or whose item location table does not say where everything lies.
@@ -5574,16 +7288,33 @@ class TBMFF extends TImageFile
 	{
 		$length = strlen($this->_remainder);
 		$iloc = $this->getBox(self::MetaBox)?->getChild(self::ItemLocationBox);
-		$extents = $iloc === null ? [] : $this->readExtents($iloc->getPayload(), only: []);
-		if ($extents === null || !$this->getIsStill()) {
-			return $length === 0 ? [] : [[0, $length]];
-		}
 		$from = array_sum(array_map([self::class, 'lengthOf'], $this->_boxes));
 		$named = [];
-		foreach ($extents as [, $construction, $begin, $end]) {
-			if ($construction === TBMFFItem::FileConstruction && $end > $from) {
-				$named[] = [max(0, $begin - $from), min($length, $end - $from)];
+		$counted = 0;
+		$isKnown = $this->getIsStill();
+		foreach ($length === 0 || $iloc === null || !$isKnown ? [] : $this->walkExtents($iloc->getPayload()) as $extent) {
+			if ($extent === null) {
+				$isKnown = false;
+				break;
 			}
+			[, $construction, $begin, $end, $isFirst] = $extent;
+			if ($construction !== TBMFFItem::FileConstruction || $end <= $from) {
+				continue;
+			}
+			$range = [max(0, $begin - $from), min($length, $end - $from)];
+			$last = count($named) - 1;
+			// One that goes on from the one before it is joined to it, and is none more.
+			if ($last >= 0 && ($range[0] === $named[$last][1] || !$this->allowsRows($counted + 1))) {
+				// So is one more than may be held, with all that lies between: bytes no item
+				// names are left there for the picture's sake, and are not reported.
+				$named[$last] = [min($range[0], $named[$last][0]), max($range[1], $named[$last][1])];
+				continue;
+			}
+			$named[] = $range;
+			$counted += $isFirst ? 0 : 1;
+		}
+		if (!$isKnown) {
+			return $length === 0 ? [] : [[0, $length]];
 		}
 		return self::findGaps(self::mergeRanges($named), 0, $length);
 	}
@@ -5673,11 +7404,20 @@ class TBMFF extends TImageFile
 	 * its writer's choosing, and names nothing where no item is the picture so named, and a
 	 * colour information box of a type the format does not define ({@see ColourTypes})
 	 * says nothing a reader can use: such a property is of unknown purpose as well.
+	 *
+	 * While a scrub runs, the items it takes out of the tables need nothing any more: the
+	 * thumbnails, where those are asked for, and the items past the part ceiling with the
+	 * unread carriers.  What only they needed goes in the same scrub; judged with them
+	 * there, it was found by the next.
 	 * @return TBMFFBox[] The properties.
 	 */
 	protected function findUnknownProperties(): array
 	{
-		$essential = $this->readProperties();
+		$going = $this->_scrubTypes & TPrivacyCategory::Thumbnail ? $this->findThumbnailItems() : [];
+		if ($this->_scrubTypes & TPrivacyCategory::UnreadCarrier) {
+			array_push($going, ...array_map(static fn (array $entry): int => $entry[0]->getId(), $this->findItemsPastCeiling()));
+		}
+		$essential = $this->readProperties(array_fill_keys(array_map([self::class, 'idKey'], $going), true));
 		$unknown = [];
 		foreach ($this->getPropertyContainer()?->getChildren() ?? [] as $index => $property) {
 			$isKnown = match ($property->getType()) {
@@ -5760,7 +7500,10 @@ class TBMFF extends TImageFile
 	 */
 	protected function findFurtherCopies(): array
 	{
-		return $this->inPass(fn (): array => $this->remember('copies', fn (): array => $this->listFurtherCopies()));
+		return $this->inPass(fn (): array => $this->remember(
+			'copies',
+			fn (): array => $this->listFurtherCopies()
+		));
 	}
 
 	/**
@@ -6082,13 +7825,17 @@ class TBMFF extends TImageFile
 		$before = $this->keepBoxes();
 		$moov = $this->getBox(self::MovieBox);
 		$was = self::lengthOf($moov);
+		// Found before the edit: once the movie box has another length, no box after it lies
+		// where the items say they are stored, and one that holds a picture looked free.
+		$free = $this->findFreeSpace();
+		$storage = $this->findStorageBoxes();
 		try {
 			$edit();
 			$delta = self::lengthOf($moov) - $was;
 			if (array_sum(array_map([self::class, 'lengthOf'], $this->_boxes)) + strlen($this->_remainder) - $before[2] !== $delta) {
 				throw new TIOException('bmff_box_length_fixed');
 			}
-			if ($delta !== 0 && !$this->holdMediaInPlace($delta)) {
+			if ($delta !== 0 && !$this->holdMediaInPlace($delta, $free, $storage)) {
 				if ($delta > -self::MinimumBox) {
 					throw new TIOException('bmff_movie_resize_unabsorbable', $delta);
 				}
@@ -6111,11 +7858,16 @@ class TBMFF extends TImageFile
 	 * nothing to take it out of; or neither is found, which means no absolute offset addresses
 	 * anything after the movie and the change is harmless -- where the file ends with its
 	 * last box.  Bytes after it that are no box are what a file that was cut off ends in,
-	 * and the tables of a movie may address them.
+	 * and the tables of a movie may address them.  A box an item is stored in, a free-space
+	 * box among them ({@see findFreeSpace()}), is item data as well.
 	 * @param int $delta The number of bytes the movie box grew by (negative when it shrank).
+	 * @param array<int, true> $free The boxes that were free space before it did, by object
+	 *   id ({@see findFreeSpace()}).
+	 * @param array<int, true> $storage The boxes an item was stored in before it did
+	 *   ({@see findStorageBoxes()}).
 	 * @return bool Whether the media can stay where it is.
 	 */
-	protected function holdMediaInPlace(int $delta): bool
+	protected function holdMediaInPlace(int $delta, array $free, array $storage): bool
 	{
 		$seen = false;
 		foreach ($this->_boxes as $box) {
@@ -6126,16 +7878,18 @@ class TBMFF extends TImageFile
 			if (!$seen) {
 				continue;
 			}
-			if (in_array($box->getType(), [self::FreeBox, self::SkipBox], true)) {
+			$isFree = isset($free[spl_object_id($box)]);
+			$isPadding = in_array($box->getType(), [self::FreeBox, self::SkipBox], true);
+			if (isset($storage[spl_object_id($box)]) || ($isPadding && !$isFree) || in_array($box->getType(), [self::ItemDataBox, ...self::MediaDataTypes], true)) {
+				return false;   // the data starts before any padding could absorb the change
+			}
+			if ($isFree) {
 				$room = strlen($box->getPayload()) - $delta;
 				if ($room < 0) {
 					return false;
 				}
 				$box->setPayload(str_repeat("\0", $room));
 				return true;
-			}
-			if (in_array($box->getType(), [self::MediaDataBox, self::ItemDataBox], true)) {
-				return false;   // the data starts before any padding could absorb the change
 			}
 		}
 		// Nothing an offset addresses follows the movie, so it may grow freely -- unless the
@@ -6157,18 +7911,74 @@ class TBMFF extends TImageFile
 	}
 
 	/**
-	 * Returns the `colr` property holding an ICC profile, ignoring one that only describes a
-	 * colour space by coefficients.
-	 * @return ?TBMFFBox The colour box, or null when there is no profile.
+	 * Returns the `colr` property holding the ICC profile of the primary picture, ignoring one
+	 * that only describes a colour space by coefficients.
+	 * @return ?TBMFFBox The colour box, or null when the picture has no profile.
 	 */
 	protected function findColourBox(): ?TBMFFBox
 	{
-		return $this->findColourBoxes()[0] ?? null;
+		return $this->findOwnColourBoxes()[0] ?? null;
 	}
 
 	/**
-	 * Lists every `colr` property that holds an ICC profile: the first is the one the
-	 * accessors read, and each picture of the file may have one of its own.
+	 * Lists the `colr` properties that say what the colors of the primary picture are, the
+	 * one the accessors read first: those associated with the primary item, then those of
+	 * the items it is derived from, nearest first, and then those no item is associated
+	 * with, which are nobody's but the file's.  A file that names no primary item, or
+	 * associates no item with a profile, has them all.
+	 * @return array<int, TBMFFBox> The colour boxes, each once.
+	 */
+	protected function findOwnColourBoxes(): array
+	{
+		$colours = $this->findColourBoxes();
+		$primary = $this->getPrimaryItemId();
+		if ($colours === [] || $primary === null) {
+			return $colours;
+		}
+		$isColour = array_fill_keys(array_map('spl_object_id', $colours), true);
+		$properties = array_filter($this->getPropertyContainer()?->getChildren() ?? [], static fn (TBMFFBox $property): bool => isset($isColour[spl_object_id($property)]));
+		// The profiles each item is associated with, and those no item is.
+		$ofItem = [];
+		$loose = $properties;
+		foreach ($this->findAssociationBoxes() as $ipma) {
+			foreach ($this->readAssociations($ipma->getPayload())[2] as [$id, $associations]) {
+				foreach ($associations as [, $index]) {
+					if (isset($properties[$index - 1])) {
+						$ofItem[self::idKey($id)][$index - 1] = $properties[$index - 1];
+						unset($loose[$index - 1]);
+					}
+				}
+			}
+		}
+		if ($ofItem === []) {
+			return $colours;
+		}
+		$sources = [];
+		foreach ($this->readReferences($this->getMetaBox()?->getChild(self::ItemReferenceBox)) as [$box, $from, $to]) {
+			if ($box->getType() === self::DerivedFromReference) {
+				$sources[self::idKey($from)][] = $to;
+			}
+		}
+		// Each item is come to once, however many are derived from it.
+		$found = [];
+		$queue = [self::idKey($primary)];
+		$seen = [$queue[0] => true];
+		for ($at = 0; $at < count($queue); $at++) {
+			$found += $ofItem[$queue[$at]] ?? [];
+			foreach (array_merge(...$sources[$queue[$at]] ?? []) as $id) {
+				$key = self::idKey($id);
+				if (!isset($seen[$key])) {
+					$seen[$key] = true;
+					$queue[] = $key;
+				}
+			}
+		}
+		return array_values($found + $loose);
+	}
+
+	/**
+	 * Lists every `colr` property that holds an ICC profile: each picture of the file may
+	 * have one of its own.
 	 * @return array<int, TBMFFBox> The colour boxes, in the order they lie.
 	 */
 	protected function findColourBoxes(): array
@@ -6242,12 +8052,26 @@ class TBMFF extends TImageFile
 
 	/**
 	 * Removes colour properties as {@see removeColourInPlace()} removes one, all in one
-	 * pass over the properties and their associations: removed one at a time, each went
-	 * through every property and every association again.
+	 * edit ({@see removePropertiesInPlace()}).
 	 * @param TBMFFBox[] $boxes The colour properties to remove; one the container does not
 	 *   hold is passed over.
 	 */
 	protected function removeColoursInPlace(array $boxes): void
+	{
+		$this->removePropertiesInPlace($boxes);
+	}
+
+	/**
+	 * Removes item properties of any kind without moving anything: each becomes a `free`
+	 * box of its length, and no item is associated with it any more.  The association is
+	 * what makes an index an item's: left behind, it made whatever property was written
+	 * into that space later the property of the item too.  All go in one
+	 * pass over the properties and their associations: removed one at a time, each went
+	 * through every property and every association again.
+	 * @param TBMFFBox[] $boxes The properties to remove; one the container does not hold is
+	 *   passed over.
+	 */
+	private function removePropertiesInPlace(array $boxes): void
 	{
 		$ipco = $this->getPropertyContainer();
 		$gone = array_fill_keys(array_map('spl_object_id', $boxes), true);
@@ -6274,13 +8098,13 @@ class TBMFF extends TImageFile
 	}
 
 	/**
-	 * Returns the whole length of the association box, or zero when the file has none.
+	 * Returns the whole length of the association boxes together, or zero when the file has
+	 * none.  A file may hold several, and an edit of the associations may change any.
 	 * @return int The length in bytes.
 	 */
 	protected function associationsLength(): int
 	{
-		$ipma = $this->getMetaBox()?->getChild(self::ItemPropertiesBox)?->getChild(self::ItemPropertyAssociationBox);
-		return $ipma === null ? 0 : self::lengthOf($ipma);
+		return array_sum(array_map([self::class, 'lengthOf'], $this->findAssociationBoxes()));
 	}
 
 	/**
@@ -6411,7 +8235,10 @@ class TBMFF extends TImageFile
 
 	/**
 	 * Returns the container's padding property, which is only padding when it is the last one:
-	 * anywhere else it would be holding an index that the associations still count past.
+	 * anywhere else it would be holding an index that the associations still count past.  Nor
+	 * is it padding while an item other than the primary one is associated with it, as in a
+	 * file whose property was emptied and its associations left: what is written there is
+	 * the primary item's, and would be that item's too.
 	 * @param TBMFFBox $ipco The property container.
 	 * @return ?TBMFFBox The trailing padding, or null when the last property is not padding.
 	 */
@@ -6419,7 +8246,12 @@ class TBMFF extends TImageFile
 	{
 		$children = $ipco->getChildren();
 		$last = $children === [] ? null : $children[count($children) - 1];
-		return $last !== null && in_array($last->getType(), [self::FreeBox, self::SkipBox], true) ? $last : null;
+		if ($last === null || !in_array($last->getType(), [self::FreeBox, self::SkipBox], true)) {
+			return null;
+		}
+		$primary = $this->getPrimaryItemId();
+		$others = $this->readProperties($primary === null ? [] : [self::idKey($primary) => true]);
+		return isset($others[count($children)]) ? null : $last;
 	}
 
 	/**
@@ -6435,16 +8267,18 @@ class TBMFF extends TImageFile
 
 	/**
 	 * Reads the associations of items with properties from every box that holds them.
+	 * @param array<int, true> $without The items whose associations are passed over, by
+	 *   {@see idKey()}.
 	 * @throws TIOException When they are more than the file may hold.
 	 * @return array<int, bool> For each property index an item is associated with, from
 	 *   one: whether any item says it cannot be read without that property.
 	 */
-	protected function readProperties(): array
+	protected function readProperties(array $without = []): array
 	{
 		$properties = [];
 		foreach ($this->findAssociationBoxes() as $ipma) {
-			foreach ($this->readAssociations($ipma->getPayload())[2] as [, $associations]) {
-				foreach ($associations as [$isEssential, $index]) {
+			foreach ($this->readAssociations($ipma->getPayload())[2] as [$id, $associations]) {
+				foreach (isset($without[self::idKey($id)]) ? [] : $associations as [$isEssential, $index]) {
 					$properties[$index] = $isEssential || ($properties[$index] ?? false);
 				}
 			}
@@ -6475,8 +8309,11 @@ class TBMFF extends TImageFile
 	}
 
 	/**
-	 * Adds one property association to an item's entry, creating the `ipma` box when the file
-	 * has none.
+	 * Adds one property association to an item's entry, in the box that holds one, and else
+	 * in a new entry of the first box, creating the `ipma` box when the file has none.  An
+	 * item has one entry in all of the boxes together: given a second, a reader took one of
+	 * the two for all the item has, and lost the configuration it is decoded by.  An item
+	 * already associated with the index is left as it is.
 	 * @param TBMFFBox $iprp The item properties box to associate within.
 	 * @param int $item The item id.
 	 * @param int $index The one-based property index.
@@ -6485,32 +8322,37 @@ class TBMFF extends TImageFile
 	 */
 	protected function associateProperty(TBMFFBox $iprp, int $item, int $index): void
 	{
-		$ipma = $iprp->getChild(self::ItemPropertyAssociationBox);
-		if ($ipma === null) {
-			$ipma = new (static::BoxClass)(self::ItemPropertyAssociationBox, pack('N', 0) . pack('N', 0));
-			$iprp->addChild($ipma);
+		$boxes = $this->findAssociationBoxes();
+		if ($boxes === []) {
+			$boxes = [new (static::BoxClass)(self::ItemPropertyAssociationBox, pack('N', 0) . pack('N', 0))];
+			$iprp->addChild($boxes[0]);
+		}
+		// The entry of the item, and the box it is in; the first box where it has none.
+		$ipma = $boxes[0];
+		$found = null;
+		foreach ($boxes as $box) {
+			foreach ($this->readAssociations($box->getPayload())[2] as $i => [$id]) {
+				if ($id === $item) {
+					[$ipma, $found] = [$box, $i];
+					break 2;
+				}
+			}
 		}
 		[$version, $flags, $entries, $rest] = $this->readAssociations($ipma->getPayload());
 		if (!($flags & 1) && $index > self::MaxShortPropertyIndex) {
 			throw new TIOException('bmff_icc_index_too_wide', $index);
 		}
-		$found = false;
-		foreach ($entries as $i => [$id, $associations]) {
-			if ($id !== $item) {
-				continue;
-			}
-			if (count($associations) >= self::MaxAssociations) {
-				// The count of an entry is one byte: a 256th association wrote it as zero,
-				// and the item lost every property it had, the one that says how to decode it too.
-				throw new TIOException('bmff_associations_full', $item, self::MaxAssociations);
-			}
-			$associations[] = [false, $index];
-			$entries[$i] = [$id, $associations];
-			$found = true;
-			break;
+		if ($found !== null && in_array($index, array_column($entries[$found][1], 1), true)) {
+			return;
 		}
-		if (!$found) {
+		if ($found === null) {
 			$entries[] = [$item, [[false, $index]]];
+		} elseif (count($entries[$found][1]) >= self::MaxAssociations) {
+			// The count of an entry is one byte: a 256th association wrote it as zero,
+			// and the item lost every property it had, the one that says how to decode it too.
+			throw new TIOException('bmff_associations_full', $item, self::MaxAssociations);
+		} else {
+			$entries[$found][1][] = [false, $index];
 		}
 		$ipma->setPayload($this->writeAssociations($version, $flags, $entries, $rest));
 	}
@@ -6598,6 +8440,10 @@ class TBMFF extends TImageFile
 	 */
 	protected function resizeMeta(callable $edit, ?callable $then = null): void
 	{
+		// Read before the box changes: how far a picture that states no length goes on is
+		// found where it lies, and read again once the box had grown, after an edit that was
+		// tried and undone had let the items go, it lay in no media data and was not moved.
+		$this->getItems();
 		$before = $this->keepBoxes();
 		$meta = $this->getMetaBox();
 		$from = 0;

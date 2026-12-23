@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TImageChunk;
 use Prado\IO\Image\TImageFile;
@@ -7,6 +8,7 @@ use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TPhotoshopIRB;
+use Prado\IO\Image\PNG\TPNGPaletteScan;
 use Prado\IO\Image\TPNG;
 use Prado\IO\Image\TPrivacyCategory;
 
@@ -54,6 +56,27 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 	{
 		return "\x89PNG\r\n\x1A\n" . self::chunk('IHDR', pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0)) . $chunks
 			. ($idat ?? self::chunk('IDAT', self::Idat)) . $after . self::chunk('IEND', '');
+	}
+
+	/** Image data of the rows given, filter bytes and all, in a stream that is not compressed. */
+	private static function stored(string $rows): string
+	{
+		return "\x78\x01\x01" . pack('v', strlen($rows)) . pack('v', ~strlen($rows) & 0xFFFF) . $rows . hash('adler32', $rows, true);
+	}
+
+	/**
+	 * Builds a palette picture.
+	 * @param int $width The pixels across.
+	 * @param string $rows The rows, filter bytes and all.
+	 * @param string $chunks The chunks between the header and the image data.
+	 * @param int $height The rows down.
+	 * @param int $depth The bit depth.
+	 * @param string $after The chunks between the image data and the end.
+	 */
+	private static function indexed(int $width, string $rows, string $chunks, int $height = 1, int $depth = 8, string $after = ''): string
+	{
+		return "\x89PNG\r\n\x1A\n" . self::chunk('IHDR', pack('NNCCCCC', $width, $height, $depth, 3, 0, 0, 0)) . $chunks
+			. self::chunk('IDAT', self::stored($rows)) . $after . self::chunk('IEND', '');
 	}
 
 	private static function text(string $keyword, string $text): string
@@ -1084,6 +1107,7 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		$sound = self::chunk('pCAL', "KEEP-cal\0" . pack('NNCC', 0, 255, 0, 2) . "mm\0" . "0\0" . '1.5e3')
 			. self::chunk('sCAL', "\1" . "0.25\0" . '0.5')
 			. self::chunk('sPLT', "KEEP-pal\0\x08" . str_repeat("\1\2\3\4\0\5", 2))
+			. self::chunk('sPLT', "KEEP-order\0\x08" . "\1\2\3\4\1\0\1\2\3\4\0\xFF\7\2\3\4\0\xFF\7\2\3\4\0\0")
 			. self::chunk('sPLT', "KEEP-deep\0\x10" . str_repeat("\1", 10));
 		self::assertSame([], TPNG::fromString(self::png($sound))->getUnreadData());
 		// Text where they define a number, and a palette that is no whole number of entries.
@@ -1095,6 +1119,10 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 			self::chunk('pCAL', 'SECRET-noname'),
 			self::chunk('sCAL', "\1" . "SECRET-width\0SECRET-height"),
 			self::chunk('sPLT', "pal\0\x08" . 'SECRET-entries'),
+			// Entries that do not stand in decreasing order of how often each is used.
+			self::chunk('sPLT', "pal\0\x08" . 'SECRET-entries...8'),
+			self::chunk('sPLT', "pal\0\x08" . "\1\2\3\4\0\5\1\2\3\4\0\6"),
+			self::chunk('sPLT', "pal\0\x10" . str_repeat("\1", 8) . "\0\5" . str_repeat("\1", 8) . "\1\0"),
 			self::chunk('sPLT', "pal\0\x07" . str_repeat("\1", 6)),
 			self::chunk('sPLT', "pal\0"),
 		] as $chunk) {
@@ -1113,8 +1141,11 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		// Held to the longest form of its type alone, the transparency of a gray picture kept
 		// 254 bytes no decoder reads, a palette of one bit 762, and a chunk shorter than its
 		// type -- read by no decoder -- was kept whole.
-		$picture = static fn (int $depth, int $color, string $chunks): string => "\x89PNG\r\n\x1A\n" . self::chunk('IHDR', pack('NNCCCCC', 1, 1, $depth, $color, 0, 0, 0))
-			. $chunks . self::chunk('IDAT', self::Idat) . self::chunk('IEND', '');
+		// A palette picture is drawn in every index its depth has, a color no pixel is drawn
+		// in being a finding of its own.
+		$picture = static fn (int $depth, int $color, string $chunks): string => $color === 3
+			? self::indexed(1 << $depth, $depth === 1 ? "\0\x40" : "\0" . implode('', array_map(chr(...), range(0, 255))), $chunks, 1, $depth)
+			: "\x89PNG\r\n\x1A\n" . self::chunk('IHDR', pack('NNCCCCC', 1, 1, $depth, $color, 0, 0, 0)) . $chunks . self::chunk('IDAT', self::Idat) . self::chunk('IEND', '');
 		$black = "\0\0\0\xFF\xFF\xFF";
 		TestErrors::throwOnWarnings();
 		try {
@@ -1174,6 +1205,128 @@ class TPNGCarriersTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], TPNG::fromString($sound)->getUnreadData());
 		$sound = $picture(16, 6, self::chunk('PLTE', str_repeat("\1", 768)) . self::chunk('bKGD', str_repeat("\1", 6)) . self::chunk('sBIT', "\x10\x10\x10\x10"));
 		self::assertSame([], TPNG::fromString($sound)->getUnreadData());
+	}
+
+	public function testAColorNoPixelIsDrawnInIsZeroedInThePalette()
+	{
+		TestExtensions::requireZlib();
+		// An entry of the palette that no pixel is drawn in is shown by no decoder: three
+		// bytes of anything.  As in a GIF it is made black and never cut, so that every
+		// index keeps its place.  Pixels are drawn in 0 and 1, the first clear color is 5
+		// and the background 6; the alpha and the count of an unused color go with it.
+		$name = 'colors no pixel uses';
+		$count = "\0\1";
+		$none = "\0\0";
+		$png = self::indexed(
+			2,
+			"\0\0\1\1\1\0",
+			self::chunk('PLTE', 'KEEP-a' . 'SECRET-01' . 'KEEP-b' . 'SECRET-02' . str_repeat("\0", 9))
+				. self::chunk('tRNS', "\xFF\x80" . "ab\xFF" . "\0\xFF" . "c\0\xFF" . "x\xFF")
+				. self::chunk('bKGD', "\6")
+				. self::chunk('hIST', $count . $count . 'ab' . $none . 'cd' . $count . $count . $none . $none . $none . $none . 'ef' . $none),
+			2
+		);
+		self::assertSame('1 color table, 24 bytes: 8 entries that no pixel of the picture is drawn in, nor the background or a transparent color named', TPNG::fromString($png)->getUnreadData()[$name]);
+		$round = $this->assertHidden($png, [$name => TPrivacyCategory::UnknownBlock], ['KEEP-a', 'KEEP-b']);
+		self::assertSame('KEEP-a' . str_repeat("\0", 9) . 'KEEP-b' . str_repeat("\0", 18), $round->getChunk('PLTE')->getData());
+		self::assertSame("\xFF\x80\xFF\xFF\xFF\0\xFF\xFF\0\xFF\xFF\xFF", $round->getChunk('tRNS')->getData());
+		self::assertSame($count . $count . str_repeat($none, 3) . $count . $count . str_repeat($none, 6), $round->getChunk('hIST')->getData());
+		// Read lazily, the picture is gone through from its source and the file is the same.
+		$source = TestIOHelper::dataResource($png);
+		$lazy = TPNG::fromStreamLazy($source);
+		self::assertSame(1, $lazy->clearPrivateData());
+		$target = TestIOHelper::memoryResource();
+		$lazy->streamTo($target);
+		self::assertSame(bin2hex($round->toBinary()), bin2hex(TestIOHelper::contents($target)));
+
+		// One entry, and what goes by a palette in a form no decoder takes: neither counts,
+		// since the scrub that zeroes the color removes them.
+		$file = TPNG::fromString(self::indexed(1, "\0\0", self::chunk('PLTE', "abcdef") . self::chunk('bKGD', "\1\1") . self::chunk('tRNS', "\xFF\0\0")));
+		self::assertStringStartsWith('1 color table, 3 bytes: 1 entry that no pixel', $file->getUnreadData()[$name]);
+		self::assertSame(2, $file->clearPrivateData());
+		self::assertSame(["abc\0\0\0", 0], [$file->getChunk('PLTE')->getData(), TPNG::fromString($file->toBinary())->clearPrivateData()]);
+		// The palette of a truecolor picture is a suggestion, and no index is into it.
+		self::assertSame([], TPNG::fromString(self::png(self::chunk('PLTE', 'abc'), '', null))->getUnreadData(TPrivacyCategory::TrailingData));
+	}
+
+	public function testTheFramesOfAnAnimationUseThePalette()
+	{
+		TestExtensions::requireZlib();
+		// The default image is drawn in color 0, the first frame played in 1 and the second,
+		// of two rows of one pixel, in 2; the frame past them is played by no decoder.
+		$control = static fn (int $sequence, int $width, int $height): string => self::chunk('fcTL', pack('NNNNNnnCC', $sequence, $width, $height, 0, 0, 1, 10, 0, 0));
+		$data = static fn (int $sequence, string $rows): string => self::chunk('fdAT', pack('N', $sequence) . self::stored($rows));
+		$frames = $control(0, 2, 1) . $data(1, "\0\1\1") . $control(2, 1, 2) . $data(3, "\0\2\2\0");
+		$palette = self::chunk('acTL', pack('NN', 2, 0)) . self::chunk('PLTE', 'KEEP-frms' . 'SECRET-un');
+		$round = $this->assertHidden(
+			self::indexed(2, "\0\0\0", $palette, 1, 8, $frames . $control(4, 1, 1) . $data(5, "\0\3")),
+			['animation chunks no frame reaches' => TPrivacyCategory::UnknownBlock, 'colors no pixel uses' => TPrivacyCategory::UnknownBlock],
+			['KEEP-frms']
+		);
+		self::assertSame('KEEP-frms' . str_repeat("\0", 9), $round->getChunk('PLTE')->getData());
+
+		// A frame that holds no data, or a frame control too short to say its size, leaves
+		// it unsaid what is drawn there.
+		foreach ([$control(0, 2, 1) . $control(1, 1, 1) . $data(2, "\0\1"), self::chunk('fcTL', "\0\0\0\0") . $data(1, "\0\1")] as $broken) {
+			$file = TPNG::fromString(self::indexed(2, "\0\0\0", $palette, 1, 8, $broken));
+			self::assertArrayHasKey('colors not judged', $file->getUnreadData());
+			self::assertArrayNotHasKey('colors no pixel uses', $file->getUnreadData());
+		}
+	}
+
+	public function testColorsAreNotJudgedWhereNotEveryPixelWasLookedAt()
+	{
+		TestExtensions::requireZlib();
+		$palette = self::chunk('PLTE', "\1\2\3" . 'KEEP-kept');
+		$said = '%d entries of the palette that no pixel was found drawn in, but not every pixel was looked at (%s): kept';
+		foreach ([
+			'the image data ends before the last row of a picture' => self::indexed(2, "\0\0\0", $palette, 2),
+			'a row is written through a filter the format does not define' => self::indexed(2, "\0\0\0\5\0\0", $palette, 2),
+			'a picture states no pixels' => self::indexed(0, "\0\0", $palette),
+			'the picture states a bit depth no palette index has' => self::indexed(1, "\0\0\0", $palette, 1, 16),
+		] as $reason => $png) {
+			$file = TPNG::fromString($png);
+			self::assertSame(['colors not judged' => sprintf($said, str_starts_with($reason, 'a picture') || str_starts_with($reason, 'the picture') ? 4 : 3, $reason)], $file->getUnreadData());
+			self::assertSame([], $file->getUnreadData(TPrivacyCategory::UnreadCarrier));
+			self::assertSame(0, $file->clearPrivateData());
+			self::assertSame($png, $file->toBinary());
+		}
+		// Image data that is not measured: both are said.
+		$png = str_replace(self::chunk('IDAT', self::stored("\0\0")), self::chunk('IDAT', substr(self::stored("\0\0"), 0, 9)), self::indexed(1, "\0\0", $palette));
+		self::assertSame(['image data not measured', 'colors not judged'], array_keys(TPNG::fromString($png)->getUnreadData()));
+		self::assertStringStartsWith('1 entry of the palette that', TPNG::fromString(self::indexed(1, "\0\0", self::chunk('PLTE', 'KEEP-1'), 2))->getUnreadData()['colors not judged']);
+		self::assertStringContainsString('the image data is not measured', TPNG::fromString($png)->getUnreadData()['colors not judged']);
+		// Once every color was met, it does not matter what of the picture was not looked at.
+		self::assertSame([], TPNG::fromString(self::indexed(4, "\0\0\1\2\3", $palette, 2))->getUnreadData());
+
+		// The picture is looked through up to the work the file is given.
+		$png = self::indexed(2, "\0\0\0\0\1\0", $palette, 2);
+		$file = TPNG::fromString($png);
+		self::assertSame(TPNG::MaxPaletteWork, $file->getMaxPaletteWork());
+		$seen = [];
+		foreach ([0, 2 * TPNGPaletteScan::RowWork - 1, 2 * TPNGPaletteScan::RowWork, null] as $work) {
+			$file->setMaxPaletteWork($work);
+			$seen[] = array_keys($file->getUnreadData());
+		}
+		self::assertSame([['colors not judged'], ['colors not judged'], ['colors no pixel uses'], ['colors no pixel uses']], $seen);
+		$file->setMaxPaletteWork(0);
+		self::assertStringContainsString('setMaxPaletteWork() raises): kept', $file->getUnreadData()['colors not judged']);
+		self::assertSame(0, $file->clearPrivateData());
+		self::assertSame($png, $file->toBinary());
+		$file->setMaxPaletteWork(5);
+		try {
+			$file->setMaxPaletteWork(-1);
+			self::fail('work under zero was taken');
+		} catch (TInvalidDataValueException $e) {
+			self::assertStringContainsString('-1', $e->getMessage());
+		}
+		self::assertSame(5, $file->getMaxPaletteWork());
+		// A row longer than a compressed chunk may inflate to is not held.
+		TPNG::setMaxInflatedSize(1);
+		$file->setMaxPaletteWork(null);
+		self::assertStringContainsString('longer than the 1 bytes', $file->getUnreadData()['colors not judged']);
+		// Without zlib no picture is looked at, and nothing is said of its colors.
+		self::assertSame([], TPngNoZlib::fromString($png)->getUnreadData());
 	}
 
 	public function testTheFormOfThePictureIsReadOnceForTheChunksAScrubCuts()

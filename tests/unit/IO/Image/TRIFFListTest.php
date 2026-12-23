@@ -5,6 +5,7 @@ use Prado\IO\Image\TImageChunk;
 use Prado\IO\Image\TRIFF;
 use Prado\IO\Image\TRIFFChunkType;
 use Prado\IO\Image\TRIFFList;
+use Prado\IO\Image\TRIFFTags;
 
 /**
  * A RIFF `LIST` holds a list type and a nested chunk sequence, so the walk recurses.  The
@@ -290,6 +291,35 @@ class TRIFFListTest extends PHPUnit\Framework\TestCase
 		self::assertCount(2, $alone->getChunks());
 	}
 
+	public function testTheListsOfACopyCountTheirPartsApart(): void
+	{
+		// The lists of a container share one count, by reference, and a copy of an object
+		// shares its references: what was read out of the copy was counted against the
+		// container it was made of, until that refused a list it had room for.
+		$count = static fn (TRIFFList $list): int => (new \ReflectionProperty(TRIFFList::class, '_partCount'))->getValue($list);
+		$riff = TRIFF::fromString($this->riff('WAVE', $this->riffList('INFO', $this->chunk('INAM', 'name')), $this->riffList('exif', $this->riffList('more', $this->chunk('ever', '0230')), $this->riffList('last', $this->chunk('etim', '12:00')))));
+		$riff->getList('exif')->getChunks();
+		self::assertSame([4, 4], [$count($riff->getList('INFO')), $count($riff->getList('exif'))]);
+		$copy = clone $riff;
+		$copy->getList('INFO')->getChunks();
+		$copy->getList('exif')->getList('more')->getChunks();
+		self::assertSame([6, 6, 6], [$count($copy->getList('INFO')), $count($copy->getList('exif')), $count($copy->getList('exif')->getList('last'))]);
+		self::assertSame([4, 4], [$count($riff->getList('INFO')), $count($riff->getList('exif')->getList('last'))]);
+		self::assertSame($riff->toBinary(), $copy->toBinary());
+
+		// A list put in front by the caller has counted only its own, and the count goes on
+		// from the greatest of them.
+		$led = clone $riff;
+		$led->setChunks([new TRIFFList(TRIFFChunkType::RiffList, 28, 0, 'INFO' . $this->chunk('INAM', 'name')), ...$led->getChunks()]);
+		self::assertSame([4, 4], array_map(static fn (TRIFFList $list): int => $count($list), array_slice((clone $led)->getChunks(), 0, 2)));
+
+		// So with a copy of a list alone, whose children are its own.
+		$list = clone $riff->getList('exif');
+		$list->getList('last')->getChunk('etim')->setData('00:00');
+		self::assertSame([5, 4], [$count($list), $count($riff->getList('exif'))]);
+		self::assertSame('12:00', $riff->getList('exif')->getList('last')->getChunk('etim')->getData());
+	}
+
 	public function testAListLetsGoOfItsPayloadOnceItsChildrenAreRead(): void
 	{
 		// Held beside its children, every list read was held twice: a file whose header
@@ -328,5 +358,23 @@ class TRIFFListTest extends PHPUnit\Framework\TestCase
 		self::assertSame("\0\0\0", $list->getRemainder());
 		self::assertSame(strlen($bytes), strlen($riff->toBinary()));
 		self::assertStringNotContainsString("\x01\x02\x03", $riff->toBinary());
+	}
+
+	public function testTheFormOfTheDimensionsIsMatchedInOneReading(): void
+	{
+		// Digits could be shared out between the numbers of the form in as many ways as there
+		// are of them, and each was tried on text that is none: a thousand tags of 63 bytes
+		// held a report for seconds.  Matched in one reading, no match gives anything back.
+		$held = static fn (string $text): ?int => TRIFFTags::heldLength('INFO', new TImageChunk('IDIM', strlen($text), 0, $text));
+		$kept = ['8.5 in h, 11 in w', '10.5x8 in', "8.5 x 11 in.\0", '8 1/2" x 11"', '210mm x 297mm', '8,10', '8,10.5', '8,5,3.5 cm', '8.5,11.5', ' 12 , 9 ', str_repeat('1', 63), '9 by 12 inches high'];
+		$none = [str_repeat('1', 62) . '!', str_repeat('1,', 31) . '!', str_repeat('1 ', 31) . '!', str_repeat('1.5', 20) . 'a', 'eight', '', '8 inchworms', str_repeat('1', 65), ' .5'];
+		$limits = [ini_set('pcre.jit', '0'), ini_set('pcre.backtrack_limit', '300')];
+		try {
+			$found = [array_filter($kept, static fn (string $text): bool => $held($text) !== null || preg_last_error() !== PREG_NO_ERROR), array_filter($none, static fn (string $text): bool => $held($text) !== 0 || preg_last_error() !== PREG_NO_ERROR)];
+		} finally {
+			ini_set('pcre.jit', (string) $limits[0]);
+			ini_set('pcre.backtrack_limit', (string) $limits[1]);
+		}
+		self::assertSame([[], []], $found);
 	}
 }

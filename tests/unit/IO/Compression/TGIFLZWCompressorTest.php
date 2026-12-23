@@ -390,28 +390,186 @@ class TGIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 
 	public function testMeasureCutsDataAtACodeNoDictionaryHolds()
 	{
-		// Clear (4) then 7: the dictionary extends to 5, and 6 would be the next entry.
-		self::assertSame([0, "\x2C", 2, 0], self::measured("\x3C\xAA", 2));
-		// Clear then 6: the entry an encoder has just added, when it has added none.
-		self::assertSame([0, "\x2C", 1, 0], self::measured("\x34", 2));
+		// A code the dictionary has not reached before the picture is whole is no end of it:
+		// GD reads on and shows what follows, so the data is the picture's up to its last
+		// pixel.  Clear, 0, 0, then 6, the entry just added (two pixels), then 9, which is
+		// none and to GD the string before and a pixel more: three.
+		$data = $this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [9, 4], [1, 4], [0, 4], [5, 4]]);
+		self::assertSame([strlen($data), '', strlen($data), 9, [0, 1], true], TGIFLZWCompressor::measure($data, 2));
+		self::assertSame([strlen($data), '', strlen($data), 9], self::measured(str_split($data, 1), 2, 100));
+		[$keep, $end, , $decoded, $used, $lost] = TGIFLZWCompressor::measure($data . 'SECRET', 2, 8);
+		self::assertSame([8, [0, 1], true], [$decoded, $used, $lost]);
+		self::assertSame($this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [9, 4], [1, 4], [5, 4]]), substr($data, 0, $keep) . $end);
 
-		// Clear, 0, 0, then 6, the entry just added (two pixels), then 9, which is none:
-		// what comes before it is kept to the bit, and ended there.
-		$data = $this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [9, 4], [5, 4]]);
-		[$keep, $end, $total, $decoded] = self::measured($data, 2);
+		// Of a frame of four pixels the picture is whole before that code, and ends there:
+		// what comes before it is kept to the bit, and ended.
+		[$keep, $end, $total, $decoded] = self::measured($data, 2, 4);
 		self::assertSame([strlen($data), 4], [$total, $decoded]);
+		self::assertFalse(TGIFLZWCompressor::measure($data, 2, 4)[5], 'no pixel comes from that code');
 		$cut = substr($data, 0, $keep) . $end;
 		self::assertSame($this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [5, 4]]), $cut);
 		self::assertSame("\x00\x00\x00\x00", TGIFLZWCompressor::decompress($cut, 0, 2));
 
 		// The cut may fall in a piece before the one the code was found in.
 		foreach ([1, 2] as $piece) {
-			self::assertSame([$keep, $end, $total, $decoded], self::measured(str_split($data, $piece), 2));
+			self::assertSame([$keep, $end, $total, $decoded], self::measured(str_split($data, $piece), 2, 4));
 		}
 
 		// A cut on a byte boundary takes nothing of the byte after it: two four-bit codes,
 		// clear (8) and pixel 0, then 15.
-		self::assertSame([1, "\x09", 2, 1], self::measured("\x08\x0F", 3));
+		self::assertSame([1, "\x09", 2, 1], self::measured("\x08\x0F", 3, 1));
+	}
+
+	public function testMeasureReadsOnPastACodeNoDictionaryHoldsAsGdDoes()
+	{
+		// Codes of a minimum code size of 2 (4 clears and 5 ends, entries begin at 6), how many
+		// of them GD draws the picture from, and the pixels they come to.  Each was
+		// checked against the pixels GD draws.
+		$cases = [
+			'alone after a clear code it is one pixel' => [[4, 7, 0, 1, 1, 1], 4, 3, 3],
+			'after a string it is that and a pixel more' => [[4, 0, 1, 6, 11, 1, 1], 5, 7, 7],
+			'an entry on a place with nothing is two pixels and its own' => [[4, 0, 0, 0, 12, 0, 9, 1, 1], 7, 9, 9],
+			'and on a place that has gained an entry what that is' => [[4, 0, 0, 0, 10, 8, 1, 9, 1, 1], 8, 12, 12],
+			'through every entry between' => [[4, 0, 0, 0, 12, 0, 9, 8, 1, 11, 1, 1], 10, 17, 17],
+			'an entry on itself is where GD gives up' => [[4, 7, 7, 7, 7, 1, 1, 1], 5, 7, 99],
+			'a clear code brings it back to what all read' => [[4, 7, 0, 4, 1, 1, 6, 1, 1], 7, 6, 6],
+			'an end code ends it' => [[4, 7, 0, 5], 3, 2, 99],
+			'the next to be made is one too with nothing before it' => [[4, 6, 0, 1, 1], 4, 3, 3],
+			'an entry used again is as long as it was' => [[4, 7, 6, 6, 1, 1, 1], 6, 9, 9],
+			'what follows a clear code rests on nothing before it' => [[4, 6, 4, 0, 1, 6, 1, 1], 7, 6, 6],
+		];
+		$expected = [];
+		$measured = [];
+		foreach ($cases as $what => [$codes, $kept, $decoded, $pixels]) {
+			$data = $this->stream($codes) . 'SECRET';
+			[$keep, $end, $total, $out, , $lost] = TGIFLZWCompressor::measure($data, 2, $pixels);
+			$expected[$what] = [bin2hex($this->stream([...array_slice($codes, 0, $kept), 5])), $decoded, strlen($data), true];
+			$measured[$what] = [bin2hex(substr($data, 0, (int) $keep) . $end), $out, $total, $lost];
+		}
+		self::assertSame($expected, $measured);
+
+		// Data that runs out with its last pixel is the picture's to its end, like any other.
+		$data = $this->stream([4, 7, 0, 1]);   // and four bits of zeros, a pixel more
+		self::assertSame([2, '', 2, 4, [0, 1], true], TGIFLZWCompressor::measure($data, 2, 4));
+
+		// GD draws a pixel for the second of two clear codes, and the entry on it is two more.
+		$codes = [[4, 3], [7, 3], [4, 3], [4, 3], [0, 3], [6, 3]];
+		$data = $this->pack([...$codes, [1, 4], [1, 4], [1, 4]]);
+		[$keep, $end, , $decoded] = TGIFLZWCompressor::measure($data, 2, 6);
+		self::assertSame([$this->pack([...$codes, [5, 4]]), 6], [substr($data, 0, $keep) . $end, $decoded]);
+		// Past the last pixel it is a clear code like any other, which only the end follows.
+		$data = $this->pack([[4, 3], [7, 3], [4, 3], [4, 3], [5, 3]]);
+		self::assertSame([strlen($data), '', strlen($data) + 6, 1, [], true], TGIFLZWCompressor::measure($data . 'SECRET', 2, 1));
+	}
+
+	public function testMeasureDoesNotSayWhereDataThatStandsForNothingEndsWhereGdCannotBeFollowed()
+	{
+		// The data runs out before the pixels do.
+		$data = $this->stream([4, 7, 0, 1, 1]);
+		self::assertSame([null, '', strlen($data), 4, [0, 1], true], TGIFLZWCompressor::measure($data, 2, 5));
+		// Two clear codes in a row come before the code: GD reads another code than this one.
+		$data = $this->pack([[4, 3], [0, 3], [4, 3], [4, 3], [7, 3], [0, 3], [0, 3]]) . 'KEEP';
+		self::assertSame([null, '', strlen($data), 1, [0], true], TGIFLZWCompressor::measure($data, 2, 3));
+		// Such a code follows every clear code there is, which no damage does.
+		$data = str_repeat($this->pack(array_merge(...array_fill(0, 4, [[4, 3], [7, 3]]))), 400);
+		self::assertSame([null, strlen($data), true], [($end = TGIFLZWCompressor::measure($data, 2, 1000))[0], $end[2], $end[5]]);
+	}
+
+	public function testMeasureReadsOnPastAsManyClearCodesWithSuchACodeAsTheDataIsLongEnoughFor()
+	{
+		// Sixteen in data of any length and one more for every sixteen bytes of it; a second
+		// such code before the next clear code is not one more.  The clear codes, each with
+		// the codes after it, and how many of them there are.
+		$cases = [
+			'sixteen' => [[4, 7, 7], 16, true],
+			'seventeen in under sixteen bytes' => [[4, 7], 17, false],
+			'one for every sixteen bytes' => [[4, 7, ...array_fill(0, 34, 0)], 30, true],
+			'one for every seven' => [[4, 7, ...array_fill(0, 12, 0)], 40, false],
+		];
+		$expected = [];
+		$measured = [];
+		foreach ($cases as $what => [$codes, $times, $followed]) {
+			$data = $this->stream(array_merge(...array_fill(0, $times, $codes)));
+			$pixels = TGIFLZWCompressor::measure($this->stream([...$codes, 5]), 2)[3] * $times;
+			$whole = TGIFLZWCompressor::measure($data, 2, $pixels);
+			$expected[$what] = [$followed, true];
+			// The bytes are counted through the pieces the data is held in.
+			$measured[$what] = [$whole[0] !== null, $whole === TGIFLZWCompressor::measure(str_split($data, 40), 2, $pixels)];
+		}
+		self::assertSame($expected, $measured);
+	}
+
+	/**
+	 * Packs the codes of data of a minimum code size of 2, each at the width it is read at.
+	 * @param array<int, int> $codes The codes; 4 clears the dictionary and 5 ends the data.
+	 * @return string The data.
+	 */
+	private function stream(array $codes): string
+	{
+		$packed = [];
+		$next = 5;   // the code before no string adds no entry
+		$width = 3;
+		foreach ($codes as $code) {
+			$packed[] = [$code, $width];
+			$next = $code === 4 ? 5 : $next + 1;
+			$width = $code === 4 ? 3 : $width + (int) ($next >= 1 << $width);
+		}
+		return $this->pack($packed);
+	}
+
+
+	public function testAStringIsMeasuredAsThePiecesOfItAre()
+	{
+		// Data held as one string is gone through some kilobytes at a time, and the answer
+		// is that of the same data in sub-blocks, wherever the picture ends in it.
+		mt_srand(20261222);
+		$pixels = '';
+		for ($i = 0; $i < 9000; $i++) {
+			$pixels .= chr(mt_rand(0, 255));
+		}
+		$data = TGIFLZWCompressor::compress($pixels, 8) . 'after the end';
+		self::assertGreaterThan(8192, strlen($data));
+		$wrong = [];
+		foreach ([null, 9000, 8999, 3640, 3, 0] as $limit) {
+			if (TGIFLZWCompressor::measure($data, 8, $limit) !== TGIFLZWCompressor::measure(str_split($data, 255), 8, $limit)) {
+				$wrong[] = $limit;
+			}
+		}
+		self::assertSame([], $wrong);
+	}
+
+	public function testAClearCodeEmptiesTheDictionaryAndDoesNotBuildAnother()
+	{
+		// Clear, 0, 1, 6 (0 1), clear, 0, then 7 or 6: an entry of the dictionary before the
+		// clear is none of the one after it, and the next to be made is.
+		$codes = [[4, 3], [0, 3], [1, 3], [6, 3], [4, 4], [0, 3]];
+		self::assertSame("\x00\x01\x00\x01\x00\x00\x00", TGIFLZWCompressor::decompress($this->pack([...$codes, [6, 3], [5, 3]]), 0, 2));
+		$refused = [];
+		foreach ([[...$codes, [7, 3]], [...array_slice($codes, 0, 5), [6, 3]]] as $stale) {
+			try {
+				TGIFLZWCompressor::decompress($this->pack($stale), 0, 2);
+			} catch (TIOException $e) {
+				$refused[] = $e->getMessage();
+			}
+		}
+		self::assertSame([
+			"LZW data contains code '7' but the dictionary extends only to code '6'.",
+			"LZW data contains code '6' but the dictionary extends only to code '6'.",
+		], $refused);
+
+		// The roots are made once for the data: made again for each clear code, a megabyte
+		// of clear codes was three seconds of work for a picture of one pixel.
+		$counting = new class () extends TGIFLZWCompressor {
+			public static int $built = 0;
+
+			protected static function baseDictionary(int $clear): array
+			{
+				self::$built++;
+				return parent::baseDictionary($clear);
+			}
+		};
+		self::assertSame("\x00", $counting::decompressUpTo($this->pack([...array_fill(0, 200, [4, 3]), [0, 3], [5, 3]]), 1, 2));
+		self::assertSame(1, $counting::$built);
 	}
 
 	public function testMeasureWalksAFullDictionaryAndEveryWidth()

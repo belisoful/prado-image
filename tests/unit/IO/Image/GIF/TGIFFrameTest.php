@@ -316,24 +316,127 @@ class TGIFFrameTest extends PHPUnit\Framework\TestCase
 
 	public function testDataCutAtACodeThatIsNoneKeepsWhatDecodersShow()
 	{
-		// Clear, 0, then 7 where the dictionary extends to 5, and bytes after it.
+		// Clear, 0, then 7 where the dictionary extends to 5, and bytes after it.  GD reads
+		// on past such a code and draws two pixels for it, so the picture is whole one code
+		// later, and what follows that goes.
 		$frame = $this->frame("\x00\x01\x00\x00");
-		$frame->setDataSubBlocks(["\xc4\x01", 'SECRET']);
+		$frame->setDataSubBlocks(["\xc4\x03", 'SECRET']);
+		self::assertTrue($frame->getIsMeasurable());
 		self::assertSame(6, $frame->getDataExcess());
 		self::assertSame(6, $frame->trimData());
-		// The pixel before the code, and the end code after it.
-		self::assertSame(TGIFLZWCompressor::compress("\x00", 2), $frame->getLzwData());
-		self::assertSame("\x00\x00\x00\x00", $frame->getPixels());
+		self::assertSame(["\xc4\x53"], $frame->getDataSubBlocks(), 'clear, 0, 7, 1 and the end');
+		self::assertSame(0, $frame->getDataExcess());
+		self::assertNull($frame->getUsedIndexes(), 'decoders do not agree on the pixels of that code');
+		self::assertSame([0, 1], $frame->getUsedIndexes(true), 'the colors the codes name');
 
-		// Cut at its very first code, the data is the end code alone.
-		$frame->setDataSubBlocks(["\x3c", 'SECRET']);
-		self::assertSame(6, $frame->trimData());
-		self::assertSame([TGIFLZWCompressor::compress('', 2)], $frame->getDataSubBlocks());
+		// Where the codes run out before the pixels do, nothing is cut, and the frame says
+		// that its data is not measured.
+		$frame->setWidth(100);
+		$data = ["\xc4\x01", "\0\0\0"];
+		$frame->setDataSubBlocks($data);
+		self::assertFalse($frame->getIsMeasurable());
+		self::assertSame(0, $frame->getDataExcess());
+		self::assertSame(0, $frame->trimData());
+		self::assertSame($data, $frame->getDataSubBlocks());
+		self::assertNull($frame->getUsedIndexes());
+
+		// Once every pixel is drawn a decoder reads no more, and the same code ends the data.
+		$frame->setDataSubBlocks(["\xc4\x01", 'SECRET']);
+		$frame->setWidth(1);
+		self::assertTrue($frame->getIsMeasurable());
+		self::assertSame([0], $frame->getUsedIndexes());
+		self::assertGreaterThan(0, $frame->getDataExcess());
+		$frame->trimData();
+		self::assertSame(TGIFLZWCompressor::compress("\x00", 2), $frame->getLzwData());
+		self::assertSame("\x00", $frame->getPixels());
 
 		// A frame of no data has nothing after its picture.
 		$frame->setLzwData('');
+		self::assertTrue($frame->getIsMeasurable());
 		self::assertSame(0, $frame->getDataExcess());
 		self::assertSame(0, $frame->trimData());
+	}
+
+	public function testAFrameHoldsTheColorsItIsDrawnInAsAByteEach()
+	{
+		// Every color of 256 in each frame: held as a list of numbers they were eight
+		// kilobytes a frame, and a file of 2 MB ran a process of 128M out of memory.
+		$indexes = implode('', array_map(chr(...), range(0, 255)));
+		$frames = [];
+		for ($i = 0; $i < 100; $i++) {
+			$frames[$i] = new TGIFFrame();
+			$frames[$i]->setWidth(256);
+			$frames[$i]->setHeight(1);
+			$frames[$i]->setPixels($indexes);
+		}
+		self::assertSame(range(0, 255), $frames[0]->getUsedIndexes());
+		$before = memory_get_usage();
+		foreach ($frames as $frame) {
+			$frame->getUsedIndexes();
+		}
+		self::assertLessThan(100 * 1536, memory_get_usage() - $before);
+	}
+
+	public function testAPictureGivenToAFrameIsCheckedFirstAndLeavesItOpaque()
+	{
+		TestGraphics::requireGd();
+		$frame = $this->frame("\x00\x01\x00\x00");
+		$frame->setTransparentIndex(1);
+		$frame->setDelayTime(12);
+		$before = $frame->toBinary();
+		foreach ([[3, 65536], [65536, 3]] as [$width, $height]) {
+			try {
+				$frame->setImage(imagecreate($width, $height));
+				self::fail('a side past two bytes was taken');
+			} catch (TInvalidDataValueException $e) {
+				self::assertStringContainsString('65536', $e->getMessage());
+			}
+		}
+		self::assertSame(bin2hex($before), bin2hex($frame->toBinary()), 'the frame is as it was');
+
+		// Index 1 named a color of the picture before, and in the table of the new one it
+		// would be whatever color came second.
+		$image = imagecreatetruecolor(4, 2);
+		imagefill($image, 0, 0, 0xCC0000);
+		imagesetpixel($image, 1, 0, 0x00CC00);
+		$frame->setImage($image);
+		self::assertNull($frame->getTransparentIndex());
+		self::assertSame(12, $frame->getDelayTime());
+		self::assertSame("\x21\xf9\x04\x00" . pack('v', 12) . "\x00\x00", $frame->graphicControlBytes());
+	}
+
+	public function testTheIndexOfAControlThatNamesNoColorIsToldAndCleared()
+	{
+		$frame = $this->frame("\x00");
+		self::assertSame(0, $frame->getSpareTransparentIndex());
+		$frame->clearSpareTransparentIndex();
+		// In one sub-block, in one of its own, and ahead of bytes past the definition.
+		$seen = [];
+		foreach ([["\x04\x0a\x00S"], ["\x04\x0a", "\x00", 'S'], ["\x04\x0a\x00", 'SECRET']] as $blocks) {
+			$frame->setGraphicControlSubBlocks($blocks);
+			$seen[] = $frame->getSpareTransparentIndex();
+			$frame->clearSpareTransparentIndex();
+			$seen[] = [$frame->getSpareTransparentIndex(), $frame->getGraphicControlSubBlocks()];
+		}
+		self::assertSame([
+			ord('S'), [0, ["\x04\x0a\x00\x00"]],
+			ord('S'), [0, ["\x04\x0a", "\x00", "\x00"]],
+			ord('S'), [0, ["\x04\x0a\x00", "\x00ECRET"]],
+		], $seen);
+
+		// The bytes past the four go and the index stays, each being told of by itself.
+		$frame->setGraphicControlSubBlocks(["\x04\x0a", "\x00SECRET"]);
+		$frame->trimGraphicControl();
+		self::assertSame([ord('S'), 0, ["\x04\x0a\x00S"]], [$frame->getSpareTransparentIndex(), $frame->getGraphicControlExcess(), $frame->getGraphicControlSubBlocks()]);
+		$frame->trimGraphicControl();
+		self::assertSame(["\x04\x0a\x00S"], $frame->getGraphicControlSubBlocks());
+
+		// An index the control names is a color; made opaque, the frame writes none.
+		$frame->setGraphicControlSubBlocks(["\x05\x0a\x00S"]);
+		self::assertSame(0, $frame->getSpareTransparentIndex());
+		$frame->setTransparentIndex(null);
+		self::assertSame(0, $frame->getSpareTransparentIndex());
+		self::assertSame("\x21\xf9\x04\x04\x0a\x00\x00\x00", $frame->graphicControlBytes());
 	}
 
 	public function testAnEndThatFillsASubBlockIsFramedAsTwo()
@@ -397,12 +500,26 @@ class TGIFFrameTest extends PHPUnit\Framework\TestCase
 		self::assertSame(6, $frame->trimData());
 		self::assertSame(["\x0e"], $frame->getDataSubBlocks());
 		// and a code that is none by either (clear, 0, 1, then 7 at three bits by the one,
-		// 5 by the other where 4 is the next).
+		// 5 by the other where 4 is the next): the data is cut where GD has drawn the frame.
+		$frame->setWidth(5);
 		$frame->setDataSubBlocks(["\xd2\x01", 'SECRET']);
+		self::assertTrue($frame->getIsMeasurable());
 		self::assertSame(6, $frame->getDataExcess());
 		self::assertSame(6, $frame->trimData());
-		self::assertSame("\x00\x01", substr($frame->getPixels(), 0, 2));
 		self::assertSame(0, $frame->getDataExcess());
+		self::assertSame("\xd2\x31", $frame->getLzwData(), 'clear, 0, 1, 7, 0 and the end');
+
+		// A code that is none keeps a reading from being the one the data was written for,
+		// though it comes to an end code with every pixel drawn: the first reading of these
+		// bytes, whose second draws three pixels in index 1 and no code that is none,
+		$frame->setWidth(3);
+		$frame->setDataSubBlocks(["\xc6\x75", 'SECRET']);
+		self::assertSame([1], $frame->getUsedIndexes());
+		// and the second of these, which would end a byte later than the first.
+		$frame->setWidth(8);
+		$frame->setDataSubBlocks(["\x12SECRET"]);
+		self::assertNull($frame->getUsedIndexes());
+		self::assertSame(4, $frame->getDataExcess());
 	}
 
 	//

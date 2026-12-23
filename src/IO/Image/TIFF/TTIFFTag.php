@@ -623,6 +623,17 @@ class TTIFFTag extends TComponent
 	}
 
 	/**
+	 * Tells whether the field names whole numbers: it holds a value that may be read, in a
+	 * type that is numbers and neither fractions nor text, whose characters
+	 * {@see getIntegers()} gives as it gives any bytes.
+	 * @return bool Whether it does.
+	 */
+	public function namesNumbers(): bool
+	{
+		return $this->_type !== TTIFFDataType::Ascii && $this->_type !== TTIFFDataType::Utf8 && $this->getIntegers() !== [];
+	}
+
+	/**
 	 * Returns the values as bytes, one to a value: a string type's own bytes, and the low
 	 * byte of each value of an integer type, which is how a tag of bytes stored as BYTE
 	 * reads.  A type whose values are not whole numbers gives no bytes, and nor does a
@@ -860,5 +871,20 @@ class TTIFFTag extends TComponent
 	{
 		$this->keep('_externalData');
 		$this->_externalData = $blocks;
+	}
+
+	/**
+	 * Changes some of the external data blocks where they are held.  Each is let go as
+	 * the one made of it takes its place, where a list made beside the one there would
+	 * hold every block twice.
+	 * @param int[] $places The places of the blocks to change, among those the field holds.
+	 * @param \Closure(\Prado\IO\Image\TSourceRange|string, int): (\Prado\IO\Image\TSourceRange|string) $edit Given a block and its place, what takes its place.
+	 */
+	public function editExternalData(array $places, \Closure $edit): void
+	{
+		$this->keep('_externalData');
+		foreach ($places as $place) {
+			$this->_externalData[$place] = $edit($this->_externalData[$place], $place);
+		}
 	}
 }

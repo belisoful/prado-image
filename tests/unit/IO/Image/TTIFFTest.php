@@ -304,6 +304,70 @@ class TTIFFTest extends PHPUnit\Framework\TestCase
 		self::assertSame('N', $tiff->getEXIF()->getValueByName('GPSLatitudeRef'), 'the copies are apart from the original');
 	}
 
+	public function testSetExifCopiesTheBlocksOfTheDirectoriesItCopies()
+	{
+		// A picture in a directory of the given EXIF was copied without its strips: the
+		// copy named the places they had in the other file, which held something else in
+		// this one, and the next write read whatever stood there as the picture.
+		$bytes = ContainerFixtures::tiff([
+			'P' => ['ifd', [[271, 2, "Maker\0"], [34665, 4, ['@', 'E']]]],
+			'E' => ['ifd', [[273, 4, ['@', 'S']], [279, 4, pack('V', 8)], [36864, 7, '0232']]],
+			'S' => ['raw', 'PICTURE!'],
+		]);
+		$target = ContainerFixtures::tiff(['P' => ['ifd', [[256, 4, pack('V', 1)]]]]);
+		$expected = [];
+		$found = [];
+		foreach (['held' => TTIFF::fromString($bytes), 'left in the source' => TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes))] as $name => $source) {
+			$tiff = TTIFF::fromString($target);
+			$tiff->setEXIF($source->getEXIF());
+			$copy = $tiff->getEXIF()->getExifIfd()->getTag(273);
+			$written = $tiff->toBinary();
+			$again = TTIFF::fromString($written);
+			$found[$name] = [$copy->getExternalData(), $again->getEXIF()->getExifIfd()->getTag(273)->getExternalData(), $again->toBinary() === $written];
+			$expected[$name] = [['PICTURE!'], ['PICTURE!'], true];
+			$copy->setExternalData(['another!']);
+			$found[$name][] = $source->getEXIF()->getExifIfd()->getTag(273)->getExternalData()[0] !== 'another!';
+			$expected[$name][] = true;
+		}
+		self::assertSame($expected, $found);
+
+		// A TIFF opened lazily counts what it holds, and holds the copies beside it.
+		$tiff = TTIFF::fromStreamLazy(TestIOHelper::dataResource($target));
+		$tiff->setEXIF(TTIFF::fromString($bytes)->getEXIF());
+		self::assertSame(['PICTURE!'], $tiff->getEXIF()->getExifIfd()->getTag(273)->getExternalData());
+
+		// A field of the kind that holds no whole numbers names no blocks, and is copied as it is.
+		$fraction = TTIFF::fromString(ContainerFixtures::tiff(['P' => ['ifd', [[34665, 4, ['@', 'E']]]], 'E' => ['ifd', [[273, 11, pack('g', 0.5)], [36864, 7, '0232']]]]));
+		$tiff = TTIFF::fromString($target);
+		$tiff->setEXIF($fraction->getEXIF());
+		self::assertSame([0.5], $tiff->getEXIF()->getExifIfd()->getTag(273)->getValues());
+
+		// They are counted with the values, and those that are not held are no blocks to
+		// copy: either is refused before anything changes.
+		$refused = [];
+		$tiff = TTIFF::fromString($target);
+		$unplaced = TTIFF::fromString(ContainerFixtures::tiff([
+			'P' => ['ifd', [[271, 2, "Maker\0"], [34665, 4, ['@', 'E']]]],
+			'E' => ['ifd', [[273, 4, ['@', 'S']], [36864, 7, '0232']]],
+			'S' => ['raw', 'PICTURE!'],
+		]));
+		$lazy = TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes));
+		foreach (['no byte counts' => [$unplaced, null], 'longer than may be read' => [$lazy, 7]] as $name => [$source, $ceiling]) {
+			TImageFile::setMaxFileSize($ceiling);
+			try {
+				$tiff->setEXIF($source->getEXIF());
+			} catch (\Prado\Exceptions\TIOException $e) {
+				$refused[$name] = [$e->getMessage(), array_keys($tiff->getEXIF()->getIfd0()->getTags())];
+			} finally {
+				TImageFile::setMaxFileSize(null);
+			}
+		}
+		self::assertSame([
+			'no byte counts' => ['Field 273 of a directory of the given EXIF names data that is not held: a copy would name places in the file it was read from.  Remove the field, or give it its data.', [256]],
+			'longer than may be read' => ['Field 273 of the given EXIF holds 8 bytes, which with the 0 bytes the TIFF would hold beside it are more than may be read whole: it cannot be copied.', [256]],
+		], $refused);
+	}
+
 	// ---- resolution: baseline TIFF requires XResolution (282) and YResolution (283) ----
 
 	public function testAnAuthoredRasterStatesAResolution()

@@ -72,7 +72,7 @@ class TWebP extends TImageFile
 	/** The length of what an animation frame opens with: its place, its size, how long it is shown and how it is drawn. */
 	public const FrameHeaderLength = 16;
 
-	/** The chunks an animation frame's picture is made of. */
+	/** The chunks an animation frame's picture is made of: one plane of alpha before a lossy picture, or a lossless one. */
 	public const FramePictureChunks = [TRIFFChunkType::Alpha, TRIFFChunkType::Vp8, TRIFFChunkType::Vp8Lossless];
 
 	/**
@@ -88,6 +88,17 @@ class TWebP extends TImageFile
 	 *   is not among them: a WebP is a plain `RIFF` file, in which `ds64` means nothing.
 	 */
 	public const KnownChunks = self::ChunkOrder;
+
+	/**
+	 * @var array<string, int> The chunks that are fields and nothing else, and how long the
+	 *   fields of each are: the flags and the canvas, and the background and the number of
+	 *   loops.  What such a chunk holds past them no reader looks at, and libwebp's
+	 *   decoder refuses a file whose extended header is of another length.
+	 */
+	public const HeaderLengths = [TRIFFChunkType::Vp8Extended => 10, TRIFFChunkType::Animation => 6];
+
+	/** The name a scrub's report gives what a chunk of {@see HeaderLengths} holds past its fields. */
+	public const HeaderExcess = 'bytes after the fields of a header chunk';
 
 	/** The name a scrub's report gives the chunks of a picture that lie where no decoder reads them. */
 	public const StrayChunks = 'chunks of the picture where no decoder reads them';
@@ -110,6 +121,15 @@ class TWebP extends TImageFile
 
 	/** @var ?TRIFF The parsed RIFF container backing the WebP. */
 	private ?TRIFF $_riff = null;
+
+	/**
+	 * Copies the RIFF container with the file ({@see TRIFF::__clone()}).
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_riff = $this->_riff === null ? null : clone $this->_riff;
+	}
 
 	/**
 	 * Returns the format name.
@@ -212,10 +232,23 @@ class TWebP extends TImageFile
 	 */
 	public function setEXIF(?\Prado\IO\Image\Meta\TEXIF $exif): void
 	{
+		$exif = $exif?->toBlock();
 		if ($exif !== null) {
 			$exif->setSignature('');   // the chunk holds no segment signature
 		}
 		$this->setMetaChunk(TRIFFChunkType::Exif, self::Vp8xExifFlag, $exif?->toBinary());
+	}
+
+	/**
+	 * Returns a block as an `EXIF` chunk holds it: without the signature of a JPEG segment,
+	 * which some writers put before the TIFF structure and which is read past and never
+	 * written.  Whatever writes the chunk goes through here or gives the block no signature.
+	 * @param string $bytes The block, with or without the signature.
+	 * @return string The TIFF structure alone.
+	 */
+	private static function bareExif(string $bytes): string
+	{
+		return str_starts_with($bytes, static::ExifClass::ExifSignature) ? substr($bytes, strlen(static::ExifClass::ExifSignature)) : $bytes;
 	}
 
 	/**
@@ -263,7 +296,9 @@ class TWebP extends TImageFile
 	}
 
 	/**
-	 * Decodes the WebP bitstream into a graphics-library image.
+	 * Decodes the WebP bitstream into a graphics-library image: the picture the file would
+	 * be written with, whatever its chunks have been changed to since it was read, and of
+	 * a file opened lazily the one in its source, where that may be read whole.
 	 * @param ?string $mode The {@see TImageGraphicsMode} to decode in; null for the default.
 	 * @throws TIOException When the file was opened lazily and its picture is more than may
 	 *   be read whole.
@@ -271,15 +306,14 @@ class TWebP extends TImageFile
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
-		// A file opened lazily holds no bytes of its own: the picture is in its source, and
-		// is read from there where the file may be read whole.
-		$bytes = $this->getBytesDirect();
-		return static::GraphicsClass::decode($bytes === '' && $this->_riff !== null ? $this->toBinary() : $bytes, $mode);
+		return static::GraphicsClass::decode($this->toBinary(), $mode);
 	}
 
 	/**
 	 * Re-encodes the WebP from a graphics-library image, carrying the existing ICC
 	 * profile and EXIF/XMP metadata onto the new bitstream so an edit does not strip it.
+	 * An `EXIF` chunk is carried without the signature of a JPEG segment, and one that
+	 * holds nothing besides is not carried.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param int $quality The WebP quality, from 0 to 100; one outside that is taken as
 	 *   the nearer of the two. Default 80.
@@ -294,8 +328,12 @@ class TWebP extends TImageFile
 		$carried = [];
 		foreach (self::MetaChunkFlags as $id => $flag) {
 			$data = $this->_riff?->getChunk($id)?->getData();
-			if ($data !== null) {
-				$carried[$id] = $data;
+			if ($data === null) {
+				continue;
+			}
+			$bare = $id === TRIFFChunkType::Exif ? self::bareExif($data) : $data;
+			if ($bare !== '' || $data === '') {
+				$carried[$id] = $bare;
 			}
 		}
 		$this->load($bytes);
@@ -331,6 +369,9 @@ class TWebP extends TImageFile
 		if ($this->_riff === null || $this->_riff->getChunk(TRIFFChunkType::Vp8Extended) !== null) {
 			return;
 		}
+		// The canvas is the picture's as it stands now, whatever was read: its chunk may
+		// have been replaced since.
+		$this->readDimensions();
 		$width = max(1, (int) $this->getWidth());
 		$height = max(1, (int) $this->getHeight());
 		// A lossless picture says in its own header whether it has transparency, and the
@@ -397,13 +438,7 @@ class TWebP extends TImageFile
 			}
 			$image = Prado::createComponent(static::class);
 			$image->_riff = $riff;
-			if (($vp8x = $riff->getChunk(TRIFFChunkType::Vp8Extended)) !== null) {
-				$image->readVp8x($vp8x->getData());   // VP8X is small and loaded
-			} elseif (($vp8l = $riff->getChunk(TRIFFChunkType::Vp8Lossless)) !== null) {
-				$image->readVp8l(self::readHead($vp8l, 10));
-			} elseif (($vp8 = $riff->getChunk(TRIFFChunkType::Vp8)) !== null) {
-				$image->readVp8(self::readHead($vp8, 10));
-			}
+			$image->readDimensions();
 			return $image;
 		});
 	}
@@ -458,12 +493,21 @@ class TWebP extends TImageFile
 			throw new TIOException('webp_invalid', 'RIFF form type is not WEBP');
 		}
 		$this->_riff = $riff;
-		if (($vp8x = $riff->getChunk(TRIFFChunkType::Vp8Extended)) !== null) {
-			$this->readVp8x($vp8x->getData());
-		} elseif (($vp8l = $riff->getChunk(TRIFFChunkType::Vp8Lossless)) !== null) {
-			$this->readVp8l($vp8l->getData());
-		} elseif (($vp8 = $riff->getChunk(TRIFFChunkType::Vp8)) !== null) {
-			$this->readVp8($vp8->getData());
+		$this->readDimensions();
+	}
+
+	/**
+	 * Reads the dimensions from the chunk that states them: the extended header, or else
+	 * the first bytes of the picture, wherever they lie.
+	 */
+	private function readDimensions(): void
+	{
+		if (($vp8x = $this->_riff->getChunk(TRIFFChunkType::Vp8Extended)) !== null) {
+			$this->readVp8x(self::readHead($vp8x, 10));
+		} elseif (($vp8l = $this->_riff->getChunk(TRIFFChunkType::Vp8Lossless)) !== null) {
+			$this->readVp8l(self::readHead($vp8l, 10));
+		} elseif (($vp8 = $this->_riff->getChunk(TRIFFChunkType::Vp8)) !== null) {
+			$this->readVp8(self::readHead($vp8, 10));
 		}
 	}
 
@@ -514,15 +558,17 @@ class TWebP extends TImageFile
 	{
 		$chunks = $this->_riff?->getChunks() ?? [];
 		$kinds = [];
-		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
+		$unread = $this->classifyUnreadChunks();
+		foreach ($unread as $index => [$name, $category, $what]) {
 			$kinds[$name] ??= [$category, $what, 0, 0, []];
 			$kinds[$name][2]++;
 			$kinds[$name][3] += $chunks[$index]->getHeldSize();
 			$kinds[$name][4][] = $chunks[$index];
 		}
 		$found = [];
-		// A frame of an animation is its place, its picture and nothing more: a chunk of
-		// any other kind inside one is read by no decoder, whatever it is named.  A frame
+		// A frame of an animation is its place, its one picture and nothing more: a chunk of
+		// any other kind inside one is read by no decoder, whatever it is named, and nor is
+		// a second picture or a plane that is not the picture's.  A frame
 		// left in its source by a lazy read is gone through there, a chunk header at a
 		// time, so that the two readers say the same of a file.
 		$inFrames = [0, 0];
@@ -563,7 +609,7 @@ class TWebP extends TImageFile
 		}
 		// An alpha plane that is not compressed is a byte for each pixel, and what its chunk
 		// holds after them no decoder reads: the plane of a still, and of each frame.
-		$alpha = $this->findAlphaExcess();
+		$alpha = $this->findAlphaExcess($unread);
 		if ($alpha !== null) {
 			$planes = [$planes[0] + 1, $planes[1] + $alpha[0]->getHeldSize() - $alpha[1]];
 		}
@@ -583,6 +629,19 @@ class TWebP extends TImageFile
 				},
 			];
 		}
+		// The extended header and the header of an animation are fields of a known length.
+		$headers = $this->findLongHeaders($unread);
+		if ($headers !== []) {
+			$found[self::HeaderExcess] = [
+				TPrivacyCategory::UnknownBlock,
+				self::describeUnread(count($headers), 'chunk', array_sum(array_map(static fn (TImageChunk $chunk): int => $chunk->getHeldSize() - self::HeaderLengths[$chunk->getType()], $headers)), 'past the flags and the canvas, or the background and the loops'),
+				static function () use ($headers): void {
+					foreach ($headers as $chunk) {
+						$chunk->setData(substr($chunk->getData(), 0, self::HeaderLengths[$chunk->getType()]));
+					}
+				},
+			];
+		}
 		// A RIFF chunk after the picture's own is an appended file, like any other bytes there.
 		$trailing = (int) $this->_riff?->getSegmentsLength() + (int) $this->_riff?->getTrailingLength();
 		if ($trailing > 0) {
@@ -595,14 +654,14 @@ class TWebP extends TImageFile
 				},
 			];
 		}
-		foreach ($kinds as $name => [$category, $what, $count, $bytes, $unread]) {
+		foreach ($kinds as $name => [$category, $what, $count, $bytes, $these]) {
 			// The chunks that were found, and not the ones that would be told apart when the
 			// function is called: by then a chunk ahead of one of them may be gone, a second
 			// copy the first of its kind or a header the first chunk of the file, and a
 			// scrub of everything would have kept what it had just reported.
-			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), fn () => $this->dropChunks($unread)];
+			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), fn () => $this->dropChunks($these)];
 		}
-		return $found;
+		return $found + static::RiffClass::findUnreadPads([$chunks]);
 	}
 
 	/**
@@ -737,13 +796,14 @@ class TWebP extends TImageFile
 	/**
 	 * Finds the alpha plane of a still picture whose chunk holds more than the plane
 	 * ({@see planeLength()}).
+	 * @param array<int, mixed> $unread The chunks that are no part of the picture, by their
+	 *   place in the file ({@see classifyUnreadChunks()}).
 	 * @return ?array{0: TImageChunk, 1: int} The chunk and the length of what it is defined
 	 *   to hold, or null when the file has no such plane or its chunk holds no more.
 	 */
-	protected function findAlphaExcess(): ?array
+	protected function findAlphaExcess(array $unread): ?array
 	{
 		$chunks = $this->_riff?->getChunks() ?? [];
-		$unread = $this->classifyUnreadChunks();
 		$alpha = null;
 		foreach ($chunks as $index => $chunk) {
 			if (isset($unread[$index])) {
@@ -760,67 +820,46 @@ class TWebP extends TImageFile
 	}
 
 	/**
-	 * Goes through what an animation frame holds after its sixteen bytes of place, size
-	 * and timing: the picture -- `ALPH`, `VP8 ` or `VP8L` -- and whatever else was put
-	 * there.  Nothing is kept of the walk but the count, so a frame of any number of
-	 * chunks costs no more than its length.  A frame opened lazily is not held, and is not
-	 * gone through.
-	 *
-	 * A frame's alpha plane is held to its length like a still's ({@see planeLength()}):
-	 * what the chunk of a plane that is not compressed holds after its pixels is cut, the
-	 * size being that of the `VP8 ` chunk the plane is followed by.
-	 * @param string $data The frame chunk's payload.
-	 * @return array{0: int, 1: int, 2: int, 3: int, 4: string} The chunks that are no part
-	 *   of the picture, bytes that are no chunk counted as one; their length; the alpha
-	 *   planes whose chunks hold more than the plane; the length of what they hold past
-	 *   it; and the frame without any of it.
+	 * Finds the chunks of {@see HeaderLengths} that hold more than their fields, each in the
+	 * place a decoder reads it.  One that is out of its place goes whole; one that is
+	 * shorter holds nothing but fields, and is left as it is.
+	 * @param array<int, mixed> $unread The chunks that are out of their place, by their
+	 *   place in the file ({@see classifyUnreadChunks()}).
+	 * @return array<int, TImageChunk> The chunks.
 	 */
-	protected static function sortFrame(string $data): array
+	protected function findLongHeaders(array $unread): array
 	{
-		$length = strlen($data);
-		$kept = substr($data, 0, self::FrameHeaderLength);
-		$count = 0;
-		$bytes = 0;
-		$planes = 0;
-		$past = 0;
-		$alpha = null;   // the plane no picture has followed yet: where its chunk begins in what is kept, and what it holds
-		$at = self::FrameHeaderLength;
-		while ($at + 8 <= $length) {
-			$size = unpack('V', substr($data, $at + 4, 4))[1];
-			$whole = min($length - $at, 8 + $size + ($size & 1));
-			$type = substr($data, $at, 4);
-			if (!in_array($type, self::FramePictureChunks, true)) {
-				$count++;
-				$bytes += $whole;
-				$at += $whole;
-				continue;
+		$long = [];
+		foreach ($this->_riff?->getChunks() ?? [] as $index => $chunk) {
+			$length = self::HeaderLengths[$chunk->getType()] ?? null;
+			if ($length !== null && $chunk->getHeldSize() > $length && !isset($unread[$index])) {
+				$long[] = $chunk;
 			}
-			$plane = $type === TRIFFChunkType::Vp8 && $alpha !== null ? static::planeLength(substr($kept, $alpha[0] + 8, 1), substr($data, $at + 8, 10)) : null;
-			if ($plane !== null && $alpha[1] > $plane) {
-				// The plane's chunk is the last that was kept: it is kept again as long as the plane.
-				$kept = substr($kept, 0, $alpha[0]) . TRIFFChunkType::Alpha . pack('V', $plane) . substr($kept, $alpha[0] + 8, $plane) . str_repeat("\0", $plane & 1);
-				$planes++;
-				$past += $alpha[1] - $plane;
-			}
-			$alpha = $type === TRIFFChunkType::Alpha ? [strlen($kept), min($size, $whole - 8)] : null;
-			$kept .= substr($data, $at, $whole);
-			$at += $whole;
 		}
-		if ($at < $length && trim(substr($data, $at), "\0") !== '') {
-			$count++;   // what is left is no chunk, and is not padding either
-			$bytes += $length - $at;
-		} else {
-			$kept .= substr($data, $at);
-		}
-		return [$count, $bytes, $planes, $past, $kept];
+		return $long;
 	}
 
 	/**
-	 * Counts what {@see sortFrame()} would take out of a frame that was left in its source,
-	 * reading no more of it than the eight bytes each of its chunks opens with -- a window
-	 * of the frame at a time, so a frame of very many small chunks is not a read apiece.
-	 * With them it reads the first byte of an alpha plane and the ten a lossy picture opens
-	 * with, which is all that the length of a plane is told by.
+	 * Goes through what an animation frame holds after its sixteen bytes of place, size
+	 * and timing, and returns it with the picture alone ({@see walkFrame()}).  What stays
+	 * is a few runs of the frame and is joined once: built again for each plane that was
+	 * cut, a frame of four hundred thousand small chunks took half a minute.
+	 * @param string $data The frame chunk's payload.
+	 * @return array{0: int, 1: int, 2: int, 3: int, 4: string} What {@see measureFrame()}
+	 *   says of the frame, and the frame without any of it.
+	 */
+	protected static function sortFrame(string $data): array
+	{
+		[$count, $bytes, $planes, $past, $runs] = static::walkFrame($data);
+		$kept = [];
+		foreach ($runs as $run) {
+			$kept[] = is_string($run) ? $run : substr($data, $run[0], $run[1]);
+		}
+		return [$count, $bytes, $planes, $past, implode('', $kept)];
+	}
+
+	/**
+	 * Counts what {@see sortFrame()} would take out of a frame that was left in its source.
 	 * @param TSourceRange $frame The frame chunk's payload, in its source.
 	 * @return array{0: int, 1: int, 2: int, 3: int} The chunks that are no part of the
 	 *   picture, bytes that are no chunk counted as one; their length; the alpha planes
@@ -828,42 +867,99 @@ class TWebP extends TImageFile
 	 */
 	protected static function measureFrame(TSourceRange $frame): array
 	{
-		$length = $frame->getLength();
+		[$count, $bytes, $planes, $past] = static::walkFrame($frame);
+		return [$count, $bytes, $planes, $past];
+	}
+
+	/**
+	 * Walks the chunks of an animation frame.  A frame is one picture, as a still is: the
+	 * first `VP8 ` or `VP8L` chunk, and before a `VP8 ` one the first `ALPH` chunk, its
+	 * plane of alpha.  A decoder reads no other: not a second picture, nor a plane after
+	 * the picture, beside a lossless one, which holds its own, or with no picture to
+	 * belong to, nor a chunk of any other kind.
+	 *
+	 * Nothing is kept of the walk but the count and the places of those two, so a frame of
+	 * any number of chunks costs no more than its length.  Of a frame left in its source no
+	 * more is read than the eight bytes each of its chunks opens with -- a window of the
+	 * frame at a time, so a frame of very many small chunks is not a read apiece -- and the
+	 * first bytes of the two chunks, by which the length of the plane is told.
+	 *
+	 * The plane is held to its length like a still's ({@see planeLength()}): what the chunk
+	 * of one that is not compressed holds after its pixels is cut, the size being that of
+	 * the picture it is followed by.
+	 * @param string|TSourceRange $frame The frame chunk's payload, or where it lies in its source.
+	 * @return array{0: int, 1: int, 2: int, 3: int, 4: array<int, array{0: int, 1: int}|string>}
+	 *   What {@see measureFrame()} says of the frame; and what stays of it in order, each a
+	 *   place in the frame and a length, or bytes.
+	 */
+	protected static function walkFrame(TSourceRange|string $frame): array
+	{
+		$length = is_string($frame) ? strlen($frame) : $frame->getLength();
+		$window = is_string($frame) ? $frame : '';
+		$from = 0;
 		$count = 0;
 		$bytes = 0;
-		$planes = 0;
-		$past = 0;
-		$alpha = null;   // the plane no picture has followed yet: its first byte, and what its chunk holds
+		$alpha = null;   // the first plane, and the picture: where each lies, how long it is with its header, and what it holds
+		$picture = null;
+		$isLossy = false;
 		$at = self::FrameHeaderLength;
-		$window = '';
-		$from = 0;
 		while ($at + 8 <= $length) {
-			// A chunk is told by its eight bytes, and a picture by the ten after them.
-			if ($at + 18 > $from + strlen($window) && $from + strlen($window) < $length) {
-				$window = $frame->slice($from = $at, 65536)->read();
+			if ($at + 8 > $from + strlen($window)) {
+				$window = self::readFrame($frame, $from = $at, 65536);
 			}
 			$size = unpack('V', substr($window, $at - $from + 4, 4))[1];
 			$whole = min($length - $at, 8 + $size + ($size & 1));
 			$type = substr($window, $at - $from, 4);
-			if (!in_array($type, self::FramePictureChunks, true)) {
+			$run = [$at, $whole, min($size, $whole - 8)];
+			$at += $whole;
+			if ($picture === null && $alpha === null && $type === TRIFFChunkType::Alpha) {
+				$alpha = $run;
+			} elseif ($picture === null && $type !== TRIFFChunkType::Alpha && in_array($type, self::FramePictureChunks, true)) {
+				$picture = $run;
+				$isLossy = $type === TRIFFChunkType::Vp8;
+			} else {
 				$count++;
 				$bytes += $whole;
-				$at += $whole;
-				continue;
 			}
-			$plane = $type === TRIFFChunkType::Vp8 && $alpha !== null ? static::planeLength($alpha[0], substr($window, $at - $from + 8, 10)) : null;
-			if ($plane !== null && $alpha[1] > $plane) {
-				$planes++;
-				$past += $alpha[1] - $plane;
+		}
+		$runs = [[0, self::FrameHeaderLength]];
+		$past = 0;
+		if ($alpha !== null && !$isLossy) {
+			$count++;
+			$bytes += $alpha[1];
+		} elseif ($alpha !== null) {
+			$plane = static::planeLength(self::readFrame($frame, $alpha[0] + 8, min(1, $alpha[2])), self::readFrame($frame, $picture[0] + 8, min(10, $picture[2])));
+			$past = $plane === null ? 0 : max(0, $alpha[2] - $plane);
+			if ($past > 0) {
+				array_push($runs, TRIFFChunkType::Alpha . pack('V', $plane), [$alpha[0] + 8, $plane], str_repeat("\0", $plane & 1));
+			} else {
+				$runs[] = [$alpha[0], $alpha[1]];
 			}
-			$alpha = $type === TRIFFChunkType::Alpha ? [substr($window, $at - $from + 8, min(1, $whole - 8)), min($size, $whole - 8)] : null;
-			$at += $whole;
 		}
-		if ($at < $length && trim($frame->slice($at, $length - $at)->read(), "\0") !== '') {
-			$count++;   // what is left is no chunk, and is not padding either
-			$bytes += $length - $at;
+		if ($picture !== null) {
+			$runs[] = [$picture[0], $picture[1]];
 		}
-		return [$count, $bytes, $planes, $past];
+		if ($at < $length) {
+			if (trim(self::readFrame($frame, $at, $length - $at), "\0") !== '') {
+				$count++;   // what is left is no chunk, and is not padding either
+				$bytes += $length - $at;
+			} else {
+				$runs[] = [$at, $length - $at];
+			}
+		}
+		return [$count, $bytes, $past > 0 ? 1 : 0, $past, $runs];
+	}
+
+	/**
+	 * Reads a run of an animation frame, held or left in its source.
+	 * @param string|TSourceRange $frame The frame chunk's payload, or where it lies in its source.
+	 * @param int $at Where in the frame the run begins.
+	 * @param int $length How long it is.
+	 * @return string The bytes, fewer where the frame ends before.
+	 */
+	private static function readFrame(TSourceRange|string $frame, int $at, int $length): string
+	{
+		return is_string($frame) ? substr($frame, $at, $length) : $frame->slice($at, $length)->read();
 	}
 
 	/**
@@ -884,7 +980,8 @@ class TWebP extends TImageFile
 				continue;
 			}
 			if (isset($seen[$type])) {
-				$copies[$index] = [$type === TRIFFChunkType::Exif ? 'Exif' : 'XMP', $chunk->getData(), fn (string $bytes) => $chunk->setData($bytes)];
+				// A copy that was read with the signature of a segment is written without it; no packet opens with one.
+				$copies[$index] = [$type === TRIFFChunkType::Exif ? 'Exif' : 'XMP', $chunk->getData(), static fn (string $bytes) => $chunk->setData(self::bareExif($bytes))];
 				if (count($copies) >= static::MaxFurtherCopies) {
 					break;
 				}

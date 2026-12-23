@@ -33,6 +33,9 @@ class TestScriptedStream implements StreamInterface
 	/** @var bool Whether the stream reports seekable. */
 	public bool $seekable = false;
 
+	/** @var bool Whether the stream says its time ran out, as a socket's metadata does. */
+	public bool $timedOut = false;
+
 	/** @var int The position tell() reports; reads and seeks advance it. */
 	public int $pos = 0;
 
@@ -138,6 +141,7 @@ class TestScriptedStream implements StreamInterface
 
 	public function getMetadata(?string $key = null): mixed
 	{
-		return $key === null ? [] : null;
+		$meta = ['timed_out' => $this->timedOut];
+		return $key === null ? $meta : ($meta[$key] ?? null);
 	}
 }

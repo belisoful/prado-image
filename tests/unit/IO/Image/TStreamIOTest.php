@@ -1,5 +1,17 @@
 <?php
 
+use Prado\IO\Image\Meta\TJFXX;
+use Prado\IO\Image\Meta\TJFIF;
+use Prado\IO\Image\ICC\TICCProfile;
+use Prado\IO\Image\BMFF\TBMFFBox;
+use Prado\IO\Image\TPhotoshop8BIM;
+use Prado\IO\Image\TJXL;
+use Prado\IO\Image\TBMFF;
+use Prado\IO\Image\TAVI;
+use Prado\IO\Image\TGIF;
+use Prado\IO\Image\TPNG;
+use Prado\IO\Image\TSourceReader;
+use Prado\IO\Stream\TStreamDecorator;
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
@@ -976,6 +988,288 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 		});
 	}
 
+	public function testReadBytesReadsOnPastAReadThatGivesNothing()
+	{
+		// It took a read of nothing for the end of the source, which every reader of a whole
+		// stream did not: the same file opened whole was refused read lazily.
+		$source = new TestScriptedStream(['ab', '', '', 'cd']);
+		$reader = new TSourceReader($source);
+		self::assertSame('', $reader->read(0));
+		self::assertSame('abcd', $reader->readBytes(4));
+		$source->eofWhenDrained = false;
+		$this->expectException(TIOException::class);
+		$this->expectExceptionMessage('gave nothing 16 times running');
+		$reader->readBytes(1);
+	}
+
+	public function testAStreamWhoseTimeRanOutIsNotReadAgain()
+	{
+		// A read of a socket waits for the whole of the timeout set on it before it gives
+		// nothing, and sixteen of them were waited for.
+		$source = new TestScriptedStream(['ab', '']);
+		$source->eofWhenDrained = false;
+		$source->timedOut = true;
+		try {
+			TPictureInfo::fromStream($source);
+			self::fail('a stream whose time ran out was read as one that had ended');
+		} catch (TIOException $e) {
+			self::assertSame('streamio_source_timed_out', $e->getErrorCode());
+		}
+		self::assertSame([], $source->reads);
+		// One that has ended has not run out of time, whatever it says of itself.
+		$source = new TestScriptedStream(['ab']);
+		$source->timedOut = true;
+		self::assertSame('ab', (new TSourceReader($source))->readBytes(2));
+	}
+
+	public function testASourceThatHasNothingToGiveForAMomentIsReadWhole()
+	{
+		// The framework's typed reads and its copy take a read of nothing for the end: an
+		// IPTC set was read short with nothing to say so, a GIF came out of a lazy read with
+		// its frames cut, and any other file was refused.
+		$files = [TTIFF::class => ContainerFixtures::tiff(['P0' => ['ifd', [[256, 4, pack('V', 1)], [270, 2, str_repeat('a', 99) . "\0"]], null]])];
+		foreach (['imagejpeg' => TJPEG::class, 'imagepng' => TPNG::class, 'imagegif' => TGIF::class] as $function => $class) {
+			ob_start();
+			$function(imagecreatetruecolor(12, 9));
+			$files[$class] = (string) ob_get_clean();
+		}
+		$files += [TAVI::class => ContainerFixtures::avi(), TBMFF::class => ContainerFixtures::heif(), TJXL::class => ContainerFixtures::jxl()];
+		$seen = $expected = [];
+		foreach ($files as $class => $bytes) {
+			$source = new TStallingStream(TStream::fromString($bytes));
+			$target = fopen('php://memory', 'w+b');
+			$class::fromStreamLazy($source)->streamTo($target);
+			rewind($target);
+			$seen[$class] = bin2hex((string) stream_get_contents($target));
+			$expected[$class] = bin2hex($class::fromString($bytes)->toBinary());
+		}
+		self::assertSame($expected, $seen);
+		$set = new TIPTC();
+		$set[TIPTCTags::CaptionAbstract] = str_repeat('caption ', 100);
+		$bytes = $set->toBinary();
+		$jfif = (new TJFIF())->toBinary();
+		$read = [];
+		foreach ([null, strlen($bytes)] as $length) {
+			$region = [new TStallingStream(TStream::fromString($bytes)), $length];
+			$read[] = TIPTC::parse($region)[TIPTCTags::CaptionAbstract];
+		}
+		$read[] = bin2hex(TJFIF::parse(new TStallingStream(TStream::fromString($jfif)))->toBinary());
+		self::assertSame([str_repeat('caption ', 100), str_repeat('caption ', 100), bin2hex($jfif)], $read);
+	}
+
+	public function testAStreamToTheSourceBehindAResourceMadeOfItIsRefused()
+	{
+		// TStream::asResource() hands out a resource that reads and writes the stream it was
+		// made of, which names no file: written to it, the file was laid over the source its
+		// picture data was still read from.
+		$bytes = $this->jpegBytes();
+		$stream = TStream::fromString($bytes);
+		$jpeg = TJPEG::fromStreamLazy($stream);
+		$jpeg->setEXIF($this->sampleExif());
+		$lazy = TJPEG::fromStreamLazy(TStream::fromResource(TStream::asResource($stream)));
+		$window = new TLimitStream($stream, strlen($bytes));
+		$held = TStream::asResource($stream);
+		self::assertSame([true, true, true, true, false], [
+			$this->refusesTarget($jpeg, TStream::asResource($stream)),
+			$this->refusesTarget($jpeg, new TFileNamingStream('', wrapper: 'user-space', wrapped: stream_get_meta_data($held)['wrapper_data'])),   // in a PSR-7 stream of another make
+			$this->refusesTarget($lazy, $stream),
+			$this->refusesTarget($jpeg, TStream::asResource($window)),
+			$this->refusesTarget($jpeg, TStream::asResource(TStream::fromString(''))),
+		]);
+		self::assertSame(bin2hex($bytes), bin2hex((string) $stream));
+	}
+
+	public function testAStreamThatCannotBeReadIsTheDocumentedException()
+	{
+		// Three reads were outside what turns the framework's exception into the one the
+		// methods document.
+		$readers = [
+			'JFIF' => TJFIF::parse(...),
+			'JFXX' => TJFXX::parse(...),
+			'Photoshop' => static fn (mixed $stream): mixed => TPhotoshop8BIM::iptcDecode($stream),
+			'picture information' => TPictureInfo::fromStream(...),
+			'print matching' => TPIM::fromStream(...),
+			'XMP' => TXMP::fromStream(...),
+			'profile' => TICCProfile::fromStream(...),
+			'boxes' => TBMFFBox::fromStream(...),
+		];
+		$seen = [];
+		foreach ($readers as $what => $read) {
+			$path = tempnam(sys_get_temp_dir(), 'img');
+			$handle = fopen($path, 'wb');
+			try {
+				$read($handle);
+				$seen[$what] = 'read';
+			} catch (TIOException $e) {
+				$seen[$what] = $e->getErrorCode();
+			} catch (\Exception $e) {
+				$seen[$what] = $e::class;
+			} finally {
+				fclose($handle);
+				unlink($path);
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($readers), 'imagefile_stream_failed'), $seen);
+	}
+
+	public function testTheFileALazyReadLeavesItsDataInIsToldByAnyNameItIsOpenedBy()
+	{
+		// A file was told only by a handle PHP calls a plain one: opened as a descriptor,
+		// behind a filter, or by a path that leads nowhere once the process has changed
+		// its directory, it was written over while its picture data was still read from it.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$source = fopen($path, 'r+b');
+			$work = getcwd();
+			chdir($dir);
+			$handles = [];
+			try {
+				$descriptor = null;
+				foreach ((array) @scandir('/dev/fd') as $number) {
+					if (is_numeric($number) && ($stat = @stat("/dev/fd/$number")) !== false && $stat['ino'] === fileinode($path)) {
+						$descriptor = $number;
+					}
+				}
+				$handles = array_filter([
+					'a descriptor' => $descriptor === null ? null : @fopen("php://fd/$descriptor", 'r+b'),
+					'a filter' => fopen('php://filter/write=string.toupper/resource=' . $path, 'r+b'),
+				]);
+				// A PSR-7 stream gives only the address of its own, whatever that leads through.
+				$streams = array_filter([
+					'a stream on a descriptor' => isset($handles['a descriptor']) ? new TFileNamingStream("php://fd/$descriptor", wrapper: 'PHP') : null,
+					'a stream through a filter' => new TFileNamingStream("php://filter/read=string.toupper/resource=$path", wrapper: 'PHP'),
+					'a stream through two' => new TFileNamingStream("php://filter/resource=php://filter/write=string.rot13/resource=file://$path", wrapper: 'PHP'),
+					'a stream through a compressor' => new TFileNamingStream("compress.zlib://$path", wrapper: 'ZLIB'),
+				]);
+				$jpeg = TJPEG::fromStreamLazy($source);
+				$jpeg->setEXIF($this->sampleExif());
+				$seen = [];
+				foreach ($handles + $streams as $what => $target) {
+					$seen[$what] = $this->refusesTarget($jpeg, $target);
+				}
+				// A source named by a relative path is the file it was when it was read.
+				$named = new TFileNamingStream('picture.jpg', $original);
+				$lazy = TJPEG::fromStreamLazy($named);
+				$cached = TJPEG::fromStreamLazy(new TCachingStream(new TFileNamingStream('picture.jpg', $original)));
+				chdir((string) $work);
+				$seen['the path of the source'] = $this->refusesTarget($lazy, $source);
+				$seen['the path of the source a cache fills from'] = $this->refusesTarget($cached, $source);
+				self::assertSame(array_fill_keys(array_keys($seen), true), $seen);
+				// A stream that names no file, or one that is not there, is on none.
+				$others = [];
+				foreach ([$dir . '/none.jpg' => 'plainfile', 'php://filter/resource=' . $dir . '/none.jpg' => 'PHP', 'php://filter/resource=http://localhost/picture.jpg' => 'PHP', 'php://fd/1000000' => 'PHP', 'php://stdin' => 'PHP', 'php://memory' => 'PHP'] as $uri => $wrapper) {
+					$others[$uri] = $this->refusesTarget($jpeg, new TFileNamingStream($uri, wrapper: $wrapper));
+				}
+				$others['no address'] = $this->refusesTarget($jpeg, new TFileNamingStream(null));
+				self::assertSame(array_fill_keys(array_keys($others), false), $others);
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+			} finally {
+				chdir((string) $work);
+				array_map(fclose(...), [$source, ...array_values($handles)]);
+			}
+		});
+	}
+
+	private function refusesTarget(TJPEG $jpeg, mixed $target): bool
+	{
+		try {
+			$jpeg->streamTo($target);
+			return false;
+		} catch (TInvalidDataValueException $e) {
+			return str_contains($e->getMessage(), 'is the source the file was read from lazily');
+		}
+	}
+
+	public function testADirectoryPointedElsewhereSinceItWasLastFollowedIsFollowedAnew()
+	{
+		// PHP remembers where each directory on the way to a file leads, and told to forget
+		// the file alone it still did: a release switched by moving a link was saved into
+		// the release before it.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			mkdir("$dir/old");
+			mkdir("$dir/new");
+			copy($path, "$dir/old/picture.jpg");
+			copy($path, "$dir/new/picture.jpg");
+			symlink("$dir/old", "$dir/current");
+			try {
+				self::assertSame(realpath("$dir/old/picture.jpg"), realpath("$dir/current/picture.jpg"));
+				exec('ln -sfn ' . escapeshellarg("$dir/new") . ' ' . escapeshellarg("$dir/current"), $output, $status);
+				if ($status !== 0) {
+					self::markTestSkipped('no ln to move the link with');
+				}
+				$jpeg = $this->editedJpeg($path);
+				$jpeg->save("$dir/current/picture.jpg");
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents("$dir/old/picture.jpg")));
+				self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents("$dir/new/picture.jpg")));
+			} finally {
+				@unlink("$dir/current");
+				foreach (['old', 'new'] as $name) {
+					array_map(unlink(...), glob("$dir/$name/{,.}[!.]*", GLOB_BRACE) ?: []);
+					rmdir("$dir/$name");
+				}
+			}
+		});
+	}
+
+	public function testAByteSourceIsAStringOrAStreamReadToItsEnd()
+	{
+		$drain = (new class () {
+			use \Prado\IO\Image\TStreamIOTrait;
+
+			public function drain(): \Closure
+			{
+				return static::sourceBytes(...);
+			}
+		})->drain();
+		$stream = fopen('php://temp', 'w+b');
+		fwrite($stream, 'source');
+		fseek($stream, 2);
+		self::assertSame(['source', 'urce', ''], [$drain('source'), $drain($stream), $drain($stream)]);
+	}
+
+	public function testAPathOutsideOpenBasedirIsTheDocumentedExceptionUnderAStrictHandler()
+	{
+		// Each question asked of a path open_basedir keeps from the process is answered
+		// with a warning as well, which an application's handler may make an exception of
+		// its own.  The setting cannot be taken back, so it is made in a process of its own.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$script = "$dir/save.php";
+			$autoload = dirname((string) (new \ReflectionClass(\Composer\Autoload\ClassLoader::class))->getFileName(), 2) . '/autoload.php';
+			file_put_contents($script, '<?php
+				require $argv[1];
+				set_error_handler(static function (int $level, string $message): bool {
+					if (error_reporting() & $level) {
+						throw new \ErrorException($message);
+					}
+					return false;
+				});
+				$file = ' . TJPEG::class . '::fromFile($argv[2]);
+				$roots = array_map(static fn (string $class): string => dirname((new ReflectionClass($class))->getFileName(), 2), [' . TJPEG::class . '::class, Composer\Autoload\ClassLoader::class]);
+				ini_set("open_basedir", implode(PATH_SEPARATOR, [dirname($argv[1], 2), ...$roots, dirname($argv[2])]));
+				foreach (array_slice($argv, 3) as $target) {
+					try {
+						$file->save($target);
+						echo "written\n";
+					} catch (Throwable $e) {
+						echo $e::class, "\n";
+					}
+				}
+			');
+			$outside = dirname($dir) . '/outside-' . basename($dir);
+			mkdir($outside);
+			symlink("$outside/target.jpg", "$dir/link.jpg");
+			try {
+				$command = array_map(escapeshellarg(...), [PHP_BINARY, $script, $autoload, $path, "$outside/new.jpg", "$dir/link.jpg", $path]);
+				exec(implode(' ', $command) . ' 2>/dev/null', $output);
+				self::assertSame([TIOException::class, TIOException::class, 'written'], $output);
+				self::assertSame([], array_values(array_diff((array) scandir($outside), ['.', '..'])));
+			} finally {
+				rmdir($outside);
+			}
+		});
+	}
+
 	public function testALazyFileIsNotStreamedOverADecoratorOfTheStreamItIsReadFrom()
 	{
 		// A stream in memory names no file, so a framework decorator over the stream a
@@ -1225,14 +1519,14 @@ class TCreationModeJpeg extends TJPEG
  */
 class TFileNamingStream extends TestPsr7Stream
 {
-	public function __construct(private string $path)
+	public function __construct(private ?string $path, string $data = '', private string $wrapper = 'plainfile', private mixed $wrapped = null)
 	{
-		parent::__construct();
+		parent::__construct($data);
 	}
 
 	public function getMetadata(?string $key = null): mixed
 	{
-		$meta = ['wrapper_type' => 'plainfile', 'uri' => $this->path];
+		$meta = ['wrapper_type' => $this->wrapper, 'uri' => $this->path, 'wrapper_data' => $this->wrapped];
 		return $key === null ? $meta : ($meta[$key] ?? null);
 	}
 }
@@ -1259,5 +1553,17 @@ class TNoRenameJpeg extends TJPEG
 		$written = fwrite($handle, $bytes);
 		unlink(stream_get_meta_data($handle)['uri']);
 		return $written;
+	}
+}
+
+/** A stream that gives nothing at every other read, and has not ended. */
+class TStallingStream extends TStreamDecorator
+{
+	private bool $_stalls = false;
+
+	public function read(int $length): string
+	{
+		$this->_stalls = !$this->_stalls;
+		return $this->_stalls ? '' : parent::read(min($length, 100));
 	}
 }

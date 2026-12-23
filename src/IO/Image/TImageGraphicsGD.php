@@ -45,12 +45,47 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 	public const ICCTransformClass = TICCTransform::class;
 
 	/**
-	 * @var int[] The image types PHP's size helper reads by the same header GD decodes
-	 *   from: GIF, JPEG, PNG, BMP, WBMP, WebP and AVIF, by the numbers of PHP's
-	 *   `IMAGETYPE_*` constants (the last two are spelled out because a build may lack
-	 *   the constant).  A size it reads for any other type is not one GD goes by.
+	 * @var array<string, string> The formats encoded bytes are handed to GD in, by name,
+	 *   with the pattern that tells the bytes of that format by their start, as PHP tells
+	 *   them for `imagecreatefromstring()`.  Bytes of any other format are given neither to
+	 *   GD nor to PHP's size helper, which knows a score of formats GD does not decode and
+	 *   inflates a compressed Flash file whole to size it: 71 KB of one were a fatal error
+	 *   at a limit of 128M.  AVIF is left out, though a build of GD may read it: its
+	 *   container states one size and the coded picture inside it another, GD decodes the
+	 *   second and answers with the first, and only the first can be read here -- 919 bytes
+	 *   that state 8 by 8 are decoded as 4,000 by 4,000.  A subclass that trusts its files
+	 *   names more here to have them decoded: `'AVIF' => '/^\0.{3}ftyp/s'`.
 	 */
-	public const SizedTypes = [1, 2, 3, 6, 15, 18, 19];
+	public const DecodedFormats = [
+		'JPEG' => '/^\xFF\xD8\xFF/',
+		'PNG' => '/^\x89PNG\r\n\x1A\n/',
+		'GIF' => '/^GIF/',
+		'WEBP' => '/^RIFF.{4}WEBP/s',
+		'BMP' => '/^BM/',
+		'GD2' => '/^gd2\0/',
+		'WBMP' => '/^\0(?!.{3}ftyp)/s',
+	];
+
+	/**
+	 * @var int[] The image types PHP's size helper reads by the same header GD decodes
+	 *   from: GIF, PNG, BMP, WebP and AVIF, by the numbers of PHP's `IMAGETYPE_*`
+	 *   constants (the last two are spelled out because a build may lack the constant).  A
+	 *   size it reads for any other type is not one GD goes by; JPEG is among those
+	 *   ({@see jpegSize()}).
+	 */
+	public const SizedTypes = [1, 3, 6, 18, 19];
+
+	/**
+	 * @var array<string, int> The bytes a pixel a picture is held in once decoded, for the
+	 *   formats GD holds in a palette.  Any other is counted in full color, at four.
+	 */
+	private const PaletteBytes = ['GIF' => 1, 'WBMP' => 1];
+
+	/**
+	 * @var array<string, int> The forms of a GD2 image that are compressed, a chunk at a
+	 *   time, by what they hold: the indexes of a palette, or full color.
+	 */
+	private const ChunkedForms = ['palette' => 2, 'color' => 4];
 
 	/**
 	 * Returns the library's {@see TImageGraphicsMode} name.
@@ -129,7 +164,8 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 
 	/**
 	 * Exports the uncompressed RGB pixels of an image, three bytes per pixel, row-major.
-	 * A palette image's indices are resolved to their colors.
+	 * A palette image's indices are resolved to their colors, and an index past the end of
+	 * the palette, which a file may hold and GD keeps as it was read, to black.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @return string The RGB24 pixel bytes.
 	 */
@@ -139,13 +175,22 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 		$width = imagesx($image);
 		$height = imagesy($image);
 		$data = '';
+		if (!imageistruecolor($image)) {
+			$colors = [];
+			for ($index = 0, $total = imagecolorstotal($image); $index < $total; $index++) {
+				$c = imagecolorsforindex($image, $index);
+				$colors[$index] = chr($c['red']) . chr($c['green']) . chr($c['blue']);
+			}
+			for ($y = 0; $y < $height; $y++) {
+				for ($x = 0; $x < $width; $x++) {
+					$data .= $colors[imagecolorat($image, $x, $y)] ?? "\0\0\0";
+				}
+			}
+			return $data;
+		}
 		for ($y = 0; $y < $height; $y++) {
 			for ($x = 0; $x < $width; $x++) {
 				$rgb = imagecolorat($image, $x, $y);
-				if (!imageistruecolor($image)) {
-					$c = imagecolorsforindex($image, $rgb);
-					$rgb = ($c['red'] << 16) | ($c['green'] << 8) | $c['blue'];
-				}
 				$data .= chr(($rgb >> 16) & 0xFF) . chr(($rgb >> 8) & 0xFF) . chr($rgb & 0xFF);
 			}
 		}
@@ -177,25 +222,166 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 	}
 
 	/**
-	 * Returns the size of the picture encoded image bytes state, in the formats GD decodes
-	 * from a string and by the header GD itself goes by.  PHP's own size helper answers
-	 * for {@see SizedTypes those it reads as GD does}; a WBMP past the 2,048 pixels a side
-	 * that helper stops at, and GD's own GD2 format, which it does not know, are read here
-	 * ({@see wbmpSize()}, {@see gd2Size()}).  GD allocates from those headers alone: a
-	 * WBMP of sixteen bytes that states 16,384 by 16,384 was given all of it.
+	 * Returns the size of the picture encoded image bytes state, in the
+	 * {@see DecodedFormats formats} GD is given to decode and by the header GD itself goes
+	 * by.  PHP's own size helper answers for {@see SizedTypes those it reads as GD does};
+	 * a JPEG ({@see jpegSize()}), whose segments it steps over otherwise than the decoder
+	 * does, a WBMP, whose size it reads only up to 2,048 pixels a side ({@see wbmpSize()}),
+	 * and GD's own GD2 format, which it does not know ({@see gd2Size()}), are read here.
+	 * GD allocates from those headers alone: a WBMP of sixteen bytes that states 16,384 by
+	 * 16,384 was given all of it.
 	 * @param string $bytes The encoded image bytes.
 	 * @return ?array The [width, height] in pixels, or null when the bytes state none GD
-	 *   would go by.
+	 *   would go by, or are of a format it is not given.
 	 */
 	public function getEncodedSize(string $bytes): ?array
 	{
-		$size = @getimagesizefromstring($bytes);
-		if ($size !== false) {
-			// A type GD does not decode is not sized as that type: GD may yet take the
-			// bytes for something else, and a size of nothing is no size.
-			return in_array($size[2], self::SizedTypes, true) && $size[0] > 0 && $size[1] > 0 ? [$size[0], $size[1]] : null;
+		return match (static::formatOf($bytes)) {
+			null => null,
+			'JPEG' => static::jpegSize($bytes),
+			'WBMP' => static::wbmpSize($bytes),
+			'GD2' => static::gd2Size($bytes),
+			default => static::helperSize($bytes),
+		};
+	}
+
+	/**
+	 * Returns what GD takes to decode a picture, as measured where GD is PHP's own and its
+	 * memory counts against the `memory_limit`; the system's GD takes the same of memory
+	 * the limit does not see.  A picture in full color is held at
+	 * {@see TImageFile::BudgetBytesPerDecodedPixel four bytes} a pixel, and that is what a
+	 * JPEG, a WebP, a BMP and a GD2 are counted at.  One of a palette is held at one and
+	 * counted at four as well, since its pixels are handed out at three.
+	 *
+	 * - A PNG is read whole before it is made a picture: with an alpha channel at eight
+	 *   bytes a pixel together, in full color with none at seven, whatever its depth and
+	 *   interlaced or not.
+	 * - A WBMP is read at four bytes a pixel into a picture of one: five.
+	 *
+	 * What a progressive JPEG or a WebP takes beside, up to eight bytes a pixel, is held by
+	 * the library that reads the format, outside PHP's limit in every build, and is not
+	 * counted.
+	 *
+	 * The bytes beside those are the buffers a compressed GD2 is read through
+	 * ({@see gd2ChunkBytes()}), 64 MB for one of 41 bytes that stated 1 by 1, and what is
+	 * lost to the rows, each of which is an allocation of its own and a pointer to it
+	 * ({@see allocated()}), so that a BMP of 58 bytes that stated 1 by 15,500,000 took 236
+	 * MB.  The encoded bytes are not among them: whoever holds those counts them.
+	 * @param string $bytes The encoded image bytes, of which the size was read.
+	 * @param int $width The width in pixels they state.
+	 * @param int $height The height in pixels they state.
+	 * @return int[] The [bytes a pixel, bytes beside them that are to be counted too].
+	 */
+	public function getDecodedCost(string $bytes, int $width, int $height): array
+	{
+		$format = static::formatOf($bytes);
+		$held = self::PaletteBytes[$format] ?? 4;
+		$through = $format === 'WBMP' ? 4 : 0;
+		$pointers = 1;
+		if ($format === 'PNG') {
+			// Gray and palette pictures are one byte a pixel; the color types with either bit
+			// of color or alpha, and no palette, are four.
+			$type = ord($bytes[25] ?? "\0");
+			$held = in_array($type, [2, 4, 6], true) ? 4 : 1;
+			$through = $type === 2 ? 3 : $held;
+			$pointers = 2;
 		}
-		return static::wbmpSize($bytes) ?? static::gd2Size($bytes);
+		$each = max(TImageFile::BudgetBytesPerDecodedPixel, $held + $through);
+		$taken = $height * (self::allocated($width * $held) + 8 * $pointers) + $width * $height * $through
+			+ ($format === 'GD2' ? static::gd2ChunkBytes($bytes) : 0);
+		return [$each, (int) min(PHP_INT_MAX >> 1, max(0, $taken - $each * $width * $height))];
+	}
+
+	/**
+	 * Returns the memory PHP takes to hold an allocation: at the most a quarter more than a
+	 * small one is long, and at the least eight bytes; and from three kilobytes on a run of
+	 * whole pages, as many to a chunk of 2 MiB as fit, which for a row of 4,100 bytes is
+	 * twice its length.
+	 * @param float|int $bytes The bytes asked for.
+	 * @return float|int The bytes taken.
+	 */
+	private static function allocated(float|int $bytes): float|int
+	{
+		if ($bytes <= 3072) {
+			return max(8, $bytes * 1.25);
+		}
+		$pages = ceil($bytes / 4096);
+		return $pages > 511 ? $pages * 4096 : (1 << 21) / floor(511 / $pages);
+	}
+
+	/**
+	 * Reads the size encoded image bytes state with PHP's own helper, for the formats whose
+	 * header that reads as GD does.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?array The [width, height] in pixels, or null when the helper knows none, or
+	 *   takes the bytes for a type that is none of the {@see SizedTypes}.
+	 */
+	protected static function helperSize(string $bytes): ?array
+	{
+		$size = @getimagesizefromstring($bytes);
+		// A size of nothing is no size.
+		return $size !== false && in_array($size[2], static::SizedTypes, true) && $size[0] > 0 && $size[1] > 0 ? [$size[0], $size[1]] : null;
+	}
+
+	/**
+	 * Tells which of the {@see DecodedFormats} encoded bytes are in, by how they start.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?string The name of the format, or null for bytes of none of them.
+	 */
+	protected static function formatOf(string $bytes): ?string
+	{
+		foreach (static::DecodedFormats as $format => $pattern) {
+			if (preg_match($pattern, $bytes) === 1) {
+				return $format;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Reads the size a JPEG states, by the walk its decoder makes to the first frame
+	 * header.  Every marker is found as the decoder finds one: whatever is not `FF` is
+	 * passed over, a run of `FF` is fill, and `FF 00` is no marker.  A restart marker and
+	 * `TEM` have no length, and every other marker before the frame states one of two
+	 * bytes or more, itself included.  PHP's size helper gives a restart marker a length: a
+	 * JPEG of 698 bytes whose restart marker stood before a segment read there as 8 by 8,
+	 * and was decoded as the 20,000 by 20,000 that its frame states.
+	 * @param string $bytes The encoded image bytes.
+	 * @return ?array The [width, height] in pixels, or null when the bytes are no JPEG or
+	 *   the decoder comes to no frame in them: to the scan, the end of the image, a second
+	 *   start of one or a marker it does not know first.
+	 */
+	public static function jpegSize(string $bytes): ?array
+	{
+		if (!str_starts_with($bytes, "\xFF\xD8")) {
+			return null;
+		}
+		$length = strlen($bytes);
+		$at = 2;
+		while (($at = strpos($bytes, "\xFF", $at)) !== false) {
+			$at += strspn($bytes, "\xFF", $at);
+			$marker = ord($bytes[$at] ?? "\0");
+			$at++;
+			if ($marker <= 0x01 || ($marker >= 0xD0 && $marker <= 0xD7)) {
+				if ($at >= $length) {
+					return null;
+				}
+				continue;
+			}
+			// Tables, application segments, comments, a restart interval, a number of lines.
+			$isSegment = in_array($marker, [0xC4, 0xCC, 0xDB, 0xDC, 0xDD, 0xFE], true) || ($marker >= 0xE0 && $marker <= 0xEF);
+			$isFrame = $marker >= 0xC0 && $marker <= 0xCF && $marker !== 0xC8 && !$isSegment;
+			if ((!$isSegment && !$isFrame) || $at + ($isFrame ? 7 : 2) > $length) {
+				return null;
+			}
+			if ($isFrame) {
+				// Past the length of the segment and the bits of a sample.
+				[, $height, $width] = unpack('n2', $bytes, $at + 3);
+				return $width > 0 && $height > 0 ? [$width, $height] : null;
+			}
+			$at = min($length, $at + max(2, unpack('n', $bytes, $at)[1]));
+		}
+		return null;
 	}
 
 	/**
@@ -203,14 +389,11 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 	 * the bytes of a fixed header up to the first without its high bit, then the width and
 	 * the height as multi-byte integers of seven bits a byte.
 	 * @param string $bytes The encoded image bytes.
-	 * @return ?array The [width, height] in pixels, or null when the bytes are no WBMP.
+	 * @return ?array The [width, height] in pixels, or null when the bytes state none.
 	 */
 	protected static function wbmpSize(string $bytes): ?array
 	{
-		if (($bytes[0] ?? '') !== "\0") {
-			return null;
-		}
-		$at = 1;
+		$at = 1;   // past the type, the zero byte the format is told by
 		$length = strlen($bytes);
 		while ($at < $length && (ord($bytes[$at]) & 0x80) !== 0) {
 			$at++;
@@ -237,27 +420,83 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 
 	/**
 	 * Reads the size GD's own GD2 format states: the signature, a version, then the width
-	 * and the height as sixteen-bit numbers, most significant byte first.
+	 * and the height as sixteen-bit numbers, most significant byte first.  A compressed one
+	 * goes on with how many chunks the picture is cut into and the length of each, and GD
+	 * allocates from those as well before it reads a chunk, so one of more chunks than the
+	 * size makes, or of a chunk longer than the bytes there are, states no size.  What it
+	 * allocates for the chunks is told by {@see gd2ChunkBytes()}.
 	 * @param string $bytes The encoded image bytes.
-	 * @return ?array The [width, height] in pixels, or null when the bytes are no GD2 image.
+	 * @return ?array The [width, height] in pixels, or null when the bytes state none.
 	 */
 	protected static function gd2Size(string $bytes): ?array
 	{
-		if (strlen($bytes) < 10 || !str_starts_with($bytes, "gd2\0")) {
+		if (strlen($bytes) < 18) {
 			return null;
 		}
-		$size = array_values(unpack('n2', substr($bytes, 6, 4)));
-		return $size[0] > 0 && $size[1] > 0 ? $size : null;
+		[$width, $height, $side, $form, $across, $down] = array_values(unpack('n6', $bytes, 6));
+		if ($width < 1 || $height < 1) {
+			return null;
+		}
+		if (in_array($form, self::ChunkedForms, true)) {
+			$chunks = $across * $down;
+			if ($side < 1 || $across > intdiv($width, $side) + 1 || $down > intdiv($height, $side) + 1 || !self::holdsChunks($bytes, $chunks)) {
+				return null;
+			}
+		}
+		return [$width, $height];
 	}
 
 	/**
-	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.
+	 * Returns the bytes GD allocates to read the chunks of a GD2 image: a square of the
+	 * side its header states, at four bytes a pixel or, of a palette, one, and the longest
+	 * chunk as it is stored.
+	 * @param string $bytes The encoded image bytes, of which a size was read.
+	 * @return int The bytes; none for an image that is not compressed.
+	 */
+	protected static function gd2ChunkBytes(string $bytes): int
+	{
+		[$side, $form, $across, $down] = array_values(unpack('n4', $bytes, 10));
+		if (!in_array($form, self::ChunkedForms, true)) {
+			return 0;
+		}
+		$longest = 0;
+		for ($chunk = 0, $chunks = $across * $down; $chunk < $chunks; $chunk++) {
+			$longest = max($longest, unpack('N', $bytes, 22 + 8 * $chunk)[1]);
+		}
+		return $side * $side * ($form === self::ChunkedForms['color'] ? 4 : 1) + $longest;
+	}
+
+	/**
+	 * Tells whether a compressed GD2 image holds the list of its chunks, eight bytes each
+	 * after the header, and states no chunk longer than the image is.
 	 * @param string $bytes The encoded image bytes.
-	 * @return false|\GdImage The decoded image, or false when undecodable.
+	 * @param int $chunks How many chunks the header states.
+	 * @return bool Whether it does.
+	 */
+	private static function holdsChunks(string $bytes, int $chunks): bool
+	{
+		$length = strlen($bytes);
+		if (18 + 8 * $chunks > $length) {
+			return false;
+		}
+		for ($chunk = 0; $chunk < $chunks; $chunk++) {
+			if (unpack('N', $bytes, 22 + 8 * $chunk)[1] > $length) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  Bytes that are none of
+	 * the {@see DecodedFormats} are not given to GD.
+	 * @param string $bytes The encoded image bytes.
+	 * @return false|\GdImage The decoded image, or false when undecodable or of a format
+	 *   that is not decoded.
 	 */
 	public function decode(string $bytes): false|\GdImage
 	{
-		return @imagecreatefromstring($bytes);
+		return static::formatOf($bytes) === null ? false : @imagecreatefromstring($bytes);
 	}
 
 	/**
@@ -266,7 +505,9 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 	 * GD's inverted 0-9 zlib compression level rather than discarded.  A quality outside
 	 * {@see MinQuality} to {@see MaxQuality} is taken as the nearer of the two: GD refuses
 	 * one with an error of PHP's own.  GD writes WebP from full color alone, so a palette
-	 * image is written from a {@see trueColor() copy in full color}.
+	 * image is written from a {@see trueColor() copy in full color}; so is a PNG of a
+	 * palette image that names a color past the end of its palette, which GD writes as
+	 * another color, or gives up on part of the way through and says it has written.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param string $format A `Format*` constant. Default {@see FormatJpeg}.
 	 * @param int $quality The quality of a lossy encoding. Default 75.
@@ -285,7 +526,7 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 		if (!$this->supports($capability)) {
 			return false;
 		}
-		if ($format === self::FormatWebP && !imageistruecolor($image)) {
+		if (!imageistruecolor($image) && ($format === self::FormatWebP || ($format === self::FormatPng && !$this->namesItsColors($image)))) {
 			$image = $this->trueColor($image);
 		}
 		ob_start();
@@ -296,6 +537,26 @@ class TImageGraphicsGD implements IImageGraphicsLibrary
 		};
 		$bytes = (string) ob_get_clean();
 		return $written ? $bytes : false;
+	}
+
+	/**
+	 * Tells whether every pixel of a palette image names a color its palette holds.
+	 * @param \GdImage $image The palette image.
+	 * @return bool Whether they do.
+	 */
+	private function namesItsColors(\GdImage $image): bool
+	{
+		$colors = imagecolorstotal($image);
+		$width = imagesx($image);
+		$height = $colors > 255 ? 0 : imagesy($image);   // a full palette holds whatever an index can name
+		for ($y = 0; $y < $height; $y++) {
+			for ($x = 0; $x < $width; $x++) {
+				if (imagecolorat($image, $x, $y) >= $colors) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	/**

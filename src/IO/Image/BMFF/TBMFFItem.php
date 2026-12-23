@@ -356,6 +356,16 @@ class TBMFFItem extends TComponent
 	}
 
 	/**
+	 * Sets how many bytes the item's one extent holds where its table does not say, stating
+	 * a length of none: what it lies in goes on from there ({@see TBMFF}).
+	 * @param int $value The length.
+	 */
+	public function setLength(int $value): void
+	{
+		$this->_length = $value;
+	}
+
+	/**
 	 * Indicates whether a base offset, an extent offset and a length name a place a file
 	 * could hold: none negative — which is how an eight-byte field with its top bit set
 	 * reads — and none past {@see MaxAddress}, so that adding them, or moving the result,
@@ -384,12 +394,14 @@ class TBMFFItem extends TComponent
 	 * Indicates whether the item's bytes can be replaced by patching `iloc` in place: it
 	 * must have its extents recorded -- one, or each of several -- located by absolute file
 	 * offsets, in fields wide enough to be worth writing into.
+	 * @param bool $isMoved Whether the item is to be stored in the file from then on
+	 *   ({@see moveIntoFile()}), wherever it is stored now.
 	 * @return bool Whether the item is writable in place.
 	 */
-	public function getIsWritable(): bool
+	public function getIsWritable(bool $isMoved = false): bool
 	{
 		return $this->hasExtents()
-			&& $this->_constructionMethod === self::FileConstruction
+			&& ($isMoved || $this->_constructionMethod === self::FileConstruction)
 			&& $this->_offsetField >= 0
 			&& $this->_offsetWidth > 0
 			&& $this->_lengthWidth > 0;
@@ -466,6 +478,35 @@ class TBMFFItem extends TComponent
 				$iloc[$field + $i] = $packed[$i];
 			}
 		}
+	}
+
+	/**
+	 * Reads the number of the data reference an item stored by its place in the file has:
+	 * the two bytes ahead of its base offset, which say by which entry of the data
+	 * references the file it lies in is found.
+	 * @param string $iloc The `iloc` payload.
+	 * @return int The number; 0 for this file, and for an item that is stored another way or
+	 *   has no location.
+	 */
+	public function readDataReference(string $iloc): int
+	{
+		$at = $this->_baseField - 2;
+		$isPlaced = $this->_constructionMethod === self::FileConstruction && $at > 0;
+		return $isPlaced ? (int) unpack('n', str_pad(substr($iloc, $at, 2), 2, "\0"))[1] : 0;
+	}
+
+	/**
+	 * Writes that an item stored in the item data box is stored in the file, changing the
+	 * byte that says so where it lies: the low four bits of the two bytes ahead of the
+	 * data reference index and the base offset, which only a table that can say either
+	 * holds.  Where in the file it is stored is for {@see writeExtentsInto()} to write.
+	 * @param string &$iloc The `iloc` payload, patched in place.
+	 */
+	public function moveIntoFile(string &$iloc): void
+	{
+		$at = $this->_baseField - 3;
+		$iloc[$at] = chr(ord($iloc[$at]) & 0xF0);
+		$this->_constructionMethod = self::FileConstruction;
 	}
 
 	/**

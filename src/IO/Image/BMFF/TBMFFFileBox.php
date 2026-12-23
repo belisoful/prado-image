@@ -42,6 +42,7 @@ class TBMFFFileBox extends TBMFFBox
 		'moov', 'trak', 'edts', 'mdia', 'minf', 'dinf', 'stbl', 'udta',
 		'mvex', 'moof', 'traf', 'mfra', 'meta', 'iprp', 'ipco', 'grpl',
 		'sinf', 'schi', 'ipro', 'paen', 'strk', 'ilst', 'iref',
+		'trgr', 'tapt', 'gmhd', 'clip', 'matt', 'rmra', 'rmda',
 	];
 
 	/** The container types that are FullBoxes, and the bytes of version and flags they carry. */

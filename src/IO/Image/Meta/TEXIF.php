@@ -23,7 +23,9 @@ use Prado\IO\Image\TSourceRange;
 use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFDocument;
 use Prado\IO\Image\TIFF\TTIFFIfd;
+use Prado\IO\Image\TIFF\TTIFFRaster;
 use Prado\IO\Image\TIFF\TTIFFTag;
+use Prado\IO\Image\TSourceReader;
 use Prado\IO\Stream\TFreeSpaceStream;
 use Prado\IO\Stream\TReservedSpaceMode;
 use Prado\IO\Stream\TReservedSpaceStream;
@@ -309,12 +311,13 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * position to the end and auto-detecting the form: a segment payload when an
 	 * `Exif`/`Meta` signature leads, a bare TIFF structure otherwise.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
-	 * @throws TIOException When the bytes are neither form, or the stream fails.
+	 * @throws TIOException When the bytes are neither form, or the stream fails or holds
+	 *   more than the {@see \Prado\IO\Image\TImageFile::getMaxFileSize() file ceiling}.
 	 * @return static The parsed EXIF.
 	 */
 	public static function fromStream(mixed $stream): static
 	{
-		$bytes = static::guardStream(static fn (): string => static::sourceBytes($stream));
+		$bytes = static::boundedBytes($stream);
 		if (static::isExifSegment($bytes)) {
 			$exif = static::fromSegment($bytes);
 			if ($exif !== false) {
@@ -368,7 +371,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			$ifd1 = $exif->_tiff->getIfd(1);
 			$offset = $ifd1?->getTagValue(self::ThumbnailOffsetTag);
 			$length = $ifd1?->getTagValue(self::ThumbnailLengthTag);
-			$binary = new \Prado\IO\Stream\TBinaryStream($stream);
+			$binary = new TSourceReader($stream);
 			if (is_int($offset) && is_int($length) && $offset >= 0 && $length > 0 && $offset + $length <= TImageFile::sourceEnd($binary) - $base) {
 				TImageFile::assertHeldSize($length);
 				try {
@@ -2257,6 +2260,18 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
+	 * Copies the TIFF structure with the block ({@see TTIFFDocument::__clone()}), so that a
+	 * change to either leaves the other as it was.  A copy made while a change is in progress
+	 * is not kept by it, as a new block is not ({@see TTIFFDocument::noteMade()}).
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_tiff = clone $this->_tiff;
+		$this->_tiff::noteMade($this);
+	}
+
+	/**
 	 * Keeps the block as it is for a change in progress to put back
 	 * ({@see TTIFFDocument::keepChanges()}), and its document with it.
 	 */
@@ -2607,10 +2622,41 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 		}
 		$form = static::fieldForm($space, $id);
 		$count = $tag->getCount();
+		if ($form !== null && $count === 0 && $form[0] === self::TypeForms[$tag->getType()] && $this->saysHowBlocksAreRead($space, $directory, $id)) {
+			return 0;   // what a scrub leaves of one that names no number, which holds nothing
+		}
 		if ($form === null || (($form[0] & (self::TypeForms[$tag->getType()] ?? 0)) === 0) || $count < $form[1] || $count > $form[2]) {
 			return TPrivacyCategory::UnknownBlock;
 		}
 		return $form[3] === null || $this->keepsRule($form[3], $directory, $tag) ? 0 : TPrivacyCategory::UnknownBlock;
+	}
+
+	/**
+	 * Tells whether a field is one the strips or tiles of its directory are read by
+	 * ({@see TTIFFRaster::MeasuringTags}), in a TIFF file and beside such data.  Absent, it
+	 * stands for its default; so one that is there and names no number is not removed but
+	 * emptied ({@see keptValues()}).  Removed, a BitsPerSample of no use to anyone became
+	 * one bit a sample, by which the next scrub cut the strip to an eighth.
+	 * @param string $space The run of tag ids the directory holds.
+	 * @param TTIFFIfd $directory The directory.
+	 * @param int $id The tag id.
+	 * @return bool Whether it is.
+	 */
+	protected function saysHowBlocksAreRead(string $space, TTIFFIfd $directory, int $id): bool
+	{
+		return $space === self::MainSpace && in_array($id, TTIFFRaster::MeasuringTags, true) && $this->holdsImageData($directory);
+	}
+
+	/**
+	 * Tells whether a directory of a TIFF file holds strips or tiles.
+	 * @param TTIFFIfd $directory The directory.
+	 * @return bool Whether it does; never in an Exif block, whose fields describe the
+	 *   picture of the file it lies in.
+	 */
+	protected function holdsImageData(TTIFFIfd $directory): bool
+	{
+		return $this->describesTiffFile()
+			&& (($directory->getTag(273)?->getExternalData() ?? []) !== [] || ($directory->getTag(324)?->getExternalData() ?? []) !== []);
 	}
 
 	/**
@@ -2641,7 +2687,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * Returns what a field kept for the picture keeps where it is held in a form its
 	 * definition does not take, and the picture is still decoded by it: the type and the
 	 * values it is written with, the rest being of no known purpose and what a scrub
-	 * removes of it.  Three forms are corrected rather than removed:
+	 * removes of it.  Four forms are corrected rather than removed:
 	 *
 	 * - Whole numbers stored in bytes, where the definition takes whole numbers and not
 	 *   bytes: the same numbers as SHORT (SSHORT for signed bytes).  Other readers take a
@@ -2651,6 +2697,9 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 * - JPEG tables of a JPEG-coded picture that hold more than tables: the tables alone
 	 *   ({@see jpegTables()}).  Removed for an Adobe segment or a zero byte beside them,
 	 *   no strip of the picture decoded.
+	 * - A field the image data beside it is read by, in a type it does not take
+	 *   ({@see saysHowBlocksAreRead()}): the numbers it names as SHORT, or no value where
+	 *   it names none.  The field stays to say that its default is not meant.
 	 * @param string $space The run of tag ids the directory holds.
 	 * @param TTIFFIfd $directory The directory holding the field.
 	 * @param TTIFFTag $tag The field, held in a form its definition does not take.
@@ -2659,6 +2708,11 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	 */
 	protected function keptValues(string $space, TTIFFIfd $directory, TTIFFTag $tag): ?array
 	{
+		$form = array_replace([0, 0, 0, null], (array) static::fieldForm($space, $tag->getId()));
+		if ($this->saysHowBlocksAreRead($space, $directory, $tag->getId()) && ($form[0] & (self::TypeForms[$tag->getType()] ?? 0)) === 0) {
+			$numbers = $tag->namesNumbers() ? array_slice($tag->getIntegers(), 0, $form[2]) : [];
+			return [$tag->getType() === TTIFFDataType::SByte ? TTIFFDataType::SShort : TTIFFDataType::UShort, $numbers];
+		}
 		if (($space === self::MainSpace && isset(self::PointerSpaces[$tag->getId()])) || !$tag->canBeRead()) {
 			// A pointer that leads to no directory keeps nothing, and neither does a value
 			// a lazy read left in its source that is too long to read: what it keeps is
@@ -2666,7 +2720,6 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			return null;
 		}
 		// A field with no form takes no type, and keeps nothing.
-		$form = array_replace([0, 0, 0, null], (array) static::fieldForm($space, $tag->getId()));
 		$type = $tag->getType();
 		$values = $tag->getValues();
 		if (static::isWholeInBytes($form[0], $tag)) {
@@ -2677,7 +2730,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 			return null;
 		}
 		if ($form[3] === 'tables') {
-			$tables = static::jpegTables($tag->getBytes());
+			$tables = static::jpegTables($tag->getBytes(), $this->holdsImageData($directory));
 			return $tables !== null && in_array(static::wholeNumber($directory, self::CompressionTag, 1), static::JpegCompressions, true)
 				? [$type, $tables]
 				: null;
@@ -2707,37 +2760,37 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 
 	/**
 	 * Gives the JPEG tables a field holds, and nothing else: the start of an image, the
-	 * quantization and Huffman tables and the restart interval, Adobe's segment and a bare
-	 * JFIF header, which a decoder may take the colors of the picture from as it does in a
-	 * strip ({@see isPictureSegment()}), and the end of an image.  Other application
-	 * segments and comments, the fill before a marker and whatever follows the tables are
-	 * no part of them.  Given what it gives, it gives the same: a field that holds tables
-	 * alone is kept as it is.
+	 * quantization and Huffman tables, the conditioning of an arithmetic coder and the
+	 * restart interval, Adobe's segment and a bare JFIF header, which a decoder may take
+	 * the colors of the picture from as it does in a strip ({@see isPictureSegment()}), and
+	 * the end of an image.  Each segment is as long as its definition makes it, by the rules
+	 * a JPEG file is held to ({@see TJPEG::pictureLength()}); a table segment that holds
+	 * nothing like a table is left out, and so is a restart interval of one byte.  Every
+	 * table is kept, used or not: what uses it is in the strips.  A segment that ends inside
+	 * a table is kept whole where there is image data it may be read for, and is reported
+	 * with that data ({@see TTIFFRaster::hasTablesCutShort()}); anywhere else it is left out.
+	 * Any other segment but the frame and the scan that end the tables, the fill before a
+	 * marker and whatever follows the tables are no part of them.  Given what it gives, it
+	 * gives the same: a field that holds tables alone is kept as it is.
 	 * @param string $bytes The bytes of the field.
+	 * @param bool $read Whether there is image data that may be decoded with them.
 	 * @return ?string The tables, or null for bytes that do not begin a JPEG stream.
 	 */
-	protected static function jpegTables(string $bytes): ?string
+	protected static function jpegTables(string $bytes, bool $read): ?string
 	{
 		if (!str_starts_with($bytes, "\xFF\xD8")) {
 			return null;
 		}
 		$tables = "\xFF\xD8";
-		$length = strlen($bytes);
-		$size = 0;
-		for ($at = 2; $at + 4 <= $length && $bytes[$at] === "\xFF"; $at += 2 + $size) {
-			$marker = ord($bytes[$at + 1]);
-			if ($marker === 0xFF) {
-				$size = -1;   // fill: the next byte is the marker
-				continue;
-			}
-			$size = unpack('n', $bytes, $at + 2)[1];
-			if ($marker === 0xD9 || $size < 2 || $at + 2 + $size > $length) {
-				break;
-			}
-			if ($marker === 0xDB || $marker === 0xC4 || $marker === 0xDD || static::isPictureSegment($marker, substr($bytes, $at + 4, $size - 2))) {
-				$tables .= substr($bytes, $at, 2 + $size);
-			} elseif (($marker & 0xF0) !== 0xE0 && $marker !== 0xFE) {
-				break;   // a segment that ends the tables: a frame, a scan
+		foreach (static::ImageClass::JpegClass::tableSegments($bytes) as [$marker, $payload]) {
+			$kept = match (true) {
+				in_array($marker, [0xDB, 0xC4, 0xCC], true) => static::ImageClass::JpegClass::pictureLength($marker, $payload) ?? ($read ? strlen($payload) : 0),
+				$marker === 0xDD, $marker === 0xEE && static::isPictureSegment($marker, $payload) => static::ImageClass::JpegClass::pictureLength($marker, $payload) ?? 0,
+				static::isPictureSegment($marker, $payload) => strlen($payload),
+				default => 0,
+			};
+			if ($kept > 0) {
+				$tables .= "\xFF" . chr($marker) . pack('n', $kept + 2) . substr($payload, 0, $kept);
 			}
 		}
 		return $tables . "\xFF\xD9";
@@ -2859,7 +2912,7 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 					&& str_ends_with($bytes, "\0") && substr_count($bytes, "\0") === static::wholeNumber($directory, 334, 4);
 			default:   // 'tables': tables and nothing else, between the two markers
 				return in_array(static::wholeNumber($directory, self::CompressionTag, 1), static::JpegCompressions, true)
-					&& static::jpegTables($bytes) === $bytes;
+					&& static::jpegTables($bytes, $this->holdsImageData($directory)) === $bytes;
 		}
 	}
 
@@ -3186,6 +3239,93 @@ class TEXIF extends TComponent implements IPrivacyScrubbable, IConformable
 	{
 		$ifd0 = $this->getIfd0();
 		return $this->_isTiffFile ?? ($this->_signature === '' && ($ifd0->hasTag(273) || $ifd0->hasTag(324)));
+	}
+
+	/**
+	 * Returns this metadata as a file of another format holds it: a block inside that file.
+	 * That is this object, but for the directory of a TIFF file ({@see describesTiffFile()}),
+	 * of which a copy is made and this one left as it is.  The copy is a block and says so,
+	 * so that a scrub reaches the XMP, IPTC and Photoshop fields it holds, which in a TIFF
+	 * file are the file's to read.
+	 *
+	 * What goes with it is every field of the first directory that is not about how the
+	 * TIFF stores its picture, with the directories they name; the carriers and the color
+	 * profile, as fields a block may hold; and the thumbnail: the second directory, where
+	 * it marks itself a reduced-resolution image and is one a block can hold
+	 * ({@see keepThumbnail()}).  What stays behind is the picture: the fields of
+	 * {@see TTIFF::ImageTags}, with the strips, tiles and sub-images they name; every
+	 * other directory, being a page of its own; and the bytes no field owns.
+	 *
+	 * A thumbnail that was {@see setThumbnail() set} goes whatever the second directory is.
+	 * So does the JPEG stream of a second page where this was read as an Exif block and only
+	 * its strips tell that it describes a TIFF file, as {@see fromTiffString()} and
+	 * {@see scanStream()} read one unless they are told: in a block the second directory is
+	 * the thumbnail, marked or not, and its stream was read as that.
+	 * @return static This block, or the copy.
+	 */
+	public function toBlock(): static
+	{
+		if (!$this->describesTiffFile()) {
+			return $this;
+		}
+		$block = clone $this;
+		$block->setIsTiffFile(false);
+		$kept = $block->keepThumbnail() ? 2 : 1;
+		$block->_tiff->removeIfds(range($kept, max($kept, count($block->_tiff->getIfds()))));   // a thumbnail set in it is given a directory by the write
+		$ifd0 = $block->getIfd0();
+		foreach (array_diff(static::ImageClass::TiffClass::ImageTags, self::CarrierTags, self::ProfileTags) as $id) {
+			$ifd0->removeTag($id);
+		}
+		$block->_tiff->settleHeld();
+		$block->_tiff->dropUnowned();
+		return $block;
+	}
+
+	/**
+	 * Makes the second directory of a copy of a TIFF file's metadata the thumbnail of the
+	 * block the copy becomes, where it marks itself a reduced-resolution image and is in
+	 * one of the two forms Exif gives a thumbnail: a JPEG stream it names by offset and
+	 * length, or uncompressed strips, of no more bytes than a JPEG segment holds.  The
+	 * stream is then held as {@see getThumbnail()} of a block holds it, and the fields that
+	 * store the page any other way go, with its sub-images and its carriers, which a block
+	 * reads in its first directory alone.
+	 * @return bool Whether it is one.
+	 */
+	private function keepThumbnail(): bool
+	{
+		$ifd1 = $this->_tiff->getIfd(1);
+		if ($ifd1 === null || !static::isReduced($ifd1)) {
+			return false;
+		}
+		$most = static::ImageClass::JpegClass::MaxSegmentPayload;
+		$stream = $this->_thumbnail ?? $ifd1->getTag(self::ThumbnailOffsetTag)?->getExternalData()[0] ?? null;
+		$gone = [TTIFFDocument::SubIfdsTag, ...self::CarrierTags];
+		if ($stream !== null) {
+			if (self::blockLength($stream) > $most) {
+				return false;
+			}
+			$this->_thumbnail = is_string($stream) ? $stream : $stream->read();
+			array_push($gone, self::ThumbnailOffsetTag, self::ThumbnailLengthTag, ...self::BlockTags, ...array_keys(TTIFFDocument::TableOffsets));
+		} else {
+			$strips = $ifd1->getTag(self::BlockTags[0])?->getExternalData() ?? [];
+			if ($strips === [] || ($ifd1->getTagValue(self::CompressionTag) ?? 1) !== 1 || array_sum(array_map(self::blockLength(...), $strips)) > $most) {
+				return false;
+			}
+		}
+		foreach ($gone as $id) {
+			$ifd1->removeTag($id);
+		}
+		return true;
+	}
+
+	/**
+	 * Returns the length of a block of data a field names, held or left in its source.
+	 * @param string|TSourceRange $block The block.
+	 * @return int The bytes.
+	 */
+	private static function blockLength(TSourceRange|string $block): int
+	{
+		return is_string($block) ? strlen($block) : $block->getLength();
 	}
 
 	/**

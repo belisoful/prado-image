@@ -12,6 +12,7 @@ namespace Prado\IO\Image;
 
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\TResourceType;
 use Prado\IO\TStream;
 
@@ -44,6 +45,7 @@ class TPhotoshop8BIM
 	 * @param resource|string &$data The data to inspect (string or stream resource).
 	 * @throws TInvalidDataTypeException When the data is neither a string nor a stream.
 	 * @throws TInvalidDataValueException When it is a stream that does not seek.
+	 * @throws TIOException When the stream cannot be read.
 	 * @return bool Whether the data is a Photoshop resource block.
 	 */
 	public static function isPhotoshop(mixed &$data): bool
@@ -75,17 +77,20 @@ class TPhotoshop8BIM
 	 * taken for no header.
 	 * @param TStream $stream The stream.
 	 * @param int $length The bytes wanted.
+	 * @throws TIOException When the stream cannot be read, or goes on giving nothing without
+	 *   ending.
 	 * @return string The bytes read: fewer only where the stream ended.
 	 */
 	private static function readFully(TStream $stream, int $length): string
 	{
 		$bytes = '';
-		while (strlen($bytes) < $length && !$stream->eof()) {
-			$part = $stream->read($length - strlen($bytes));
-			if ($part === '') {
-				break;
+		try {
+			while (strlen($bytes) < $length && ($part = TSourceReader::readSome($stream, $length - strlen($bytes))) !== '') {
+				$bytes .= $part;
 			}
-			$bytes .= $part;
+		} catch (\RuntimeException $e) {
+			// What the framework's stream throws for one that cannot be read.
+			throw new TIOException('imagefile_stream_failed', $e->getMessage(), $e);
 		}
 		return $bytes;
 	}
@@ -165,6 +170,7 @@ class TPhotoshop8BIM
 	 * the reading stopped.
 	 * @param resource|string &$stream The Photoshop resource data (string or stream).
 	 * @throws TInvalidDataTypeException When the data is neither a string nor a stream.
+	 * @throws TIOException When the stream cannot be read.
 	 * @return null|false|int The IPTC payload length, null when not a Photoshop block, or false on a malformed block.
 	 */
 	public static function iptcDecode(mixed &$stream): false|null|int

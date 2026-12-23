@@ -526,6 +526,26 @@ class TGIFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(2, $this->readBothWays($this->craftedHeader() . $files['in sub-blocks, then raw'] . $this->craftedImage() . "\x3B")['whole'][1]);
 	}
 
+	public function testALazyReadCountsNoSubBlocksInARawPacket()
+	{
+		// The walk through a raw packet goes by its text, a line feed taking the ten after it:
+		// counted as the sub-blocks they are not, a long packet of short lines was refused
+		// lazily and read whole.  In sub-blocks, it is counted as any other chain is.
+		TImageFile::setMaxParts(16);
+		$packet = str_repeat("\n234567890-", 3000);
+		$bytes = $this->craftedHeader() . $this->rawPacket($packet) . $this->craftedImage() . "\x3B";
+		$read = $this->readBothWays($bytes);
+		self::assertSame($packet, $read['whole'][3]);
+		self::assertSame($read['whole'], $read['lazily, from memory']);
+		self::assertSame($read['whole'], $read['lazily, from a file']);
+		$chain = implode('', array_map(static fn (string $piece): string => chr(strlen($piece)) . $piece, str_split($packet, 10)));
+		foreach (["\x21\xFF\x0BXMP DataXMP", "\x21\xFE", "\x21\xFF\x0BXMP DataXMQ"] as $opening) {
+			$read = $this->readBothWays($this->craftedHeader() . $opening . $chain . "\x00" . $this->craftedImage() . "\x3B");
+			self::assertStringStartsWith('The data holds more than the ', (string) $read['whole'][1]);
+			self::assertSame($read['whole'], $read['lazily, from memory']);
+		}
+	}
+
 	//
 	// ─── The picture of a file opened lazily ────────────────────────────────
 	//

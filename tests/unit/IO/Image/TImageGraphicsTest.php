@@ -22,6 +22,7 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		TImageGraphics::setDefaultMode(null);
 		TImageGraphics::setMaxPixels(null);
 		TImageGraphics::setMaxDecodedPixels(null);
+		TImageFile::setMemoryBudget(null);
 	}
 
 	public function testPixelCeiling()
@@ -877,6 +878,258 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		self::assertNull($library->getEncodedSize('gd1 and some more'));
 	}
 
+	public function testGdIsGivenOnlyTheFormatsItIsNamedFor()
+	{
+		// PHP's size helper knows formats GD does not decode, and to size a compressed Flash
+		// file it inflates all of it: 71 KB of one were a fatal error at a limit of 128M,
+		// before any ceiling was asked.  Bytes are told by their start, and those of a
+		// format that is not named are handed to neither.
+		$library = new TImageGraphicsGD();
+		$others = [
+			'Photoshop' => '8BPS' . "\0\1" . str_repeat("\0", 6) . pack('n', 3) . pack('NN', 20, 10) . pack('nn', 8, 3),
+			'TIFF' => "II*\0\x08\0\0\0\2\0" . pack('vvVV', 256, 3, 1, 5) . pack('vvVV', 257, 3, 1, 5) . "\0\0\0\0",
+			'AVIF' => "\0\0\0\x18ftypavif\0\0\0\0avifmif1",
+			'a box whose length reads as the size of a WBMP' => "\0\x01\x01\x18ftypavif",
+			'nothing' => '',
+		];
+		if (function_exists('gzcompress')) {
+			$others['Flash'] = 'CWS' . "\x06" . pack('V', 1 << 23) . gzcompress("\x30\x0A\x00\xA0" . str_repeat("\0", 1 << 23));
+		}
+		if (function_exists('imageavif') && (imagetypes() & IMG_AVIF) !== 0) {
+			// One this build of GD does decode, given all of the bytes.
+			ob_start();
+			imageavif(imagecreatetruecolor(8, 8));
+			$others['a whole AVIF'] = (string) ob_get_clean();
+		}
+		$seen = [];
+		foreach ($others as $name => $bytes) {
+			memory_reset_peak_usage();
+			$held = memory_get_usage();
+			$seen[$name] = [$library->getEncodedSize($bytes), $library->decode($bytes), memory_get_peak_usage() - $held < 1 << 22];
+		}
+		self::assertSame(array_fill_keys(array_keys($others), [null, false, true]), $seen);
+		// A subclass that trusts its files names another.
+		self::assertSame([10, 20], (new TPhotoshopSizingGD())->getEncodedSize($others['Photoshop']));
+	}
+
+	public function testAJpegIsSizedByTheWalkItsDecoderMakes()
+	{
+		// PHP's helper gives a restart marker a length, and steps over the segments after
+		// it: one that stood before the frame hid a frame of 20,000 by 20,000 behind the
+		// 8 by 8 of another, and the ceiling was asked about the second.
+		$frame = static fn (int $width, int $height, int $marker = 0xC0): string => "\xFF" . chr($marker) . pack('nCnnC', 11, 8, $height, $width, 1) . "\1\x11\0";
+		$comment = "\xFF\xFE" . pack('n', 4) . 'hi';
+		$fake = $frame(20000, 20000);
+		$files = [
+			'hidden behind a restart marker' => ["\xFF\xD8\xFF\xD0" . pack('n', strlen($fake) + 2) . $fake . $frame(8, 8), [20000, 20000]],
+			'plain' => ["\xFF\xD8" . $comment . $frame(6, 4), [6, 4]],
+			'progressive' => ["\xFF\xD8" . $frame(6, 4, 0xC2), [6, 4]],
+			'fill, stray bytes and markers of no length' => ["\xFF\xD8xx\xFF\xFF\xFF\x01\xFF\x00\xFF\xD7" . $comment . $frame(6, 4), [6, 4]],
+			'a length under two' => ["\xFF\xD8\xFF\xFE\0\0" . $frame(6, 4), [6, 4]],
+			'every kind of segment' => ["\xFF\xD8" . implode('', array_map(static fn (int $marker): string => "\xFF" . chr($marker) . "\0\2", [0xC4, 0xCC, 0xDB, 0xDC, 0xDD, 0xE0, 0xEF])) . $frame(6, 4), [6, 4]],
+			'no width' => ["\xFF\xD8" . $frame(0, 4), null],
+			'no height' => ["\xFF\xD8" . $frame(6, 0), null],
+			'the scan first' => ["\xFF\xD8\xFF\xDA\0\2" . $frame(6, 4), null],
+			'the end first' => ["\xFF\xD8\xFF\xD9" . $frame(6, 4), null],
+			'a marker the decoder does not know' => ["\xFF\xD8\xFF\xC8\0\2" . $frame(6, 4), null],
+			'a segment to the end' => ["\xFF\xD8\xFF\xFE" . pack('n', 500) . 'cut', null],
+			'cut in the frame' => ["\xFF\xD8" . substr($frame(6, 4), 0, 8), null],
+			'cut after a restart marker' => ["\xFF\xD8\xFF\xD0", null],
+			'nothing after the start' => ["\xFF\xD8", null],
+			'no JPEG' => ['GIF89a', null],
+		];
+		$seen = [];
+		foreach ($files as $name => [$bytes, $size]) {
+			$seen[$name] = [$bytes, TestErrors::during(static fn (): ?array => TImageGraphics::getJpegSize($bytes))];
+		}
+		self::assertSame($files, $seen);
+		$hidden = $files['hidden behind a restart marker'][0];
+		self::assertSame([8, 8], array_slice((array) @getimagesizefromstring($hidden), 0, 2));
+		self::assertSame([20000, 20000], (new TImageGraphicsGD())->getEncodedSize($hidden));
+		TestGraphics::requireLibrary();
+		TImageGraphics::setMaxDecodedPixels(1 << 20);
+		$this->expectException(TIOException::class);
+		$this->expectExceptionMessage('A 20000x20000 picture exceeds the ceiling of 1048576 pixels');
+		TImageGraphics::decode($hidden, TImageGraphics::hasGd() ? TImageGraphicsMode::GD : TImageGraphicsMode::Imagick);
+	}
+
+	public function testACompressedGd2ImageIsSizedOnlyWhereItHoldsItsChunks()
+	{
+		// GD allocates for the list of the chunks and for the longest of them before it
+		// reads one: a few bytes that state a small picture asked it for gigabytes.
+		$library = new TImageGraphicsGD();
+		$gd2 = static fn (int $width, int $height, int $side, int $form, int $across, int $down, string $rest = ''): string => "gd2\0" . pack('n*', 2, $width, $height, $side, $form, $across, $down) . $rest;
+		$chunk = pack('NN', 26, 4);
+		self::assertSame([
+			'whole' => [8, 6],
+			'of a palette' => [8, 6],
+			'more chunks across than the width makes' => null,
+			'more chunks down than the height makes' => null,
+			'chunks of no size' => null,
+			'a list that is not there' => null,
+			'a chunk longer than the image' => null,
+			'a later chunk longer than the image' => null,
+			'a list of all its chunks and nothing after it' => [200, 6],
+			'a list one byte short' => null,
+			'uncompressed, whose chunks are not read' => [8, 6],
+		], array_map($library->getEncodedSize(...), [
+			'whole' => $gd2(8, 6, 128, 4, 1, 1, $chunk . 'data'),
+			'of a palette' => $gd2(8, 6, 128, 2, 1, 1, $chunk . 'data'),
+			'more chunks across than the width makes' => $gd2(8, 6, 128, 4, 2, 1, $chunk . $chunk),
+			'more chunks down than the height makes' => $gd2(8, 6, 128, 4, 1, 60000, $chunk . 'data'),
+			'chunks of no size' => $gd2(8, 6, 0, 4, 1, 1, $chunk . 'data'),
+			'a list that is not there' => $gd2(8, 6, 1, 4, 8, 6, $chunk . 'data'),
+			'a chunk longer than the image' => $gd2(8, 6, 128, 4, 1, 1, pack('NN', 26, 0x7FFFFFFF) . 'data'),
+			'a later chunk longer than the image' => $gd2(200, 6, 128, 4, 2, 1, $chunk . pack('NN', 26, 0x7FFFFFFF) . 'data'),
+			'a list of all its chunks and nothing after it' => $gd2(200, 6, 128, 4, 2, 1, $chunk . $chunk),
+			'a list one byte short' => $gd2(200, 6, 128, 4, 2, 1, substr($chunk . $chunk, 0, -1)),
+			'uncompressed, whose chunks are not read' => $gd2(8, 6, 128, 3, 60000, 60000),
+		]));
+	}
+
+	public function testAPictureIsCountedAtWhatItsFormTakesToDecode()
+	{
+		// Every format was counted at the four bytes a pixel a picture is held in.  A PNG in
+		// full color takes seven or eight while it is decoded, and one just under the ceiling was a
+		// fatal error where GD's memory counts against the limit; a BMP of 58 bytes stating a
+		// column of 15 million pixels took sixteen, a row being an allocation of its own.
+		$library = new TImageGraphicsGD();
+		$png = static fn (int $type, int $bits = 8): string => "\x89PNG\r\n\x1A\n" . pack('N', 13) . 'IHDR' . pack('NN', 640, 480) . chr($bits) . chr($type) . "\0\0\0";
+		$gd2 = static fn (int $form, int $side, string $chunks, int $across = 1): string => "gd2\0" . pack('n*', 2, 640, 480, $side, $form, $across, 1) . $chunks;
+		$costs = [
+			'JPEG' => ["\xFF\xD8\xFF", 4000, 3000, [4, 1563023]],
+			'JPEG of rows that fill the pages they are given' => ["\xFF\xD8\xFF", 1024, 1024, [4, 16400]],
+			'JPEG of rows a little longer than a page' => ["\xFF\xD8\xFF", 1025, 1000, [4, 4132125]],
+			'JPEG of rows longer than a chunk' => ["\xFF\xD8\xFF", 600000, 1000, [4, 264000]],
+			'WebP' => ['RIFF' . "\0\0\0\0" . 'WEBP', 4000, 3000, [4, 1563023]],
+			'GIF' => ['GIF89a', 4000, 3000, [4, 0]],
+			'gray PNG' => [$png(0), 640, 480, [4, 0]],
+			'palette PNG' => [$png(3), 640, 480, [4, 0]],
+			'RGB PNG' => [$png(2), 640, 480, [7, 314880]],
+			'gray PNG with an alpha channel' => [$png(4), 640, 480, [8, 314880]],
+			'RGBA PNG of sixteen bits' => [$png(6, 16), 640, 480, [8, 314880]],
+			'PNG cut short of its color type' => [substr($png(6), 0, 25), 640, 480, [4, 0]],
+			'WBMP' => ["\0\0", 640, 480, [5, 80640]],
+			'BMP, whose own length is not among it' => ['BM' . str_repeat("\0", 4998), 20, 10, [4, 280]],
+			'BMP of a column' => ['BM', 1, 15500000, [4, 186000000]],
+			'BMP of more than an integer holds' => ['BM', 1, 1 << 60, [4, PHP_INT_MAX >> 1]],
+			'GD2, uncompressed' => [$gd2(3, 4096, pack('NN', 26, 1 << 30)), 640, 480, [4, 311040]],
+			'GD2 in chunks of 64' => [$gd2(4, 64, pack('NN', 26, 9)), 640, 480, [4, 327433]],
+			'GD2 in chunks of 4,096' => [$gd2(4, 4096, pack('NN', 26, 9)), 640, 480, [4, 67419913]],
+			'GD2 of a palette in chunks of 4,096' => [$gd2(2, 4096, pack('NN', 26, 9)), 640, 480, [4, 17088265]],
+			'GD2 whose second chunk is the longest' => [$gd2(4, 64, pack('N*', 26, 9, 35, 2000000, 40, 5), 3), 640, 480, [4, 2327424]],
+		];
+		$seen = [];
+		foreach ($costs as $name => [$bytes, $width, $height]) {
+			$seen[$name] = [$bytes, $width, $height, $library->getDecodedCost($bytes, $width, $height)];
+		}
+		self::assertSame($costs, $seen);
+	}
+
+	public function testTheCeilingCountsWhatDecodingTakes()
+	{
+		TestGraphics::requireGd();
+		// The picture is within the budget, and what decoding it takes within 1.71 of it.
+		TImageFile::setMemoryBudget(8000000);
+		self::assertSame([2000000, 2000000, 1954285, 1710000], array_map(TImageGraphics::getMaxDecodedPixels(...), [4, 5, 7, 8]));
+		$png = static fn (int $type, int $height, int $longer = 0): string => "\x89PNG\r\n\x1A\n" . pack('N', 13) . 'IHDR' . pack('NN', 1024, $height) . "\x08" . chr($type) . str_repeat("\0", 7 + $longer);
+		// 41 bytes that state 1 by 1, in full color and chunks of 4,096 a side.
+		$gd2 = "gd2\0" . pack('n7', 2, 1, 1, 4096, 4, 1, 1) . pack('NN', 31, 10) . "\1\xFF\xFF\xFF\xFF" . hex2bin('789c6360000000040001');
+		self::assertSame([41, [1, 1]], [strlen($gd2), TImageGraphics::getEncodedSize($gd2, TImageGraphicsMode::GD)]);
+		$files = [
+			'RGBA' => $png(6, 1666),
+			'RGBA within it' => $png(6, 1665),
+			'RGB' => $png(2, 1903),
+			'RGB within it' => $png(2, 1902),
+			'gray' => $png(0, 1954),
+			'gray within it' => $png(0, 1953),
+			'RGBA of a length that leaves it no room' => $png(6, 1000, 2600000),
+			'RGBA of a length that leaves it room' => $png(6, 1000, 2590000),
+			'GD2' => $gd2,
+			'BMP' => 'BM' . pack('VvvV', 58, 0, 0, 54) . pack('VVVvvVVVVVV', 40, 1, 860000, 1, 24, 0, 0, 0, 0, 0, 0) . "\1\2\3\4",
+		];
+		$given = static function (array $files): array {
+			$refused = [];
+			foreach ($files as $name => $bytes) {
+				memory_reset_peak_usage();
+				$held = memory_get_usage();
+				try {
+					TImageGraphics::decode($bytes, TImageGraphicsMode::GD);
+					$refused[$name] = false;
+				} catch (TIOException $e) {
+					$refused[$name] = $e->getMessage();
+				}
+				self::assertLessThan(20000000, memory_get_peak_usage() - $held);
+			}
+			return $refused;
+		};
+		$message = static fn (string $size, int $ceiling, int $each, int $beside, int $encoded): string => sprintf('A %s picture exceeds the ceiling of %d pixels a graphics library is given to decode, or takes more than it may, at %d bytes a pixel and %d beside them for %d encoded bytes; raise it with TImageGraphics::setMaxDecodedPixels().', $size, $ceiling, $each, $beside, $encoded);
+		$allowed = array_fill_keys(array_keys($files), false);
+		self::assertSame([
+			'RGBA' => $message('1024x1666', 1710000, 8, 40010, 33),
+			'RGB' => $message('1024x1903', 1954285, 7, 45701, 33),
+			'gray' => $message('1024x1954', 2000000, 4, 0, 33),
+			'RGBA of a length that leaves it no room' => $message('1024x1000', 1710000, 8, 24015, 2600033),
+			'GD2' => $message('1x1', 2000000, 4, 67108886, 41),
+			'BMP' => $message('1x860000', 2000000, 4, 10320000, 58),
+		] + $allowed, array_replace(array_flip(['RGBA', 'RGB', 'gray', 'RGBA of a length that leaves it no room', 'GD2', 'BMP']), $given($files)));
+
+		// A ceiling that was set is one on pixels whatever they cost, and what decoding takes
+		// beside them is held to as many on its own.
+		TImageGraphics::setMaxDecodedPixels(2000896);
+		self::assertSame(2000896, TImageGraphics::getMaxDecodedPixels(8));
+		self::assertSame([
+			'GD2' => $message('1x1', 2000896, 4, 67108886, 41),
+			'BMP' => $message('1x860000', 2000896, 4, 10320000, 58),
+		], array_filter($given($files)));
+		TImageGraphics::assertDecodedPixelCount(1024, 1954, 4, 4 * 2000896, 1 << 30);
+		TImageGraphics::setMaxDecodedPixels(1 << 25);
+		unset($files['GD2']);   // decoded, it takes the 64 MB
+		self::assertSame([], array_filter($given($files)));
+	}
+
+	public function testAPixelThatNamesNoColorOfThePaletteIsBlack()
+	{
+		// A file may hold an index past the end of its palette, and GD keeps it as it was
+		// read: asked for its color, PHP throws, and no GIF, IPTC caption or TIFF could be
+		// made of the picture.
+		TestGraphics::requireGd();
+		$image = imagecreate(3, 1);
+		imagecolorallocate($image, 200, 100, 50);
+		imagecolorallocate($image, 1, 2, 3);
+		imagesetpixel($image, 1, 0, 1);
+		imagesetpixel($image, 2, 0, 5);
+		$rgb = "\xC8\x64\x32\x01\x02\x03\0\0\0";
+		self::assertSame(bin2hex($rgb), bin2hex(TImageGraphics::rgbPixels($image)));
+		self::assertSame(bin2hex($rgb), bin2hex(TImageGraphics::rgbPixels(TTIFF::fromImage($image)->getImage())));
+		// GD writes the index into a PNG as another color, or where it takes the byte whole
+		// stops part of the way through, and says it has written one.
+		$png = TImageGraphics::encode($image, IImageGraphicsLibrary::FormatPng);
+		self::assertStringEndsWith("IEND\xAE\x42\x60\x82", (string) $png);
+		self::assertSame(bin2hex($rgb), bin2hex(TImageGraphics::rgbPixels(TImageGraphics::decode($png, TImageGraphicsMode::GD))));
+		for ($color = 2; $color < 20; $color++) {
+			imagecolorallocate($image, $color, 0, 0);
+		}
+		imagesetpixel($image, 2, 0, 77);
+		self::assertSame(bin2hex($rgb), bin2hex(TImageGraphics::rgbPixels(TImageGraphics::decode(TImageGraphics::encode($image, IImageGraphicsLibrary::FormatPng), TImageGraphicsMode::GD))));
+		// A palette of 255 colors is not full: the last index names none of them.
+		for ($color = 20; $color < 255; $color++) {
+			imagecolorallocate($image, $color, 0, 0);
+		}
+		imagesetpixel($image, 2, 0, 255);
+		self::assertSame(bin2hex($rgb), bin2hex(TImageGraphics::rgbPixels(TImageGraphics::decode(TImageGraphics::encode($image, IImageGraphicsLibrary::FormatPng), TImageGraphicsMode::GD))));
+		// So it does with a picture of no color at all.
+		self::assertStringEndsWith("IEND\xAE\x42\x60\x82", (string) TImageGraphics::encode(imagecreate(2, 2), IImageGraphicsLibrary::FormatPng));
+		// One whose palette holds every color is written with its palette.
+		$whole = imagecreate(2, 2);
+		imagecolorallocate($whole, 200, 100, 50);
+		self::assertSame(3, ord(TImageGraphics::encode($whole, IImageGraphicsLibrary::FormatPng)[25]));
+		for ($color = 1; $color < 256; $color++) {
+			imagecolorallocate($whole, $color, 0, 0);
+		}
+		self::assertSame(3, ord(TImageGraphics::encode($whole, IImageGraphicsLibrary::FormatPng)[25]));
+	}
+
 	public function testNoPictureIsBuiltOfNoSize()
 	{
 		// Neither library has a picture of no pixels, and each says so its own way; the
@@ -934,6 +1187,38 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		self::assertFalse(TImageGraphics::decode('not an image', TImageGraphicsMode::Imagick));
 		// The library asked on its own answers the same of them.
 		self::assertFalse(TImageGraphics::getLibrary(TImageGraphicsMode::Imagick)->decode('not an image'));
+	}
+
+	public function testAPictureOfMoreFramesThanTheCeilingAllowsIsRefusedByItsCount()
+	{
+		// ImageMagick makes an image of 41 KB for every frame as soon as it is asked for
+		// their sizes, and a frame may be one pixel: 600 KB of them took 1.6 GB.
+		$this->requireImagick();
+		$gif = static fn (int $frames, int $width = 1): string => 'GIF89a' . pack('vv', $width, 1) . "\x80\0\0" . "\0\0\0\xFF\xFF\xFF" . str_repeat(',' . pack('vvvv', 0, 0, 1, 1) . "\0\x02\x02\x44\x01\0", $frames) . ';';
+		TImageGraphics::setMaxDecodedPixels(20 * TImageGraphicsImagick::FramePixels);
+		self::assertSame([1, 20], TImageGraphics::getEncodedSize($gif(20), TImageGraphicsMode::Imagick));
+		self::assertInstanceOf(\Imagick::class, TImageGraphics::decode($gif(20), TImageGraphicsMode::Imagick));
+		// A picture of one frame is one however long it is, and so is one that does not read.
+		$long = TImageGraphics::encode(TImageGraphics::fromRgbPixels(str_repeat("\x0A\x78\xC8", 64), 8, 8, TImageGraphicsMode::Imagick), IImageGraphicsLibrary::FormatPng);
+		self::assertSame([8, 8], TImageGraphics::getEncodedSize($long . str_repeat("\0", 400), TImageGraphicsMode::Imagick));
+		self::assertNull(TImageGraphics::getEncodedSize("\x89PNG\r\n\x1a\n" . str_repeat("\0", 400), TImageGraphicsMode::Imagick));
+		$counting = new TFrameCountingImagick();
+		try {
+			$counting->getEncodedSize($gif(21));
+			self::fail('a picture of more frames than are allowed was given to ImageMagick');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('more than the 20 frames', $e->getMessage());
+		}
+		// The least a ceiling allows is one.
+		TImageGraphics::setMaxDecodedPixels(100);
+		self::assertSame([1, 1], TImageGraphics::getEncodedSize($gif(1), TImageGraphicsMode::Imagick));
+		try {
+			TImageGraphics::getEncodedSize($gif(2), TImageGraphicsMode::Imagick);
+			self::fail('a picture of two frames was given to ImageMagick');
+		} catch (TIOException $e) {
+			self::assertStringContainsString('more than the 1 frames', $e->getMessage());
+		}
+		self::assertSame(['20' => 1, '0-1' => 2], $counting->asked, 'it was asked for no more than these');
 	}
 
 	public function testImagickIsGivenOnlyTheFormatsItIsNamedFor()
@@ -1123,5 +1408,29 @@ class TNoLibraryImageGraphics extends TNoGdImageGraphics
 	public static function hasImagick(): bool
 	{
 		return false;
+	}
+}
+
+/**
+ * GD given one more format, as an installation that trusts its files may name it.
+ */
+class TPhotoshopSizingGD extends TImageGraphicsGD
+{
+	public const DecodedFormats = parent::DecodedFormats + ['PSD' => '/^8BPS/'];
+
+	public const SizedTypes = [5];
+}
+
+/**
+ * ImageMagick that notes which frames of a picture it was asked for.
+ */
+class TFrameCountingImagick extends TImageGraphicsImagick
+{
+	/** @var array<array-key, int> How many frames there were of those asked for, by what was asked. */
+	public array $asked = [];
+
+	protected function countFrames(string $bytes, string $format, string $which): int
+	{
+		return $this->asked[$which] = parent::countFrames($bytes, $format, $which);
 	}
 }

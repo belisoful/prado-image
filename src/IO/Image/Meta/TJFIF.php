@@ -12,9 +12,9 @@ namespace Prado\IO\Image\Meta;
 
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TImageGraphicsMode;
-use Prado\IO\TStream;
 use Prado\Prado;
 use Prado\TComponent;
 use Psr\Http\Message\StreamInterface;
@@ -38,6 +38,8 @@ use Psr\Http\Message\StreamInterface;
  */
 class TJFIF extends TComponent
 {
+	use \Prado\IO\Image\TStreamIOTrait;
+
 	/**
 	 * @var class-string<TImageGraphics> The graphics facade this class draws through.
 	 *   A subclass names its own here to have that used instead.
@@ -104,38 +106,17 @@ class TJFIF extends TComponent
 
 
 	/**
-	 * Drains a JFIF byte source: a string passes through, and a {@see StreamInterface} or
-	 * PHP stream resource (wrapped without taking ownership) is read from its current
-	 * position to the end.  It matches {@see \Prado\IO\Image\TStreamIOTrait::sourceBytes()},
-	 * which this class does not use because it has no {@see toBinary()} to write back.
-	 * @param mixed $data The string, stream, or stream resource.
-	 * @throws TInvalidDataTypeException When the data is none of those.
-	 * @return string The bytes.
-	 */
-	protected static function parseBytes(mixed $data): string
-	{
-		if (is_string($data)) {
-			return $data;
-		}
-		if (is_resource($data) && get_resource_type($data) === 'stream') {
-			$data = TStream::fromResource($data, false);
-		}
-		if ($data instanceof StreamInterface) {
-			return $data->getContents();
-		}
-		throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($data));
-	}
-
-	/**
 	 * Parses a JFIF APP0 payload into a populated instance.
 	 * @param mixed $data The JFIF binary data as a string, a {@see StreamInterface}, or a
 	 *   PHP stream resource (wrapped without taking ownership).
 	 * @throws TInvalidDataTypeException When the data is none of those.
+	 * @throws TIOException When the stream fails, or holds more than the
+	 *   {@see \Prado\IO\Image\TImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|TJFIF The parsed JFIF, or false when the data is not JFIF.
 	 */
 	public static function parse(mixed $data): false|TJFIF
 	{
-		$bytes = static::parseBytes($data);
+		$bytes = static::boundedBytes($data);
 		if (strlen($bytes) < self::HEADER_SIZE || !self::isJFIF($bytes)) {
 			return false;
 		}

@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Compression\TCCITTFaxCompressor;
 use Prado\IO\Image\Meta\TEXIF;
 use Prado\IO\Image\Meta\TFileInfo;
@@ -11,6 +12,11 @@ use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFDocument;
 use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TImageChunk;
+use Prado\IO\Image\TImageFile;
+use Prado\IO\Image\TPNG;
+use Prado\IO\Image\TIFF\TTIFFTag;
+use Prado\IO\Image\Meta\TEXIFTags;
+use Prado\IO\Image\Meta\TIPTCTags;
 
 class TSmallApiTest extends PHPUnit\Framework\TestCase
 {
@@ -163,6 +169,65 @@ class TSmallApiTest extends PHPUnit\Framework\TestCase
 		$tiff = Prado\IO\Image\TTIFF::fromString($exif->getTiff()->toBinary());
 		self::assertInstanceOf(TTIFFDocument::class, $tiff->getTiff());
 		self::assertSame(5, $tiff->getTiff()->getIfd(0)->getTagValue(256));
+	}
+
+	public function testNothingReadOrWrittenDependsOnTheLocale()
+	{
+		// PCRE's class of spaces follows the locale: under a UTF-8 one on macOS it holds byte
+		// A0, which was then taken for white space between the digits of a profile or after a
+		// number, and reported under one locale and not under another.  And a number was
+		// written with the locale's decimal comma, which no text of few digits reads back
+		// from.
+		$answers = static function (): array {
+			$png = TPNG::fromString("\x89PNG\r\n\x1A\n" . self::pngChunk('IHDR', pack('NN', 1, 1) . "\x08\0\0\0\0") . self::pngChunk('tEXt', "Raw profile type exif\0\nexif\n       8\n49492A00\xA0\xA008000000\n") . self::pngChunk('IEND', ''));
+			$iptc = new TIPTC();
+			$budgets = [];
+			foreach (["25%\xA0", "\xA064M"] as $budget) {
+				try {
+					TImageFile::setMemoryBudget($budget);
+					$budgets[] = 'taken';
+				} catch (TInvalidDataValueException) {
+					$budgets[] = 'refused';
+				} finally {
+					TImageFile::setMemoryBudget(null);
+				}
+			}
+			try {
+				$iptc[TIPTCTags::IPTCImageWidth] = "12\xA0";
+				$width = $iptc[TIPTCTags::IPTCImageWidth];
+			} catch (TInvalidDataValueException) {
+				$width = 'refused';
+			}
+			// The nearest a single comes to 0.1, and one that takes all nine digits to tell.
+			$float = new TTIFFTag(51044, TTIFFDataType::Float, [0.10000000149011612, 13.997951507568359]);
+			return [$png->getUnreadData(), $budgets, $width, TEXIFTags::textValue($float, 'IFD0')];
+		};
+		$expected = $answers();
+		self::assertSame(['refused', 'refused'], $expected[1]);
+		self::assertSame('refused', $expected[2]);
+		self::assertSame('0.1, 13.9979515', $expected[3]);
+		$previous = [setlocale(LC_CTYPE, '0'), setlocale(LC_NUMERIC, '0')];
+		$found = 0;
+		$seen = [];
+		try {
+			foreach (['en_US.UTF-8', 'C.UTF-8', 'de_DE.UTF-8', 'fr_FR.UTF-8'] as $locale) {
+				$found += setlocale(LC_CTYPE, $locale) === false ? 0 : 1;
+				setlocale(LC_NUMERIC, $locale);
+				$seen[$locale] = $answers();
+			}
+		} finally {
+			setlocale(LC_CTYPE, $previous[0]);
+			setlocale(LC_NUMERIC, $previous[1]);
+		}
+		if ($found === 0) {
+			self::markTestSkipped('No UTF-8 locale is installed.');
+		}
+		self::assertSame(array_fill_keys(array_keys($seen), $expected), $seen);
+	}
+
+	private static function pngChunk(string $type, string $data): string
+	{
+		return pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
 	}
 
 	public function testGraphicsClosestPaletteIndex()

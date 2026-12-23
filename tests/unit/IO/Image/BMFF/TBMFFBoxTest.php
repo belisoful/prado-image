@@ -2,6 +2,8 @@
 
 use Prado\Exceptions\TIOException;
 use Prado\IO\Image\BMFF\TBMFFBox;
+use Prado\IO\Image\TSourceRange;
+use Prado\IO\TStream;
 
 /**
  * A box subclass that declares containers of its own, standing in for the ISO file types
@@ -227,6 +229,34 @@ class TBMFFBoxTest extends PHPUnit\Framework\TestCase
 
 		// A plain container has none, and reads the same bytes quite differently.
 		self::assertSame('', TestContainerBox::parse($this->box('moov', $this->box('mvhd', 'x')))?->getFullBoxHeader());
+	}
+
+	public function testTheRangeOfAPayloadLeftInItsSourceIsMadeOnceForWhatIsWrittenOverIt(): void
+	{
+		// Every question about the payload made the range again with every run written over
+		// it: with thousands of runs, and a question for each, the square of them.
+		$source = TStream::fromResource(TestIOHelper::dataResource('0123456789'), false);
+		$box = TBMFFBox::deferred('mdat', new TSourceRange($source, 0, 10));
+		$box->patchPayload([[2, 'AB']]);
+		$range = $box->getPayloadRange();
+		self::assertFalse($box->holdsData(2, 0));
+		self::assertTrue($box->holdsData(2, 2));
+		self::assertSame('1AB4', $box->readPayload(1, 4));
+		self::assertSame($range, $box->getPayloadRange());
+
+		// Whatever changes the payload is seen by the next.
+		$state = $box->getState();
+		$box->patchPayload([[6, 'CD']]);
+		self::assertNotSame($range, $box->getPayloadRange());
+		self::assertSame('01AB45CD89', $box->getPayload());
+		$copy = clone $box;
+		$copy->patchPayload([[0, 'E']]);
+		self::assertSame(['E1AB45CD89', '01AB45CD89'], [$copy->getPayload(), $box->getPayload()]);
+		$box->restoreState($state);
+		self::assertSame('01AB456789', $box->getPayload());
+		$box->setPayload('held');
+		self::assertNull($box->getPayloadRange());
+		self::assertSame('held', $box->getPayload());
 	}
 
 	public function testMalformedSequencesAreTolerated(): void

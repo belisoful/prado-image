@@ -23,7 +23,7 @@ use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TImageGraphicsMode;
 use Prado\IO\Image\TPhotoshop8BIM;
 use Prado\IO\Image\TPrivacyCategory;
-use Prado\IO\Stream\TBinaryStream;
+use Prado\IO\Image\TSourceReader;
 use Prado\IO\TStream;
 use Prado\Prado;
 use Prado\Util\Helpers\TEscCharsetConverter;
@@ -429,6 +429,8 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * Parses an IPTC block and returns a populated instance on success.
 	 * @param mixed &$iptc_block The data, a stream, or [source, length, offset].
 	 * @param ?string $charset The fallback charset; null uses the application globalization or 'ASCII'.
+	 * @throws TIOException When a stream fails, or ends before the stated length, or holds,
+	 *   or is stated to hold, more than the {@see TImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|TIPTC The parsed metadata, or false on failure.
 	 */
 	public static function parse(mixed &$iptc_block, ?string $charset = null): false|TIPTC
@@ -608,7 +610,8 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * @param mixed &$iptc_block The data, stream, or [source, length, offset].
 	 * @param ?string $charset The fallback charset; null uses the application globalization or 'ASCII'.
 	 * @throws TInvalidDataTypeException When the source is a resource that is not a stream.
-	 * @throws TIOException When the stream fails, or ends before the stated length.
+	 * @throws TIOException When the stream fails, or ends before the stated length, or holds,
+	 *   or is stated to hold, more than the {@see TImageFile::getMaxFileSize() file ceiling}.
 	 * @return bool Whether the block parsed successfully.
 	 */
 	public function read(mixed &$iptc_block, ?string $charset = null): bool
@@ -630,7 +633,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		}
 		if ($source instanceof StreamInterface) {
 			$iptc_block = static::guardStream(static function () use ($source, $size, $offset, $position): string {
-				$io = new TBinaryStream($source);
+				$io = new TSourceReader($source);
 				$restore = $io->isSeekable() ? $io->tell() : null;
 				// Read only the [offset, length] region; a null length reads the remainder.
 				// Without an explicit offset the window starts where the source already is, so
@@ -641,11 +644,17 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 				}
 				// A stated length is read exactly: a source that ends before it is not the
 				// block it was said to be.
-				$bytes = $size === null ? $io->getContents() : $io->readBytes((int) $size);
-				if ($restore !== null) {
-					$io->seek($restore);   // an inline read leaves the surrounding parse position intact
+				try {
+					if ($size === null) {
+						return static::boundedBytes($source);
+					}
+					TImageFile::assertFileSize((int) $size);
+					return $io->readBytes((int) $size);
+				} finally {
+					if ($restore !== null) {
+						$io->seek($restore);   // an inline read leaves the surrounding parse position intact
+					}
 				}
-				return $bytes;
 			});
 			$position = 0;
 		}
@@ -1915,7 +1924,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 			is_int($item) => $item,
 			is_float($item) => is_finite($item) && floor($item) === $item && abs($item) < 2 ** 53 ? (int) $item : -1,
 			is_bool($item) => -1,
-			default => preg_match('/^\s*\+?(\d{1,19})\s*$/D', (string) $item, $digits) === 1 ? (int) $digits[1] : -1,
+			default => preg_match('/^[\x09-\x0D\x20]*\+?(\d{1,19})[\x09-\x0D\x20]*$/D', (string) $item, $digits) === 1 ? (int) $digits[1] : -1,
 		};
 		if ($number < 0 || $number > $greatest) {
 			throw new TInvalidDataValueException('iptc_number_out_of_range', $key, (string) $greatest, is_bool($item) ? var_export($item, true) : (string) $item);

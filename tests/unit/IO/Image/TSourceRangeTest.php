@@ -1,5 +1,6 @@
 <?php
 
+use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TSourceRange;
 use Prado\IO\TStream;
 
@@ -119,6 +120,57 @@ class TSourceRangeTest extends PHPUnit\Framework\TestCase
 		} catch (\Prado\Exceptions\TInvalidDataTypeException $e) {
 			self::assertSame('streamio_target_invalid', $e->getErrorCode());
 		}
+	}
+
+	public function testAnEditIsMadeWhenTheBytesAreTakenAndGoesWithEverySlice()
+	{
+		$source = TStream::fromString('....0123456789....');
+		$range = new TSourceRange($source, 4, 10);
+		$asked = [];
+		$edited = $range->withPatches([[1, 'ab']])->withEdit(static function (string $bytes) use (&$asked): string {
+			$asked[] = $bytes;
+			return strrev($bytes);
+		});
+		self::assertSame([10, []], [$edited->getLength(), $asked], 'nothing is read until the bytes are taken');
+		self::assertSame('9876543ba0', $edited->read());
+		self::assertSame(['0ab3456789'], $asked, 'the edit is of the range as it was patched');
+		self::assertSame('0123456789', $range->read(), 'which is as it was');
+		// A slice of it, a slice of that, runs put over either, and an edit of an edit.
+		self::assertSame('6543', $edited->slice(3, 4)->read());
+		self::assertSame('54', $edited->slice(3, 4)->slice(1, 2)->read());
+		self::assertSame('9876', $edited->withLength(4)->read());
+		self::assertSame('6XY3', $edited->slice(3, 4)->withPatches([[1, 'XY']])->read());
+		self::assertSame("6X\0" . '3', $edited->withPatches([[4, 'X'], [5, 1]])->slice(3, 4)->read());
+		self::assertSame('3456', $edited->slice(3, 4)->withEdit(static fn (string $bytes): string => strrev($bytes))->read());
+		// One function serves many ranges, told which it is given by the number of each.
+		$numbered = static fn (string $bytes, int $number): string => str_repeat((string) $number, strlen($bytes));
+		self::assertSame(['000', '777', '77'], [$range->slice(0, 3)->withEdit($numbered)->read(), $range->slice(0, 3)->withEdit($numbered, 7)->read(), $range->withEdit($numbered, 7)->slice(4, 2)->read()]);
+		$target = TStream::fromMemory();
+		self::assertSame(4, $edited->slice(3, 4)->writeTo($target));
+		$target->rewind();
+		self::assertSame('6543', $target->getContents());
+
+		$this->expectException(\Prado\Exceptions\TIOException::class);
+		$this->expectExceptionMessage('An edit of a range of 10 bytes gave back 9.');
+		$range->withEdit(static fn (string $bytes): string => substr($bytes, 1))->read();
+	}
+
+	public function testCopyRangeReadsOnPastAReadThatGivesNothing()
+	{
+		// A read of nothing was taken for the end of the source, so a stream that had to
+		// wait for its next bytes lost the picture data that lay past them.
+		$source = new TestScriptedStream(['ab', '', 'cd', '', '']);
+		$source->seekable = true;
+		$target = TestIOHelper::memoryResource();
+		self::assertSame(4, (new TSourceRange($source, 0, 4))->writeTo($target));
+		self::assertSame('abcd', TestIOHelper::contents($target));
+		// One that never ends and gives nothing is not waited on.
+		$source = new TestScriptedStream(['ab']);
+		$source->seekable = true;
+		$source->eofWhenDrained = false;
+		$this->expectException(TIOException::class);
+		$this->expectExceptionMessage('gave nothing 16 times running');
+		(new TSourceRange($source, 0, 4))->writeTo(TestIOHelper::memoryResource());
 	}
 
 	public function testRunsAddedLaterArePutAmongTheEarlierAsTheyWouldHaveBeenWhole()

@@ -286,7 +286,7 @@ class TWAVEMetadata extends TComponent
 		'BWFXML/BEXT/BWF_TIME_REFERENCE_HIGH' => self::NumberForm,
 		'BWFXML/BEXT/BWF_VERSION' => self::NumberForm,
 		'BWFXML/BEXT/BWF_UMID' => TPrivacyCategory::SerialNumber | TPrivacyCategory::Timestamp | TPrivacyCategory::Location | TPrivacyCategory::Author,
-		'BWFXML/BEXT/BWF_RESERVED' => '/\A[0\s]*\z/',
+		'BWFXML/BEXT/BWF_RESERVED' => '/\A[0\x09-\x0D\x20]*\z/',
 		'BWFXML/BEXT/BWF_CODING_HISTORY' => self::BroadcastHistory,
 		'BWFXML/BEXT/BWF_LOUDNESS_VALUE' => self::NumberForm,
 		'BWFXML/BEXT/BWF_LOUDNESS_RANGE' => self::NumberForm,
@@ -528,6 +528,18 @@ class TWAVEMetadata extends TComponent
 	}
 
 	/**
+	 * Copies the document of an XML chunk with it, and which declarations of it a scrub
+	 * removed: each is known by its element, and is that of the same element of the copy.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		if ($this->_dom !== null) {
+			[$this->_dom, $this->_dropped] = static::XmpClass::copyDocument($this->_dom, $this->_dropped);
+		}
+	}
+
+	/**
 	 * Tells whether a chunk type is one this class reads.
 	 * @param string $type The four-character chunk type.
 	 * @return bool Whether it is `bext`, `cart`, `iXML`, `axml` or an ID3 chunk.
@@ -540,15 +552,16 @@ class TWAVEMetadata extends TComponent
 	/**
 	 * Returns what a reading of a chunk is made within ({@see read()}): the part
 	 * allowance of the bytes held, the memory budget, the file ceiling an attached picture
-	 * is read within and the inflation ceiling of one in PNG.  A judgement of a chunk is
+	 * is read within, whether the bytes held are paid for out of the budget and the
+	 * inflation ceiling of a picture in PNG.  A judgement of a chunk is
 	 * kept while these are what they were, so that one that did not read under a lower
 	 * ceiling is read again once the caller has raised it.
 	 * @param ?int $held The bytes held that the chunk is read out of, as {@see read()} takes them.
-	 * @return array<int, ?int> The ceilings.
+	 * @return array<int, null|bool|int> The ceilings.
 	 */
 	public static function getCeilings(?int $held = null): array
 	{
-		return [TImageFile::getPartAllowance((int) $held), TImageFile::getMemoryBudget(), TImageFile::getMaxFileSize(), static::ImageClass::PngClass::getMaxInflatedSize()];
+		return [TImageFile::getPartAllowance((int) $held), TImageFile::getMemoryBudget(), TImageFile::getMaxFileSize(), TImageFile::allowsCost(0, PHP_INT_MAX), static::ImageClass::PngClass::getMaxInflatedSize()];
 	}
 
 	/**

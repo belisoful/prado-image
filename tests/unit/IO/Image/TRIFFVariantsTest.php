@@ -1,10 +1,12 @@
 <?php
 
 use Prado\Exceptions\TIOException;
+use Prado\IO\Image\Meta\TEXIFAudio;
 use Prado\IO\Image\TImageChunk;
 use Prado\IO\Image\TRIFF;
 use Prado\IO\Image\TRIFFChunkType;
 use Prado\IO\Image\TRIFFList;
+use Prado\IO\Image\TRIFFTags;
 use Prado\IO\TStream;
 
 /**
@@ -466,6 +468,41 @@ class TRIFFVariantsTest extends PHPUnit\Framework\TestCase
 		self::assertSame($riff->toBinary(), $round->toBinary());
 	}
 
+	public function testACopyIsWrittenInTheFormTheFileWasReadIn(): void
+	{
+		// What a container knows of a chunk it was read with -- that it had no pad byte,
+		// that it was cut short, that it stated its own size -- it knew by the chunk, which
+		// is another in a copy: the copy was then written in another form than the file.
+		$fmt = $this->chunk('fmt ', str_repeat("\x01", 16));
+		$riff = static fn (string $body): string => 'RIFF' . pack('V', 4 + strlen($body)) . 'WAVE' . $body;
+		$inner = 'INFO' . $this->chunk('INAM', 'even') . 'IART' . pack('V', 50) . 'cut';
+		$odd = 'INFO' . $this->chunk('INAM', 'even') . 'IART' . pack('V', 3) . 'odd';
+		$stated = $fmt . $this->chunk('data', str_repeat("\x80", 100));
+		$files = [
+			'no pad byte' => $riff($fmt . 'data' . pack('V', 5) . 'ABCDE'),
+			'cut short' => $riff($fmt . 'data' . pack('V', 100) . 'ABCD'),
+			'no pad byte in a list' => $riff('LIST' . pack('V', strlen($odd)) . $odd . "\0"),
+			'cut short in a list' => $riff('LIST' . pack('V', strlen($inner)) . $inner),
+			'sizes of its own' => TRIFFChunkType::Rf64 . pack('V', 40 + strlen($stated)) . 'WAVE' . $this->chunk(TRIFFChunkType::DataSize64, pack('PPPV', 40 + strlen($stated), 100, 100, 0)) . $stated,
+		];
+		$written = [];
+		foreach ($files as $name => $bytes) {
+			$file = TRIFF::fromString($bytes);
+			$file->getList('INFO')?->getChunks();
+			$copy = clone $file;
+			$written[$name] = [$copy->toBinary() === $bytes];
+			$copy->getChunks()[0]->setData('INFO');
+			$written[$name][] = $file->toBinary() === $bytes;
+			// And it is the chunk of the copy that is known, not the one it was made of: one
+			// that is no longer among the chunks says nothing of those that are.
+			$chunks = $file->getChunks();
+			array_pop($chunks);
+			$file->setChunks($chunks);
+			$written[$name][] = (clone $file)->toBinary() === $file->toBinary();
+		}
+		self::assertSame(array_fill_keys(array_keys($files), [true, true, true]), $written);
+	}
+
 	public function testWhatALazyReadLeftInItsSourceIsCounted(): void
 	{
 		$bytes = $this->container(TRIFFChunkType::Riff, 'AVI ', $this->chunk('fmt ', 'abcd'), $this->chunk('data', str_repeat('x', 50)))
@@ -499,5 +536,492 @@ class TRIFFVariantsTest extends PHPUnit\Framework\TestCase
 		} finally {
 			\Prado\IO\Image\TImageFile::setMaxFileSize(null);
 		}
+	}
+
+	//
+	// ─── What pads an odd chunk ──────────────────────────────────────────────
+	//
+
+	/**
+	 * What both readers make of a container: the types of its chunks, whether each writes it
+	 * back as it was read, and the types of the children of its lists after them.
+	 * @param string $bytes
+	 * @return array{0: string, 1: bool, 2: bool, 3: bool}
+	 */
+	private function readTwice(string $bytes): array
+	{
+		$types = [];
+		$same = [];
+		foreach ([TRIFF::fromString($bytes), TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), ['data'])] as $riff) {
+			$types[] = implode(',', array_map(static fn (TImageChunk $chunk): string => $chunk->getType(), $riff->getChunks()));
+			foreach ($riff->getChunks() as $chunk) {
+				if ($chunk instanceof TRIFFList) {
+					$types[count($types) - 1] .= '(' . implode(',', array_map(static fn (TImageChunk $child): string => $child->getType(), $chunk->getChunks())) . ')';
+				}
+			}
+			$target = TestIOHelper::tempResource();
+			$riff->streamTo($target);
+			$same[] = $riff->toBinary() === $bytes && TestIOHelper::contents($target) === $bytes;
+		}
+		return [$types[0], $types[0] === $types[1], ...$same];
+	}
+
+	public function testAPadByteThatIsNotZeroIsWrittenAsItWasRead(): void
+	{
+		// The byte after an odd payload was written as a zero whatever the file had there,
+		// so a file that was only read came back another file.
+		$odd = static fn (string $id, string $payload, string $pad, bool $big = false): string => $id . pack($big ? 'N' : 'V', strlen($payload)) . $payload . $pad;
+		$read = [];
+		foreach ([TRIFFChunkType::Riff, TRIFFChunkType::Rifx] as $signature) {
+			$big = $signature === TRIFFChunkType::Rifx;
+			$list = 'INFO' . $odd('INAM', 'abc', 'q', $big) . $odd('ISFT', 'abcde', "\xFF", $big);
+			$read[] = $this->readTwice($this->container($signature, 'WAVE', $odd('data', 'abc', ' ', $big), $this->chunk('LIST', $list, $big), $odd('note', 'a', "\x01", $big)));
+		}
+		$rest = $odd('data', 'abc', ' ') . $odd('note', 'a', '!');
+		$read[] = $this->readTwice($this->rf64(TRIFFChunkType::Rf64, 'WAVE', $this->ds64(0, 3), $rest));
+		self::assertSame([['data,LIST,note(INAM,ISFT)', true, true, true], ['data,LIST,note(INAM,ISFT)', true, true, true], ['ds64,data,note', true, true, true]], $read);
+
+		// The byte goes with the payload it followed: another of its length keeps it, one of
+		// another length is padded as any chunk is, and a zero is what belongs there.
+		$chunk = TRIFF::fromString($this->container(TRIFFChunkType::Riff, 'WAVE', $odd('note', 'abc', 'x')))->getChunks()[0];
+		$pads = [$chunk->getPad()];
+		foreach (['xyz', 'vwxyz'] as $payload) {
+			$chunk->setData($payload);
+			$pads[] = $chunk->getPad();
+		}
+		$chunk->setPad("\0");
+		$pads[] = $chunk->getPad();
+		self::assertSame(['x', 'x', null, null], $pads);
+
+		$list = TRIFF::fromString($this->container(TRIFFChunkType::Riff, 'WAVE', $odd('LIST', 'INFOabc', 'x')))->getChunks()[0];
+		self::assertInstanceOf(TRIFFList::class, $list);
+		$list->getChunks();
+		$list->setData('INFOxyz');
+		$pads = [$list->getPad()];
+		$list->setData('INFO');
+		$pads[] = $list->getPad();
+		self::assertSame(['x', null], $pads, 'a list that was read into chunks answers the same');
+	}
+
+	public function testAnOddChunkWithNoPadByteIsFollowedByTheNextAtOnce(): void
+	{
+		// Some writers leave the pad byte out.  Read as padded, the header of what follows
+		// was read from its second byte and stated a chunk of gigabytes, which was the last.
+		$none = static fn (string $id, string $payload, bool $big = false, ?int $stored = null): string => $id . pack($big ? 'N' : 'V', $stored ?? strlen($payload)) . $payload;
+		$read = [];
+		foreach ([TRIFFChunkType::Riff, TRIFFChunkType::Rifx] as $signature) {
+			$big = $signature === TRIFFChunkType::Rifx;
+			$list = $this->chunk('LIST', 'INFO' . $none('INAM', 'abc', $big) . $none('ISFT', 'abcde', $big) . $this->chunk('ICMT', 'end!', $big), $big);
+			$read[] = $this->readTwice($this->container($signature, 'WAVE', $none('note', 'a', $big), $list, $none('data', 'abc', $big), $none('smpl', 'abc', $big)));
+		}
+		$sentinel = TRIFFChunkType::Size64Sentinel;
+		$read[] = $this->readTwice($this->rf64(TRIFFChunkType::Rf64, 'WAVE', $this->ds64(0, 5, 0, ['axml' => 3]), $none('data', 'abcde', false, $sentinel), $none('axml', 'abc', false, $sentinel), $this->chunk('note', 'a')));
+		$both = ['note,LIST,data,smpl(INAM,ISFT,ICMT)', true, true, true];
+		self::assertSame([$both, $both, ['ds64,data,axml,note', true, true, true]], $read);
+	}
+
+	public function testAByteIsThePadUnlessNoChunkCanBeginAfterIt(): void
+	{
+		$fits = 'LIST' . pack('V', 6) . 'INFO' . "\0\0";
+		$cases = [
+			'a chunk of the format, and none after the byte' => [$fits, true],
+			'one that ends the bytes' => ['data' . pack('V', 0), true],
+			'a chunk of media' => ['00dc' . pack('V', 2) . 'ab', true],
+			'an id no format defines' => ['LISt' . pack('V', 6) . 'INFO' . "\0\0", false],
+			'a chunk that is not all there' => ['LIST' . pack('V', 90) . 'INFO' . "\0\0", false],
+			'a size of all ones, which is no more than a size here' => ["LIST\xFF\xFF\xFF\xFFINFO\0\0", false],
+			'a chunk after the byte as well' => ['data' . pack('V', 4) . "\0abc" . $fits, false],
+			'one that ends the bytes there' => ["data\x01\0\0\0\0", false],
+			'one that just fits there' => ["data\x01\x05\0\0\0" . str_repeat('b', 0x501 - 1), false],
+			'the same, one byte short of it' => ["data\x05\0\0\0" . "\0" . 'abcd', false],
+			'too few bytes for a header' => ['LIST' . pack('v', 0) . "\0", false],
+		];
+		$found = [];
+		$same = [];
+		foreach ($cases as $name => [$rest]) {
+			$bytes = $this->container(TRIFFChunkType::Riff, 'WAVE', 'note' . pack('V', 3) . 'abc' . $rest);
+			$found[$name] = TRIFF::fromString($bytes)->getChunks()[0]->getPad() === '';
+			$same[$name] = array_slice($this->readTwice($bytes), 1);
+		}
+		self::assertSame(array_map(static fn (array $case): bool => $case[1], $cases), $found);
+		self::assertSame(array_fill_keys(array_keys($cases), [true, true, true]), $same, 'both readers agree, and each writes what it read');
+
+		// A chunk that runs past the end says nothing where the bytes may have been cut off:
+		// the size of the container, or of a list, that would say where they end does not.
+		$rest = 'note' . pack('V', 3) . 'abc' . $fits;
+		$cut = [
+			'RIFF' . pack('V', 90000) . 'WAVE' . $rest,
+			'RIFF' . pack('V', 0) . 'WAVE' . $rest,
+			'RIFF' . pack('V', 8 + 4 + strlen($rest) + 4) . 'WAVELIST' . pack('V', 90000) . 'adtl' . $rest,
+		];
+		$pads = [];
+		foreach ($cut as $bytes) {
+			$riff = TRIFF::fromString($bytes);
+			$pads[] = ($riff->getList('adtl') ?? $riff)->getChunks()[0]->getPad();
+			$same[] = array_slice($this->readTwice($bytes), 1);
+		}
+		self::assertSame([['L', 'L', 'L'], array_fill(0, 3, [true, true, true])], [$pads, array_slice($same, -3)]);
+	}
+
+	public function testTheIdsAChunkIsToldByAreTheOnesTheFormatsDefine(): void
+	{
+		$ids = [];
+		foreach ([\Prado\IO\Image\TAVI::ReadOnceChunks, \Prado\IO\Image\TAVI::KnownChunks, \Prado\IO\Image\TWebP::KnownChunks, TEXIFAudio::AudioChunks, TEXIFAudio::WaveListChunks, TEXIFAudio::PaddingChunks, TEXIFAudio::CarrierChunks] as $list) {
+			array_push($ids, ...$list);
+		}
+		foreach ([TRIFFTags::PrivacyInfoTags, TRIFFTags::PrivacyExifTags] as $lists) {
+			array_push($ids, ...array_merge(...array_values($lists)));
+		}
+		array_push($ids, ...array_keys(TRIFFTags::KeptInfoTags), ...array_keys(TRIFFTags::KeptExifTags));
+		self::assertSame([], array_values(array_diff(array_filter($ids, static fn (string $id): bool => strlen($id) === 4), TRIFF::KnownIds)));
+		// None is another from its second character on, so where the header at once is one, a
+		// reader that goes by the header after the byte finds no chunk that it knows there.
+		$heads = array_map(static fn (string $id): string => substr($id, 0, 3), TRIFF::KnownIds);
+		self::assertSame([], array_values(array_filter(TRIFF::KnownIds, static fn (string $id): bool => in_array(substr($id, 1), $heads, true))));
+	}
+
+	public function testWhatFollowsAPaddedChunkIsReadWhateverTheFileEndsWith(): void
+	{
+		// The byte that pads a chunk may be any: `~` before a `LIST` was taken for the first
+		// of a `~LIS` where the file ended in zeros or held a chunk of no readable id, and
+		// all that followed was lost to a scrub.
+		$ends = ['', "\0\0\0\0\0\0\0\0\0\0", $this->chunk("\1\2ab", 'x'), "\0\0\0"];
+		$read = [];
+		foreach ([TRIFFChunkType::Riff, TRIFFChunkType::Rifx] as $signature) {
+			$big = $signature === TRIFFChunkType::Rifx;
+			$odd = static fn (string $id, string $payload, string $pad): string => $id . pack($big ? 'N' : 'V', strlen($payload)) . $payload . $pad;
+			foreach ($ends as $end) {
+				foreach (['~', 'd', "\xFF"] as $pad) {
+					$tags = $odd('LIST', 'INFO' . $odd('IZZZ', 'a', $pad) . $odd('INAM', 'abc', $pad) . $odd('ISFT', 'abc', $pad) . $end . "\0", strlen($end) & 1 ? '' : $pad);
+					$bytes = $this->container($signature, 'WAVE', $odd('JUNK', 'a', $pad), $odd('data', 'abc', $pad), $tags, $odd('note', 'abc', $pad), $end);
+					$found = $this->readTwice($bytes);
+					$read[str_starts_with($found[0], 'JUNK,data,LIST,note') && str_contains($found[0], '(IZZZ,INAM,ISFT') && $found[1] && $found[2] && $found[3] ? 'whole' : $found[0]] = true;
+				}
+			}
+		}
+		self::assertSame(['whole'], array_keys($read));
+	}
+
+	public function testAPadByteDoesNotHideWhatOtherReadersShow(): void
+	{
+		// `d` before a small chunk `ata\x80` opens a `data` of the length of the rest: read so,
+		// the tags in it were the sound, and a scrub of everything left them there.
+		$tags = $this->chunk('LIST', 'INFO' . $this->chunk('IART', 'SECRET'));
+		$sound = $this->chunk('data', str_repeat("\x80", 100));
+		$bytes = $this->container(TRIFFChunkType::Riff, 'WAVE', $this->chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8)), 'JUNK' . pack('V', 1) . "\0d", 'ata' . chr(strlen($sound . $tags) + 1) . "\0\0\0\0" . $sound . $tags);
+		$wave = TEXIFAudio::fromString($bytes);
+		self::assertGreaterThan(0, $wave->clearPrivateData());
+		self::assertStringNotContainsString('SECRET', $wave->toBinary());
+		self::assertStringContainsString($sound, $wave->toBinary());
+	}
+
+	public function testAChunkWithNoPadByteIsGivenOneOnlyWhereItsReaderWouldTakeOne(): void
+	{
+		$none = 'data' . pack('V', 3) . 'abc';
+		$list = $this->chunk('LIST', 'INFO' . $this->chunk('INAM', 'abc'));
+		$bytes = $this->container(TRIFFChunkType::Riff, 'WAVE', $none, $list, $this->chunk('note', 'xy'), $this->chunk('bext', "\0z"), $this->chunk('junk', ''));
+		$written = [];
+		foreach ([[], ['LIST'], ['LIST', 'note'], ['LIST', 'note', 'bext'], ['LIST', 'note', 'bext', 'junk']] as $gone) {
+			$riff = TRIFF::fromString($bytes);
+			$pads = $riff->getChunks()[0]->getPad() === '' ? 1 : 0;
+			foreach ($gone as $type) {
+				$riff->removeChunk($type);
+			}
+			$again = TRIFF::fromString($riff->toBinary());
+			$written[] = [$pads, $again->getChunks()[0]->getPad(), count($again->getChunks()), $again->toBinary() === $riff->toBinary()];
+		}
+		// Before the `bext` alone, whose first byte is a zero, a reader finds a chunk after the
+		// pad as well.
+		self::assertSame([[1, '', 5, true], [1, '', 4, true], [1, null, 3, true], [1, '', 2, true], [1, '', 1, true]], $written);
+
+		// A list left in its source and one read are asked for the same byte.
+		$riff = TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), ['LIST']);
+		self::assertSame($bytes, $riff->toBinary());
+	}
+
+	public function testAFurtherRiffChunkMayFollowAnOddContainerAtOnce(): void
+	{
+		$first = $this->container(TRIFFChunkType::Riff, 'AVI ', 'note' . pack('V', 3) . 'abc');
+		$next = $this->container(TRIFFChunkType::Riff, 'AVIX', 'note' . pack('V', 1) . 'a');
+		$last = $this->container(TRIFFChunkType::Riff, 'AVIX', $this->chunk('note', 'ab'));
+		$bytes = $first . $next . $last;
+		$read = [];
+		foreach ([TRIFF::fromString($bytes), TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), ['data'])] as $riff) {
+			$read[] = [$riff->getSegmentForm(), $riff->getSegmentPlaces(), $riff->getTrailingLength(), $riff->toBinary() === $bytes];
+		}
+		self::assertSame(array_fill(0, 2, ['AVIX', [[0, strlen($next)], [strlen($next), strlen($last)]], 0, true]), $read);
+	}
+
+	public function testFurtherRiffChunksOfAMovieAreFoundAfterZerosAndCutShort(): void
+	{
+		$first = $this->container(TRIFFChunkType::Riff, 'AVI ', $this->chunk('note', 'ab'));
+		$segment = $this->container(TRIFFChunkType::Riff, 'AVIX', $this->chunk('note', 'abcdefgh'));
+		$other = $this->container(TRIFFChunkType::Riff, 'WAVE', $this->chunk('note', 'abcdefgh'));
+		$whole = strlen($segment);
+		$cases = [
+			'cut short' => [substr($segment, 0, -5), [[0, $whole - 5]]],
+			'after zeros' => [str_repeat("\0", 8) . $segment . str_repeat("\0", 3) . $segment, [[8, $whole], [8 + $whole + 3, $whole]]],
+			'after more zeros than a writer pads with' => [str_repeat("\0", TRIFF::MaxSegmentPadding + 1) . $segment, []],
+			'zeros and no more' => [str_repeat("\0", 40), []],
+			'another form, whole' => [$other, [[0, $whole]]],
+			'another form, cut short' => [substr($other, 0, -5), []],
+			'another form, after zeros' => [str_repeat("\0", 8) . $other, []],
+		];
+		$found = [];
+		foreach ($cases as $name => [$rest]) {
+			$bytes = $first . $rest;
+			$eager = TRIFF::fromString($bytes);
+			$lazy = TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), ['data']);
+			$found[$name] = $eager->getSegmentPlaces();
+			if ($lazy->getSegmentPlaces() !== $found[$name] || $lazy->getTrailingLength() !== $eager->getTrailingLength() || $eager->toBinary() !== $bytes || $lazy->toBinary() !== $bytes) {
+				$found[$name] = 'the readers disagree, or write another file';
+			}
+		}
+		self::assertSame(array_map(static fn (array $case): array => $case[1], $cases), $found);
+		$riff = TRIFF::fromString($first . $segment);
+		$riff->removeSegments();
+		self::assertSame([], $riff->getSegmentPlaces());
+	}
+
+	//
+	// ─── Sizes ───────────────────────────────────────────────────────────────
+	//
+
+	public function testAFurtherRiffChunkIsPaddedByItsOwnLengthWhereverItLies(): void
+	{
+		// The place it ends at was asked, and not its length: after an odd run of zeros the
+		// first byte of the next was taken for the pad of an even one, and the end of a movie
+		// that was cut off for an appended file.
+		$movie = $this->container(TRIFFChunkType::Riff, 'AVI ', $this->chunk('LIST', 'movi' . $this->chunk('00dc', 'FRAME0..')));
+		$segment = $this->container(TRIFFChunkType::Riff, 'AVIX', $this->chunk('LIST', 'movi' . $this->chunk('00dc', 'FRAME1..')));
+		$odd = $this->container(TRIFFChunkType::Riff, 'AVIX', 'JUNK' . pack('V', 1) . "\0");
+		$found = [];
+		foreach ([[1, $segment, ''], [3, $segment, ''], [1, $odd, "\0"], [2, $odd, 'x']] as [$zeros, $first, $pad]) {
+			$bytes = $movie . str_repeat("\0", $zeros) . $first . $pad . substr($segment, 0, -9);
+			$riff = TRIFF::fromString($bytes);
+			$found[] = [$riff->getSegmentPlaces() === [[$zeros, strlen($first . $pad)], [$zeros + strlen($first . $pad), strlen($segment) - 9]], $riff->getTrailingLength(), ...$this->readTwice($bytes)];
+		}
+		self::assertSame(array_fill(0, 4, [true, 0, 'LIST(00dc)', true, true, true]), $found);
+	}
+
+	public function testTheSizeTableIsReadBeforeWhatPadsItIsJudged(): void
+	{
+		// Of a table of an odd length the lazy reader asked for the pad before it knew the
+		// sizes and where the container ends, and read the file as another than the eager one.
+		$rest = $this->chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8)) . $this->chunk('data', 'SOUND0..');
+		$found = [];
+		$bytes = '';
+		foreach (['', "\0", 'x'] as $pad) {
+			$table = fn (int $size): string => 'ds64' . pack('V', 29) . $this->ds64($size, 8) . 'x' . $pad;
+			$bytes = 'RF64' . pack('V', 0xFFFFFFFF) . 'WAVE' . $table(4 + strlen($table(0) . $rest)) . $rest;
+			$stream = fopen('php://memory', 'w+b');
+			fwrite($stream, $bytes);
+			foreach ([TRIFF::fromString($bytes), TRIFF::fromStreamLazy($stream, ['data'])] as $riff) {
+				$found[] = [array_map(static fn ($chunk): string => $chunk->getType(), $riff->getChunks()), (string) $riff->getChunks()[0]->getPad(), $riff->toBinary() === $bytes];
+			}
+		}
+		self::assertSame([
+			...array_fill(0, 4, [['ds64', 'fmt ', 'data'], '', true]),
+			...array_fill(0, 2, [['ds64', 'fmt ', 'data'], 'x', true]),
+		], $found);
+		// Cut off inside the header of the table, or in it, the file is read alike as well.
+		foreach ([14, 18, 20, 30, 49] as $length) {
+			self::assertSame([true, true, true], array_slice($this->readTwice(substr($bytes, 0, $length)), 1));
+		}
+	}
+
+	public function testTheRowsOfASizeTableAreCountedAndNotKeyedByWhatTheFileSays(): void
+	{
+		// Each row was an entry of an array, counted by nothing: a table of six hundred
+		// thousand was a fatal error, and one of ids chosen to share a bucket took a second.
+		$table = [];
+		for ($i = 0; $i < 300; $i++) {
+			$table[pack('N', 0x41414141 + $i)] = $i;
+		}
+		$bytes = $this->rf64(TRIFFChunkType::Rf64, 'WAVE', $this->ds64(0, 4, 0, $table), $this->chunk('data', 'abcd'));
+		$sizes = TReadingSizes::sizes($this->ds64(0, 4, 0, $table));
+		self::assertSame([301, []], [count($sizes), array_filter(array_keys($sizes), 'is_string')], 'one entry for each id and for `data`, by number');
+		self::assertSame([], array_intersect(array_keys($sizes), array_map(static fn (string $id): int => unpack('N', $id)[1], array_keys($table))), 'and by no number the file states');
+
+		\Prado\IO\Image\TImageFile::setMaxParts(200);
+		$refused = 0;
+		try {
+			foreach ([static fn () => TRIFF::fromString($bytes), static fn () => TRIFF::fromStreamLazy(TestIOHelper::dataResource($bytes), [])] as $read) {
+				try {
+					$read();
+				} catch (TIOException) {
+					$refused++;
+				}
+			}
+		} finally {
+			\Prado\IO\Image\TImageFile::setMaxParts(null);
+		}
+		self::assertSame(2, $refused);
+		self::assertSame($bytes, TRIFF::fromString($bytes)->toBinary());
+	}
+
+	public function testTheFirstRowOfAnIdIsTheOneReadAndTheOneWritten(): void
+	{
+		$sentinel = TRIFFChunkType::Size64Sentinel;
+		$ds64 = $this->ds64(0, 0, 0, ['axml' => 4]) . 'axml' . pack('P', 2);
+		$ds64 = substr_replace($ds64, pack('V', 2), 24, 4);
+		$bytes = $this->rf64(TRIFFChunkType::Rf64, 'WAVE', $ds64, $this->chunk('axml', 'abcd', false, $sentinel), $this->chunk('note', 'xy'));
+		$riff = TRIFF::fromString($bytes);
+		self::assertSame([['ds64', 'axml', 'note'], true], [array_map(static fn (TImageChunk $chunk): string => $chunk->getType(), $riff->getChunks()), $riff->toBinary() === $bytes]);
+		$riff->getChunk('axml')->setData('abcdef');
+		self::assertSame('abcdef', TRIFF::fromString($riff->toBinary())->getChunk('axml')->getData());
+	}
+
+	public function testASizeTableThatWasOnlyReadIsWrittenAsItWas(): void
+	{
+		// `data` states its own size and the table another, which nothing reads it by.
+		$plain = $this->rf64(TRIFFChunkType::Rf64, 'WAVE', $this->ds64(0, 0, 7), $this->chunk('data', 'abcd'));
+		self::assertSame([true, true], array_slice($this->readTwice($plain), 2));
+		// A size with its top bit set is none, and the chunk ends with the file.
+		$negative = $this->rf64(TRIFFChunkType::Rf64, 'WAVE', $this->ds64(0, -5), $this->chunk('data', 'abcd', false, TRIFFChunkType::Size64Sentinel));
+		self::assertSame(['ds64,data', true, true, true], $this->readTwice($negative));
+		// `data` cut off at its first byte, where the table states none either.
+		$cut = 'RF64' . pack('V', 0xFFFFFFFF) . 'WAVE' . $this->chunk('ds64', $this->ds64(872, 0)) . 'data' . pack('V', 800);
+		self::assertSame([true, true], array_slice($this->readTwice($cut), 2));
+		// A table that is not the first chunk is no table, and is left as it is.
+		$late = $this->container(TRIFFChunkType::Rf64, 'WAVE', $this->chunk('data', 'abcd'), $this->chunk('ds64', $this->ds64(1, 2)));
+		self::assertSame(['data,ds64', true, true, true], $this->readTwice($late));
+
+		// Once the chunk is given another payload, the table says what every chunk is.
+		$riff = TRIFF::fromString($this->rf64(TRIFFChunkType::Rf64, 'WAVE', $this->ds64(0, 4), $this->chunk('data', 'abcd')));
+		$riff->getChunk('data')->setData('abcdef');
+		$round = TRIFF::fromString($riff->toBinary());
+		self::assertSame(6, unpack('P', $round->getChunk('ds64')->getData(), 8)[1]);
+	}
+
+	public function testASizeFourBytesDoNotHoldIsRefusedBeforeAnythingIsWritten(): void
+	{
+		// Packed, it was the size less four gigabytes, under a file of all the bytes.
+		$source = new \Prado\IO\Image\TSourceRange(TStream::fromResource(TestIOHelper::dataResource('x'), true), 0, 1);
+		$refused = [];
+		foreach ([TRIFF::MaxSize + 1, TRIFF::MaxSize - 8] as $size) {
+			$riff = new TRIFF();
+			$riff->setFormType('AVI ');
+			$riff->addChunk(new TImageChunk('note', 2, 0, 'ab'));
+			$riff->addChunk(TImageChunk::deferred('LIST', $size, 0, $source));
+			$target = TestIOHelper::tempResource();
+			try {
+				$riff->streamTo($target);
+			} catch (TIOException $e) {
+				$refused[] = [str_contains($e->getMessage(), '4294967295'), TestIOHelper::contents($target)];
+			}
+		}
+		self::assertSame([[true, ''], [true, '']], $refused, 'a chunk past it, and a container that only its chunks together take past it');
+		self::assertSame("\xFF\xFF\xFF\xFF", TRIFF::packSize(TRIFF::MaxSize, false));
+	}
+
+	//
+	// ─── A change of the signature ───────────────────────────────────────────
+	//
+
+	public function testAChangeOfTheByteOrderReachesEveryList(): void
+	{
+		$tags = $this->chunk('LIST', 'INFO' . $this->chunk('INAM', 'abc') . $this->chunk('ISFT', 'de') . $this->chunk('ICMT', 'f'));
+		$bytes = $this->container(TRIFFChunkType::Riff, 'WAVE', $this->chunk('LIST', 'outr' . $tags . $this->chunk('note', 'xyz')), $tags, $this->chunk('LIST', 'none'));
+		$riff = TRIFF::fromString($bytes);
+		$riff->setSignature(TRIFFChunkType::Rifx);
+		$turned = $riff->toBinary();
+		$round = TRIFF::fromString($turned);
+		$types = static fn (?TRIFFList $list): array => array_map(static fn (TImageChunk $chunk): string => $chunk->getType(), $list?->getChunks() ?? []);
+		self::assertSame(
+			[strlen($bytes), ['LIST', 'note'], ['INAM', 'ISFT', 'ICMT'], ['INAM', 'ISFT', 'ICMT']],
+			[strlen($turned), $types($round->getList('outr')), $types($round->getList('outr')?->getList('INFO')), $types($round->getList('INFO'))],
+		);
+		$round->setSignature(TRIFFChunkType::Riff);
+		self::assertSame($bytes, $round->toBinary(), 'and back');
+	}
+
+	public function testASignatureTheContentsCannotFollowIsRefusedAndNothingChanged(): void
+	{
+		$tags = $this->chunk('LIST', 'INFO' . $this->chunk('INAM', 'abc'));
+		$deep = $tags;
+		for ($i = 0; $i <= TRIFFList::MaxDepth; $i++) {
+			$deep = $this->chunk('LIST', 'nest' . $deep);
+		}
+		$lazily = $this->container(TRIFFChunkType::Riff, 'WAVE', $tags, $this->chunk('LIST', 'movi' . $this->chunk('00dc', 'ab')));
+		$movie = $this->container(TRIFFChunkType::Riff, 'AVI ', $tags) . $this->container(TRIFFChunkType::Riff, 'AVIX', $this->chunk('note', 'ab'));
+		$cases = [
+			[TRIFF::fromStreamLazy(TestIOHelper::dataResource($lazily), ['LIST:movi']), $lazily, TRIFFChunkType::Rifx],
+			[TRIFF::fromString($nested = $this->container(TRIFFChunkType::Riff, 'WAVE', $tags, $deep)), $nested, TRIFFChunkType::Rifx],
+			[TRIFF::fromString($movie), $movie, TRIFFChunkType::Rf64],
+		];
+		$left = [];
+		foreach ($cases as [$riff, $bytes, $signature]) {
+			try {
+				$riff->setSignature($signature);
+			} catch (TIOException) {
+				$left[] = [$riff->getSignature(), $riff->toBinary() === $bytes];
+			}
+		}
+		self::assertSame(array_fill(0, 3, [TRIFFChunkType::Riff, true]), $left);
+		// What it is already is no change, whatever the container holds.
+		$cases[2][0]->setSignature(TRIFFChunkType::Riff);
+		self::assertSame($movie, $cases[2][0]->toBinary());
+	}
+
+	public function testAnOddChunkThatBecomesTheLastIsPaddedWhereOtherBytesFollow(): void
+	{
+		// With nothing after it, the first byte of what is no chunk would be read as its pad.
+		$none = 'data' . pack('V', 3) . 'abc';
+		$note = $this->chunk('note', 'xy');
+		$plain = $this->container(TRIFFChunkType::Riff, 'WAVE', $none, $note);
+		$found = [];
+		foreach (['its own' => $this->container(TRIFFChunkType::Riff, 'WAVE', $none, $note, 'T'), 'after it' => $plain . 'TAIL', 'none' => $plain, 'of a list' => $this->container(TRIFFChunkType::Riff, 'WAVE', $this->chunk('LIST', 'INFO' . $none . $note . 'T'))] as $name => $bytes) {
+			$riff = TRIFF::fromString($bytes);
+			$same = $riff->toBinary() === $bytes;
+			$holder = $riff->getList('INFO') ?? $riff;
+			$holder->removeChunk('note');
+			$round = TRIFF::fromString($riff->toBinary());
+			$left = $round->getList('INFO') ?? $round;
+			$found[$name] = [$same, count($left->getChunks()), $left->getChunks()[0]->getData(), $left->getChunks()[0]->getPad(), $round->getTrailingData() . ($left === $round ? '' : $left->getRemainder())];
+		}
+		self::assertSame(['its own' => [true, 1, 'abc', null, 'T'], 'after it' => [true, 1, 'abc', null, 'TAIL'], 'none' => [true, 1, 'abc', '', ''], 'of a list' => [true, 1, 'abc', null, 'T']], $found);
+
+		// One that was read as the last had nothing, whatever follows: here a further RIFF
+		// chunk, cut off inside its header.
+		$cut = 'RIFF' . pack('V', 4 + strlen($none)) . 'WAVE' . $none . 'RIFF' . pack('V', 90);
+		self::assertSame(['data', true, true, true], $this->readTwice($cut));
+	}
+
+	public function testPadBytesAreReportedAndMadeZeros(): void
+	{
+		$padded = static fn (string $id, string $payload, string $pad): string => $id . pack('V', strlen($payload)) . $payload . $pad;
+		$tags = $this->chunk('LIST', 'INFO' . $padded('INAM', 'abc', 'S'));
+		$label = $this->chunk('LIST', 'adtl' . $padded('labl', "\1\0\0\0abc", 'C') . $padded('note', "\2\0\0\0abc", 'R'));
+		$wave = $this->container(TRIFFChunkType::Riff, 'WAVE', $this->chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8)), $tags, $padded('data', 'abc', 'E'), $label);
+		$avi = $this->container(TRIFFChunkType::Riff, 'AVI ', $tags, $padded('LIST', 'movi' . $padded('00dc', 'x', ''), 'C'), $this->chunk('JUNK', str_repeat("\0", 2)));
+		$webp = $this->container(TRIFFChunkType::Riff, 'WEBP', $padded('VP8L', "\x2F\0\0\0\0", 'R'));
+		$found = [];
+		foreach ([[TEXIFAudio::class, $wave], [\Prado\IO\Image\TAVI::class, $avi], [\Prado\IO\Image\TWebP::class, $webp]] as [$class, $bytes]) {
+			$file = $class::fromString($bytes);
+			$same = $file->toBinary() === $bytes;
+			$report = $file->getUnreadData()[TRIFF::PaddedName] ?? null;
+			$file->clearPrivateData(\Prado\IO\Image\TPrivacyCategory::Location);
+			$same = $same && $file->toBinary() === $bytes;
+			$file->clearPrivateData(\Prado\IO\Image\TPrivacyCategory::UnknownBlock);
+			$out = $file->toBinary();
+			$found[] = [$same, $report, $out === strtr($bytes, ["abcS" => "abc\0", "abcE" => "abc\0", "abcC" => "abc\0", "abcR" => "abc\0", "xC" => "x\0", "\0R" => "\0\0"]), $class::fromString($out)->getUnreadData()];
+		}
+		$one = '1 byte where a chunk of an odd length is padded';
+		self::assertSame([[true, '4 bytes where a chunk of an odd length is padded', true, []], [true, '2 bytes where a chunk of an odd length is padded', true, []], [true, $one, true, []]], $found);
+	}
+}
+
+/** A container that hands out the size table it reads. */
+class TReadingSizes extends TRIFF
+{
+	/**
+	 * @param string $payload
+	 * @return array<int|string, int>
+	 */
+	public static function sizes(string $payload): array
+	{
+		$count = 0;
+		return self::readSize64Chunk($payload, $count, strlen($payload));
 	}
 }

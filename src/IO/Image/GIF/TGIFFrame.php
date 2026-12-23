@@ -100,9 +100,11 @@ class TGIFFrame extends TComponent
 	private int $_minCodeSize = 8;
 
 	/**
-	 * @var ?array{0: int, 1: string, 2: int, 3: int, 4: array<int, int>} Where the picture
-	 *   ends in the image data and the indexes it uses ({@see TGIFLZWCompressor::measure()}),
-	 *   once it has been looked for.
+	 * @var ?array{0: ?int, 1: string, 2: int, 3: int, 4: string, 5: bool} Where the picture ends in
+	 *   the image data and the indexes it uses ({@see TGIFLZWCompressor::measure()}), once it
+	 *   has been looked for.  The indexes are held as a byte each, so what a frame holds of
+	 *   them is never more than its data: as a list of numbers they were eight kilobytes a
+	 *   frame, and 14,000 frames in 2 MB were more than a memory limit of 128M.
 	 */
 	private ?array $_dataEnd = null;
 
@@ -343,9 +345,7 @@ class TGIFFrame extends TComponent
 	 * Gives the frame its Graphic Control Extension as the sub-blocks of one: the delay,
 	 * the disposal method, the user-input flag and the transparent index are read from
 	 * their first four bytes, and the sub-blocks are kept as the form to write it in.
-	 * Null leaves the fields as they are and has the extension written the format's way,
-	 * which is how the bytes past the four it defines ({@see getGraphicControlExcess()})
-	 * are removed.
+	 * Null leaves the fields as they are and has the extension written the format's way.
 	 * @param ?array<int, string> $value The sub-blocks, or null.
 	 * @throws TInvalidDataTypeException When a value is not a string; the frame is left as
 	 *   it was.
@@ -391,6 +391,47 @@ class TGIFFrame extends TComponent
 		return $this->_hasGraphicControl && $this->_graphicControlSubBlocks !== null
 			? strlen(implode('', $this->_graphicControlSubBlocks)) - 4
 			: 0;
+	}
+
+	/**
+	 * Removes the bytes the Graphic Control Extension holds past the four the format
+	 * defines ({@see getGraphicControlExcess()}), which are then written as the one
+	 * sub-block it is defined to be.
+	 */
+	public function trimGraphicControl(): void
+	{
+		if ($this->getGraphicControlExcess() > 0) {
+			$this->_graphicControlSubBlocks = [substr(implode('', $this->_graphicControlSubBlocks), 0, 4)];
+		}
+	}
+
+	/**
+	 * Returns the color index the Graphic Control Extension was read with while it names no
+	 * transparent color.  Such an index says nothing, and writers leave any number in it;
+	 * it is written back as it was read, and a scrub of unknown blocks makes it zero
+	 * ({@see clearSpareTransparentIndex()}).  An index the extension did name is not one:
+	 * once the frame is made opaque it is written as zero.
+	 * @return int The index, or 0 where there is none.
+	 */
+	public function getSpareTransparentIndex(): int
+	{
+		$data = implode('', $this->_graphicControlSubBlocks ?? []);
+		return $data === '' || $this->_transparentIndex !== null || (ord($data[0]) & 0x01) !== 0 ? 0 : ord($data[3]);
+	}
+
+	/**
+	 * Makes the {@see getSpareTransparentIndex() color index of a Graphic Control Extension
+	 * that names no transparent color} zero.  The sub-blocks keep their framing.
+	 */
+	public function clearSpareTransparentIndex(): void
+	{
+		$at = 3;   // of the four bytes, the one that is the index
+		foreach ($this->_graphicControlSubBlocks ?? [] as $index => $block) {
+			if ($at >= 0 && $at < strlen($block)) {
+				$this->_graphicControlSubBlocks[$index][$at] = "\0";
+			}
+			$at -= strlen($block);
+		}
 	}
 
 	/**
@@ -665,8 +706,8 @@ class TGIFFrame extends TComponent
 	 * the readers of the other.  Where the reading of GD and ImageMagick does not come to
 	 * an end code with every pixel decoded and the other reading does, the data is taken
 	 * to be written for that one.
-	 * @return array{0: int, 1: string, 2: int, 3: int, 4: array<int, int>} What
-	 *   {@see TGIFLZWCompressor::measure()} answers.
+	 * @return array{0: ?int, 1: string, 2: int, 3: int, 4: string, 5: bool} What
+	 *   {@see TGIFLZWCompressor::measure()} answers, the indexes as a byte each.
 	 */
 	private function measureData(): array
 	{
@@ -675,13 +716,26 @@ class TGIFFrame extends TComponent
 		}
 		$pixels = $this->_width * $this->_height;
 		$end = TGIFLZWCompressor::measure($this->subBlocks(), $this->_minCodeSize, $pixels);
-		if ($this->_minCodeSize < TGIFLZWCompressor::MinMinCodeSize && ($end[1] !== '' || $end[3] < $pixels)) {
+		if ($this->_minCodeSize < TGIFLZWCompressor::MinMinCodeSize && ($end[5] || $end[1] !== '' || $end[3] < $pixels)) {
 			$other = TGIFLZWCompressor::measure($this->subBlocks(), $this->_minCodeSize, $pixels, true);
-			if ($other[1] === '' && $other[3] >= $pixels) {
+			if (!$other[5] && $other[1] === '' && $other[3] >= $pixels) {
 				$end = $other;
 			}
 		}
+		$end[4] = pack('C*', ...$end[4]);
 		return $this->_dataEnd = $end;
+	}
+
+	/**
+	 * Tells whether where the picture ends in the image data can be told.  It cannot where
+	 * the codes come to one the dictionary has not reached and run out, read as GD reads
+	 * them, before every pixel is drawn ({@see TGIFLZWCompressor::measure()}): nothing of
+	 * such data is taken to lie after the picture.
+	 * @return bool Whether the image data is measured to the end of its picture.
+	 */
+	public function getIsMeasurable(): bool
+	{
+		return $this->measureData()[0] !== null;
 	}
 
 	/**
@@ -703,28 +757,32 @@ class TGIFFrame extends TComponent
 	 * them, without decoding a pixel ({@see TGIFLZWCompressor::measure()}).  The
 	 * transparent index is not among them unless a pixel is.  A frame whose data runs
 	 * out before its last pixel has pixels no code gave an index to, which decoders
-	 * fill as they choose: for it the answer is null.
-	 * @return ?array<int, int> The indexes, ascending, or null when the data does not
-	 *   draw every pixel.
+	 * fill as they choose, and one whose codes come to one the dictionary has not reached
+	 * has pixels they do not agree on, GD drawing some in whatever its memory held: for
+	 * either the answer is null, wherever the picture ends.
+	 * @param bool $partly Whether to answer for such a frame with the indexes of the pixels
+	 *   its data does draw. Default false.
+	 * @return ?array<int, int> The indexes, ascending, or null when the data does not say
+	 *   what every pixel is drawn in.
 	 */
-	public function getUsedIndexes(): ?array
+	public function getUsedIndexes(bool $partly = false): ?array
 	{
 		$end = $this->measureData();
-		return $end[3] >= $this->_width * $this->_height ? $end[4] : null;
+		return $partly || (!$end[5] && $end[3] >= $this->_width * $this->_height) ? array_values(unpack('C*', $end[4])) : null;
 	}
 
 	/**
 	 * Tells how many bytes of the image data lie after the picture: past the code that
-	 * ends the data, past a code that is none, or past the last pixel the frame has.  A
-	 * decoder stops at each of those, so nothing reads what follows, and a sub-block of
-	 * anything at all can be put there.  A scrub reports the bytes and removes them
-	 * ({@see trimData()}).
+	 * ends the data, or past the last pixel the frame has.  A decoder stops at each of
+	 * those, so nothing reads what follows, and a sub-block of anything at all can be put
+	 * there.  A scrub reports the bytes and removes them ({@see trimData()}).  Of data
+	 * that {@see getIsMeasurable() cannot be measured} none are said to.
 	 * @return int The bytes of the data that no decoder of the picture reads.
 	 */
 	public function getDataExcess(): int
 	{
 		[$keep, $end, $length] = $this->measureData();
-		return max(0, $length - $keep - strlen($end));
+		return $keep === null ? 0 : max(0, $length - $keep - strlen($end));
 	}
 
 	/**
@@ -852,15 +910,23 @@ class TGIFFrame extends TComponent
 
 	/**
 	 * Quantizes an image into this frame, replacing its size, local color table, and
-	 * pixel indexes.
+	 * pixel indexes.  The frame is opaque from then on: its transparent index named a color
+	 * of the picture before, and in the new table it would be any color of this one.  A
+	 * caller that wants a transparent color sets it after the picture; none is taken from
+	 * the source, whose clear pixels are quantized as the colors they have.
 	 * @param \GdImage|\Imagick $image The source image.
+	 * @throws TInvalidDataValueException When a side of the image does not fit its two
+	 *   bytes; the frame is left as it was.
 	 */
 	public function setImage(\GdImage|\Imagick $image): void
 	{
 		[$width, $height] = static::GraphicsClass::getSize($image);
+		static::assertFieldRange('frame width', $width, 0xFFFF);
+		static::assertFieldRange('frame height', $height, 0xFFFF);
 		[$palette, $pixels] = static::GraphicsClass::paletteQuantize($image);
 		$this->setWidth($width);
 		$this->setHeight($height);
+		$this->setTransparentIndex(null);
 		$this->setLocalColorTable($palette);
 		$this->_minCodeSize = static::minCodeSizeFor($this->_localColorTable);
 		$ordered = $this->_interlaced ? static::interlace($pixels, $width, $height) : $pixels;
@@ -924,15 +990,12 @@ class TGIFFrame extends TComponent
 			| (($this->_disposalMethod & 0x07) << 2)
 			| ($this->_userInput ? 0x02 : 0)
 			| ($this->_transparentIndex !== null ? 0x01 : 0);
-		$fields = chr($packed) . pack('v', $this->_delayTime) . chr($this->_transparentIndex ?? 0);
+		$fields = chr($packed) . pack('v', $this->_delayTime) . chr($this->_transparentIndex ?? $this->getSpareTransparentIndex());
 		$out = chr(TGIFBlockType::ExtensionIntroducer) . chr(TGIFBlockType::GraphicControlLabel);
 		if ($this->_graphicControlSubBlocks === null) {
 			return $out . chr(4) . $fields . "\x00";
 		}
 		$data = implode('', $this->_graphicControlSubBlocks);
-		if ($this->_transparentIndex === null) {
-			$fields[3] = $data[3];   // the index a file states with no transparent color says nothing, and is kept
-		}
 		$data = substr_replace($data, $fields, 0, 4);
 		$at = 0;
 		foreach ($this->_graphicControlSubBlocks as $block) {

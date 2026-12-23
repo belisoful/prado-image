@@ -17,6 +17,7 @@ use Prado\IO\Image\Meta\TXMP;
 use Prado\IO\Image\TAVI;
 use Prado\IO\Image\TBMFF;
 use Prado\IO\Image\TGIF;
+use Prado\IO\Image\TIFF\TTIFFDataType;
 use Prado\IO\Image\TIFF\TTIFFDocument;
 use Prado\IO\Image\TIFF\TTIFFIfd;
 use Prado\IO\Image\TIFF\TTIFFRaster;
@@ -45,7 +46,7 @@ class TClassOverrideTest extends PHPUnit\Framework\TestCase
 {
 	/** The classes that move or transform bytes and are never part of what a caller gets back. */
 	private const Plumbing = [
-		'BinaryReader', 'BitWriter', 'SourceRange', 'StreamIO',
+		'BinaryReader', 'BitWriter', 'SourceRange', 'SourceReader', 'StreamIO',
 		'LZWEncoder', 'LZWDecoder', 'PackBitsEncoder', 'PackBitsDecoder',
 		'HorizontalPredictorEncoder', 'HorizontalPredictorDecoder',
 		'LZWCompressor', 'PackBitsCompressor', 'GIFLZWCompressor', 'HorizontalPredictor',
@@ -335,6 +336,19 @@ class TClassOverrideTest extends PHPUnit\Framework\TestCase
 		self::assertSame(2, TOwnFax::$created, 'and decoded by the one its raster decoder names');
 	}
 
+	public function testTheMarkersOfAJpegStripAreJudgedByTheJpegClassTheRasterNames()
+	{
+		$exif = new TEXIF();
+		$exif->setSignature('');
+		$ifd = $exif->getIfd0();
+		foreach ([256 => 4, 257 => 2, 258 => 8, 259 => 7, 262 => 1, 277 => 1, 278 => 2] as $id => $value) {
+			$ifd->setTagValues($id, TTIFFDataType::UShort, [$value]);
+		}
+		$strip = "\xFF\xD8\xFF\xF0\x00\x05own\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x12\xFF\xD9";
+		$ifd->setTagValues(273, TTIFFDataType::ULong, [0])->setExternalData([$strip]);
+		self::assertSame([[], [273 => [1, 7, [0]]]], [TOwnRaster::measureBlocks($ifd)[3], TTIFFRaster::measureBlocks($ifd)[3]]);
+	}
+
 	public function testTheGraphicsFacadeAndItsLibraries()
 	{
 		TestGraphics::requireGd();
@@ -558,8 +572,18 @@ class TOwnFax extends TCCITTFaxCompressor
 	}
 }
 
+/** A JPEG that takes a segment under the reserved marker F0 for the picture's. */
+class TOwnMarkerJpeg extends TJPEG
+{
+	protected static function isPictureMarker(int $marker, int $length): bool
+	{
+		return $marker === 0xF0 || parent::isPictureMarker($marker, $length);
+	}
+}
+
 class TOwnRaster extends TTIFFRaster
 {
+	public const JpegClass = TOwnMarkerJpeg::class;
 	public const FaxCompressorClass = TOwnFax::class;
 }
 

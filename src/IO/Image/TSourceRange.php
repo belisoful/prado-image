@@ -31,6 +31,10 @@ use Psr\Http\Message\StreamInterface;
  * the source's own, which is how a part of a payload that was never read is blanked without
  * reading the rest of it.  Every way of taking the bytes gives the patched ones.
  *
+ * It may be **edited** ({@see withEdit()}) where the places are more than should be held:
+ * a function is given the bytes when they are taken and gives them back changed, so a
+ * range short enough to be read whole is changed in any number of places for nothing.
+ *
  * Both ways of taking the bytes are exact: the source is sought to the offset, whatever
  * that is, and a source that ends before the range does is a {@see TIOException} and never
  * a shorter answer.
@@ -57,6 +61,21 @@ class TSourceRange extends TComponent
 	 *   kept of began ({@see clip()}).
 	 */
 	private array $_patches = [];
+
+	/** @var ?self The range whose bytes this one edits, or null when it is not edited or edits the source's own. */
+	private ?self $_unedited = null;
+
+	/** @var ?\Closure(string, int): string What makes the bytes of this range of the unedited one's. */
+	private ?\Closure $_edit = null;
+
+	/** @var int The number the edit is given with the bytes, which tells it which range they are of. */
+	private int $_editNumber = 0;
+
+	/** @var int Where in the source the bytes the edit is given begin. */
+	private int $_editFrom = 0;
+
+	/** @var int How many bytes the edit is given. */
+	private int $_editLength = 0;
 
 	/**
 	 * @param StreamInterface $source The seekable source stream.
@@ -100,8 +119,35 @@ class TSourceRange extends TComponent
 	 */
 	public function withPatches(array $patches): self
 	{
-		$range = new self($this->_source, $this->_offset, $this->_length);
+		$range = clone $this;
 		$range->_patches = $this->clip(array_merge($this->_patches, $patches), 0, $this->_length);
+		return $range;
+	}
+
+	/**
+	 * Returns this range with its bytes changed by a function, which is given all of them
+	 * each time bytes of the range are taken and gives back as many.  Nothing is read
+	 * until then and nothing is held after, so what a function changes in any number of
+	 * places costs nothing to keep, where a run for each of them ({@see withPatches()})
+	 * would.  The range is read whole for it, though a slice of it be all that is asked
+	 * for: a caller edits no range longer than it may read whole.
+	 *
+	 * One function serves any number of ranges, which is what a caller with many of them
+	 * gives it: it is told which one the bytes are of by the number the range was edited
+	 * with, and what is held for each is the range and that number: the range that is
+	 * edited is kept beside it only where it is itself more than a place in the source.
+	 * @param \Closure(string, int): string $edit What changes the bytes, the same way each time.
+	 * @param int $number What the function is given beside the bytes. Default 0.
+	 * @return self The edited range, of the same length.
+	 */
+	public function withEdit(\Closure $edit, int $number = 0): self
+	{
+		$range = new self($this->_source, $this->_offset, $this->_length);
+		$range->_unedited = $this->_edit === null && $this->_patches === [] ? null : $this;
+		$range->_edit = $edit;
+		$range->_editNumber = $number;
+		$range->_editFrom = $this->_offset;
+		$range->_editLength = $this->_length;
 		return $range;
 	}
 
@@ -157,7 +203,9 @@ class TSourceRange extends TComponent
 	public function slice(int $from, int $length): self
 	{
 		$from = max(0, min($from, $this->_length));
-		$range = new self($this->_source, $this->_offset + $from, max(0, min($length, $this->_length - $from)));
+		$range = clone $this;
+		$range->_offset += $from;
+		$range->_length = max(0, min($length, $this->_length - $from));
 		// The first run that ends after the slice begins.
 		$low = 0;
 		$high = count($this->_patches);
@@ -179,10 +227,12 @@ class TSourceRange extends TComponent
 	}
 
 	/**
-	 * Copies the payload from the source to a target in bounded memory.
+	 * Copies the payload from the source to a target in bounded memory; an edited range
+	 * ({@see withEdit()}) is read whole for it.
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
 	 * @throws TInvalidDataTypeException When the target is neither.
-	 * @throws TIOException When the source ends before the range does, or either stream fails.
+	 * @throws TIOException When the source ends before the range does, either stream fails,
+	 *   or an edit gave back another number of bytes than it was given.
 	 * @return int The number of bytes written (equal to {@see getLength()}).
 	 */
 	public function writeTo(mixed $target): int
@@ -193,6 +243,10 @@ class TSourceRange extends TComponent
 		if (!$target instanceof StreamInterface) {
 			throw new TInvalidDataTypeException('streamio_target_invalid', get_debug_type($target));
 		}
+		$edited = $this->_edit === null ? null : ($this->_edit)(($this->_unedited ?? new self($this->_source, $this->_editFrom, $this->_editLength))->read(), $this->_editNumber);
+		if ($edited !== null && strlen($edited) !== $this->_editLength) {
+			throw new TIOException('imagefile_range_edit_invalid', $this->_editLength, strlen($edited));
+		}
 		try {
 			// The copies are silenced as the writes are: the framework's stream reports a
 			// target that stopped taking bytes with a notice and with what it throws.
@@ -201,7 +255,7 @@ class TSourceRange extends TComponent
 			// The runs lie in order and none over another ({@see clip()}).
 			foreach ($this->_patches as [$from, $bytes]) {
 				if ($from > $at) {
-					$written += @TStreamHelper::copyRange($this->_source, $this->_offset + $at, $from - $at, $target);
+					$written += $this->copyRun($edited, $at, $from - $at, $target);
 				}
 				if (is_int($bytes)) {
 					for ($left = $bytes; $left > 0; $left -= $piece) {
@@ -212,12 +266,27 @@ class TSourceRange extends TComponent
 				}
 				$at = $from + (is_int($bytes) ? $bytes : strlen($bytes));
 			}
-			return $written + @TStreamHelper::copyRange($this->_source, $this->_offset + $at, $this->_length - $at, $target);
+			return $written + $this->copyRun($edited, $at, $this->_length - $at, $target);
 		} catch (\RuntimeException $e) {
 			// What the framework's streams throw for a source that ends early or a stream
 			// that fails is the exception this library answers a file with.
 			throw new TIOException('imagefile_stream_failed', $e->getMessage(), $e);
 		}
+	}
+
+	/**
+	 * Copies a run of the range that no patch covers.
+	 * @param ?string $edited The edited bytes, or null when the range is not edited.
+	 * @param int $at Where the run begins in this range.
+	 * @param int $length Its length.
+	 * @param StreamInterface $target The target.
+	 * @return int The number of bytes written.
+	 */
+	private function copyRun(?string $edited, int $at, int $length, StreamInterface $target): int
+	{
+		return $edited === null
+			? @TStreamHelper::copyRange(new TSourceReader($this->_source), $this->_offset + $at, $length, $target)   // which reads on past a read that gives nothing
+			: self::writeAll($target, substr($edited, $this->_offset - $this->_editFrom + $at, $length));
 	}
 
 	/**

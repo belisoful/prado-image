@@ -107,7 +107,8 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 	/**
 	 * Decodes a one-row grayscale raster and returns each pixel's grey level in hex.
 	 * @param int $bits The bits per sample.
-	 * @param string $data The strip bytes, whose length sets the width.
+	 * @param string $data The rows, whose length sets the width: stored as they are, or
+	 *   as LZW where a predictor is stated, which is undone for no uncompressed data.
 	 * @param array $extra Tags to add or override, id => [type, values].
 	 * @param bool $bigEndian The document byte order.
 	 * @param bool $statedRange Whether floating-point samples are shown from the range the file states.
@@ -116,6 +117,10 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 	private function greyRow(int $bits, string $data, array $extra = [], bool $bigEndian = true, bool $statedRange = false): false|string
 	{
 		$width = intdiv(strlen($data) * 8, $bits);
+		if (isset($extra[317])) {
+			$extra[259] = [TTIFFDataType::UShort, [TTIFF::CompressionLzw]];
+			$data = TLZWCompressor::compress($data);
+		}
 		$tags = $extra + $this->baseTags($width, 1, TTIFFRaster::BlackIsZero, [$bits], 1);
 		$tiff = TTIFF::fromString($this->buildTiff($tags, 273, [$data], 279, $bigEndian));
 		$tiff->setStatedFloatRange($statedRange);
@@ -580,8 +585,8 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 		// The unit layout is defined for plain unsigned bytes: no other format, no predictor.
 		$tags = $subsampled([2, 2], [339 => [TTIFFDataType::UShort, [2, 2, 2]]]);
 		self::assertFalse(TTIFF::fromString($this->buildTiff($tags, 273, [$unit], 279))->getImage());
-		$tags = $subsampled([2, 2], [317 => [TTIFFDataType::UShort, [2]]]);
-		self::assertFalse(TTIFF::fromString($this->buildTiff($tags, 273, [$unit], 279))->getImage());
+		$tags = $subsampled([2, 2], [259 => [TTIFFDataType::UShort, [TTIFF::CompressionLzw]], 317 => [TTIFFDataType::UShort, [2]]]);
+		self::assertFalse(TTIFF::fromString($this->buildTiff($tags, 273, [TLZWCompressor::compress($unit)], 279))->getImage());
 
 		// No strip data at all.
 		$tags = $subsampled([2, 2]);
@@ -743,8 +748,8 @@ class TTIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 			self::assertSame('0102', $this->greyRow(32, pack($long, 0x01FFFFFF, 0x00000002), $predicted, $bigEndian));
 
 			// Each sample differs from the same sample of the pixel before, not its neighbour.
-			$tags = $predicted + $this->baseTags(2, 1, TTIFFRaster::Rgb, [16, 16, 16], 3);
-			$data = pack($short, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000);
+			$tags = $predicted + [259 => [TTIFFDataType::UShort, [TTIFF::CompressionLzw]]] + $this->baseTags(2, 1, TTIFFRaster::Rgb, [16, 16, 16], 3);
+			$data = TLZWCompressor::compress(pack($short, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000));
 			$rgb = TImageGraphics::rgbPixels(TTIFF::fromString($this->buildTiff($tags, 273, [$data], 279, $bigEndian))->getImage());
 			self::assertSame('102030507090', bin2hex($rgb));
 		}

@@ -93,11 +93,13 @@ class TPictureInfo extends TComponent
 	 * Parses an APP12 picture-info payload from a PSR-7 stream or stream resource,
 	 * reading from the current position to the end.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
+	 * @throws \Prado\Exceptions\TIOException When the stream holds more than the
+	 *   {@see \Prado\IO\Image\TImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|static The parsed info, or false when not picture-info.
 	 */
 	public static function fromStream(mixed $stream): false|static
 	{
-		return static::parse(static::sourceBytes($stream));
+		return static::parse(static::boundedBytes($stream));
 	}
 
 	/**

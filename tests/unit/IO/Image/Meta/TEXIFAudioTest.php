@@ -1039,6 +1039,38 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 		], $outcomes);
 	}
 
+	public function testACopyOfAFileKnowsWhatWasFoundOfItsChunks()
+	{
+		// A document that could not be written cleaned is known by its chunk, and so it is
+		// in a copy, by the copy's.
+		$ixml = '<BWFXML xmlns:b="u:SECRET"><NOTE>SECRET-note</NOTE></BWFXML>';
+		$audio = TUnwritableXmlAudio::fromString(ContainerFixtures::wave(ContainerFixtures::chunk('iXML', $ixml)));
+		$audio->clearPrivateData(TPrivacyCategory::Description);
+		$copy = clone $audio;
+		self::assertSame([TEXIFAudio::UnwritableCarrier], array_keys($copy->getUnreadData()));
+		self::assertSame([1, []], [$copy->clearPrivateData(), $copy->getUnreadData()]);
+		self::assertSame([TEXIFAudio::UnwritableCarrier], array_keys($audio->getUnreadData()));
+		self::assertStringContainsString('SECRET', $audio->toBinary());
+	}
+
+	public function testACopyOfAnXmlChunkIsADocumentOfItsOwn()
+	{
+		// The declarations a scrub removes are known by their elements, which in a copy
+		// are others: the copy was written with those it reported gone.
+		$ixml = '<BWFXML xmlns:SECRET="u:x"><PROJECT xmlns:SECRET2="u:y">SECRET-project</PROJECT><NOTE>SECRET-note</NOTE></BWFXML>';
+		$read = TWAVEMetadata::read('iXML', $ixml);
+		$plain = clone $read;
+		$plain->clear(TPrivacyCategory::Description);
+		$read->clear(TPrivacyCategory::UnknownBlock);
+		$copy = clone $read;
+		$copy->clear(TPrivacyCategory::Description);
+		self::assertSame([
+			'<BWFXML xmlns:SECRET="u:x"/>',
+			'<BWFXML><PROJECT>SECRET-project</PROJECT><NOTE>SECRET-note</NOTE></BWFXML>',
+			'<BWFXML/>',
+		], array_map(static fn (object $chunk): string => trim((string) preg_replace('/^<\?xml[^>]*>/', '', $chunk->toBinary())), [$plain, $read, $copy]));
+	}
+
 	public function testADocumentThatWouldNotBeWrittenAsXmlIsKeptAsItWasRead()
 	{
 		// A document that would be written as text that does not read is not written: the
@@ -1165,6 +1197,23 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 			TImageFile::setMaxParts(null);
 		}
 		self::assertSame([['metadata chunks that do not read'], [], true, false], [$low, $audio->getUnreadData(), $audio->clearPrivateData(TPrivacyCategory::Description) > 0, str_contains($audio->toBinary(), 'SECRET')]);
+
+		// So where a file ceiling is set, one of the length in force too, which takes the
+		// bytes held out of what the budget pays for.
+		$text = mb_convert_encoding($ixml, 'UTF-16LE', 'UTF-8');
+		$wave = ContainerFixtures::wave(ContainerFixtures::chunk('iXML', "\xFF\xFE" . $text));
+		$audio = TEXIFAudio::fromString($wave);
+		TImageFile::setMaxParts(100000);
+		TImageFile::setMemoryBudget(4 * strlen($wave) + 1000);
+		try {
+			$low = array_keys($audio->getUnreadData());
+			TImageFile::setMaxFileSize(TImageFile::getMaxFileSize());
+			self::assertSame([['metadata chunks that do not read'], []], [$low, $audio->getUnreadData()]);
+		} finally {
+			TImageFile::setMaxParts(null);
+			TImageFile::setMemoryBudget(null);
+			TImageFile::setMaxFileSize(null);
+		}
 	}
 
 	public function testTheDocumentsOfAFileAreReadOneAtATime()
@@ -1911,6 +1960,52 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 			'INFO tags of unknown purpose' => '2 tags, 2 bytes: not a tag this library knows',
 			'INFO tags holding other than they are defined to' => '2 tags, 2 bytes: past what the tag is defined to hold',
 		], TEXIFAudio::fromString(ContainerFixtures::wave($info))->getUnreadData());
+	}
+
+	public function testAWaveListIsGoneThroughWhereItsChunksHaveNoPadByte(): void
+	{
+		// The walk of a wave list stepped over a pad byte the list did not have, read every
+		// header after it from its second byte, and a scrub cut the rest of the sound off.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$none = static fn (string $id, string $payload): string => $id . pack('V', strlen($payload)) . $payload;
+		$wave = static function (string ...$parts) use ($chunk): string {
+			$body = 'WAVE' . $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8)) . $chunk('LIST', 'wavl' . implode('', $parts));
+			return 'RIFF' . pack('V', strlen($body)) . $body;
+		};
+		$before = $chunk('slnt', pack('V', 5)) . $none('data', 'abc') . $chunk('data', str_repeat('SOUND', 40));
+		$after = $chunk('data', str_repeat('SOUND', 2));
+		$bytes = $wave($before, $none('note', 'SECRET!'), $after);
+		$audio = TEXIFAudio::fromString($bytes);
+		self::assertSame(
+			[$bytes, ['wave list parts of unknown purpose' => '1 chunk, 7 bytes: not the sound or a run of silence'], 1, $wave($chunk('slnt', pack('V', 5)), $chunk('data', 'abc'), $chunk('data', str_repeat('SOUND', 40)), $after)],
+			[$audio->toBinary(), $audio->getUnreadData(), $audio->clearPrivateData(TPrivacyCategory::UnknownBlock), $audio->toBinary()],
+		);
+		// Of a list that was cut off the end is no sign of where a chunk ends: the byte is a pad.
+		$parts = $none('data', 'abc') . $none('note', '') . $none('note', 'SECR');
+		$ends = static fn (int $more): array => TEXIFAudio::fromString('RIFF' . pack('V', 1000) . 'WAVE' . $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8)) . 'LIST' . pack('V', 4 + strlen($parts) + $more) . 'wavl' . $parts)->getUnreadData();
+		$gone = static fn (string $what): array => ['wave list parts of unknown purpose' => $what . ' bytes: not the sound or a run of silence'];
+		self::assertSame([$gone('2 chunks, 4'), $gone('1 chunk, 12')], [$ends(0), $ends(9)]);
+		// What a cut leaves after such a chunk need not show that it had no pad byte: here
+		// sound that the list ends inside, which the next scrub took for no sound at all.
+		$cut = 'data' . pack('V', 40) . str_repeat('S', 39);
+		$audio = TEXIFAudio::fromString($wave($none('data', 'abc'), $chunk('note', 'SECRET!'), $cut));
+		$removed = $audio->clearPrivateData();
+		$again = TEXIFAudio::fromString($audio->toBinary());
+		self::assertSame([1, $wave($chunk('data', 'abc'), $cut), [], 0], [$removed, $audio->toBinary(), $again->getUnreadData(), $again->clearPrivateData()]);
+	}
+
+	public function testTheChunkAfterASoundWithNoPadByteIsRead(): void
+	{
+		// `bext` at once after an odd `data`: one byte on, its header states gigabytes.
+		$none = static fn (string $id, string $payload): string => $id . pack('V', strlen($payload)) . $payload;
+		$body = 'WAVE' . $none('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8)) . $none('data', str_repeat("\x80", 27)) . $none('bext', str_pad('SECRET-description', 602, "\0"));
+		$bytes = 'RIFF' . pack('V', strlen($body)) . $body;
+		$audio = TEXIFAudio::fromString($bytes);
+		$same = $audio->toBinary() === $bytes;
+		$removed = $audio->clearPrivateData(TPrivacyCategory::Description);
+		$out = $audio->toBinary();
+		// Opening with a zero now, it would be read from its second byte: the sound is given its pad.
+		self::assertSame([true, 1, false, strlen($bytes) + 1, str_repeat("\x80", 27)], [$same, $removed, str_contains($out, 'SECRET'), strlen($out), TEXIFAudio::fromString($out)->getRiff()->getChunk('data')->getData()]);
 	}
 }
 

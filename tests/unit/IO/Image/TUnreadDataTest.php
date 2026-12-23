@@ -231,7 +231,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// Each flag removes its own kinds and no others.
 		foreach (array_unique($expected) as $flag) {
 			$file = $open($bytes);
-			// At least one for each kind: a record set held in a resource block is counted there too.
+			// At least one for each kind.
 			self::assertGreaterThanOrEqual(count(array_keys($expected, $flag, true)), $file->clearPrivateData($flag));
 			$left = array_keys($open($file->toBinary())->getUnreadData());
 			self::assertSame(array_keys(array_filter($expected, static fn (int $each): bool => $each !== $flag)), $left);
@@ -239,7 +239,9 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 
 		// Everything: no marker of a person is left, the file still reads, and a second scrub finds nothing.
 		$file = $open($bytes);
-		self::assertGreaterThanOrEqual(count($expected), $file->clearPrivateData());
+		// A preview goes whole, and is one whatever it holds.
+		$things = array_unique(preg_replace('/ holding .*/', '', array_keys($expected)));
+		self::assertGreaterThanOrEqual(count($things), $file->clearPrivateData());
 		$out = $file->toBinary();
 		self::assertSame($kept, $markers($out));
 		$round = $open($out);
@@ -949,7 +951,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// Only what is not the picture's goes, and the previews stay: the JFIF header of
 		// each is kept, and the header of the Photoshop thumbnail states its new length.
 		$file = TJPEG::fromString($jpeg->toBinary());
-		self::assertSame(6, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier));   // the record set is counted in its block too
+		self::assertSame(5, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier));   // the record set is counted once, in its block
 		$file = TJPEG::fromString($file->toBinary());
 		$bare = "\xFF\xD8\xFF" . $this->segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . "\xFF\xD9";   // the fill before a marker is kept
 		$resource = $file->getPhotoshopIRB()->getResource(TPhotoshopResource::Thumbnail5)->getData();
@@ -1009,7 +1011,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// Each kind is counted once in each preview; the previews stay, each segment that
 		// was cut stating its length, and the header of the Photoshop thumbnail its own.
 		$file = TJPEG::fromString($jpeg->toBinary());
-		self::assertSame(12, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock));   // the record set is counted in its block too
+		self::assertSame(10, $file->clearPrivateData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::UnknownBlock));   // the record set is counted once, in its block
 		$file = TJPEG::fromString($file->toBinary());
 		$bare = $picture . $this->segment(0xEE, $adobe) . $end;
 		$resource = $file->getPhotoshopIRB()->getResource(TPhotoshopResource::Thumbnail5)->getData();
@@ -1367,6 +1369,83 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['1 preview,', 1, 1, 1], [$report, $removed, substr_count($xmp->toXml(), 'xmpGImg:format="/9gAEA=="'), substr_count($xmp->toXml(), 'xmpGImg:image=""')]);
 	}
 
+	public function testAHeaderOfAPreviewThatEndsBeforeWhatItStatesGoesWhole()
+	{
+		// Every byte of such a header is the header's by its definition, so a text in it was
+		// kept with nothing said of it.  No reader shows a picture with a frame header or a
+		// restart interval cut short, and one with such a DHP segment is shown without it.
+		$segment = fn (int $marker, string $payload): string => $this->segment($marker, $payload);
+		$frame = $segment(0xC0, "\x08\0\x08\0\x08\1\1\x11\0");
+		$end = $segment(0xDA, "\1\1\0\0\x3F\0") . "\x12\x34\xFF\xD9";
+		$given = [
+			'DHP' => $segment(0xDE, 'SECRETMARKx') . $frame,
+			'frame before a whole one' => $segment(0xC2, 'SECRETMARKx') . $frame,
+			'frame after a whole one' => $frame . $segment(0xC0, "\x08\0\x08\0\x08\4\1\x11\0text"),
+			'frame alone' => $segment(0xC0, 'SECRETMARKx'),
+			'restart interval' => $segment(0xDD, 'S') . $frame,
+		];
+		$seen = [];
+		$kept = [];
+		foreach ($given as $name => $segments) {
+			$jpeg = "\xFF\xD8" . $segments . $end;
+			$stripped = TImageFile::stripPreviewMetadata($jpeg);
+			$seen[$name] = [TImageFile::findPreviewMetadata($jpeg), bin2hex($stripped), TImageFile::findPreviewMetadata($stripped)];
+			$kept[$name] = $jpeg === TImageFile::stripPreviewMetadata($jpeg, TPrivacyCategory::UnreadCarrier) ? TImageFile::findPreviewMetadata($jpeg, TPrivacyCategory::UnreadCarrier) : null;
+		}
+		$whole = bin2hex("\xFF\xD8" . $frame . $end);
+		self::assertSame([
+			'DHP' => [[TPrivacyCategory::UnknownBlock => [1, 15]], $whole, []],
+			'frame before a whole one' => [[TPrivacyCategory::UnknownBlock => [1, 15]], $whole, []],
+			'frame after a whole one' => [[TPrivacyCategory::UnknownBlock => [1, 17]], $whole, []],
+			'frame alone' => [[TPrivacyCategory::UnknownBlock => [1, 15]], bin2hex("\xFF\xD8" . $end), []],
+			'restart interval' => [[TPrivacyCategory::UnknownBlock => [1, 5]], $whole, []],
+		], $seen);
+		self::assertSame(array_fill_keys(array_keys($given), []), $kept);
+
+		// One that holds nothing hides nothing, and one that is whole is the picture's.
+		$jpeg = "\xFF\xD8" . $segment(0xDD, "\0") . $segment(0xDE, '') . $segment(0xDD, "\0\1") . $frame . $end;
+		self::assertSame([[], bin2hex($jpeg)], [TImageFile::findPreviewMetadata($jpeg), bin2hex(TImageFile::stripPreviewMetadata($jpeg))]);
+	}
+
+	public function testASegmentOfAPreviewUnderAMarkerNoPictureIsMadeOfGoesWhole()
+	{
+		// The file's own rule.  Under a reserved marker, the two of JPEG-LS in a picture
+		// that is not coded so, an EXP segment of more than its byte or after the number of
+		// lines, a text stayed in a preview with nothing said of it.
+		$segment = fn (int $marker, string $payload): string => $this->segment($marker, $payload);
+		$frame = $segment(0xC0, "\x08\0\x08\0\x08\1\1\x11\0");
+		$lossless = $segment(0xF7, "\x08\0\x08\0\x08\1\1\x11\0");
+		$end = $segment(0xDA, "\1\1\0\0\x3F\0") . "\x12\x34\xFF\xD9";
+		$text = 'SECRETMARK';
+		$tables = $segment(0xF8, "\1\0\xFF\0\3\0\7\0\x15\0\x40");
+		$given = [
+			'reserved' => [$segment(0x02, $text) . $segment(0xF0, $text) . $segment(0xC8, $text) . $frame, [3, 42], $frame],
+			'EXP' => [$segment(0xDF, $text) . $segment(0xDF, "\x11") . $frame, [1, 14], $segment(0xDF, "\x11") . $frame],
+			'number of lines' => [$frame . $segment(0xDC, "\0\x08" . $text) . $segment(0xDC, 'S'), [2, 15], $frame . $segment(0xDC, "\0\x08")],
+			'JPEG-LS beside a frame' => [$segment(0xF8, $text) . "\xFF" . $lossless . $frame, [2, 27], "\xFF" . $frame],
+			'JPEG-LS parameters alone' => [$segment(0xF8, $text), [1, 14], ''],
+			'JPEG-LS' => [$segment(0xF8, 'S') . "\xFF" . $lossless . $tables . $segment(0xF7, 'S'), [1, 5], $segment(0xF8, 'S') . "\xFF" . $lossless . $tables],
+			'nothing in it' => [$segment(0xF0, "\0\0") . $segment(0xDF, '') . $frame, null, $segment(0xF0, "\0\0") . $segment(0xDF, '') . $frame],
+		];
+		$seen = [];
+		$expected = [];
+		foreach ($given as $name => [$segments, $found, $left]) {
+			$jpeg = "\xFF\xD8" . $segments . $end;
+			$stripped = TImageFile::stripPreviewMetadata($jpeg);
+			$seen[$name] = [TImageFile::findPreviewMetadata($jpeg), bin2hex($stripped), TImageFile::findPreviewMetadata($stripped), TImageFile::findPreviewMetadata($jpeg, TPrivacyCategory::UnreadCarrier)];
+			$expected[$name] = [$found === null ? [] : [TPrivacyCategory::UnknownBlock => $found], bin2hex("\xFF\xD8" . $left . $end), [], []];
+		}
+		self::assertSame($expected, $seen);
+
+		// One that ends, or goes on as no segment, before any scan is told by what there is.
+		$parameters = $segment(0xF8, $text);
+		self::assertSame(["\xFF\xD8" . $lossless . $parameters, "\xFF\xD8" . $lossless . $parameters . 'no marker', "\xFF\xD8no marker"], array_map(TImageFile::stripPreviewMetadata(...), [
+			"\xFF\xD8" . $lossless . $parameters,
+			"\xFF\xD8" . $lossless . $parameters . 'no marker',
+			"\xFF\xD8" . $parameters . 'no marker',
+		]));
+	}
+
 	public function testOnlyTheSegmentsOfAPreviewThatAreNotItsPicturesAreItsMetadata()
 	{
 		// A preview's JFIF header, Adobe's segment, its color profile, Photoshop's Adobe_CM
@@ -1374,7 +1453,8 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// JPEG keeps them by: a second JFIF header, and color-profile segments that do not
 		// read as a profile, are copies no reader reads, and Adobe's segment holds no more
 		// than twelve bytes.  Any other application segment, another JUMBF box and a
-		// comment are its own metadata.  The walk stops where the picture's data begins,
+		// comment are its own metadata, and a segment under a reserved marker is of no known
+		// purpose, as in the file.  The walk stops where the picture's data begins,
 		// at a marker that has no length, or at a segment that does not fit.
 		$segment = fn (int $marker, string $payload): string => $this->segment($marker, $payload);
 		$segments = [
@@ -1395,8 +1475,8 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		$metadata = [1, 3, 4, 5, 8, 10, 11];
 		$bytes = array_sum(array_map(static fn (int $index): int => strlen($segments[$index]), $metadata));
 		self::assertSame([
-			$kinds([TPrivacyCategory::UnreadCarrier => [7, $bytes], TPrivacyCategory::UnknownBlock => [3, 8]]),
-			[TPrivacyCategory::UnknownBlock => [3, 8]],
+			$kinds([TPrivacyCategory::UnreadCarrier => [7, $bytes], TPrivacyCategory::UnknownBlock => [4, 13]]),
+			[TPrivacyCategory::UnknownBlock => [4, 13]],
 			[],
 			$one, $one, $one, $one,
 			[],
@@ -1415,9 +1495,9 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// again; what is not asked for stays.
 		$stripped = TImageFile::stripPreviewMetadata($jpeg);
 		self::assertSame([
-			"\xFF\xD8" . $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . $segment(0xEE, 'Adobe' . str_repeat("\0", 7)) . $segments[6] . $segments[7] . $segments[9] . $segment(0xED, "Adobe_CM\0\1") . $scan,
+			"\xFF\xD8" . $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . $segment(0xEE, 'Adobe' . str_repeat("\0", 7)) . $segments[6] . $segments[9] . $segment(0xED, "Adobe_CM\0\1") . $scan,
 			[],
-			"\xFF\xD8" . $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . implode('', array_slice($segments, 1, 1)) . $segment(0xEE, 'Adobe' . str_repeat("\0", 7)) . implode('', array_slice($segments, 3, 9)) . $segment(0xED, "Adobe_CM\0\1") . $scan,
+			"\xFF\xD8" . $segment(0xE0, "JFIF\0\1\1\0\0\1\0\1\0\0") . implode('', array_slice($segments, 1, 1)) . $segment(0xEE, 'Adobe' . str_repeat("\0", 7)) . implode('', array_slice($segments, 3, 4)) . implode('', array_slice($segments, 8, 4)) . $segment(0xED, "Adobe_CM\0\1") . $scan,
 			$jpeg,
 		], [
 			$stripped,
@@ -1464,12 +1544,12 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		// Each kind is reported once, however many previews hold it.
 		self::assertSame([
 			'p holding metadata' => '14 segments, ' . (2 * $bytes) . ' bytes: the p is a JPEG with segments of its own -- an Exif block, a packet, a comment -- which are not read',
-			'p holding bytes past the end of a segment' => '6 segments, 16 bytes: what a segment of the p holds past the length its definition gives it, where no reader looks',
+			'p holding bytes past the end of a segment' => '8 segments, 26 bytes: what a segment of the p holds past the length its definition gives it, where no reader looks, or a segment that is no picture\'s or ends before what it states',
 		], TImageFile::reportPreviewMetadata(TImageFile::addPreviewFindings([$found($jpeg), $found($jpeg), []]), 'p', 'the p'));
 		self::assertSame(
 			[
 				'p holding metadata' => '1 segment, ' . strlen($segment(0xFE, 'one')) . ' bytes: the p is a JPEG with segments of its own -- an Exif block, a packet, a comment -- which are not read',
-				'p holding bytes past the end of a segment' => '1 segment, 4 bytes: what a segment of the p holds past the length its definition gives it, where no reader looks',
+				'p holding bytes past the end of a segment' => '1 segment, 4 bytes: what a segment of the p holds past the length its definition gives it, where no reader looks, or a segment that is no picture\'s or ends before what it states',
 			],
 			TImageFile::reportPreviewMetadata($kinds($found($cut) + $found("\xFF\xD8" . $segments[2] . $scan)), 'p', 'the p'),
 		);
@@ -1652,16 +1732,106 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame('2 color tables, 18 bytes: 6 entries that no pixel of the picture is drawn in, nor the background or a transparent color named', TImageFile::fromString($gif)->getUnreadData()['colors no pixel uses']);
 
 		// A frame whose data does not draw every pixel leaves the table it uses unjudged,
-		// since decoders fill the rest as each chooses; so does one past the work the
-		// file is given, which is reported, and the colors stay.
+		// since decoders fill the rest as each chooses, and that is reported; so does one
+		// past the work the file is given, and the colors stay.
 		$cut = 'GIF89a' . pack('vvCCC', 2, 1, 0x82, 0, 0) . "\0\0\0\xFF\xFF\xFF" . 'SECRET-gl' . str_repeat("\0", 9)
 			. ',' . pack('vvvvC', 0, 0, 2, 1, 0) . "\x02\x01\x04\x00;";
-		self::assertSame([], TImageFile::fromString($cut)->getUnreadData());
+		$file = TGIF::fromString($cut);
+		self::assertSame(['colors not judged' => '4 entries of 1 color table that no pixel was found drawn in, used by a frame that ends before its last pixel or holds a code that stands for nothing: kept'], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData());
+		self::assertSame($cut, $file->toBinary());
+		self::assertSame([], $file->getUnreadData(TPrivacyCategory::TrailingData));
 		$file = TGIF::fromString($gif);
 		$file->setMaxLzwWork(0);
 		self::assertSame(['image data not measured'], array_keys($file->getUnreadData()));
 		self::assertSame(0, $file->clearPrivateData());
 		self::assertStringContainsString('SECRET-gl', $file->toBinary());
+	}
+
+	public function testAGifFrameThatDoesNotSayWhereItsPictureEndsIsKeptAndNamed()
+	{
+		// Clear, 0, then a code that stands for nothing, and clear, 1, 1, 1, 1: GD goes on
+		// past the code and shows what follows, and other decoders do not.  The data runs out
+		// before the picture is whole, so nothing says that any of it lies after that.  The
+		// frame was cut at the code, which took half a picture out of the file.
+		$bad = "\x02\x03\xc4\x99\x24\0";
+		$table = "\0\0\0\xFF\xFF\xFF" . 'KEEP-t';
+		$frame = static fn (string $data, string $local = ''): string => ',' . pack('vvvvC', 0, 0, 9, 9, $local === '' ? 0 : 0x81) . $local . $data;
+		$good = "\x02\x02\x04\x0a\0";   // clear, 0, 0 and the end: two pixels of 81
+		$head = 'GIF89a' . pack('vvCCC', 9, 9, 0x81, 0, 0) . $table;
+		$file = TGIF::fromString($gif = $head . $frame($bad) . $frame($bad, $table) . ';');
+		self::assertSame(['image data not measured' => '2 frames holding a code that stands for nothing, and not saying where their picture ends: kept, with whatever follows the end of their picture and every color of their table'], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData());
+		self::assertSame($gif, $file->toBinary());
+
+		// With a frame past the work as well, each reason is given; and a table of a frame
+		// that ends early is told of apart from the ones of the frames that were not measured.
+		$file = TGIF::fromString($gif = $head . $frame($bad) . $frame($good, $table) . $frame($bad) . ';');
+		$file->setMaxLzwWork($file->getFrame(0)->getMeasureWork() + $file->getFrame(1)->getMeasureWork());
+		self::assertSame([
+			'image data not measured' => sprintf('1 frame past the %d bytes of image data that are measured in one file, which setMaxLzwWork() raises, and 1 frame holding a code that stands for nothing, and not saying where its picture ends: kept, with whatever follows the end of their picture and every color of their table', $file->getMaxLzwWork()),
+			'colors not judged' => '3 entries of 1 color table that no pixel was found drawn in, used by a frame that ends before its last pixel or holds a code that stands for nothing: kept',
+		], $file->getUnreadData());
+		$early = [];
+		foreach (["\0\0\0\0\0\0" . 'abc' . "\0\0\0", $table] as $local) {
+			$early[] = TGIF::fromString($head . $frame($good, $local) . $frame($good, $local === $table ? $table : str_repeat("\0", 12)) . ';')->getUnreadData()['colors not judged'];
+		}
+		self::assertSame(['1 entry of 1 color table', '6 entries of 2 color tables'], array_map(static fn (string $said): string => explode(' that ', $said)[0], $early));
+	}
+
+	public function testWhatFollowsTheLastPixelOfADamagedGifFrameGoesAndGdDrawsTheSamePicture()
+	{
+		TestGraphics::requireGd();
+		// Codes at the widths they are read at, many of them ones the dictionary has not
+		// reached.  The first three clear the memory GD would otherwise draw from.
+		mt_srand(45);
+		$table = "\x01\x01\x01\x02\x02\x02\x03\x03\x03\x04\x04\x04";
+		$pixels = static function (string $bytes): string {
+			$image = imagecreatefromstring($bytes);
+			$drawn = '';
+			for ($at = 0; $at < 63; $at++) {
+				$drawn .= chr(imagecolorat($image, $at % 9, intdiv($at, 9)));
+			}
+			return $drawn;
+		};
+		$wrong = [];
+		$drawn = [];
+		for ($case = 0; $case < 40; $case++) {
+			$bits = '001' . '000' . '001';   // clear, 0, clear: the least bit of a code first
+			for ($next = 6, $width = 3, $count = 0; $count < 63; $count++) {
+				$code = mt_rand(0, 2) > 0 ? mt_rand(0, 1) : mt_rand($next - 1, (1 << $width) - 1);
+				$code = $code === 5 ? 0 : $code;   // no end code: GD does not end at one
+				$bits .= strrev(str_pad(decbin($code), $width, '0', STR_PAD_LEFT));
+				$next += (int) ($count > 0);
+				$width += (int) ($next >= 1 << $width);
+			}
+			$data = 'SECRET after the picture';
+			foreach (array_reverse(str_split($bits . str_repeat('0', -strlen($bits) & 7), 8)) as $byte) {
+				$data = chr(bindec(strrev($byte))) . $data;
+			}
+			$bytes = 'GIF89a' . pack('vvCCC', 9, 7, 0x81, 0, 0) . $table . ',' . pack('vvvvC', 0, 0, 9, 7, 0) . "\x02" . chr(strlen($data)) . $data . "\0;";
+			$file = TGIF::fromString($bytes);
+			$file->clearPrivateData();
+			$clean = $file->toBinary();
+			$drawn[$pixels($bytes)] = true;
+			if (str_contains($clean, 'SECRET') || $pixels($clean) !== $pixels($bytes) || !str_contains($clean, $table) || $file->clearPrivateData() !== 0 || array_keys($file->getUnreadData()) !== ['colors not judged']) {
+				$wrong[$case] = bin2hex($data);
+			}
+		}
+		self::assertSame([], $wrong);
+		self::assertGreaterThan(30, count($drawn), 'the pictures are not all one');
+	}
+
+	public function testTheUnusedColorsOfManyTablesAreHeldAsAByteEach()
+	{
+		// A report holds which entries of each table no pixel uses until it is done.  As
+		// lists of numbers they were five times the tables, which are what the file pays for.
+		$frame = ',' . pack('vvvvC', 0, 0, 1, 1, 0x87) . str_repeat('abc', 256) . "\x02\x02\x44\x01\0";
+		$file = TGIF::fromString('GIF89a' . pack('vvCCC', 1, 1, 0, 0, 0) . str_repeat($frame, 300) . ';');
+		$before = memory_get_usage();
+		memory_reset_peak_usage();
+		self::assertSame('300 color tables, 229500 bytes: 76500 entries that no pixel of the picture is drawn in, nor the background or a transparent color named', $file->getUnreadData()['colors no pixel uses']);
+		self::assertLessThan(300 * 2500, memory_get_peak_usage() - $before);
 	}
 
 	public function testTheImageDataOfAGifIsMeasuredUpToTheWorkTheFileIsGiven()

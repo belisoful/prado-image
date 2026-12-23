@@ -1542,6 +1542,26 @@ class TTIFFScanTest extends PHPUnit\Framework\TestCase
 		self::assertSame([1000, false], [$counted, $p->getIfd(0)->getTag(315)->getIsChanged()]);
 	}
 
+	public function testACopyMadeDuringAChangeCountsWhatItsOwnFieldsHold()
+	{
+		// What a change keeps of the values of a document that came to be during the change
+		// around it is counted with what that document holds, and is no part of a copy of
+		// it: counted in the copy as well, the copy came nearer its ceiling by bytes that
+		// nothing holds for it.
+		$bytes = ContainerFixtures::tiff(['P0' => ['ifd', [[256, 4, pack('V', 1)], [270, 2, str_repeat('d', 29) . "\0"], [305, 2, str_repeat('s', 49) . "\0"]], null]]);
+		$document = TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes))->getEXIF()->getTiff();
+		$counted = [];
+		TTIFFDocument::keepChanges(static function () use ($document, &$counted): void {
+			$made = clone $document;
+			TTIFFDocument::keepChanges(static function () use ($made, &$counted): void {
+				$made->getIfd(0)->getTag(305)->setValues("t\0");   // held in its field, and its old value by the change
+				$copy = clone $made;
+				$counted = array_map((new \ReflectionProperty(TTIFFDocument::class, '_heldBytes'))->getValue(...), [$made, $copy]);
+			});
+		});
+		self::assertSame([80, 30], $counted);
+	}
+
 	public function testARollbackLeavesEachValueHeldOrLeftInTheSourceAsItWas()
 	{
 		// A value held before a change is held once the change is put back, and one left
@@ -1666,6 +1686,125 @@ class TTIFFScanTest extends PHPUnit\Framework\TestCase
 		gc_collect_cycles();
 		$alive = count(array_filter($gone, static fn (\WeakReference $reference): bool => $reference->get() !== null));
 		self::assertSame([0, 1], [$alive, count($q->getIfd(0)->getTag(270)->getHolders())]);
+	}
+
+	public function testACopyOfADocumentCountsWhatItsOwnFieldsHold()
+	{
+		// A copy shared the directories, and what was done to it was counted, and done, in
+		// the document it was made of.  Its directories and fields are its own: a field two
+		// directories hold is one field in the copy as well, a directory two fields name is
+		// one directory, and a value left in the source stays there.
+		$page = static fn (string $text, ?string $next, array $more = []): array => ['ifd', [[256, 4, pack('V', 1)], [270, 2, $text . "\0"], ...$more], $next];
+		$bytes = ContainerFixtures::tiff([
+			'P0' => $page(str_repeat('a', 99), 'P1', [[34665, 4, ['@', 'E']]]),
+			'P1' => $page(str_repeat('b', 99), 'P2', [[34665, 4, ['@', 'E']]]),
+			'P2' => $page(str_repeat('c', 299), null),
+			'E' => ['ifd', [[42033, 2, str_repeat('n', 49) . "\0"]], null],
+		]);
+		$written = static function (TTIFFDocument $document): string {
+			$handle = TestIOHelper::memoryResource();
+			$document->streamTo($handle);
+			return TestIOHelper::contents($handle);
+		};
+		$counted = new \ReflectionProperty(TTIFFDocument::class, '_heldBytes');
+		TImageFile::setMaxFileSize(299);
+		try {
+			$document = TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes))->getEXIF()->getTiff();
+			$document->getIfd(2)->setTag($document->getIfd(0)->getTag(256));   // a field two directories hold
+			$before = [$written($document), $counted->getValue($document)];
+			$copy = clone $document;
+			$shape = static fn (TTIFFDocument $tiff): array => [
+				count($tiff->getAllIfds()),
+				$tiff->getIfd(2)->getTag(256) === $tiff->getIfd(0)->getTag(256),
+				$tiff->getIfd(0)->getTag(34665)->getNamedIfds() === $tiff->getIfd(1)->getTag(34665)->getNamedIfds(),
+				$tiff->getIfd(2)->getTag(270)->getDeferredValue() !== null,
+			];
+			self::assertSame([[4, true, true, true], [4, true, true, true]], [$shape($document), $shape($copy)]);
+			self::assertSame($before, [$written($copy), $counted->getValue($copy)]);
+
+			$copy->getIfd(0)->removeTag(270);
+			$copy->getIfd(0)->getTag(34665)->getNamedIfds()[0]->removeTag(42033);
+			$copy->settleHeld();
+			self::assertSame($before, [$written($document), $counted->getValue($document)]);
+			self::assertSame($before[1] - 150, $counted->getValue($copy));
+			self::assertSame([], array_uintersect($document->getAllIfds(), $copy->getAllIfds(), static fn (object $a, object $b): int => spl_object_id($a) <=> spl_object_id($b)));
+			// The copy is held to its own ceiling, by what it holds.
+			$copy->getIfd(0)->setTagValues(270, TTIFFDataType::Ascii, str_repeat('x', 100));
+			self::assertSame([$before[1], $before[1] - 50], [$counted->getValue($document), $counted->getValue($copy)]);
+		} finally {
+			TImageFile::setMaxFileSize(null);
+		}
+	}
+
+	public function testACopyOfADocumentIsToldFromAnotherThatHoldsItsDirectory()
+	{
+		// What a change keeps is counted by the document that was changed, and a copy knows
+		// the one it was made of by the directories they share: not by the first of them alone,
+		// which another document may hold as well.
+		$bytes = ContainerFixtures::tiff(['P0' => ['ifd', [[256, 4, pack('V', 1)], [270, 2, str_repeat('a', 99) . "\0"]], null]]);
+		$open = static fn (): TTIFFDocument => TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes))->getEXIF()->getTiff();
+		$first = $open();
+		$second = $open();
+		$second->removeIfd(0);
+		$second->addIfd($first->getIfd(0));
+		$second->addIfd($open()->getIfd(0));
+		$second->settleHeld();
+		$counted = new \ReflectionProperty(TTIFFDocument::class, '_heldBytes');
+		$seen = [];
+		TTIFFDocument::keepChanges(static function () use ($first, $second, $counted, &$seen): void {
+			$second->getIfd(1)->getTag(270)->setValues('b');
+			$copy = clone $second;
+			$copy->settleHeld();
+			$seen = [$counted->getValue($copy), $copy->getIfd(0) === $first->getIfd(0)];
+		});
+		self::assertSame([100, false], $seen);
+	}
+
+	public function testACopyMadeDuringAChangeIsNoPartOfIt()
+	{
+		// What a change keeps of the values it replaces is counted by the document they are
+		// of.  A copy made meanwhile counts what its own fields hold and none of that, and
+		// outlives the change as it was made, whether the change is made or put back.
+		$bytes = ContainerFixtures::tiff(['P0' => ['ifd', [[256, 4, pack('V', 1)], [270, 2, str_repeat('a', 99) . "\0"], [305, 2, str_repeat('s', 49) . "\0"]], null]]);
+		$counted = new \ReflectionProperty(TTIFFDocument::class, '_heldBytes');
+		$seen = [];
+		foreach ([true, false] as $made) {
+			$document = TTIFF::fromStreamLazy(TestIOHelper::dataResource($bytes))->getEXIF()->getTiff();
+			$untouched = clone $document;
+			$copy = null;
+			try {
+				TTIFFDocument::keepChanges(static function () use ($document, $made, &$copy): void {
+					$document->getIfd(0)->getTag(270)->setValues(str_repeat('b', 30));
+					$copy = clone $document;
+					$copy->getIfd(0)->removeTag(305);
+					$copy->settleHeld();
+					if (!$made) {
+						throw new \RuntimeException('put back');
+					}
+				});
+			} catch (\RuntimeException) {
+			}
+			$document->settleHeld();
+			$seen[] = [$counted->getValue($document), $counted->getValue($copy), $counted->getValue($untouched), $document->getIfd(0)->getTag(270)->getValues()[0], $copy->getIfd(0)->getTag(270)->getValues(), $copy->getIfd(0)->hasTag(305), $document->getIfd(0)->hasTag(305)];
+		}
+		self::assertSame([
+			[80, 30, 150, 'b', str_repeat('b', 30), false, true],
+			[150, 30, 150, 'a', str_repeat('b', 30), false, true],
+		], $seen);
+		// One of a document with no directory is a document with none.
+		self::assertSame([], (clone new TTIFFDocument())->getIfds());
+	}
+
+	public function testACopyOfADocumentWithBlocksThatCannotBeToldApartHasThemToo()
+	{
+		$bytes = ContainerFixtures::tiff(['P0' => ['ifd', [[256, 4, pack('V', 1)], [273, 4, pack('V', 8)]], 'P1'], 'P1' => ['ifd', [[256, 4, pack('V', 1)], [324, 4, pack('V', 8)]], null]]);
+		$document = TTIFFDocument::fromString($bytes);
+		$document->removeIfd(1);     // what has left the document is not the copy's either
+		$copy = clone $document;
+		self::assertSame([$copy->getIfd(0), 273], array_slice($copy->getUnplacedBlocks()[0], 0, 2));
+		self::assertCount(1, $copy->getUnplacedBlocks());
+		self::assertSame([1, 0, 1], [$copy->removeUnplacedBlocks(), count($copy->getUnplacedBlocks()), count($document->getUnplacedBlocks())]);
+		self::assertTrue($document->getIfd(0)->hasTag(273));
 	}
 
 	public function testADocumentThatTakesTheIdOfOneGoneDoesNotHoldItsFields()

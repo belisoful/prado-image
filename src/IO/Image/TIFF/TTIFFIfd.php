@@ -72,10 +72,13 @@ class TTIFFIfd extends TComponent implements \IteratorAggregate, \Countable
 
 	/**
 	 * Makes the copy a directory of no document, as a copied field is
-	 * ({@see TTIFFTag::__clone()}), and one a change in progress does not keep.
+	 * ({@see TTIFFTag::__clone()}), and one a change in progress does not keep.  Its fields
+	 * are copied with it; a directory one of them names is the same directory, which a
+	 * copy of the document copies ({@see TTIFFDocument::__clone()}).
 	 */
 	public function __clone()
 	{
+		$this->_tags = array_map(static fn (TTIFFTag $tag): TTIFFTag => clone $tag, $this->_tags);
 		parent::__clone();
 		$this->_holder = null;
 		TTIFFDocument::noteMade($this);

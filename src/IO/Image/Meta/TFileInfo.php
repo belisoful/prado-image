@@ -290,7 +290,8 @@ class TFileInfo extends TComponent implements \ArrayAccess
 	 */
 	protected function mergeList(string $field, array $values): void
 	{
-		$values = array_values(array_filter(array_map(fn ($v) => trim(static::readText((string) $v)), array_filter($values, 'is_scalar')), fn ($v) => $v !== ''));
+		$values = array_map(fn ($v) => trim(static::readText((string) $v)), array_filter($values, 'is_scalar'));
+		$values = array_values(array_filter($values, fn ($v) => $v !== ''));
 		if ($values === []) {
 			return;
 		}

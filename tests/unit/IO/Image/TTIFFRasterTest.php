@@ -2,6 +2,7 @@
 
 use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\TCCITTFaxCompressor;
+use Prado\IO\Compression\THorizontalPredictor;
 use Prado\IO\Compression\TLZWCompressor;
 use Prado\IO\Compression\TPackBitsCompressor;
 use Prado\IO\Image\TImageFile;
@@ -27,6 +28,31 @@ class TTIFFRasterRangeProbe extends TTIFFRaster
 	public static function rangeOf(TTIFFIfd $ifd, int $samples): array
 	{
 		return static::sampleRange($ifd, $samples);
+	}
+}
+
+/** Counts what is worked on of the blocks of a raster: the decoder shows only what is left of it. */
+class TTIFFRasterWorkProbe extends TTIFFRaster
+{
+	/** @var int The bytes the predictor was undone on, and the samples widened or reduced. */
+	public static int $worked = 0;
+
+	protected static function undoPredictor(string $data, int $bytes, bool $bigEndian, int $perRow, int $stride, int $rows): string
+	{
+		self::$worked += strlen($data);
+		return parent::undoPredictor($data, $bytes, $bigEndian, $perRow, $stride, $rows);
+	}
+
+	protected static function reduceSamples(string $data, array $geometry, int $rows, int $perRow, int $perPlane, int $plane): string
+	{
+		self::$worked += $rows * $perRow;
+		return parent::reduceSamples($data, $geometry, $rows, $perRow, $perPlane, $plane);
+	}
+
+	protected static function unpackSamples(string $data, int $bits, int $rowBytes, int $rows, int $perRow): string
+	{
+		self::$worked += $rows * $rowBytes;
+		return parent::unpackSamples($data, $bits, $rowBytes, $rows, $perRow);
 	}
 }
 
@@ -143,6 +169,244 @@ class TTIFFRasterTest extends PHPUnit\Framework\TestCase
 			self::assertNotFalse($image, "compression $compression");
 			self::assertSame(bin2hex($expected), bin2hex(TImageGraphics::rgbPixels($image)), "compression $compression");
 		}
+	}
+
+	/**
+	 * Stores the bits of every byte the other way about, as FillOrder 2 does.
+	 * @param string $data The bytes.
+	 * @return string The bytes mirrored.
+	 */
+	private static function mirror(string $data): string
+	{
+		return implode('', array_map(static fn (string $byte): string => chr(bindec(strrev(str_pad(decbin(ord($byte)), 8, '0', STR_PAD_LEFT)))), str_split($data)));
+	}
+
+	public function testTheReversedFillOrderIsUndoneBeforeTheDataIsDecoded()
+	{
+		// FillOrder is the order of the bits in the bytes a file stores.  It was undone on
+		// what LZW and PackBits data decoded to, which was codes read the wrong way about:
+		// the pictures `tiffcp -f lsb2msb` writes came out as noise, or were refused.
+		$rows = implode('', array_map(static fn (int $at): string => chr($at * 7 & 0xFF), range(0, 5 * 4 * 3 - 1)));
+		$codings = [
+			'uncompressed' => [1, 1, $rows],
+			'LZW' => [5, 1, TLZWCompressor::compress($rows)],
+			'LZW with a predictor' => [5, 2, TLZWCompressor::compress(THorizontalPredictor::encode($rows, 5, 3))],
+			'PackBits' => [32773, 1, TPackBitsCompressor::compress($rows)],
+		];
+		$decoded = [];
+		foreach ($codings as $name => [$compression, $predictor, $coded]) {
+			$tags = [259 => [TTIFFDataType::UShort, [$compression]], 266 => [TTIFFDataType::UShort, [2]], 317 => [TTIFFDataType::UShort, [$predictor]]]
+				+ $this->rasterTags(5, 4, TTIFFRaster::Rgb, [8, 8, 8], 3);
+			$decoded[$name] = $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [self::mirror($coded)])));
+		}
+		self::assertSame(array_fill_keys(array_keys($codings), bin2hex($rows)), $decoded);
+
+		// So is it before the units of subsampled color are.
+		$tags = [259 => [TTIFFDataType::UShort, [32773]], 266 => [TTIFFDataType::UShort, [2]], 530 => [TTIFFDataType::UShort, [2, 2]]]
+			+ $this->rasterTags(2, 2, TTIFFRaster::YCbCr, [8, 8, 8], 3);
+		$coded = TPackBitsCompressor::compress("\x10\x20\x30\x40\x80\x80");
+		self::assertSame('101010202020303030404040', $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [self::mirror($coded)]))));
+	}
+
+	public function testThePredictorIsUndoneOnlyForTheCodingsItIsFor()
+	{
+		// The field is for LZW and Deflate.  Beside any other coding every other reader
+		// passes it over, whatever it states, and the rows are the samples.
+		$rows = "\x01\x02\x03\x11\x12\x13\x21\x22\x23";
+		$decoded = [];
+		foreach ([1 => $rows, 32773 => TPackBitsCompressor::compress($rows)] as $compression => $coded) {
+			foreach ([1, 2, 3, 5] as $predictor) {
+				$tags = [259 => [TTIFFDataType::UShort, [$compression]], 317 => [TTIFFDataType::UShort, [$predictor]]]
+					+ $this->rasterTags(3, 1, TTIFFRaster::Rgb, [8, 8, 8], 3);
+				$decoded["$compression, $predictor"] = $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [$coded])));
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($decoded), bin2hex($rows)), $decoded);
+
+		$tags = [259 => [TTIFFDataType::UShort, [5]], 317 => [TTIFFDataType::UShort, [2]]] + $this->rasterTags(3, 1, TTIFFRaster::Rgb, [8, 8, 8], 3);
+		self::assertSame('010203121416333639', $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [TLZWCompressor::compress($rows)]))));
+	}
+
+	public function testSamplesOfFewerThanEightBitsReachWhite()
+	{
+		// Three or four samples a pixel were handed out at the value they are stored as:
+		// the white of four bits was a gray of fifteen in two hundred and fifty-five.
+		$rgb = [];
+		foreach ([1 => "\xE8\x00", 2 => "\xFC\x1B\x00", 4 => "\xFF\xF0\x12\x8F\x00"] as $bits => $row) {
+			$tags = $this->rasterTags(3, 1, TTIFFRaster::Rgb, [$bits, $bits, $bits], 3);
+			$rgb[$bits] = $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [$row])));
+		}
+		self::assertSame([1 => 'ffffff00ff00000000', 2 => 'ffffff000055aaff00', 4 => 'ffffff00112288ff00'], $rgb);
+
+		// All of the inks at one bit are black, and none of them white.
+		$tags = $this->rasterTags(4, 1, TTIFFRaster::Separated, [1, 1, 1, 1], 4);
+		self::assertSame('000000ffffff00ffff000000', $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, ["\xF0\x81"]))));
+	}
+
+	public function testChromaIsSharedByTwoByTwoWhereTheFileStatesNoSubsampling()
+	{
+		// TIFF 6.0, section 21: the default of YCbCrSubSampling is 2, 2.
+		$tags = $this->rasterTags(3, 2, TTIFFRaster::YCbCr, [8, 8, 8], 3);
+		$units = "\x10\x20\x30\x40\x80\x80" . "\x50\x99\x60\x99\x80\x80";
+		self::assertSame('101010202020505050303030404040606060', $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [$units]))));
+	}
+
+	public function testEachStripOfSubsampledColorHoldsTheUnitsOfItsOwnRows()
+	{
+		// The strips were joined before their units were read: a byte after the rows of one
+		// moved every unit of the next.  And a strip whose rows end inside its units, three
+		// rows of units two high, begins the next at its own first row.
+		$tags = [278 => [TTIFFDataType::ULong, [3]], 530 => [TTIFFDataType::UShort, [2, 2]]] + $this->rasterTags(2, 5, TTIFFRaster::YCbCr, [8, 8, 8], 3);
+		$unit = static fn (int $luma): string => chr($luma) . chr($luma + 1) . chr($luma + 2) . chr($luma + 3) . "\x80\x80";
+		$first = $unit(0x10) . $unit(0x20);
+		$second = $unit(0x30);
+		$expected = '101010111111' . '121212131313' . '202020212121' . '303030313131' . '323232333333';
+		$decoded = [];
+		foreach (['as they are' => [$first, $second], 'with a tail' => [$first . 'tail', $second . 'tail']] as $name => $strips) {
+			$bytes = $this->tiffOf($tags, $strips);
+			$decoded[$name] = $this->rgbOf(TTIFF::fromString($bytes));
+			$decoded["$name, opened lazily"] = $this->rgbOf($this->lazily($bytes));
+			$packed = array_map(TPackBitsCompressor::compress(...), $strips);
+			$decoded["$name, compressed"] = $this->rgbOf(TTIFF::fromString($this->tiffOf([259 => [TTIFFDataType::UShort, [32773]]] + $tags, $packed)));
+		}
+		self::assertSame(array_fill_keys(array_keys($decoded), $expected), $decoded);
+		// A strip cut short leaves its own rows black, and the next is where it was.
+		self::assertSame(
+			'101010111111' . '121212131313' . '000000000000' . substr($expected, 36),
+			$this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [substr($first, 0, 9), $second]))),
+		);
+	}
+
+	public function testYCbCrIsReadByTheRelationTheFileStates()
+	{
+		// YCbCrCoefficients says what part of the luma each color is, and
+		// ReferenceBlackWhite which values stand for the ends of each component.  Neither
+		// was read.  These are the colors libtiff gives, within the
+		// two it loses by taking a chroma of other levels as a whole number.
+		$rationals = static fn (int ...$thousandths): array => [TTIFFDataType::URational, array_map(static fn (int $value): array => [$value, 1000], $thousandths)];
+		$hd = $rationals(212600, 715200, 72200);
+		$hd[1] = [[2126, 10000], [7152, 10000], [722, 10000]];
+		$studio = $rationals(16000, 235000, 128000, 240000, 128000, 240000);
+		$cases = [
+			'none stated' => [[], '217f8b'],
+			'the coefficients of high definition' => [[529 => $hd], '18768d'],
+			'studio levels' => [[532 => $studio], '15808e'],
+			'both' => [[529 => $hd, 532 => $studio], '0c7790'],
+			'no part for green' => [[529 => $rationals(500, 0, 500)], '217f8b'],
+			'two coefficients' => [[529 => $rationals(212, 715)], '217f8b'],
+			'coefficients that are no numbers' => [[529 => [TTIFFDataType::Float, [NAN, 0.5, 0.1]]], '217f8b'],
+			'coefficients past any number' => [[529 => [TTIFFDataType::Double, [1e308, 1e308, 1e308]]], '217f8b'],
+			'levels that are no numbers' => [[532 => [TTIFFDataType::Float, [0.0, INF, 128.0, 255.0, 128.0, 255.0]]], '217f8b'],
+			'levels of text' => [[532 => [TTIFFDataType::Ascii, "0 255 128 255 128 255\0"]], '217f8b'],
+			'a component of no range' => [[532 => $rationals(16000, 16000, 128000, 255000, 128000, 255000)], 'ffffff'],
+		];
+		$found = [];
+		$expected = [];
+		foreach ($cases as $name => [$fields, $rgb]) {
+			$tags = [530 => [TTIFFDataType::UShort, [1, 1]]] + $fields + $this->rasterTags(1, 1, TTIFFRaster::YCbCr, [8, 8, 8], 3);
+			$found[$name] = $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, ["\x64\x96\x50"])));
+			$found["$name, subsampled"] = $this->rgbOf(TTIFF::fromString($this->tiffOf([530 => [TTIFFDataType::UShort, [2, 1]]] + $tags, ["\x64\x64\x96\x50"])));
+			$expected[$name] = $rgb;
+			$expected["$name, subsampled"] = $rgb;
+		}
+		// A field given its bytes holds them as they are, and has no numbers to give.
+		foreach ([TTIFFDataType::Float, TTIFFDataType::SRational] as $type) {
+			$tiff = TTIFF::fromString($this->tiffOf([530 => [TTIFFDataType::UShort, [1, 1]]] + $this->rasterTags(1, 1, TTIFFRaster::YCbCr, [8, 8, 8], 3), ["\x64\x96\x50"]));
+			$tiff->getEXIF()->getIfd0()->setTagValues(532, $type, str_repeat("\x3F", 48));
+			$found["levels held as the bytes of type $type"] = $this->rgbOf($tiff);
+			$expected["levels held as the bytes of type $type"] = '217f8b';
+		}
+		// The levels of wider samples are in the range of those samples.
+		$wide = $rationals(...array_map(static fn (int $level): int => $level * 256000, [16, 235, 128, 240, 128, 240]));
+		$tags = [530 => [TTIFFDataType::UShort, [1, 1]], 532 => $wide] + $this->rasterTags(1, 1, TTIFFRaster::YCbCr, [16, 16, 16], 3);
+		$tiff = TTIFF::fromString($this->tiffOf($tags, ["\x64\x64\x96\x96\x50\x50"]));
+		$found['levels of sixteen bits'] = $this->rgbOf($tiff);
+		$expected['levels of sixteen bits'] = '15808e';
+		self::assertSame($expected, $found);
+	}
+
+	public function testATileIsDecodedAsFarAsThePictureShowsIt()
+	{
+		// A tile may be any number of times wider than the picture.  Every column of it
+		// was decoded for the one that is shown: a hundred and fifty tiles, 1,374 bytes of
+		// file, held a call past thirty seconds.
+		$short = [TTIFFDataType::UShort, [16]];
+		$tile = [322 => [TTIFFDataType::ULong, [4096]], 323 => $short];
+		$row = static fn (string $pixel): string => $pixel . str_repeat("\xEE", 40);
+		$forms = [
+			'sixteen bits' => [[258 => $short, 317 => [TTIFFDataType::UShort, [2]], 259 => [TTIFFDataType::UShort, [5]]], TLZWCompressor::compress($row("\x40\x00\x10\x00")), '404040505050'],
+			'eight bits' => [[258 => [TTIFFDataType::UShort, [8]]], $row("\x40\x50"), '404040505050'],
+			'four bits' => [[258 => [TTIFFDataType::UShort, [4]]], $row("\x4F"), '444444ffffff'],
+			'floating point' => [[258 => [TTIFFDataType::UShort, [32]], 339 => [TTIFFDataType::UShort, [3]]], $row(pack('G2', 1.0, 0.5)), 'ffffff808080'],
+		];
+		$expected = [];
+		$found = [];
+		$worked = [];
+		foreach ($forms as $name => [$tags, $data, $rgb]) {
+			$tags += $tile + $this->rasterTags(2, 1600, TTIFFRaster::BlackIsZero, [8], 1);
+			unset($tags[278]);
+			$tiff = TTIFF::fromString($this->tiffOf($tags, array_fill(0, 100, $data), 324, 325));
+			TTIFFRasterWorkProbe::$worked = 0;
+			$pixels = TTIFFRasterWorkProbe::toRgb($tiff->getEXIF()->getIfd0(), 2, 1600, true);
+			$found[$name] = [bin2hex(substr($pixels, 0, 6)), strlen($pixels), bin2hex(substr($pixels, 99 * 16 * 6, 6))];
+			$worked[$name] = TTIFFRasterWorkProbe::$worked <= 100 * 3 * 8;
+			$expected[$name] = [$rgb, 1600 * 6, $rgb];
+		}
+		self::assertSame($expected, $found);
+		self::assertSame(array_fill_keys(array_keys($forms), true), $worked, 'no more of a tile is worked on than the columns that are shown');
+	}
+
+	public function testRowsThatCannotBeTakenInPartAreHeldToTheSampleCeiling()
+	{
+		// Fax-coded rows and rows under the floating-point predictor are gone through from
+		// end to end: what lies right of the picture is held to the ceiling, where a tile
+		// no wider than the picture never comes to it.
+		$tags = [322 => [TTIFFDataType::ULong, [4000]], 323 => [TTIFFDataType::ULong, [16]]];
+		$float = [258 => [TTIFFDataType::UShort, [32]], 339 => [TTIFFDataType::UShort, [3]], 317 => [TTIFFDataType::UShort, [3]], 259 => [TTIFFDataType::UShort, [5]]];
+		$fax = [258 => [TTIFFDataType::UShort, [1]], 259 => [TTIFFDataType::UShort, [4]]];
+		$decode = function (array $tags, int $width, int $height, string $data): ?string {
+			$tags += $this->rasterTags($width, $height, TTIFFRaster::BlackIsZero, [8], 1);
+			return $this->rgbOf(TTIFF::fromString($this->tiffOf($tags, [$data], 324, 325)));
+		};
+		// Four samples of ones and halves, in the planes the predictor makes of a row.
+		$row = str_repeat("\0", 4000 * 4);
+		foreach ([0 => 0x3F, 4000 => 0x80] as $at => $byte) {
+			$row[$at] = chr($byte);
+		}
+		for ($i = strlen($row) - 1; $i > 0; $i--) {
+			$row[$i] = chr((ord($row[$i]) - ord($row[$i - 1])) & 0xFF);
+		}
+		self::assertSame('ffffff000000', $decode($tags + $float, 2, 1, TLZWCompressor::compress($row)));
+		$coded = TCCITTFaxCompressor::compress("\x40" . str_repeat("\0", 499), 4000);
+		self::assertSame('000000ffffff', $decode($tags + $fax, 2, 1, $coded));
+
+		$refused = [];
+		foreach (['floating point' => [$float, 1 << 17, 200], 'fax' => [$fax, 1 << 17, 2000]] as $name => [$form, $ceiling, $height]) {
+			TImageGraphics::setMaxPixels($ceiling);
+			try {
+				$decode($tags + $form, 2, $height, 'x');
+			} catch (TIOException $e) {
+				$refused[$name] = $e->getMessage();
+			}
+		}
+		self::assertSame([
+			'floating point' => 'A 3998x200 raster exceeds the ceiling of 131072 pixels; raise it with TImageGraphics::setMaxPixels().',
+			'fax' => 'A 500x2000 raster exceeds the ceiling of 131072 pixels; raise it with TImageGraphics::setMaxPixels().',
+		], $refused);
+	}
+
+	public function testMoreBlocksThanAnIntegerCountsAreNoError()
+	{
+		// A picture of the greatest size a TIFF states, in tiles of one pixel and two
+		// planes: the count of its tiles is past the integers, and dividing by it was a
+		// TypeError out of the report and the scrub of a file of 154 bytes.
+		$tags = [
+			284 => [TTIFFDataType::UShort, [2]], 322 => [TTIFFDataType::ULong, [1]], 323 => [TTIFFDataType::ULong, [1]],
+		] + $this->rasterTags(0xFFFFFFFF, 0xFFFFFFFF, TTIFFRaster::BlackIsZero, [8, 8], 2);
+		$tiff = TTIFF::fromString($this->tiffOf($tags, ["\x10", "\x20SECRET"], 324, 325));
+		self::assertSame(['bytes after the image data'], array_keys($tiff->getUnreadData()));
+		self::assertSame(1, $tiff->clearPrivateData());
+		self::assertSame(["\x10", "\x20"], $tiff->getEXIF()->getIfd0()->getTag(324)->getExternalData());
 	}
 
 	public function testBilevelRoundTripPerCompression()

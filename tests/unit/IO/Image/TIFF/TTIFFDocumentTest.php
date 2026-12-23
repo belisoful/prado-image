@@ -1465,6 +1465,45 @@ class TTIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertSame($written, stream_get_contents($target));
 	}
 
+	public function testAFieldThatLiesInTheDirectoryItNamesIsWrittenAndStays()
+	{
+		// A caller may give a directory the field that names it.  Come to a second time,
+		// the field was taken to name a directory held elsewhere, which nothing held: a
+		// write gave a warning, or left the document half laid out for the next.
+		$make = static function (bool $twice): TTIFFDocument {
+			$tiff = TTIFFDocument::fromString(ContainerFixtures::tiff([
+				'P' => ['ifd', [[256, 4, pack('V', 1)], [34665, 4, ['@', 'E']]]],
+				'E' => ['ifd', [[36864, 7, '0232']]],
+			]));
+			$pointer = $tiff->getIfd(0)->getTag(34665);
+			$pointer->getSubIfd()->setTag($pointer);
+			if ($twice) {
+				$tiff->addIfd($pointer->getSubIfd());
+			}
+			return $tiff;
+		};
+		$expected = [];
+		$found = [];
+		TestErrors::throwOnWarnings();
+		try {
+			foreach (['named by itself' => false, 'and a page' => true] as $name => $twice) {
+				$tiff = $make($twice);
+				$directory = $tiff->getIfd(0)->getTag(34665)->getSubIfd();
+				$written = $tiff->toBinary();
+				$again = TTIFFDocument::fromString($written);
+				$exif = $again->getIfd(0)->getTag(34665)->getSubIfd();
+				$found[$name] = [
+					$tiff->getIfd(0)->getTag(34665)->getSubIfd() === $directory, $tiff->toBinary() === $written, $again->getWarnings(),
+					$exif->getTagValue(36864), $exif->getTag(34665)->getNamedIfds() === [$exif], $again->toBinary() === $written, count($again->getAllIfds()),
+				];
+				$expected[$name] = [true, true, [], '0232', true, true, 2];
+			}
+		} finally {
+			TestErrors::restore();
+		}
+		self::assertSame($expected, $found);
+	}
+
 	public function testAFieldKeepsTheOrderOfTheDirectoriesItNames()
 	{
 		// A SubIFDs field that named a directory another field held, then one of its own,

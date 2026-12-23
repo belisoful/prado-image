@@ -12,9 +12,9 @@ namespace Prado\IO\Image\Meta;
 
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Image\TImageGraphics;
 use Prado\IO\Image\TImageGraphicsMode;
-use Prado\IO\TStream;
 use Prado\Prado;
 use Prado\TComponent;
 use Psr\Http\Message\StreamInterface;
@@ -42,6 +42,10 @@ use Psr\Http\Message\StreamInterface;
  */
 class TJFXX extends TComponent
 {
+	use \Prado\IO\Image\TStreamIOTrait {
+		writeTo as protected writeComposed;
+	}
+
 	/**
 	 * @var class-string<TImageGraphics> The graphics facade this class draws through.
 	 *   A subclass names its own here to have that used instead.
@@ -90,38 +94,17 @@ class TJFXX extends TComponent
 
 
 	/**
-	 * Drains a JFXX byte source: a string passes through, and a {@see StreamInterface} or
-	 * PHP stream resource (wrapped without taking ownership) is read from its current
-	 * position to the end.  It matches {@see \Prado\IO\Image\TStreamIOTrait::sourceBytes()},
-	 * which this class does not use because it has no {@see toBinary()} to write back.
-	 * @param mixed $data The string, stream, or stream resource.
-	 * @throws TInvalidDataTypeException When the data is none of those.
-	 * @return string The bytes.
-	 */
-	protected static function parseBytes(mixed $data): string
-	{
-		if (is_string($data)) {
-			return $data;
-		}
-		if (is_resource($data) && get_resource_type($data) === 'stream') {
-			$data = TStream::fromResource($data, false);
-		}
-		if ($data instanceof StreamInterface) {
-			return $data->getContents();
-		}
-		throw new TInvalidDataTypeException('streamio_source_invalid', get_debug_type($data));
-	}
-
-	/**
 	 * Parses a JFXX APP0 payload into a populated instance.
 	 * @param mixed $data The JFXX binary data as a string, a {@see StreamInterface}, or a
 	 *   PHP stream resource (wrapped without taking ownership).
 	 * @throws TInvalidDataTypeException When the data is none of those.
+	 * @throws TIOException When the stream fails, or holds more than the
+	 *   {@see \Prado\IO\Image\TImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|TJFXX The parsed JFXX, or false when the data is not JFXX.
 	 */
 	public static function parse(mixed $data): false|TJFXX
 	{
-		$bytes = static::parseBytes($data);
+		$bytes = static::boundedBytes($data);
 		if (strlen($bytes) < 6 || !self::isJFXX($bytes)) {
 			return false;
 		}
@@ -262,7 +245,7 @@ class TJFXX extends TComponent
 	public function setThumbnail(?string $value, bool $jpegSizeData = false): void
 	{
 		$this->_thumbnail = $value;
-		if ($jpegSizeData && $value !== null && ($size = @getimagesizefromstring($value)) !== false) {
+		if ($jpegSizeData && $value !== null && ($size = static::GraphicsClass::getJpegSize($value)) !== null) {
 			$this->_xThumbnail = $size[0];
 			$this->_yThumbnail = $size[1];
 		}
@@ -374,6 +357,25 @@ class TJFXX extends TComponent
 			$this->setThumbnail($jpeg ?? static::GraphicsClass::encodeJpeg($image, $quality));
 		}
 		return true;
+	}
+
+	/**
+	 * Writes the JFXX to a stream or stream resource, as {@see toBinary()} lays it out.  A
+	 * thumbnail it cannot lay out is refused: writing nothing for one, and answering so, told
+	 * the caller that it had been written.
+	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
+	 * @throws TInvalidDataValueException When the thumbnail is in no form a JFXX segment has, or
+	 *   a palette/color dimension exceeds 255 pixels.
+	 * @throws TInvalidDataTypeException When the target is no stream.
+	 * @throws TIOException When the target stops accepting bytes.
+	 * @return int The number of bytes written.
+	 */
+	public function writeTo(mixed $target): int
+	{
+		if ($this->toBinary() === false) {
+			throw new TInvalidDataValueException('jpeg_jfxx_form_unknown', sprintf('0x%02X', $this->getFormat()));
+		}
+		return $this->writeComposed($target);
 	}
 
 	/**

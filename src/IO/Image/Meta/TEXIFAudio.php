@@ -235,14 +235,15 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	private ?int $_held = null;
 
 	/**
-	 * @var array{0: ?string, 1: ?TXMP} The XMP packet last read ({@see readXmp()}): what
+	 * @var array{0: ?string, 1: ?TXMP, 2: ?array<int, null|bool|int>} The XMP packet last read ({@see readXmp()}): what
 	 *   tells its text apart -- the length and a digest, not the text, which would hold
-	 *   the packet once more -- and what it read as, null for text that is no packet.
+	 *   the packet once more -- and what it read as, null for text that is no packet; and
+	 *   the ceilings it was read within, since one that did not read may under others.
 	 */
-	private array $_packet = [null, null];
+	private array $_packet = [null, null, null];
 
 	/**
-	 * @var \WeakMap<TImageChunk, array{0: string, 1: array<int, ?int>, 2: bool, 3: array<string, array{0: int, 1: int, 2: int, 3: string}>, 4: array<string, array{0: int, 1: string[]}>}>
+	 * @var \WeakMap<TImageChunk, array{0: string, 1: array<int, null|bool|int>, 2: bool, 3: array<string, array{0: int, 1: int, 2: int, 3: string}>, 4: array<string, array{0: int, 1: string[]}>}>
 	 *   Each chunk of {@see CarrierChunks} judged, with the bytes it was judged from, the
 	 *   ceilings it was judged within ({@see TWAVEMetadata::getCeilings()}), whether they
 	 *   read, and what they hold unread ({@see judgeCarrier()}).
@@ -250,7 +251,7 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	private \WeakMap $_carriers;
 
 	/**
-	 * @var ?array{0: TImageChunk, 1: string, 2: array<int, ?int>, 3: TWAVEMetadata} The one
+	 * @var ?array{0: TImageChunk, 1: string, 2: array<int, null|bool|int>, 3: TWAVEMetadata} The one
 	 *   chunk of {@see CarrierChunks} whose reading is held: the chunk, the bytes it was
 	 *   read from, the ceilings it was read within, and what they read as ({@see readCarrier()}).
 	 */
@@ -741,7 +742,7 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 */
 	public function setXMP(?TXMP $xmp): void
 	{
-		$this->_packet = [null, null];   // the packet read before is let go before the new text is made
+		$this->_packet = [null, null, null];   // the packet read before is let go before the new text is made
 		$this->setXmpText($xmp?->toPacketText());
 	}
 
@@ -758,9 +759,10 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 			return null;
 		}
 		$key = strlen($text) . ':' . hash('xxh128', $text, true);
-		if ($this->_packet[0] !== $key) {
-			$this->_packet = [null, null];
-			$this->_packet = [$key, static::XmpClass::parse($text, $this->_held) ?: null];
+		$ceilings = static::XmpClass::getCeilings($this->_held);
+		if ($this->_packet[0] !== $key || ($this->_packet[1] === null && $this->_packet[2] !== $ceilings)) {
+			$this->_packet = [null, null, null];
+			$this->_packet = [$key, static::XmpClass::parse($text, $this->_held) ?: null, $ceilings];
 		}
 		return $this->_packet[1];
 	}
@@ -990,10 +992,11 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 			$tags = $list?->getChunks() ?? [];
 			$unknown = array_filter($tags, static fn (TImageChunk $tag): bool => static::TagsClass::category($listType, $tag->getType()) === TPrivacyCategory::UnknownBlock);
 			if ($unknown !== []) {
+				$whole = static fn (TImageChunk $tag): ?int => static::TagsClass::category($listType, $tag->getType()) === TPrivacyCategory::UnknownBlock ? 0 : null;
 				$found["$listType tags of unknown purpose"] = [
 					TPrivacyCategory::UnknownBlock,
 					sprintf('%d tag%s, %d bytes: not a tag this library knows', count($unknown), count($unknown) === 1 ? '' : 's', array_sum(array_map(static fn (TImageChunk $tag): int => $tag->getHeldSize(), $unknown))),
-					fn () => $this->cutTags($listType, static fn (TImageChunk $tag): ?int => static::TagsClass::category($listType, $tag->getType()) === TPrivacyCategory::UnknownBlock ? 0 : null),
+					fn () => $this->cutTags($listType, $whole),
 				];
 			}
 			$excess = 0;
@@ -1003,10 +1006,11 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 				return $length !== null;
 			});
 			if ($held !== []) {
+				$excessive = static fn (TImageChunk $tag): ?int => static::TagsClass::heldLength($listType, $tag);
 				$found[$listType . ' ' . static::TagsClass::HeldName] = [
 					TPrivacyCategory::UnknownBlock,
 					sprintf('%d tag%s, %d bytes: past what the tag is defined to hold', count($held), count($held) === 1 ? '' : 's', $excess),
-					fn () => $this->cutTags($listType, static fn (TImageChunk $tag): ?int => static::TagsClass::heldLength($listType, $tag)),
+					fn () => $this->cutTags($listType, $excessive),
 				];
 			}
 			if ($list !== null && trim($list->getRemainder(), "\0") !== '') {
@@ -1017,6 +1021,8 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 				];
 			}
 		}
+		$lists = [...array_filter(array_map($this->_riff->getList(...), array_keys(static::TagsClass::TagLists))), ...$this->findLabelLists()];
+		$found += static::RiffClass::findUnreadPads([$chunks, ...array_map(static fn (TRIFFList $list): array => $list->getChunks(), $lists)]);
 		$found += $this->findUnreadCarrierParts();
 		$text = $this->getXmpText();
 		if ($text !== null && $text !== '' && $this->readXmp() === null) {
@@ -1187,6 +1193,28 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	}
 
 	/**
+	 * Copies the RIFF container with the file ({@see TRIFF::__clone()}), so that a
+	 * change to either leaves the other as it was.  A chunk a scrub could not write cleaned is
+	 * one in the copy as well; what else was found of the chunks is found again.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$chunks = $this->_riff->getChunks();
+		$this->_riff = clone $this->_riff;
+		$unwritable = $this->_unwritable;
+		$this->_unwritable = new \WeakMap();
+		foreach ($this->_riff->getChunks() as $place => $chunk) {
+			if (isset($unwritable[$chunks[$place]])) {
+				$this->_unwritable[$chunk] = $unwritable[$chunks[$place]];
+			}
+		}
+		$this->_carriers = new \WeakMap();
+		$this->_open = null;
+		$this->_packet = [null, null, null];
+	}
+
+	/**
 	 * Finds the sound of the file: the first `data` chunk, which is what every reader
 	 * plays, or where the file has none, the first wave list ({@see WaveListType}) that
 	 * holds a `data` chunk or a run of silence.  A wave list that holds neither is no sound.
@@ -1253,14 +1281,17 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	protected function walkList(TRIFFList $list, string $payload): \Generator
 	{
 		$end = strlen($payload);
+		$whole = !$this->_riff->getIsCutShort($list);
 		$at = 4;
 		while ($at + 8 <= $end) {
 			$size = static::RiffClass::unpackSize(substr($payload, $at + 4, 4), $list->getIsBigEndian());
-			$next = $at + 8 + $size;
-			yield [substr($payload, $at, 4), $at, min($size, $end - $at - 8), ($size & 1) === 1 && $next < $end ? $payload[$next] : ''];
-			$at = $next + ($size & 1);
+			$held = min($size, $end - $at - 8);
+			$next = $at + 8 + $held;
+			$pad = $held & 1 ? static::RiffClass::readPad(substr($payload, $next, 9), $end - $next, $whole, $list->getIsBigEndian()) : '';
+			yield [substr($payload, $at, 4), $at, $held, $pad];
+			$at = $next + strlen($pad);
 		}
-		return min($at, $end);
+		return $at;
 	}
 
 	/**
@@ -1306,7 +1337,8 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 	 * Measures, and where asked cuts, what a wave list holds besides the sound
 	 * ({@see findWaveListParts()}), going through it by its headers ({@see walkList()}): a
 	 * chunk not of {@see WaveListChunks} goes, a run of silence is cut to its count, a pad
-	 * byte is written as zero and what follows the last chunk goes.  Measuring keeps
+	 * byte is written as zero, a cut putting one where a chunk had none as well, since the
+	 * chunk that showed it had none may go, and what follows the last chunk goes.  Measuring keeps
 	 * nothing; a cut writes the list anew as the runs of it that stay, each copied once
 	 * with what replaces the chunks between them, each chunk that stays with the header it
 	 * had, so that it costs one copy of the list.  It is never read into chunks.
@@ -1332,8 +1364,8 @@ class TEXIFAudio extends TComponent implements IPrivacyScrubbable
 				$count++;
 				$bytes += $held - 4;
 				$kept = $type . static::RiffClass::packSize(4, $bigEndian) . substr($payload, $at + 8, 4);
-			} elseif ($pad !== '' && $pad !== "\0") {
-				$bytes++;
+			} elseif (($held & 1) && $pad !== "\0" && $at + 8 + $held < strlen($payload)) {
+				$bytes += strlen($pad);   // one with no byte is given it, since what shows that there is none may go
 				$kept = $cut ? substr($payload, $at, 8 + $held) . "\0" : '';
 			} else {
 				continue;

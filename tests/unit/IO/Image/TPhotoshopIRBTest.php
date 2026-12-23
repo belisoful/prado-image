@@ -345,6 +345,22 @@ class TPhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $file->getUnreadData());
 	}
 
+	public function testACopyOfABlockKeepsTheBytesBetweenItsOwnResources()
+	{
+		// What lies after a resource is known by the resource, and a copy holds others.
+		$resource = static fn (int $id, string $data): string => '8BIM' . pack('n', $id) . "\0\0" . pack('N', strlen($data)) . $data;
+		$block = 'BEFORE' . $resource(TPhotoshopResource::GlobalAngle, pack('N', 30)) . 'BETWEEN' . $resource(TPhotoshopResource::Url, 'https://example.org/') . $resource(TPhotoshopResource::GlobalAltitude, pack('N', 30));
+		$irb = TPhotoshopIRB::parse($block);
+		$copy = clone $irb;
+		self::assertSame([$block, 13], [$copy->toBinary(), $copy->getLooseLength()]);
+		$copy->clearPrivateData();
+		self::assertSame([0, false], [$copy->getLooseLength(), $copy->getResource(TPhotoshopResource::Url) !== null]);
+		self::assertSame([$block, 13], [$irb->toBinary(), $irb->getLooseLength()]);
+		$irb->getResource(TPhotoshopResource::GlobalAngle)->setData(pack('N', 45));
+		self::assertSame(pack('N', 30), $copy->getResource(TPhotoshopResource::GlobalAngle)->getData());
+		self::assertSame('', (clone new TPhotoshopIRB())->toBinary());
+	}
+
 	public function testTheBytesBetweenRemovedResourcesAreGatheredOnce()
 	{
 		// Added to the bytes of the resource before them one removal at a time, they were

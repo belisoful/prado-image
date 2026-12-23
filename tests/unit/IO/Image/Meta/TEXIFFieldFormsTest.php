@@ -51,6 +51,12 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 {
 	private const Misheld = 'kept for the picture by their number, and stored in a type, at a length or in a layout that number does not have';
 
+	/** A segment of one quantization table: its number and 64 values. */
+	private const Dqt = "\xFF\xDB\x00\x43\x00abcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefghabcdefgh";
+
+	/** A segment of one Huffman table: its number, sixteen counts and one symbol. */
+	private const Dht = "\xFF\xC4\x00\x14\x00\1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0c";
+
 	/**
 	 * Builds a block from fields of its first directory.
 	 * @param array<int, array{0: int, 1: int, 2: array|string}> $fields Each field: its id, type and values.
@@ -146,12 +152,31 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $exif->clearPrivateData(), 'and a second scrub finds nothing');
 	}
 
+	public function testAFieldThatSaysHowImageDataIsReadIsEmptiedOnlyBesideIt()
+	{
+		// Such a field in a form it does not have stays without what it holds, or its default
+		// would be taken for what the file was written with.  That is for a file with strips
+		// or tiles alone: in an Exif block it describes the picture of the file around it,
+		// whatever offsets the block holds, and goes whole as any other does.
+		$fraction = [258, TTIFFDataType::URational, [[8, 1]]];
+		$found = [];
+		foreach (['strips' => 273, 'tiles' => 324] as $what => $id) {
+			foreach (['in a TIFF file' => true, 'in an Exif block' => false] as $where => $file) {
+				$exif = $this->block([$fraction, [$id, TTIFFDataType::ULong, [0]], [$id === 273 ? 279 : 325, TTIFFDataType::ULong, [4]]], $file);
+				$exif->getIfd0()->getTag($id)->setExternalData(['data']);
+				$exif->clearPrivateData();
+				$found["$what $where"] = $exif->getIfd0()->getTag(258)?->getValues();
+			}
+		}
+		self::assertSame(['strips in a TIFF file' => [], 'strips in an Exif block' => null, 'tiles in a TIFF file' => [], 'tiles in an Exif block' => null], $found);
+	}
+
 	public function testAPictureFieldOfMoreValuesThanItTakesIsCutAndWhatItRulesStays()
 	{
 		// A Compression field of two values was removed whole, and the picture was no
 		// longer JPEG: the next scrub found the JPEG tables misheld and removed them too,
 		// and a third found nothing.  It is cut to the value a reader reads, and both stay.
-		$tables = "\xFF\xD8\xFF\xDB\x00\x04ab\xFF\xC4\x00\x03c\xFF\xD9";
+		$tables = "\xFF\xD8" . self::Dqt . self::Dht . "\xFF\xD9";
 		$exif = $this->block([
 			[259, TTIFFDataType::UShort, [7, 7]],
 			[262, TTIFFDataType::UShort, [6]],
@@ -194,7 +219,7 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 	{
 		$u = TTIFFDataType::Undefined;
 		$opcode = static fn (int $id, string $data): string => pack('NNNN', $id, 0x01030000, 0, strlen($data)) . $data;
-		$tables = "\xFF\xD8\xFF\xDB\x00\x04ab\xFF\xC4\x00\x03c\xFF\xDD\x00\x04\x00\x08\xFF\xD9";
+		$tables = "\xFF\xD8" . self::Dqt . self::Dht . "\xFF\xDD\x00\x04\x00\x08\xFF\xD9";
 		$profile = ICCProfileBuilder::sRgb();
 		$private = TICCProfile::parse($profile);
 		$private->setTag('zzzz', "data\0\0\0\0SECRET-private");
@@ -271,8 +296,8 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 		// else -- a comment, another application's segment, what follows the end -- is cut
 		// away from the tables, which stay.
 		$u = TTIFFDataType::Undefined;
-		$dqt = "\xFF\xDB\x00\x04ab";
-		$dht = "\xFF\xC4\x00\x03c";
+		$dqt = self::Dqt;
+		$dht = self::Dht;
 		$adobe = "\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00\x01";
 		$tables = "\xFF\xD8" . $dqt . $adobe . $dht . "\xFF\xD9";
 		$kept = $this->block([[259, TTIFFDataType::UShort, [7]], [347, $u, $tables]], true);
@@ -283,6 +308,9 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 			'another application segment' => "\xFF\xD8\xFF\xE1\x00\x08SECRET" . $dqt . $adobe . $dht . "\xFF\xD9",
 			'zeros after the end' => $tables . str_repeat("\0", 6),
 			'fill before a marker' => "\xFF\xD8" . $dqt . "\xFF" . $adobe . $dht . "\xFF\xD9",
+			'more in Adobe\'s segment than it has' => "\xFF\xD8" . $dqt . "\xFF\xEE\x00\x14" . substr($adobe, 4) . 'SECRET' . $dht . "\xFF\xD9",
+			'more in a table segment than its table' => "\xFF\xD8\xFF\xDB\x00\x49" . substr($dqt, 4) . 'SECRET' . $adobe . $dht . "\xFF\xD9",
+			'a table segment of no table' => "\xFF\xD8\xFF\xC4\x00\x08SECRET" . $dqt . $adobe . $dht . "\xFF\xD9",
 			'a frame after them' => "\xFF\xD8" . $dqt . $adobe . $dht . "\xFF\xC0\x00\x0BSECRET!!!\xFF\xD9",
 		];
 		$wrong = [];
@@ -294,6 +322,14 @@ class TEXIFFieldFormsTest extends PHPUnit\Framework\TestCase
 			}
 		}
 		self::assertSame([], $wrong);
+
+		// A restart interval is two bytes and the conditioning of an arithmetic coder two
+		// for each of its tables, and either is kept without what follows it.
+		$interval = "\xFF\xDD\x00\x04\x00\x08";
+		$conditioning = "\xFF\xCC\x00\x04\x00\x10";
+		$long = $this->block([[259, TTIFFDataType::UShort, [7]], [347, $u, "\xFF\xD8\xFF\xDD\x00\x0A\x00\x08SECRET\xFF\xCC\x00\x0A\x00\x10SECRET" . $dqt . "\xFF\xD9"]], true);
+		$found = [$long->clearPrivateData(), $long->getIfd0()->getTagValue(347), $long->clearPrivateData()];
+		self::assertSame([1, "\xFF\xD8" . $interval . $conditioning . $dqt . "\xFF\xD9", 0], $found);
 
 		// A bare JFIF header is the picture's as Adobe's segment is; bytes that begin no
 		// JPEG stream are no tables, and go whole.

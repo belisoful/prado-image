@@ -348,11 +348,13 @@ class TICCProfile
 	/**
 	 * Builds a profile from a byte source.
 	 * @param mixed $source A string, {@see \Psr\Http\Message\StreamInterface}, or stream resource.
+	 * @throws \Prado\Exceptions\TIOException When the stream holds more than the
+	 *   {@see \Prado\IO\Image\TImageFile::getMaxFileSize() file ceiling}.
 	 * @return ?static The profile, or null when the bytes are not an ICC profile.
 	 */
 	public static function fromStream(mixed $source): ?static
 	{
-		return static::parse(static::sourceBytes($source));
+		return static::parse(static::boundedBytes($source));
 	}
 
 	/**

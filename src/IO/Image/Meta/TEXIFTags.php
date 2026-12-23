@@ -1566,7 +1566,9 @@ class TEXIFTags
 	 * Renders a single-precision value as the shortest decimal that packs to the same
 	 * four bytes.  Widened to PHP's double, a stored 0.1 is 0.10000000149011612; printing
 	 * that reports the widening, not the file.  The bytes are compared rather than the
-	 * numbers so a value set but not yet stored renders as it will be written.
+	 * numbers so a value set but not yet stored renders as it will be written.  The decimal
+	 * point is a point whatever the locale is: written as the locale's comma, no text of
+	 * fewer digits read back as the number.
 	 * @param float $value The Float value.
 	 * @return string The text.
 	 */
@@ -1574,12 +1576,12 @@ class TEXIFTags
 	{
 		$stored = \pack('g', $value);
 		for ($digits = 1; $digits < 9; $digits++) {
-			$text = sprintf('%.' . $digits . 'G', $value);
+			$text = sprintf('%.' . $digits . 'H', $value);
 			if (\pack('g', (float) $text) === $stored) {
 				return $text;
 			}
 		}
-		return sprintf('%.9G', $value);   // nine significant digits always suffice
+		return sprintf('%.9H', $value);   // nine significant digits always suffice
 	}
 
 	/**

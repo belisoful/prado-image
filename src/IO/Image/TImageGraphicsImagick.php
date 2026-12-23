@@ -12,6 +12,7 @@ namespace Prado\IO\Image;
 
 use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 
 /**
  * TImageGraphicsImagick class.
@@ -37,6 +38,21 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 *   slower.
 	 */
 	public const BandValues = 16384;
+
+	/**
+	 * @var int The pixels of the {@see TImageGraphics::getMaxDecodedPixels() ceiling on a
+	 *   picture a library decodes} that allow one frame.  ImageMagick keeps 41 KB for a
+	 *   frame beside its pixels, measured, and makes that for every frame of a picture as
+	 *   soon as it is asked for its size: a GIF of 600 KB with 40,000 frames of one pixel
+	 *   took 1.6 GB for no more than that.
+	 */
+	public const FramePixels = 4096;
+
+	/**
+	 * @var class-string<TImageGraphics> The graphics facade whose ceiling a picture is held
+	 *   to.  A subclass names its own here to have that used instead.
+	 */
+	public const GraphicsClass = TImageGraphics::class;
 
 	/**
 	 * @var array<string, string> The formats encoded bytes are handed to ImageMagick in,
@@ -271,7 +287,13 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 	 * so a picture of several is answered as one as wide as the widest and as high as all
 	 * of them one above another, which is no fewer pixels than they are.
 	 * Bytes that are none of the {@see DecodedFormats} are not given to ImageMagick.
+	 *
+	 * A picture of more frames than the ceiling on a decoded picture allows is refused
+	 * before that ({@see assertFrameCount()}), and the sizes of several frames are asked
+	 * for in one call ({@see frameSizes()}).
 	 * @param string $bytes The encoded image bytes.
+	 * @throws TIOException When the picture has more frames than the ceiling
+	 *   allows.
 	 * @return ?array The [width, height] in pixels, or null when ImageMagick reads no
 	 *   picture in the bytes, or is not given them; a picture of no size is none to it.
 	 */
@@ -281,22 +303,88 @@ class TImageGraphicsImagick implements IImageGraphicsLibrary
 		if ($format === null) {
 			return null;
 		}
+		$this->assertFrameCount($bytes, $format);
 		$image = new \Imagick();
 		try {
 			$image->setFormat($format);
 			$image->pingImageBlob($bytes);
-			$width = 0;
-			$height = 0;
-			foreach ($image as $frame) {
-				$width = max($width, $frame->getImageWidth());
-				$height += $frame->getImageHeight();
-			}
+			$sizes = $image->getNumberImages() === 1 ? [[$image->getImageWidth(), $image->getImageHeight()]] : $this->frameSizes($image);
 		} catch (\ImagickException $e) {
 			return null;
 		} finally {
 			$image->clear();
 		}
-		return [$width, $height];
+		return [max(array_column($sizes, 0)), array_sum(array_column($sizes, 1))];
+	}
+
+	/**
+	 * Returns what decoding costs: the bytes a pixel the ceiling is sized by, for every
+	 * format, since what ImageMagick holds is outside PHP's own limit in every build.
+	 * @param string $bytes The encoded image bytes, of which the size was read.
+	 * @param int $width The width in pixels they state.
+	 * @param int $height The height in pixels they state.
+	 * @return int[] The [bytes a pixel, bytes beside them that are to be counted too].
+	 */
+	public function getDecodedCost(string $bytes, int $width, int $height): array
+	{
+		return [TImageFile::BudgetBytesPerDecodedPixel, 0];
+	}
+
+	/**
+	 * Refuses a picture of more frames than the ceiling on a decoded picture allows, one
+	 * for every {@see FramePixels}, before ImageMagick is asked for all of them: it is
+	 * asked for the first frame past that number alone, and reads no further than it.
+	 * @param string $bytes The encoded image bytes.
+	 * @param string $format The name of the coder that reads them.
+	 * @throws TIOException When there are more.
+	 */
+	protected function assertFrameCount(string $bytes, string $format): void
+	{
+		$most = max(1, intdiv(static::GraphicsClass::getMaxDecodedPixels(), static::FramePixels));
+		// No frame of any format is made of fewer than eight bytes.  A picture of a single
+		// frame answers to any number, so one that does is asked for two.
+		if (intdiv(strlen($bytes), 8) > $most && $this->countFrames($bytes, $format, (string) $most) > 0 && $this->countFrames($bytes, $format, '0-1') > 1) {
+			throw new TIOException('imagegraphics_too_many_frames', $most, static::FramePixels);
+		}
+	}
+
+	/**
+	 * Asks ImageMagick for the headers of some of the frames of a picture.
+	 * @param string $bytes The encoded image bytes.
+	 * @param string $format The name of the coder that reads them.
+	 * @param string $which The frames wanted, by their numbers from zero: `7`, `0-1`.
+	 * @return int How many of them there are.
+	 */
+	protected function countFrames(string $bytes, string $format, string $which): int
+	{
+		$image = new \Imagick();
+		try {
+			$image->setFilename("frames[$which]");   // which frames are wanted, in the form of a file's name
+			$image->setFormat($format);
+			$image->pingImageBlob($bytes);
+			return $image->getNumberImages();
+		} catch (\ImagickException $e) {
+			return 0;
+		} finally {
+			$image->clear();
+		}
+	}
+
+	/**
+	 * Lists the size of every frame of an image in one call: ImageMagick writes them as the
+	 * text its `info:` format is, by a pattern.  Asked frame by frame, it goes through the
+	 * whole list of them for each answer, which took 9 seconds for 10,000 frames of a pixel.
+	 * @param \Imagick $image The image, whose format is changed.
+	 * @return array<int, array{0: int, 1: int}> The [width, height] of each frame.
+	 */
+	protected function frameSizes(\Imagick $image): array
+	{
+		$image->setOption('format', "%w %h\n");
+		$image->setFormat('INFO');
+		return array_map(
+			static fn (string $line): array => sscanf($line, '%d %d'),
+			explode("\n", trim($image->getImagesBlob())),
+		);
 	}
 
 	/**

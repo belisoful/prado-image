@@ -2,6 +2,7 @@
 
 use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\TLZWCompressor;
+use Prado\IO\Compression\TLZWDecoder;
 
 class TLZWCompressorTest extends PHPUnit\Framework\TestCase
 {
@@ -186,5 +187,68 @@ class TLZWCompressorTest extends PHPUnit\Framework\TestCase
 		self::assertGreaterThan(7000000, $length);
 		self::assertSame(strlen($data), TLZWCompressor::measure($data . 'SECRET', $length));
 		self::assertSame(strlen($data), TLZWCompressor::measure($data . 'SECRET', PHP_INT_MAX), 'nothing is decoded to measure it');
+	}
+
+	public function testTheEndCodeIsWrittenAtTheWidthADecoderReadsItAt()
+	{
+		// A decoder gains an entry from the last code as from any other: where that is the
+		// entry the codes widen at, the end code is a bit wider.  Written narrower, it was
+		// read as another code, or as none, and the data decoded to more than went in or
+		// was refused.  Text of no repeats is a code a byte, so every width is crossed.
+		mt_srand(20261222);
+		$text = '';
+		for ($i = 0; $i < 5000; $i++) {
+			$text .= chr(mt_rand(0, 255));
+		}
+		$wrong = [];
+		foreach ([0, 1, 2, ...range(250, 258), ...range(760, 775), ...range(1780, 1800), ...range(3830, 3850), ...range(4180, 4200)] as $length) {
+			$data = TLZWCompressor::compress(substr($text, 0, $length));
+			if (TLZWCompressor::decompress($data) !== substr($text, 0, $length) || ($length > 0 && TLZWCompressor::measure($data, $length) !== strlen($data))) {
+				$wrong[] = $length;
+			}
+		}
+		self::assertSame([], $wrong);
+
+		// What was written before with the narrower end code is read by the length its
+		// format states, as strips are: 254 codes, and the end in nine bits for ten.
+		$codes = [256, ...range(0, 253)];
+		$bits = implode('', array_map(static fn (int $code): string => sprintf('%09b', $code), [...$codes, 257]));
+		$old = implode('', array_map(static fn (string $byte): string => chr(bindec(str_pad($byte, 8, '0'))), str_split($bits, 8)));
+		$picture = implode('', array_map(chr(...), range(0, 253)));
+		self::assertSame($picture, TLZWCompressor::decompressUpTo($old, 254));
+		self::assertNotSame($old, TLZWCompressor::compress($picture));
+	}
+
+	public function testAClearCodeEmptiesTheDictionaryAndDoesNotBuildAnother()
+	{
+		// Clear, A, B, 258 (AB), clear, A, then 258 (the entry being made) or 259 (one of
+		// the dictionary before the clear).
+		self::assertSame('ABABAAA', TLZWCompressor::decompress($this->packed([256, 65, 66, 258, 256, 65, 258])));
+		$refused = [];
+		foreach ([[256, 65, 66, 258, 256, 65, 259], [256, 65, 66, 258, 256, 258]] as $stale) {
+			try {
+				TLZWCompressor::decompress($this->packed($stale));
+			} catch (TIOException $e) {
+				$refused[] = $e->getMessage();
+			}
+		}
+		self::assertSame([
+			"LZW data contains code '259' but the dictionary extends only to code '258'.",
+			"LZW data contains code '258' but the dictionary extends only to code '258'.",
+		], $refused);
+
+		// The roots are made once for the data: made again for each clear code, a megabyte
+		// of clear codes was three seconds of work for a strip of eight rows.
+		$counting = new class () extends TLZWDecoder {
+			public int $built = 0;
+
+			protected function resetDictionary(): void
+			{
+				$this->built++;
+				parent::resetDictionary();
+			}
+		};
+		self::assertSame('A', $counting->add($this->packed([...array_fill(0, 200, 256), 65])) . $counting->add($this->packed([])));
+		self::assertSame(1, $counting->built);
 	}
 }

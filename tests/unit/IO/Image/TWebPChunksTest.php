@@ -2,6 +2,7 @@
 
 use Prado\IO\Image\TImageChunk;
 use Prado\IO\Image\TImageFile;
+use Prado\IO\Image\TImageGraphicsMode;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\Image\TRIFFChunkType;
 use Prado\IO\Image\TWebP;
@@ -132,11 +133,12 @@ class TWebPChunksTest extends PHPUnit\Framework\TestCase
 			$this->chunk('ANIM', str_repeat("\0", 6)),
 			$this->frame($notes . "\x01\x02\x03\x04"),
 			$this->frame("\0\0"),
+			// A second picture with its plane, after the picture of the frame.
 			$this->frame($this->chunk('ALPH', 'alpha') . $this->chunk('VP8 ', 'lossy')),
 		);
 		$eager = TWebP::fromString($bytes);
 		$lazy = $this->lazy($bytes);
-		self::assertSame(['chunks of unknown purpose in animation frames' => '5001 chunks, 80004 bytes: not a chunk a frame is made of'], $eager->getUnreadData());
+		self::assertSame(['chunks of unknown purpose in animation frames' => '5003 chunks, 80032 bytes: not a chunk a frame is made of'], $eager->getUnreadData());
 		self::assertSame($eager->getUnreadData(), $lazy->getUnreadData());
 		self::assertSame(1, $eager->clearPrivateData());
 		self::assertSame(1, $lazy->clearPrivateData());
@@ -245,7 +247,7 @@ class TWebPChunksTest extends PHPUnit\Framework\TestCase
 	{
 		$plane = "\x00" . str_repeat("\x80", 6);
 		$frame = fn (string ...$chunks): string => $this->chunk('ANMF', str_repeat("\0", 16) . implode('', $chunks));
-		$file = fn (string $first, string $second, string $note): string => $this->webp(
+		$file = fn (string $first, string $second, string $note, string $beside): string => $this->webp(
 			$this->header(TWebP::Vp8xAnimationFlag | TWebP::Vp8xAlphaFlag),
 			$this->chunk('ANIM', str_repeat("\0", 6)),
 			// A plane that is not compressed, as long as its pixels and then some.
@@ -253,31 +255,194 @@ class TWebPChunksTest extends PHPUnit\Framework\TestCase
 			// One that is compressed states no length, and one of the right length holds no more.
 			$frame($this->chunk('ALPH', "\x01" . str_repeat("\x80", 6) . 'KEEP-compressed'), $this->lossy(3, 2)),
 			$frame($this->chunk('ALPH', $plane), $this->lossy(3, 2)),
-			// The size is a lossy picture's: a plane that none follows is not measured.
-			$frame($this->chunk('ALPH', $plane . 'KEEP-lossless'), $this->chunk('VP8L', self::Picture)),
+			// A lossless picture holds its own: a plane beside one is no part of it, and goes whole.
+			$frame($beside, $this->chunk('VP8L', self::Picture)),
 			$frame($this->chunk('ALPH', ''), $this->lossy(3, 2)),
 			// A chunk of no purpose between a plane and its picture goes, and the plane is still cut.
 			$frame($this->chunk('ALPH', $plane . $second), $note, $this->lossy(3, 2)),
 			$frame($this->lossy(3, 2)),
 		);
-		$bytes = $file('SECRET-plane1', 'SECRET-plane2', $this->chunk('note', 'SECRET-note'));
+		$bytes = $file('SECRET-plane1', 'SECRET-plane2', $this->chunk('note', 'SECRET-note'), $this->chunk('ALPH', $plane . 'SECRET-lossless'));
 		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
 			self::assertSame([
-				'chunks of unknown purpose in animation frames' => '1 chunk, 20 bytes: not a chunk a frame is made of',
+				'chunks of unknown purpose in animation frames' => '2 chunks, 50 bytes: not a chunk a frame is made of',
 				TWebP::AlphaExcess => '2 chunks, 26 bytes: in an `ALPH` chunk that is not compressed, past the one byte it has for each pixel',
 			], $webp->getUnreadData());
 			self::assertSame(2, $webp->clearPrivateData());
-			self::assertSame(bin2hex($file('', '', '')), bin2hex($this->streamed($webp)));
+			self::assertSame(bin2hex($file('', '', '', '')), bin2hex($this->streamed($webp)));
 			self::assertSame([], $webp->getUnreadData());
 		}
 
 		// The planes alone, with nothing else in the frames to take out.
-		$bytes = $file('SECRET-plane1', '', '');
+		$bytes = $file('SECRET-plane1', '', '', '');
 		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
 			self::assertSame([TWebP::AlphaExcess], array_keys($webp->getUnreadData()));
 			self::assertSame(1, $webp->clearPrivateData(TPrivacyCategory::UnknownBlock));
-			self::assertSame(bin2hex($file('', '', '')), bin2hex($this->streamed($webp)));
+			self::assertSame(bin2hex($file('', '', '', '')), bin2hex($this->streamed($webp)));
 		}
+	}
+
+	public function testAFrameIsOnePictureAndThePlaneOfALossyOne(): void
+	{
+		// Inside a frame every chunk of the picture was taken for the picture's, as many
+		// as there were: a second picture was kept by a scrub of everything, and said
+		// nothing of.  A frame has one, as a still has.
+		$plane = $this->chunk('ALPH', "\x00" . str_repeat("\x80", 6));
+		$lossy = $this->lossy(3, 2);
+		$lossless = $this->chunk('VP8L', self::Picture);
+		$stray = $this->chunk('ALPH', 'SECRET-alpha');
+		$second = $this->lossy(3, 2, 'SECRET-second');
+		$file = fn (string ...$inside): string => $this->webp(
+			$this->header(TWebP::Vp8xAnimationFlag | TWebP::Vp8xAlphaFlag),
+			$this->chunk('ANIM', str_repeat("\0", 6)),
+			$this->chunk('ANMF', str_repeat("\0", 16) . implode('', $inside)),
+		);
+		$faults = [];
+		foreach ([
+			'a second picture' => [[$plane, $lossy, $second], [$plane, $lossy], 1],
+			'a second picture with its plane' => [[$plane, $lossy, $stray, $second], [$plane, $lossy], 2],
+			'a lossy picture after a lossless one' => [[$lossless, $second], [$lossless], 1],
+			'a lossless picture after a lossy one' => [[$lossy, $this->chunk('VP8L', 'SECRET')], [$lossy], 1],
+			'a second plane before the picture' => [[$plane, $stray, $lossy], [$plane, $lossy], 1],
+			'a plane after the picture' => [[$lossy, $stray], [$lossy], 1],
+			'a plane beside a lossless picture' => [[$stray, $lossless], [$lossless], 1],
+			'a plane with no picture' => [[$stray], [], 1],
+			'a picture and the padding after it' => [[$plane, $lossy, "\0\0\0"], [$plane, $lossy, "\0\0\0"], 0],
+		] as $case => [$inside, $clean, $count]) {
+			$bytes = $file(...$inside);
+			foreach (['whole' => TWebP::fromString($bytes), 'lazy' => $this->lazy($bytes)] as $reader => $webp) {
+				$report = $webp->getUnreadData();
+				$said = $count === 0 ? $report === [] : array_keys($report) === ['chunks of unknown purpose in animation frames']
+					&& str_starts_with(current($report), $count . ($count === 1 ? ' chunk, ' : ' chunks, '));
+				$webp->clearPrivateData();
+				if (!$said || $this->streamed($webp) !== $file(...$clean) || $webp->getUnreadData() !== [] || $webp->clearPrivateData() !== 0) {
+					$faults[] = "$case, $reader";
+				}
+			}
+		}
+		self::assertSame([], $faults);
+	}
+
+	public function testAFrameIsGatheredOnceHoweverManyPlanesItHolds(): void
+	{
+		// What stays of a frame was built again, whole, for each plane that was cut: five
+		// megabytes of planes and pictures of a few bytes took half a minute to report.
+		// The walk hands back the few runs that stay, and measures one plane.
+		$frame = str_repeat("\0", 16) . str_repeat($this->chunk('ALPH', "\x00\x80SECRET") . $this->lossy(1, 1), 500);
+		TWebPCountingPlanes::$planes = 0;
+		[$count, , $planes, $past, $kept] = TWebPCountingPlanes::sort($frame);
+		self::assertSame(1, TWebPCountingPlanes::$planes);
+		self::assertSame([998, 1, 6], [$count, $planes, $past]);
+		self::assertSame(str_repeat("\0", 16) . $this->chunk('ALPH', "\x00\x80") . $this->lossy(1, 1), $kept);
+		self::assertCount(5, TWebPCountingPlanes::walk($frame)[4], 'the header, the plane with its header and its pad byte, and the picture');
+	}
+
+	public function testAHeaderChunkIsHeldToItsFields(): void
+	{
+		// The extended header is ten bytes and the header of an animation six: what either
+		// held past them was read by nothing, reported by nothing, and kept.
+		$animation = fn (string $header, string $anim): string => $this->webp(
+			$this->chunk('VP8X', chr(TWebP::Vp8xAnimationFlag) . str_repeat("\0", 9) . $header),
+			$this->chunk('ANIM', str_repeat("\0", 6) . $anim),
+			$this->frame(),
+		);
+		$bytes = $animation('SECRET-vp8x', 'SECRET-anim!');
+		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
+			self::assertSame([TWebP::HeaderExcess => '2 chunks, 23 bytes: past the flags and the canvas, or the background and the loops'], $webp->getUnreadData());
+			self::assertSame(0, $webp->clearPrivateData(TPrivacyCategory::All & ~TPrivacyCategory::UnknownBlock));
+			self::assertSame($bytes, $this->streamed($webp));
+			self::assertSame(1, $webp->clearPrivateData(TPrivacyCategory::UnknownBlock));
+			self::assertSame($animation('', ''), $this->streamed($webp));
+			self::assertSame([], $webp->getUnreadData());
+		}
+
+		// One that is out of its place goes whole, and is not counted here; one that is
+		// shorter than its fields holds nothing else, and stays.
+		$short = $this->webp($this->chunk('VP8X', "\x02\0\0"), $this->chunk('ANIM', "\0\0"), $this->frame());
+		self::assertSame([], TWebP::fromString($short)->getUnreadData());
+		$second = TWebP::fromString($this->webp($this->header(0), $this->chunk('VP8L', self::Picture), $this->chunk('VP8X', 'SECRET-second-header')));
+		self::assertSame([TWebP::StrayChunks], array_keys($second->getUnreadData()));
+
+		// A flag that goes with a chunk is cleared in the header that was cut.
+		$webp = TWebP::fromString($this->webp($this->chunk('VP8X', chr(TWebP::Vp8xICCFlag) . str_repeat("\0", 9) . 'SECRET'), $this->chunk('ICCP', 'SECRET-profile'), $this->chunk('VP8L', self::Picture)));
+		self::assertSame(2, $webp->clearPrivateData());
+		self::assertSame($this->webp($this->header(0), $this->chunk('VP8L', self::Picture)), $webp->toBinary());
+	}
+
+	public function testAnExifBlockIsWrittenWithoutTheSignatureOfASegment(): void
+	{
+		// Some writers put the signature of a JPEG segment before the block.  It is read
+		// past, and whatever writes the chunk leaves it out: a copy a scrub cleaned was
+		// written with it.
+		$block = function (string $artist): string {
+			$exif = new \Prado\IO\Image\Meta\TEXIF();
+			$exif->setSignature('');
+			$exif->setValueByName('Artist', $artist);
+			$exif->setValueByName('Orientation', 1);
+			return $exif->toBinary();
+		};
+		$signature = \Prado\IO\Image\Meta\TEXIF::ExifSignature;
+		$bytes = $this->webp(
+			$this->header(TWebP::Vp8xExifFlag),
+			$this->chunk('VP8L', self::Picture),
+			$this->chunk('EXIF', $signature . $block('SECRET-first')),
+			$this->chunk('EXIF', $signature . $block('SECRET-second')),
+		);
+		foreach ([TWebP::fromString($bytes), $this->lazy($bytes)] as $webp) {
+			self::assertSame('SECRET-first', $webp->getEXIF()->getValueByName('Artist'));
+			self::assertSame(2, $webp->clearPrivateData(TPrivacyCategory::Author));
+			$out = $this->streamed($webp);
+			self::assertStringNotContainsString('SECRET', $out);
+			self::assertStringNotContainsString($signature, $out);
+			$chunks = array_values(array_filter(TWebP::fromString($out)->getRIFF()->getChunks(), static fn (TImageChunk $chunk): bool => $chunk->getType() === 'EXIF'));
+			self::assertCount(2, $chunks);
+			self::assertSame($chunks[0]->getData(), $chunks[1]->getData());
+		}
+	}
+
+	public function testANewPictureCarriesTheExifBlockWithoutTheSignatureOfASegment(): void
+	{
+		$image = imagecreatetruecolor(4, 3);
+		if (!function_exists('imagewebp')) {
+			self::markTestSkipped('GD on this installation cannot write WebP.');
+		}
+		$exif = new \Prado\IO\Image\Meta\TEXIF();
+		$exif->setSignature('');
+		$exif->setValueByName('Artist', 'A. Photographer');
+		$block = $exif->toBinary();
+		$signature = \Prado\IO\Image\Meta\TEXIF::ExifSignature;
+		$carried = [];
+		foreach (['signed' => $signature . $block, 'plain' => $block, 'the signature alone' => $signature, 'empty' => ''] as $case => $held) {
+			$webp = TWebP::fromString($this->webp($this->header(TWebP::Vp8xExifFlag), $this->chunk('VP8L', self::Picture), $this->chunk('EXIF', $held)));
+			$webp->setImage($image);
+			$carried[$case] = TWebP::fromString($webp->toBinary())->getRIFF()->getChunk('EXIF')?->getData();
+		}
+		self::assertSame(['signed' => $block, 'plain' => $block, 'the signature alone' => null, 'empty' => ''], $carried);
+	}
+
+	public function testThePictureIsTheOneTheFileIsWrittenWith(): void
+	{
+		// The picture was decoded from the bytes that were read, so a file whose chunks
+		// had been changed since showed a picture it no longer held; and the extended
+		// header a carrier needs was given the canvas of the picture that had gone.
+		if (!function_exists('imagewebp')) {
+			self::markTestSkipped('GD on this installation cannot write WebP.');
+		}
+		$draw = static function (int $width, int $height): TWebP {
+			$image = imagecreatetruecolor($width, $height);
+			ob_start();
+			imagewebp($image);
+			return TWebP::fromString((string) ob_get_clean());
+		};
+		$webp = $draw(8, 6);
+		$other = $draw(20, 10);
+		$webp->getRIFF()->setChunk($other->getRIFF()->getChunk(TRIFFChunkType::Vp8));
+		$shown = $webp->getImage(TImageGraphicsMode::GD);
+		self::assertSame([20, 10], [imagesx($shown), imagesy($shown)]);
+		$webp->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
+		$written = TWebP::fromString($webp->toBinary());
+		self::assertSame([20, 10], [$written->getWidth(), $written->getHeight()]);
+		self::assertSame([20, 10], [$webp->getWidth(), $webp->getHeight()]);
 	}
 
 	public function testAFrameIsCleanedForWhatItIsAndNotForWhereItStood(): void
@@ -409,5 +574,29 @@ class TWebPChunksTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1 + $copies, substr_count($webp->toBinary(), 'XMP '));
 		$webp->clearPrivateData();
 		self::assertStringNotContainsString('SECRET', $webp->toBinary());
+	}
+}
+
+/** The class, counting the planes whose length it asks for. */
+class TWebPCountingPlanes extends TWebP
+{
+	public static int $planes = 0;
+
+	/** What sorting a frame hands back. */
+	public static function sort(string $frame): array
+	{
+		return static::sortFrame($frame);
+	}
+
+	/** What the walk of a frame hands back. */
+	public static function walk(string $frame): array
+	{
+		return static::walkFrame($frame);
+	}
+
+	protected static function planeLength(string $first, string $head): ?int
+	{
+		self::$planes++;
+		return parent::planeLength($first, $head);
 	}
 }

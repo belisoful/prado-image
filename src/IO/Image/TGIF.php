@@ -40,9 +40,11 @@ use Psr\Http\Message\StreamInterface;
  * leaves), and whether the file ends with its trailer.
  *
  * A Graphic Control Extension belongs to the image that follows it and is that
- * {@see TGIFFrame}'s to answer for.  One that no image follows -- before a plain text
- * extension, before another control, or at the end of the file -- controls no picture
- * and stays in the block stream as the extension it is.
+ * {@see TGIFFrame}'s to answer for, whatever extensions stand between the two.  A plain
+ * text extension is one of them: the format gives the control to that text, but decoders
+ * (ImageIO, ImageMagick, Chrome, ffmpeg) draw none and show the next image by it.  One
+ * that no image follows -- before another control, or at the end of the file -- controls
+ * no picture and stays in the block stream as the extension it is.
  *
  * ```php
  * $gif = TGIF::fromFile('animation.gif');
@@ -99,11 +101,15 @@ class TGIF extends TImageFile
 	/** @var string[] The application identities read as carriers, the first of each. */
 	public const ReadIdentities = [self::XmpIdentity, self::ICCIdentity];
 
-	/** @var string[] The identities that state how an animation loops, which are the picture's. */
+	/**
+	 * @var string[] The identities that state how an animation loops, which is the
+	 *   picture's: the first is the one every decoder reads, and the second one that
+	 *   browsers read as well.
+	 */
 	public const AnimationIdentities = [self::NetscapeIdentity, 'ANIMEXTS1.0'];
 
-	/** @var int The length of what names an application: eight bytes of identifier and three of authentication code. */
-	public const IdentityLength = 11;
+	/** @var int The length of what names an application. */
+	public const IdentityLength = TGIFExtension::IdentityLength;
 
 	/**
 	 * @var array<int, int> The sub-blocks a loop extension defines, by the byte each
@@ -185,10 +191,11 @@ class TGIF extends TImageFile
 	 * @var int The bytes of image data that are measured in one report or scrub of a file,
 	 *   unless {@see setMaxLzwWork()} says another number.  Where the picture of a frame
 	 *   ends in its data is found by passing over its codes
-	 *   ({@see TGIFLZWCompressor::measure()}), at the most 0.17 microseconds a byte where
-	 *   that was measured, for data of nothing but clear codes, and 0.1 for a picture:
-	 *   this many is three seconds at the worst, and a hundred frames of 480 by 360 in
-	 *   under two.
+	 *   ({@see TGIFLZWCompressor::measure()}), which costs the most where the codes are of
+	 *   two to five bits with a clear code after every few: up to 0.27 microseconds a byte
+	 *   as measured on PHP 8.2 without its compiler, so that this many is four to five
+	 *   seconds at the worst.  For a picture of 256 colors it is 0.07, and a little over
+	 *   one second.
 	 */
 	public const MaxLzwWork = 1 << 24;
 
@@ -198,8 +205,36 @@ class TGIF extends TImageFile
 	/** @var ?int The bytes of image data one report or scrub measures; null for {@see MaxLzwWork}. */
 	private ?int $_maxLzwWork = null;
 
-	/** @var int How many frames the report in hand did not measure, being past the work the file is given. */
-	private int $_overLzwWork = 0;
+	/**
+	 * @var array{over: int, lost: int, tables: int, colors: int} What the report in hand
+	 *   could not judge: the frames past the work the file is given, the frames whose data
+	 *   does not say where the picture ends, and the color tables, with the entries of them,
+	 *   of frames that do not say what every pixel is drawn in.
+	 */
+	private array $_unjudged = self::NothingUnjudged;
+
+	/** What a report that judged everything could not judge. */
+	private const NothingUnjudged = ['over' => 0, 'lost' => 0, 'tables' => 0, 'colors' => 0];
+
+	/**
+	 * Copies the blocks with the file, each frame with the place its graphic control
+	 * extension had among them ({@see TGIFFrame::getGraphicControlAnchor()}).
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$copies = [];
+		foreach ($this->_blocks as $index => $block) {
+			$copies[spl_object_id($block)] = $this->_blocks[$index] = clone $block;
+		}
+		$this->_frames = null;
+		foreach ($this->getFrames() as $frame) {
+			$anchor = $frame->getGraphicControlAnchor();
+			if ($anchor !== null) {
+				$frame->setGraphicControlAnchor($copies[spl_object_id($anchor)] ?? null);
+			}
+		}
+	}
 
 	/**
 	 * Returns the format name.
@@ -515,7 +550,9 @@ class TGIF extends TImageFile
 	}
 
 	/**
-	 * Appends a frame to the block stream.
+	 * Appends a frame to the block stream.  Where the blocks end on a graphic control that no
+	 * image followed, and the frame has none of its own, the control is the frame's once the
+	 * file is read again, also with a plain text extension between them.
 	 * @param TGIFFrame $frame The frame.
 	 */
 	public function addFrame(TGIFFrame $frame): void
@@ -674,39 +711,54 @@ class TGIF extends TImageFile
 
 	/**
 	 * Reports what the file holds that the library does not read
-	 * ({@see TImageFile::getUnreadData()}), and the frames it did not measure: those past
-	 * the image data that one report measures ({@see setMaxLzwWork()}).  That is reported
-	 * and not removed, being the picture: what such a frame holds after its picture, if
-	 * anything, stays, and so do the colors of the table it uses.
+	 * ({@see TImageFile::getUnreadData()}), and what it could not judge, which is reported
+	 * and not removed, being the picture.  `image data not measured` are the frames past
+	 * the image data that one report measures ({@see setMaxLzwWork()}) and the frames whose
+	 * data does not say where the picture ends ({@see TGIFFrame::getIsMeasurable()}): what
+	 * such a frame holds after its picture, if anything, stays, and so do the colors of the
+	 * table it uses.  `colors not judged` are the ones no pixel was found drawn in, of a
+	 * table used by a frame that ends before its last pixel, or that holds a code standing
+	 * for nothing: decoders fill the rest, and read such a code, as they choose, so whether
+	 * one of those colors is shown is not known.
 	 * @param int $types The {@see TPrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name, with what it is and its size.
 	 */
 	public function getUnreadData(int $types = TPrivacyCategory::Unread): array
 	{
 		$this->_asked = $types;
-		$this->takeOverLzwWork();
+		$this->takeUnjudged();
 		try {
 			$unread = parent::getUnreadData($types);
 		} finally {
 			$this->_asked = null;
 		}
-		$over = $this->takeOverLzwWork();
+		['over' => $over, 'lost' => $lost, 'tables' => $tables, 'colors' => $colors] = $this->takeUnjudged();
+		$frames = [];
 		if ($over > 0) {
-			$unread['image data not measured'] = sprintf('%1$d frame%2$s past the %3$d bytes of image data that are measured in one file, which setMaxLzwWork() raises: kept, with whatever follows the end of %4$s picture and every color of %4$s table', $over, $over === 1 ? '' : 's', $this->getMaxLzwWork(), $over === 1 ? 'its' : 'their');
+			$frames[] = sprintf('%d frame%s past the %d bytes of image data that are measured in one file, which setMaxLzwWork() raises', $over, $over === 1 ? '' : 's', $this->getMaxLzwWork());
+		}
+		if ($lost > 0) {
+			$frames[] = sprintf('%d frame%s holding a code that stands for nothing, and not saying where %s picture ends', $lost, $lost === 1 ? '' : 's', $lost === 1 ? 'its' : 'their');
+		}
+		if ($frames !== []) {
+			$whose = $over + $lost === 1 ? 'its' : 'their';
+			$unread['image data not measured'] = sprintf('%s: kept, with whatever follows the end of %s picture and every color of %s table', implode(', and ', $frames), $whose, $whose);
+		}
+		if ($tables > 0) {
+			$unread['colors not judged'] = sprintf('%d entr%s of %d color table%s that no pixel was found drawn in, used by a frame that ends before its last pixel or holds a code that stands for nothing: kept', $colors, $colors === 1 ? 'y' : 'ies', $tables, $tables === 1 ? '' : 's');
 		}
 		return $unread;
 	}
 
 	/**
-	 * Answers how many frames the last measuring passed over for the work they would
-	 * have cost, and forgets it: the count is of one report.
-	 * @return int The count.
+	 * Answers what the last measuring could not judge, and forgets it: it is of one report.
+	 * @return array{over: int, lost: int, tables: int, colors: int} The counts.
 	 */
-	private function takeOverLzwWork(): int
+	private function takeUnjudged(): array
 	{
-		$over = $this->_overLzwWork;
-		$this->_overLzwWork = 0;
-		return $over;
+		$unjudged = $this->_unjudged;
+		$this->_unjudged = self::NothingUnjudged;
+		return $unjudged;
 	}
 
 	/**
@@ -766,15 +818,15 @@ class TGIF extends TImageFile
 		}
 		$unused = $this->findUnusedColors($measured);
 		if ($unused !== []) {
-			$entries = array_sum(array_map(static fn (array $table): int => count($table[1]), $unused));
+			$entries = array_sum(array_map(static fn (array $table): int => strlen($table[1]), $unused));
 			$found['colors no pixel uses'] = [
 				TPrivacyCategory::UnknownBlock,
 				self::describeUnread(count($unused), 'color table', 3 * $entries, sprintf('%d entr%s that no pixel of the picture is drawn in, nor the background or a transparent color named', $entries, $entries === 1 ? 'y' : 'ies')),
 				function () use ($unused): void {
 					foreach ($unused as [$frame, $indexes]) {
 						$table = $frame === null ? (string) $this->_globalColorTable : (string) $frame->getLocalColorTable();
-						foreach ($indexes as $index) {
-							$table = substr_replace($table, "\0\0\0", 3 * $index, 3);
+						foreach (unpack('C*', $indexes) as $index) {
+							$table[3 * $index] = $table[3 * $index + 1] = $table[3 * $index + 2] = "\0";
 						}
 						if ($frame === null) {
 							$this->_globalColorTable = $table;
@@ -790,22 +842,27 @@ class TGIF extends TImageFile
 
 	/**
 	 * Says which frames are measured: in the order they stand, each whose data the work
-	 * left to the file still covers ({@see getMaxLzwWork()}).  The ones past it are
+	 * left to the file still covers ({@see getMaxLzwWork()}), but for one whose data does
+	 * not say where the picture ends ({@see TGIFFrame::getIsMeasurable()}).  The others are
 	 * counted for {@see getUnreadData()}.
 	 * @return array<int, TGIFFrame> The frames, by their object ids.
 	 */
 	protected function findMeasuredFrames(): array
 	{
 		$measured = [];
-		$this->_overLzwWork = 0;
+		$this->_unjudged = self::NothingUnjudged;
 		$work = $this->getMaxLzwWork();   // one for the file: every frame draws on it
 		foreach ($this->getFrames() as $frame) {
 			$cost = $frame->getMeasureWork();
 			if ($cost > $work) {
-				$this->_overLzwWork++;
+				$this->_unjudged['over']++;
 				continue;
 			}
 			$work -= $cost;
+			if (!$frame->getIsMeasurable()) {
+				$this->_unjudged['lost']++;
+				continue;
+			}
 			$measured[spl_object_id($frame)] = $frame;
 		}
 		return $measured;
@@ -819,49 +876,67 @@ class TGIF extends TImageFile
 	 * local table by its frame, and a transparent index counts as used in the table it
 	 * names a color of.  A table is judged only where each frame that uses it was
 	 * measured and draws every one of its pixels; and entries already zero hold nothing.
+	 * One left unjudged for a frame that ends early, or that holds a code standing for
+	 * nothing ({@see TGIFFrame::getUsedIndexes()}), is counted for {@see getUnreadData()},
+	 * and one left for a frame that was not measured is named with that frame.
 	 * @param array<int, TGIFFrame> $measured The frames that are measured, by their object ids.
-	 * @return array<int, array{0: ?TGIFFrame, 1: array<int, int>}> For each table with such
-	 *   entries, the frame it is the local table of, or null for the global table, and the
-	 *   indexes of those entries.
+	 * @return array<int, array{0: ?TGIFFrame, 1: string}> For each table with such entries,
+	 *   the frame it is the local table of, or null for the global table, and the indexes
+	 *   of those entries, a byte each: as lists of numbers they were five times the tables.
 	 */
 	private function findUnusedColors(array $measured): array
 	{
 		$unused = [];
-		$global = $this->_globalColorTable === null ? null : [$this->_backgroundIndex => true];
+		$global = [$this->_backgroundIndex => true];
+		$known = true;    // whether every frame drawn in the global table was measured
+		$whole = true;    // and draws every one of its pixels
 		foreach ($this->getFrames() as $frame) {
 			$local = $frame->getLocalColorTable();
-			if ($local === null && $global === null) {
+			if (!isset($measured[spl_object_id($frame)])) {
+				$known = $known && $local !== null;
 				continue;
 			}
-			$indexes = isset($measured[spl_object_id($frame)]) ? $frame->getUsedIndexes() : null;
-			$used = $indexes === null ? null : array_fill_keys($indexes, true);
-			if ($used !== null && ($transparent = $frame->getTransparentIndex()) !== null) {
+			$draws = $frame->getUsedIndexes() !== null;
+			$used = array_fill_keys((array) $frame->getUsedIndexes(true), true);
+			if (($transparent = $frame->getTransparentIndex()) !== null) {
 				$used[$transparent] = true;
 			}
 			if ($local === null) {
-				$global = $used === null ? null : $global + $used;
-			} elseif ($used !== null && ($entries = self::unusedEntries($local, $used)) !== []) {
-				$unused[] = [$frame, $entries];
+				$global += $used;
+				$whole = $whole && $draws;
+			} elseif (($entries = self::unusedEntries($local, $used)) !== '') {
+				$draws ? $unused[] = [$frame, $entries] : $this->countUnjudged($entries);
 			}
 		}
-		if ($global !== null && ($entries = self::unusedEntries((string) $this->_globalColorTable, $global)) !== []) {
-			array_unshift($unused, [null, $entries]);
+		if ($known && ($entries = self::unusedEntries((string) $this->_globalColorTable, $global)) !== '') {
+			$whole ? array_unshift($unused, [null, $entries]) : $this->countUnjudged($entries);
 		}
 		return $unused;
+	}
+
+	/**
+	 * Counts the entries of a color table that no pixel was found drawn in, where a frame
+	 * that uses it leaves it unsaid whether one is.
+	 * @param string $entries The indexes of the entries, a byte each.
+	 */
+	private function countUnjudged(string $entries): void
+	{
+		$this->_unjudged['tables']++;
+		$this->_unjudged['colors'] += strlen($entries);
 	}
 
 	/**
 	 * Lists the entries of a color table that are not used and hold a color other than black.
 	 * @param string $table The table as RGB triplets.
 	 * @param array<int, bool> $used The indexes that are used, as keys.
-	 * @return array<int, int> The indexes of the entries that are not, ascending.
+	 * @return string The indexes of the entries that are not, ascending, a byte each.
 	 */
-	private static function unusedEntries(string $table, array $used): array
+	private static function unusedEntries(string $table, array $used): string
 	{
-		$entries = [];
+		$entries = '';
 		for ($index = 0, $count = intdiv(strlen($table), 3); $index < $count; $index++) {
-			if (!isset($used[$index]) && substr($table, 3 * $index, 3) !== "\0\0\0") {
-				$entries[] = $index;
+			if (!isset($used[$index]) && substr_compare($table, "\0\0\0", 3 * $index, 3) !== 0) {
+				$entries .= chr($index);
 			}
 		}
 		return $entries;
@@ -910,11 +985,13 @@ class TGIF extends TImageFile
 
 	/**
 	 * Says which blocks are extensions a scrub removes whole.  The first XMP packet and
-	 * the first color profile are read, and the loop count is the animation's: an
-	 * extension after the first of an identity read only once is an unread carrier, as
-	 * are the record sets ImageMagick writes in extensions of its own past the ones that
-	 * are read; any other application's extension is a block of unknown purpose, and so is
-	 * one that names no application at all, its first sub-block being shorter than a name.
+	 * the first color profile are read, and so is the loop count, which is the animation's:
+	 * a loop extension beside the ones that are kept ({@see findKeptLoopExtensions()}) is a
+	 * block of unknown purpose.  An extension after the first of an identity read only once
+	 * is an unread carrier, as are the record sets ImageMagick writes in extensions of its
+	 * own past the ones that are read; any other application's extension is a block of
+	 * unknown purpose, and so is one that names no application at all, its first sub-block
+	 * being shorter than a name.
 	 * So is a plain text extension -- text the format would have drawn over the picture,
 	 * which no reader in use draws -- a graphic control that no image follows, and an
 	 * extension under a label the format does not define.
@@ -928,6 +1005,7 @@ class TGIF extends TImageFile
 		$seen = [];
 		// The second copies that are read are cleaned by category, and are not unread.
 		$further = $this->findReadCopies();
+		$loops = $this->findKeptLoopExtensions();
 		foreach ($this->_blocks as $index => $block) {
 			if (!$block instanceof TGIFExtension || $block->getLabel() === TGIFBlockType::CommentLabel) {
 				continue;
@@ -952,6 +1030,8 @@ class TGIF extends TImageFile
 				}
 			} elseif (!in_array($identity, self::AnimationIdentities, true)) {
 				$unread[$index] = ['application extensions of unknown purpose', TPrivacyCategory::UnknownBlock, 'not an application this library knows'];
+			} elseif (!in_array($block, $loops, true)) {
+				$unread[$index] = ['loop extensions the loop count is not read from', TPrivacyCategory::UnknownBlock, 'a further statement of how the animation loops'];
 			}
 		}
 		return $unread;
@@ -962,8 +1042,9 @@ class TGIF extends TImageFile
 	 * what it is -- the loop count, the color profile, a frame -- and that says nothing
 	 * of bytes it has room for and no use: text after the eleven bytes that name an
 	 * application, sub-blocks a loop extension does not define, bytes after the length a
-	 * profile states, a graphic control longer than its four bytes, and whatever follows
-	 * the end of a frame's picture in its own sub-blocks.  No decoder reads any of it, so
+	 * profile states, a graphic control longer than its four bytes, the color index of one
+	 * that names no transparent color, and whatever follows the end of a frame's picture in
+	 * its own sub-blocks.  No decoder reads any of it, so
 	 * each is an unknown block, and removing it writes the block as its definition has it.
 	 * @param array<int, mixed> $whole The blocks a scrub removes whole
 	 *   ({@see classifyUnreadBlocks()}), which are not looked into.
@@ -981,7 +1062,10 @@ class TGIF extends TImageFile
 		foreach ($this->_blocks as $index => $block) {
 			if ($block instanceof TGIFFrame) {
 				if (($bytes = $block->getGraphicControlExcess()) > 0) {
-					$excess[] = ['graphic control extensions longer than the format defines', 'extension', 'past the four bytes that say how a frame is shown', $bytes, static fn () => $block->setGraphicControlSubBlocks(null)];
+					$excess[] = ['graphic control extensions longer than the format defines', 'extension', 'past the four bytes that say how a frame is shown', $bytes, static fn () => $block->trimGraphicControl()];
+				}
+				if ($block->getSpareTransparentIndex() !== 0) {
+					$excess[] = ['transparent color indexes that name no color', 'extension', 'in a control that states there is no transparent color', 1, static fn () => $block->clearSpareTransparentIndex()];
 				}
 				if (isset($measured[spl_object_id($block)]) && ($bytes = $block->getDataExcess()) > 0) {
 					$excess[] = ['bytes after the image data', 'frame', 'in the sub-blocks of the picture, past where it ends', $bytes, static fn () => $block->trimData()];
@@ -1019,41 +1103,155 @@ class TGIF extends TImageFile
 
 	/**
 	 * Returns the sub-blocks of a loop extension that its application defines: the loop
-	 * count (a 1 and two bytes) and the buffer size (a 2 and four), the first of each.
+	 * count (a 1 and two bytes) and the buffer size (a 2 and four), the first of each, and
+	 * of each no more than that.  The count again, once, after a buffer size that follows it
+	 * is kept as well ({@see setLoopCount()} writes it for the readers that take the last
+	 * sub-block); one that states another number there is none of the definition.
 	 * @param array<int, string> $subBlocks The sub-blocks after the identity.
-	 * @return array<int, string> The ones that are to their definition.
+	 * @return array<int, string> What of them is to its definition.
 	 */
 	private static function definedLoopBlocks(array $subBlocks): array
 	{
 		$defined = [];
 		foreach ($subBlocks as $block) {
 			$kind = ord($block[0] ?? "\0");
-			if (!isset($defined[$kind]) && strlen($block) === (self::LoopBlockLengths[$kind] ?? -1)) {
+			$length = self::LoopBlockLengths[$kind] ?? PHP_INT_MAX;
+			if (strlen($block) < $length) {
+				continue;
+			}
+			$block = substr($block, 0, $length);
+			if (!isset($defined[$kind])) {
 				$defined[$kind] = $block;
+			} elseif (array_keys($defined) === [1, 2] && $block === $defined[1]) {
+				$defined[] = $block;
 			}
 		}
 		return array_values($defined);
 	}
 
 	/**
-	 * Returns the animation loop count from the NETSCAPE2.0 application extension.
+	 * Finds the sub-block of a loop extension that states the loop count: the first that
+	 * begins with a 1 and holds the two bytes of a count.  The buffer size may lie before it.
+	 * @param TGIFExtension $extension The extension.
+	 * @return ?int The place of the sub-block among the extension's, or null where none does.
+	 */
+	private static function findLoopCount(TGIFExtension $extension): ?int
+	{
+		foreach ($extension->getSubBlocks() as $index => $block) {
+			if ($index > 0 && self::statesLoopCount($block)) {
+				return $index;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Tells whether a sub-block of a loop extension states a loop count.
+	 * @param string $block The sub-block.
+	 * @return bool Whether it begins with a 1 and holds the two bytes of a count.
+	 */
+	private static function statesLoopCount(string $block): bool
+	{
+		return strlen($block) >= self::LoopBlockLengths[1] && $block[0] === "\x01";
+	}
+
+	/**
+	 * Tells whether a loop extension holds a buffer size.
+	 * @param array<int, string> $subBlocks The sub-blocks of the extension.
+	 * @return bool Whether one begins with a 2 and holds the four bytes of a size.
+	 */
+	private static function holdsBufferSize(array $subBlocks): bool
+	{
+		foreach ($subBlocks as $block) {
+			if (strlen($block) >= self::LoopBlockLengths[2] && $block[0] === "\x02") {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Lists the extensions that state how the animation loops ({@see AnimationIdentities}).
+	 * @return array<int, TGIFExtension> The extensions, in the order of the file.
+	 */
+	private function findLoopExtensions(): array
+	{
+		$loops = [];
+		foreach ($this->getExtensions(TGIFBlockType::ApplicationLabel) as $extension) {
+			if (in_array($extension->getApplicationIdentifier(), self::AnimationIdentities, true)) {
+				$loops[] = $extension;
+			}
+		}
+		return $loops;
+	}
+
+	/**
+	 * Finds the extension the loop count is read from.  A file may hold several that do not
+	 * agree, and ImageMagick and ImageIO each show the count of the last `NETSCAPE2.0` one,
+	 * and read `ANIMEXTS1.0` not at all: so it is the last of the first identity to state a
+	 * count, else the last of the second, and where none states one the last there is.
+	 * @return ?TGIFExtension The extension, or null when the file holds none.
+	 */
+	private function findLoopExtension(): ?TGIFExtension
+	{
+		$found = null;
+		$rank = 0;
+		foreach ($this->findLoopExtensions() as $extension) {
+			$own = (self::findLoopCount($extension) !== null ? 2 : 0) + ($extension->getApplicationIdentifier() === self::NetscapeIdentity ? 1 : 0);
+			if ($own >= $rank) {
+				$found = $extension;
+				$rank = $own;
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Lists the loop extensions a scrub keeps: the one the loop count is read from, and
+	 * where that is an `ANIMEXTS1.0` one the last `NETSCAPE2.0` one that holds something
+	 * its application defines, which is a buffer size.  ImageIO reads only that one, and
+	 * takes the buffer size for a count, so an animation it loops would play once.
+	 * @return array<int, TGIFExtension> The extensions, none to two of them.
+	 */
+	private function findKeptLoopExtensions(): array
+	{
+		$loop = $this->findLoopExtension();
+		$beside = null;
+		if ($loop !== null && $loop->getApplicationIdentifier() !== self::NetscapeIdentity) {
+			foreach ($this->findLoopExtensions() as $extension) {
+				if ($extension->getApplicationIdentifier() === self::NetscapeIdentity && self::definedLoopBlocks(array_slice($extension->getSubBlocks(), 1)) !== []) {
+					$beside = $extension;
+				}
+			}
+		}
+		return array_values(array_filter([$loop, $beside]));
+	}
+
+	/**
+	 * Returns the animation loop count, from the `NETSCAPE2.0` application extension or the
+	 * `ANIMEXTS1.0` one that means the same.  Of several that state one, the count is the
+	 * one decoders show ({@see findLoopExtension()}).
 	 * @return ?int The loop count (0 meaning forever), or null when the file plays once.
 	 */
 	public function getLoopCount(): ?int
 	{
-		$extension = $this->getApplicationExtension(self::NetscapeIdentity);
-		if ($extension === null) {
-			return null;
-		}
-		$data = $extension->getApplicationData();
-		// The sub-block is a 1-byte id (1) then the little-endian loop count.
-		return strlen($data) >= 3 ? unpack('v', substr($data, 1, 2))[1] : null;
+		$extension = $this->findLoopExtension();
+		$at = $extension === null ? null : self::findLoopCount($extension);
+		return $at === null ? null : unpack('v', $extension->getSubBlocks()[$at], 1)[1];
 	}
 
 	/**
-	 * Sets (or removes, when null) the animation loop count, written as the
-	 * NETSCAPE2.0 application extension ahead of the first frame.
-	 * @param ?int $value The loop count (0 meaning forever, up to 65535), or null to play once.
+	 * Sets (or removes, when null) the animation loop count.  ImageIO takes the first
+	 * sub-block of the last `NETSCAPE2.0` extension for the count, whatever it is, and like
+	 * ImageMagick reads no other identity, where others read `ANIMEXTS1.0` as well.  So the
+	 * last `NETSCAPE2.0` extension states the count ahead of all else it holds, one of its
+	 * own being written ahead of the first frame where the file has none, and every other
+	 * extension that states a count states this one.  ImageMagick takes the last sub-block
+	 * instead: where that extension holds a buffer size, which then follows the count, the
+	 * count is stated once more at its end.  What else they hold stays, and a file that
+	 * states the count in this way already is not changed.
+	 * @param ?int $value The loop count (0 meaning forever, up to 65535), or null to play
+	 *   once, which removes every extension that says how the animation loops.
 	 * @throws TInvalidDataValueException When the count does not fit its two bytes: written
 	 *   masked, 65,536 loops were none, which loops forever.
 	 */
@@ -1062,21 +1260,38 @@ class TGIF extends TImageFile
 		if ($value !== null) {
 			static::FrameClass::assertFieldRange('loop count', $value, 0xFFFF);
 		}
-		$existing = $this->getApplicationExtension(self::NetscapeIdentity);
+		$loops = $this->findLoopExtensions();
 		if ($value === null) {
-			if ($existing !== null) {
-				$at = array_search($existing, $this->_blocks, true);
-				unset($this->_blocks[$at]);
-				$this->setBlocks($this->_blocks);
+			$gone = array_flip(array_map(spl_object_id(...), $loops));
+			$this->setBlocks(array_filter($this->_blocks, static fn ($block): bool => !isset($gone[spl_object_id($block)])));
+			return;
+		}
+		$count = "\x01" . pack('v', $value);
+		$shown = null;
+		foreach ($loops as $extension) {
+			$shown = $extension->getApplicationIdentifier() === self::NetscapeIdentity ? $extension : $shown;
+		}
+		foreach ($loops as $extension) {
+			$blocks = $extension->getSubBlocks();
+			$at = self::findLoopCount($extension);
+			if ($extension === $shown && $at !== 1) {
+				$first = $at === null ? [$count] : array_splice($blocks, $at, 1);
+				array_splice($blocks, 1, 0, $first);
 			}
+			foreach ($blocks as $index => $block) {
+				if ($index > 0 && self::statesLoopCount($block)) {
+					$blocks[$index] = substr_replace($block, $count, 0, strlen($count));
+				}
+			}
+			if ($extension === $shown && self::holdsBufferSize($blocks) && !str_starts_with(end($blocks), $count)) {
+				$blocks[] = $count;
+			}
+			$extension->setSubBlocks($blocks);
+		}
+		if ($shown !== null) {
 			return;
 		}
-		$data = "\x01" . pack('v', $value);
-		if ($existing !== null) {
-			$existing->setSubBlocks([self::NetscapeIdentity, $data]);
-			return;
-		}
-		$extension = static::ExtensionClass::application(self::NetscapeIdentity, $data);
+		$extension = static::ExtensionClass::application(self::NetscapeIdentity, $count);
 		// The loop block belongs before the first frame.
 		$at = count($this->_blocks);
 		foreach ($this->_blocks as $index => $block) {
@@ -1285,7 +1500,9 @@ class TGIF extends TImageFile
 	}
 
 	/**
-	 * Builds a single-frame GIF from an image, quantizing it to a global color table.
+	 * Builds a single-frame GIF from an image, quantizing it to a global color table.  The
+	 * frame is opaque: the format has one color that is clear and no alpha, and which of
+	 * the image's it would be is the caller's to say ({@see TGIFFrame::setTransparentIndex()}).
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @return static The GIF.
 	 */
@@ -1396,6 +1613,8 @@ class TGIF extends TImageFile
 	 * Parses one extension block.  A Graphic Control Extension is put in the stream where
 	 * it stands and remembered: the image that follows takes it out again as its own
 	 * ({@see addParsedFrame()}), and one that no image follows stays the extension it is.
+	 * By the format's grammar one before a plain text extension is that text's; decoders
+	 * draw no such text, and show the next image by the control, so it is that image's here.
 	 * @param string $bytes The GIF bytes.
 	 * @param int $i The offset of the introducer.
 	 * @param ?int $pending The place in the stream of a Graphic Control Extension that
@@ -1424,8 +1643,6 @@ class TGIF extends TImageFile
 		if ($label === TGIFBlockType::GraphicControlLabel) {
 			// One that waited already has no image of its own, this one being nearer the next.
 			$pending = array_key_last($this->_blocks);
-		} elseif ($label === TGIFBlockType::PlainTextLabel) {
-			$pending = null;   // the control was for this text, which is what the format draws next
 		}
 		return $i;
 	}
@@ -1637,9 +1854,8 @@ class TGIF extends TImageFile
 	 * Says where each frame's Graphic Control Extension is written: directly before the
 	 * image, or ahead of the extension that stood behind it when the file was read
 	 * ({@see TGIFFrame::getGraphicControlAnchor()}) while that extension is still one of
-	 * those before the image.  It is never put before another image, a plain text
-	 * extension or a control that has no image, each of which would make it something
-	 * else's.
+	 * those before the image.  It is never put before another image or a control that has
+	 * no image, each of which would have it read as something else's or not at all.
 	 * @return array<int, TGIFFrame> The frame whose control is written before a block, by
 	 *   the place of that block in the stream.
 	 */
@@ -1649,7 +1865,7 @@ class TGIF extends TImageFile
 		$run = 0;   // where the extensions that may stand behind a control begin
 		foreach ($this->_blocks as $index => $block) {
 			if ($block instanceof TGIFExtension) {
-				if ($block->getLabel() === TGIFBlockType::GraphicControlLabel || $block->getLabel() === TGIFBlockType::PlainTextLabel) {
+				if ($block->getLabel() === TGIFBlockType::GraphicControlLabel) {
 					$run = $index + 1;
 				}
 				continue;
@@ -1718,7 +1934,7 @@ class TGIF extends TImageFile
 				$stream->seek(0);
 			}
 			$image = Prado::createComponent(static::class);
-			$image->parseStream($stream);
+			$image->parseStream(new TSourceReader($stream));
 			$image->setSource($stream);
 			return $image;
 		});
@@ -1775,7 +1991,8 @@ class TGIF extends TImageFile
 				// is refused by the part ceiling before it is all read; the count is given back
 				// for the extension to take as its own, which counts them again.
 				$counted = $this->_subBlockCount;
-				$body = $this->readOrRefuse($stream, 1, 'an extension block is truncated') . $this->readSubBlockChain($stream);
+				$label = $this->readOrRefuse($stream, 1, 'an extension block is truncated');
+				$body = $label . $this->readSubBlockChain($stream, ord($label) === TGIFBlockType::ApplicationLabel);
 				$this->_subBlockCount = $counted;
 				$this->parseExtension(chr(TGIFBlockType::ExtensionIntroducer) . $body, 0, $pending);
 				continue;
@@ -1872,12 +2089,18 @@ class TGIF extends TImageFile
 	 * as the reader of the whole file counts them, and held, before the next piece is
 	 * read: counted only once the chain was read, and read a sub-block at a time, fourteen
 	 * megabytes of one-byte sub-blocks took twenty seconds before the ceiling refused them.
+	 * The chain of an application extension that opens as an XMP packet is held and not
+	 * counted: where the packet is written raw ({@see parseRawApplication()}) the walk goes
+	 * by its text, and what it steps over are no sub-blocks.  Counted, a packet of four
+	 * megabytes with a line feed every few bytes was refused here and read by the reader
+	 * of the whole file.  One that turns out to be in sub-blocks is counted once it is.
 	 * @param StreamInterface $stream The source.
+	 * @param bool $application Whether the chain is of an application extension.
 	 * @throws TIOException When the source ends inside the chain, or the GIF holds more
 	 *   parts than its ceiling and what is held allow.
 	 * @return string The chain bytes, including the terminating zero.
 	 */
-	private function readSubBlockChain(StreamInterface $stream): string
+	private function readSubBlockChain(StreamInterface $stream, bool $application): string
 	{
 		$start = $stream->tell();
 		$chain = '';
@@ -1889,11 +2112,12 @@ class TGIF extends TImageFile
 				throw new TIOException('gif_invalid', $at < $end ? 'a data sub-block runs past the end of the data' : 'a data sub-block chain is unterminated');
 			}
 			$chain .= $piece;
+			$counts = !$application || !str_starts_with($chain, chr(self::IdentityLength) . self::XmpIdentity) ? 1 : 0;
 			// The whole sub-blocks read so far are counted, and held, before more is read.
 			$end = strlen($chain);
 			$from = $at;
 			for (; $at < $end && ($size = ord($chain[$at])) !== 0 && $at + $size < $end; $at += 1 + $size) {
-				$this->_subBlockCount++;
+				$this->_subBlockCount += $counts;
 			}
 			$this->hold($at - $from);
 		} while ($at >= $end || $chain[$at] !== "\x00");

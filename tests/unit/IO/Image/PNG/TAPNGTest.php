@@ -80,6 +80,46 @@ class TAPNGTest extends PHPUnit\Framework\TestCase
 		$this->animation()->getApngFrameImage(99);
 	}
 
+	public function testAFrameIsHeldOnceBesideTheFileWhileItIsDecoded()
+	{
+		// The data joined from the chunks of a frame stayed beside the picture made of it,
+		// a third copy, while a graphics library decoded that.
+		$apng = TMeasuredPng::fromString($this->animation()->toBinary());
+		$long = 3000000;
+		$apng->setChunks(array_map(static fn (TImageChunk $chunk): TImageChunk => $chunk->getType() === TPNGChunkType::FrameData ? new TImageChunk($chunk->getType(), $long + 4, 0, substr($chunk->getData(), 0, 4) . str_repeat("\1", $long)) : $chunk, $apng->getChunks()));
+		$held = memory_get_usage();
+		self::assertFalse($apng->getApngFrameImage(1));
+		self::assertLessThan(1.5 * $long, TMeasuringGraphics::$held - $held);
+		self::assertGreaterThan($long, TMeasuringGraphics::$held - $held);
+	}
+
+	public function testAPictureIsHeldOnceBesideTheFileWhileItIsDecoded()
+	{
+		// The bytes a file was read from stayed beside its chunks, which hold them all: with
+		// the file composed for the graphics library, three copies while it decoded that.
+		$long = 3000000;
+		$bytes = $this->animation()->toBinary();
+		$held = memory_get_usage();
+		$png = TMeasuredPng::fromString(substr($bytes, 0, -12) . pack('N', $long) . 'IDAT' . str_repeat("\1", $long) . pack('N', 0) . substr($bytes, -12));
+		self::assertFalse($png->getImage());
+		self::assertLessThan(2.5 * $long, TMeasuringGraphics::$held - $held);
+		self::assertGreaterThan(1.9 * $long, TMeasuringGraphics::$held - $held);
+
+		// The length is what the file is reckoned with, as read and as it now is after a
+		// picture or the frames were replaced.
+		$png = TMeasuredPng::fromString($bytes);
+		$lengths = [[strlen($bytes), $png->getHeldSize()]];
+		$png->setApngFrames(array_slice($png->getApngFrames(), 0, 1));
+		$lengths[] = [strlen($png->toBinary()), $png->getHeldSize()];
+		$png->setChunk(new TImageChunk(TPNGChunkType::Gamma, 4, 0, pack('N', 45455)));
+		$png->setImage($this->solid(1, 2, 3));
+		$lengths[] = [strlen($png->toBinary()), $png->getHeldSize()];
+		foreach ($lengths as [$length, $reckoned]) {
+			self::assertSame($length, $reckoned);
+		}
+		self::assertCount(3, array_unique(array_column($lengths, 0)));
+	}
+
 	public function testSetPlayCountAndAddFrame()
 	{
 		$apng = TPNG::fromString($this->animation()->toBinary());
@@ -389,5 +429,33 @@ class TAPNGTest extends PHPUnit\Framework\TestCase
 
 		// A short payload leaves the defaults.
 		self::assertSame(0, (new TAPNGFrame())->loadFcTl('too short')->getWidth());
+	}
+}
+
+/**
+ * A graphics library that says what the process held when it was given a picture.
+ */
+class TMeasuringGraphics extends TImageGraphics
+{
+	/** @var int The bytes held. */
+	public static int $held = 0;
+
+	public static function decode(string $bytes, ?string $mode = null): false|\GdImage|\Imagick
+	{
+		self::$held = memory_get_usage();
+		return false;
+	}
+}
+
+/**
+ * A PNG that hands its pictures to {@see TMeasuringGraphics}.
+ */
+class TMeasuredPng extends TPNG
+{
+	public const GraphicsClass = TMeasuringGraphics::class;
+
+	public function getHeldSize(): int
+	{
+		return parent::getHeldSize();
 	}
 }

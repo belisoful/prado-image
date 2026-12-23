@@ -130,11 +130,25 @@ interface IImageGraphicsLibrary
 	 * library answers for itself because it is the one that decodes: a size read by anything
 	 * else is the size of what that reader takes the bytes for.
 	 * @param string $bytes The encoded image bytes.
+	 * @throws \Prado\Exceptions\TIOException When the picture has more frames than the library is
+	 *   given to decode, which one that decodes them all finds before it sizes them.
 	 * @return ?array The [width, height] in pixels, or null when the library cannot tell
 	 *   before it decodes: bytes in no format it reads, or in one whose header it has no
 	 *   reader for.
 	 */
 	public function getEncodedSize(string $bytes): ?array;
+
+	/**
+	 * Returns what this library takes to decode a picture, of the memory the
+	 * {@see TImageFile::getMemoryBudget() budget} is a share of: a format, or a form of one,
+	 * may be decoded through buffers that are held together with the picture, and a picture
+	 * of many short rows takes more than its pixels.
+	 * @param string $bytes The encoded image bytes, of which the size was read.
+	 * @param int $width The width in pixels they state.
+	 * @param int $height The height in pixels they state.
+	 * @return int[] The [bytes a pixel, bytes beside them that are to be counted too].
+	 */
+	public function getDecodedCost(string $bytes, int $width, int $height): array;
 
 	/**
 	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.

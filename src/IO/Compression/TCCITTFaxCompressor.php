@@ -351,29 +351,90 @@ class TCCITTFaxCompressor implements ICompressor
 	 * last row of Group 3 data, or the six of a return to control, and the two of the end
 	 * of a Group 4 block, with the fill bits that end one on a whole byte.  What follows
 	 * that in the data is no part of what a decoder of those rows reads.
+	 *
+	 * Neither is what stands ahead of the end-of-line code a row of Group 3 data begins
+	 * with: a decoder looks for the code and passes over whatever comes before it, where
+	 * a writer puts zeros to fill a byte or to give a slow machine time.  Bits there that
+	 * are not zeros are counted as the data is measured, and {@see blank()} takes them out.
 	 * @param string $data The encoded bytes.
 	 * @param int $columns The row width in pixels.
 	 * @param int $mode The coding mode.
 	 * @param int $rows The rows the data is to decode to.
+	 * @param ?array{0: int, 1: int} &$gaps Set to how many rows such bits stand ahead of,
+	 *   and the bytes they lie in; none where the data is not measured.
+	 * @param-out array{0: int, 1: int} $gaps
 	 * @return ?int The bytes of the data the rows and their end are coded in, or null
 	 *   where the data does not decode to that many rows.
 	 */
-	public static function measure(string $data, int $columns, int $mode, int $rows): ?int
+	public static function measure(string $data, int $columns, int $mode, int $rows, ?array &$gaps = null): ?int
 	{
-		return (new static($columns, $mode))->findEnd($data, $rows);
+		$found = [0, 0];
+		$end = (new static($columns, $mode))->findEnd($data, $rows, static function (int $from, int $to) use ($data, &$found): void {
+			$bytes = self::strayBytes($data, $from, $to);
+			$found[0] += $bytes > 0 ? 1 : 0;
+			$found[1] += $bytes;
+		});
+		$gaps = $end === null ? [0, 0] : $found;
+		return $end;
+	}
+
+	/**
+	 * Makes zeros of what stands ahead of the end-of-line codes the rows of Group 3 data
+	 * begin with ({@see measure()}), which leaves fill bits there.  The data keeps its
+	 * length and decodes to the same rows; the other codings have no such place.
+	 * @param string $data The encoded bytes, which decode to that many rows.
+	 * @param int $columns The row width in pixels.
+	 * @param int $mode The coding mode.
+	 * @param int $rows The rows the data decodes to.
+	 * @return string The data without it.
+	 */
+	public static function blank(string $data, int $columns, int $mode, int $rows): string
+	{
+		$blanked = $data;
+		(new static($columns, $mode))->findEnd($data, $rows, static function (int $from, int $to) use ($data, &$blanked): void {
+			if (self::strayBytes($data, $from, $to) === 0) {
+				return;
+			}
+			// Its last byte holds zeros of the code and nothing else ({@see strayBytes()}).
+			$first = $from >> 3;
+			$blanked[$first] = chr(ord($blanked[$first]) & ~(0xFF >> ($from & 7)));
+			for ($byte = $first + 1, $last = ($to - 1) >> 3; $byte < $last; $byte++) {
+				$blanked[$byte] = "\0";
+			}
+		});
+		return $blanked;
+	}
+
+	/**
+	 * Counts the bytes that hold something in a run of bits passed over to the one that
+	 * ends an end-of-line code.  The run ends with the eleven zeros of that code or more,
+	 * so it lies in two bytes at the least, and in the last of them it is all zeros.
+	 * @param string $data The bytes.
+	 * @param int $from The first bit of the run.
+	 * @param int $to The bit after its last, more than eleven bits on.
+	 * @return int The bytes.
+	 */
+	private static function strayBytes(string $data, int $from, int $to): int
+	{
+		$first = $from >> 3;
+		$between = (($to - 1) >> 3) - $first - 1;
+		$stray = (ord($data[$first]) & (0xFF >> ($from & 7))) !== 0 ? 1 : 0;
+		return $stray + $between - substr_count($data, "\0", $first + 1, $between);
 	}
 
 	/**
 	 * Finds where the rows of encoded data end ({@see measure()}).
 	 * @param string $data The encoded bytes.
 	 * @param int $rows The rows the data is to decode to.
+	 * @param \Closure(int, int): void $gap Told of what lies between the rows
+	 *   ({@see decodeRows()}).
 	 * @return ?int The bytes the rows and their end are coded in, or null where the data
 	 *   holds a code that is none or does not decode to that many rows.
 	 */
-	protected function findEnd(string $data, int $rows): ?int
+	protected function findEnd(string $data, int $rows, \Closure $gap): ?int
 	{
 		try {
-			[$decoded, , $bit] = $this->decodeRows($data, $rows, false);
+			[$decoded, , $bit] = $this->decodeRows($data, $rows, false, $gap);
 		} catch (TIOException) {
 			return null;
 		}
@@ -433,10 +494,13 @@ class TCCITTFaxCompressor implements ICompressor
 	 * @param string $data The encoded bytes.
 	 * @param int $maxRows The most rows to decode.
 	 * @param bool $pack Whether the rows are packed and answered.
+	 * @param ?\Closure(int, int): void $gap Told of each run of bits a row of Group 3 data
+	 *   was looked for in and that is longer than its end-of-line code: the first of them
+	 *   and the bit of the one that ends the code.  Null to tell nobody. Default null.
 	 * @return array{0: int, 1: string, 2: int} The rows decoded, those rows packed where
 	 *   that was asked for, and the bit the last row that was decoded ended before.
 	 */
-	protected function decodeRows(string $data, int $maxRows, bool $pack): array
+	protected function decodeRows(string $data, int $maxRows, bool $pack, ?\Closure $gap = null): array
 	{
 		$tables = self::decodeTables();
 		$total = strlen($data) << 3;
@@ -448,8 +512,12 @@ class TCCITTFaxCompressor implements ICompressor
 		$twoDRow = $mode === self::Group4;
 		while ($rows < $maxRows) {
 			if ($mode === self::Group3 || $mode === self::Group3TwoD) {
+				$from = $bit;
 				if (!$this->skipToEol($data, $bit)) {
 					break;
+				}
+				if ($gap !== null && $bit - 1 - $from > self::EolZeros) {
+					$gap($from, $bit - 1);
 				}
 				if ($mode === self::Group3TwoD) {
 					if ($bit >= $total) {

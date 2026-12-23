@@ -61,6 +61,29 @@ class TGIFLZWCompressor implements ICompressor
 	/** @var int The maximum code width in bits. */
 	public const MaxCodeSize = 12;
 
+	/** @var int The length {@see measure()} gives an entry that rests on itself: more than any other comes to. */
+	private const Endless = 1 << 20;
+
+	/**
+	 * @var int How many bytes of data {@see measure()} passes over for each clear code it
+	 *   goes on past with a code the dictionary has not reached after it.  What rests on
+	 *   such a code costs more to follow than other entries do, and where one follows every
+	 *   clear code, which is no damage a file comes to by chance, three times as much.
+	 */
+	private const BytesPerOddRun = 16;
+
+	/** @var int How many of them it goes on past in data of any length. */
+	private const OddRuns = 16;
+
+	/** @var int How far the code an entry rests on is shifted beside the pixels it has more than that. */
+	private const RestShift = 13;
+
+	/** @var int The bits of those pixels, of which there are no more than entries. */
+	private const RestMask = (1 << self::RestShift) - 1;
+
+	/** @var int The most bytes of data held as one string that are measured in one piece. */
+	private const PieceSize = 4096;
+
 	/**
 	 * Compresses pixel-index bytes with GIF LZW.
 	 * @param string $data The pixel-index bytes, each below `2^$minCodeSize`.
@@ -175,7 +198,7 @@ class TGIFLZWCompressor implements ICompressor
 		$clear = 1 << $minCodeSize;
 		$eoi = $clear + 1;
 		$width = $minCodeSize + 1;
-		$dict = self::baseDictionary($clear);
+		$dict = static::baseDictionary($clear);
 		$next = $clear + 2;
 		$prev = null;
 		$out = '';
@@ -197,21 +220,23 @@ class TGIFLZWCompressor implements ICompressor
 					return $out;
 				}
 				if ($code === $clear) {
-					$dict = self::baseDictionary($clear);
+					// The roots stay, and the codes from the next one up are no entries any
+					// more: they are written over as the dictionary grows again.  Built again
+					// for every clear code, a megabyte of them was three seconds of work.
 					$next = $clear + 2;
 					$width = $minCodeSize + 1;
 					$prev = null;
 					continue;
 				}
 				if ($prev === null) {
-					if (!isset($dict[$code])) {
+					if ($code >= $next) {
 						throw new TIOException('lzwcompressor_code_invalid', $code, $next);
 					}
 					$out .= $dict[$code];
 					$prev = $code;
 					continue;
 				}
-				if (isset($dict[$code])) {
+				if ($code < $next) {
 					$entry = $dict[$code];
 				} elseif ($code === $next && $next < (1 << self::MaxCodeSize)) {
 					// The one legal not-yet-defined code (the encoder's just-added entry).
@@ -237,22 +262,39 @@ class TGIFLZWCompressor implements ICompressor
 
 	/**
 	 * Finds where GIF LZW data stops being the picture's, without decoding a pixel: only
-	 * the length and the first index of each dictionary entry are kept, so the walk costs
-	 * the data once and holds eight thousand numbers.  The picture's codes end with the end-of-information
-	 * code; at a code no dictionary holds, where every decoder stops; or once they have
-	 * decoded every pixel the frame has, after which a decoder reads no more.  What follows
-	 * in the data is read by none of them.
+	 * the length of each dictionary entry is kept, so the walk costs the data once and
+	 * holds four thousand numbers.  The picture's codes end with the end-of-information
+	 * code, or once they have decoded every pixel the frame has, after which a decoder
+	 * reads no more.  What follows in the data is read by none of them.
 	 *
 	 * Data that ends itself is cut after the byte its end-of-information code ends in.
-	 * Data that goes on past its pixels, or into a code that is none, has no such code
-	 * where the picture ends: it is cut at the bit the last code of the picture ends on,
-	 * and the bytes to put there -- the rest of that byte, and the end-of-information code
-	 * at the width a decoder is reading by then -- are given with the length.
+	 * Data that goes on past its pixels has no such code where the picture ends: it is cut
+	 * at the bit the last code of the picture ends on, and the bytes to put there -- the
+	 * rest of that byte, and the end-of-information code at the width a decoder is reading
+	 * by then -- are given with the length.
+	 *
+	 * An end-of-information code before the last pixel ends the picture like any other, as
+	 * the format has it, whatever came before it.  GD does not stop at one: it draws on from
+	 * what is left of the sub-block the code lies in, to which the format gives no meaning,
+	 * and a picture cut there has none of those pixels.
+	 *
+	 * A code the dictionary has not reached, met before the picture is whole, is no end,
+	 * and decoders do not agree on it: some stop there, and GD reads on and shows what
+	 * follows.  So the walk reads on as GD does, and the picture ends where GD has drawn
+	 * its last pixel.  To GD such a code is the string before it and one pixel more -- one
+	 * pixel alone where no string has come since the last clear code -- and the next entry
+	 * rests on that code, whatever its place holds by then: nothing yet, which is two
+	 * pixels, or the entry the dictionary has gained there since.  An entry that comes to
+	 * rest on itself in this way is where GD gives the picture up, and it ends there.
+	 * Only where the data runs out first is its end not known, and that is the answer.  It
+	 * is the answer too where GD cannot be followed, which reads two clear codes in a row
+	 * as one and a pixel, so that such a code after them is another to it, and where more
+	 * than one clear code in sixteen bytes has such a code after it, which bounds the time.
 	 *
 	 * The palette indexes the picture uses are found on the way.  An entry is the entry
-	 * before it with the first index of the code after it, so every index a code decodes
-	 * to is the first index of a code decoded at or before it: the indexes the picture
-	 * uses are the first indexes of its codes, which the walk keeps for each entry.
+	 * before it with the first index of the code after it, and the first index of any code
+	 * is that of a code decoded at or before it: so the indexes the picture uses are the
+	 * codes among its own that are single indexes.
 	 * @param iterable<string>|string $data The LZW-encoded bytes, whole or as the run of
 	 *   pieces they are held in (a frame's data sub-blocks), which are never joined.
 	 * @param int $minCodeSize The GIF minimum code size (2..8, and the 1 some files state). Default 8.
@@ -264,11 +306,14 @@ class TGIFLZWCompressor implements ICompressor
 	 *   of GD, ImageMagick and {@see decompress()}.
 	 * @throws TIOException When the minimum code size is out of range.
 	 * @throws TInvalidDataTypeException When a piece of the data is not a string.
-	 * @return array{0: int, 1: string, 2: int, 3: int, 4: array<int, int>} How many
-	 *   leading bytes of the data are the picture's, the bytes that end the data when
-	 *   written after them ('' where it ends itself there, or simply runs out), the length
-	 *   of all the data, how many bytes the codes before that end decode to, and the
-	 *   palette indexes those bytes are, in ascending order.
+	 * @return array{0: ?int, 1: string, 2: int, 3: int, 4: array<int, int>, 5: bool} How
+	 *   many leading bytes of the data are the picture's, or null for data that holds a code
+	 *   the dictionary has not reached and does not say where its picture ends; the bytes
+	 *   that end the data when written after them ('' where it ends itself there, or simply
+	 *   runs out); the length of all the data; how many bytes the codes before that end
+	 *   decode to; the palette indexes those bytes are, in ascending order; and whether
+	 *   there is such a code among them, in which case the last two are what GD makes of
+	 *   the data and the indexes are only the ones the codes themselves name.
 	 */
 	public static function measure(iterable|string $data, int $minCodeSize = self::MaxMinCodeSize, ?int $maxLength = null, bool $widensAtFirst = false): array
 	{
@@ -276,12 +321,12 @@ class TGIFLZWCompressor implements ICompressor
 		$limit = $maxLength ?? PHP_INT_MAX;
 		$clear = 1 << $minCodeSize;
 		$eoi = $clear + 1;
+		$full = 1 << self::MaxCodeSize;
 		$width = $minCodeSize + 1;
+		$fill = 1 << $width;   // the code that is the first of the next width
 		$next = $clear + 2;
 		$lengths = [];     // the length of each entry the dictionary has gained since the last clear
-		$heads = [];       // the first index of each of those entries
 		$prev = 0;         // the length of the entry decoded last; none since the last clear
-		$prevHead = 0;     // the first index of the entry decoded last
 		$used = [];        // the indexes the codes so far decode to
 		$out = 0;          // the pixels decoded
 		$buf = 0;
@@ -290,70 +335,162 @@ class TGIFLZWCompressor implements ICompressor
 		$tail = '';        // the last bytes of the pieces before it
 		$cut = null;       // where the picture's codes ended with no end code, and what ends them
 		$keep = null;
+		$lost = false;         // whether a code was met that no dictionary holds
+		$odd = false;          // whether one was since the last clear, and entries may rest on it
+		$twice = false;        // whether two clear codes in a row came before one: GD was not where this walk is by then
+		$runs = 0;             // the clear codes one came after
+		$open = 0;             // the code with no entry that the entry decoded last rests on; none for most data
 		$past = $limit <= 0;   // whether every pixel is decoded, and only an end code may follow
 
-		foreach (is_string($data) ? [$data] : $data as $piece) {
+		foreach (is_string($data) ? self::pieces($data) : $data as $piece) {
 			if (!is_string($piece)) {
 				throw new TInvalidDataTypeException('giflzwcompressor_piece_invalid', get_debug_type($piece));
 			}
-			$n = strlen($piece);
-			for ($i = 0; $keep === null && $i < $n; $i++) {
-				$buf |= ord($piece[$i]) << $cnt;   // least-significant-bit first
+			// The bytes are taken as numbers a piece at a time: a call for each byte was a
+			// third of the time.
+			foreach ($keep !== null || $piece === '' ? [] : unpack('C*', $piece) as $i => $byte) {   // counted from 1
+				$buf |= $byte << $cnt;   // least-significant-bit first
 				$cnt += 8;
 				while ($cnt >= $width) {
-					$at = ($base + $i + 1) * 8 - $cnt;   // the bit this code begins on
-					$code = $buf & ((1 << $width) - 1);
+					$code = $buf & ($fill - 1);
+					if ($code === $eoi) {
+						$keep = [$base + $i, ''];
+						break 2;
+					}
+					if ($past) {
+						// More than the pixels: the picture ended before this code, which is
+						// where the data is cut unless nothing but clear codes and an end follow.
+						$cut ??= self::endAt(($base + $i) * 8 - $cnt, $width, $eoi, $piece, $base, $tail);
+						if ($code !== $clear) {
+							$keep = $cut;
+							break 2;
+						}
+					}
 					$buf >>= $width;
 					$cnt -= $width;
-					if ($code === $eoi) {
-						$keep = [$base + $i + 1, ''];
-						break;
-					}
-					if ($code === $clear) {
-						if ($past) {
-							$cut ??= self::endAt($at, $width, $eoi, $piece, $base, $tail);
+					if ($code < $clear) {
+						$length = 1;
+						$used[$code] = true;
+					} elseif ($code === $clear) {
+						if ($prev === 0 && $out > 0 && !$past) {
+							// The second of two in a row, which GD draws as a pixel: only the
+							// first codes of the data may be more than one of them to it.
+							if ($lost) {
+								$past = ++$out >= $limit;
+								$prev = 2;   // and what comes to rest on it is two pixels
+								continue;
+							}
+							$twice = true;
 						}
 						$next = $clear + 2;
 						$width = $minCodeSize + 1;
-						$prev = 0;
+						$fill = 1 << $width;
+						$prev = $open = 0;
+						$odd = false;
 						continue;
-					}
-					if ($past || $code > $next || ($code === $next && $prev === 0)) {
-						// More than the pixels, or no code at all: the picture ended before it.
-						$keep = $cut ?? self::endAt($at, $width, $eoi, $piece, $base, $tail);
-						break;
-					}
-					// The one code not yet defined is the encoder's just-added entry, which begins
-					// as the entry before it does.
-					if ($code < $clear) {
-						$length = 1;
-						$head = $code;
 					} elseif ($code < $next) {
 						$length = $lengths[$code];
-						$head = $heads[$code];
+						if ($length < 0) {
+							$length = $next <= -$length >> self::RestShift ? (-$length & self::RestMask) + 2 : self::standing($code, $next, $clear, $lengths)[1];
+						}
 					} else {
+						// The one code not yet defined is the encoder's just-added entry: the
+						// entry before it, and the first index of that again.  Any other is
+						// read by the same rule, as GD does.
 						$length = $prev + 1;
-						$head = $prevHead;
+						if ($code !== $next || $prev === 0) {
+							$lost = true;
+							if (!$odd && ($twice || ++$runs > self::OddRuns + intdiv($base + $i, self::BytesPerOddRun))) {
+								$keep = [null, ''];
+								break 2;
+							}
+							$odd = true;
+						}
 					}
 					$out += $length;
-					$used[$head] = true;
-					if ($prev > 0 && $next < (1 << self::MaxCodeSize)) {   // a full dictionary defers to the next clear
-						$lengths[$next] = $prev + 1;
-						$heads[$next++] = $prevHead;
+					$past = $out >= $limit;
+					if ($prev > 0) {
+						if ($next < $full) {   // a full dictionary defers to the next clear
+							if ($open === 0) {
+								$lengths[$next] = $prev + 1;
+							} else {
+								$lengths[$next] = $open === $next ? self::Endless : -($open << self::RestShift | $prev - 1);
+							}
+							$next++;
+						}
+					} elseif (!$widensAtFirst && !$odd) {
+						$prev = $length;
+						continue;
 					}
-					if (($prev > 0 || $widensAtFirst) && $next >= (1 << $width) && $width < self::MaxCodeSize) {
+					if ($next >= $fill && $width < self::MaxCodeSize && ($prev > 0 || $widensAtFirst)) {
 						$width++;
+						$fill <<= 1;
 					}
 					$prev = $length;
-					$prevHead = $head;
-					$past = $out >= $limit;
+					if ($odd) {
+						if ($length >= self::Endless) {
+							$out -= $length;   // GD draws none of it, and nothing after it
+							$past = true;
+						}
+						$open = 0;
+						if ($code >= $next) {
+							$open = $code;
+							$prev = 2;
+						} elseif ($code > $clear) {
+							$prev = $lengths[$code];   // which the entry just added may have changed
+							if ($prev < 0) {
+								[$open, $prev] = self::standing($code, $next, $clear, $lengths);
+							}
+						}
+					}
 				}
 			}
-			$base += $n;
+			$base += strlen($piece);
 			$tail = substr($tail . $piece, -2);
 		}
 		ksort($used);
-		return [...($keep ?? [$base, '']), $base, $out, array_keys($used)];
+		return [...($keep ?? ($lost && !$past ? [null, ''] : [$base, ''])), $base, $out, array_keys($used), $lost];
+	}
+
+	/**
+	 * Finds how long the string of a code is in data that held a code the dictionary had
+	 * not reached ({@see measure()}).  An entry made after such a code rests on whatever
+	 * that code's place holds when the entry is used, so it is kept as the place and the
+	 * pixels it has above it.  The entries passed on the way are made to rest where the walk
+	 * ended, which keeps every later walk short however long the chain a file builds.
+	 * @param int $code The code.
+	 * @param int $next The first code with no entry.
+	 * @param int $clear The clear code; the codes under it are a pixel each.
+	 * @param array<int, int> $lengths For each entry its length; or, negated, the code it
+	 *   rests on above the {@see RestShift} and the pixels it has more than that below it.
+	 * @return array{0: int, 1: int} The code with no entry that the string rests on, or 0
+	 *   for none, and its length; a place with no entry is two pixels.
+	 */
+	private static function standing(int $code, int $next, int $clear, array &$lengths): array
+	{
+		$path = [];
+		for ($at = $code; $at > $clear && $at < $next && $lengths[$at] < 0; $at = -$lengths[$at] >> self::RestShift) {
+			$path[] = $at;
+		}
+		$length = $at >= $next ? 2 : $lengths[$at];
+		for ($i = count($path); $i-- > 0;) {
+			$length += -$lengths[$path[$i]] & self::RestMask;
+			$lengths[$path[$i]] = $at >= $next ? -($at << self::RestShift | $length - 2) : $length;
+		}
+		return [$at >= $next ? $at : 0, $length];
+	}
+
+
+	/**
+	 * Hands on data held as one string a piece at a time.
+	 * @param string $data The data.
+	 * @return \Generator<int, string> The pieces, in order.
+	 */
+	private static function pieces(string $data): \Generator
+	{
+		for ($at = 0, $length = strlen($data); $at < $length; $at += self::PieceSize) {
+			yield substr($data, $at, self::PieceSize);
+		}
 	}
 
 	/**
@@ -395,11 +532,12 @@ class TGIFLZWCompressor implements ICompressor
 	}
 
 	/**
-	 * Builds the initial root dictionary for the code space.
+	 * Builds the initial root dictionary for the code space, once for the data and not for
+	 * each clear code.
 	 * @param int $clear The clear code (`2^minCodeSize`), bounding the root symbols.
 	 * @return array<int, string> The code-to-string dictionary.
 	 */
-	private static function baseDictionary(int $clear): array
+	protected static function baseDictionary(int $clear): array
 	{
 		$dict = [];
 		for ($c = 0; $c < $clear; $c++) {

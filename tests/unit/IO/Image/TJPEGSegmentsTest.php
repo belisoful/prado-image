@@ -344,6 +344,20 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex($parsed->toBinary()), bin2hex($again->toBinary()));
 	}
 
+	public function testAThumbnailInNoFormOfItsOwnIsNotSaidToBeWritten()
+	{
+		// It was written as nothing, and the caller told that nothing was what it took.
+		$jfxx = new TJFXX();
+		$jfxx->setThumbnail('jpeg bytes', true);
+		$jfxx->setFormat(TJFXX::JPEG_THUMB);
+		$target = TestIOHelper::memoryResource();
+		self::assertSame([16, "JFXX\0\x10jpeg bytes"], [$jfxx->writeTo($target), TestIOHelper::contents($target)]);
+		$jfxx->setFormat(0x7F);
+		$this->expectException(TInvalidDataValueException::class);
+		$this->expectExceptionMessage('A JFXX thumbnail of format 0x7F is in no form a JFXX segment has.');
+		$jfxx->writeTo($target);
+	}
+
 	public function testAnIccProfileOfMoreSegmentsThanTheirCountCanStateIsRefused()
 	{
 		// Each segment states its number and the count of them in one byte.  A profile of
@@ -1880,7 +1894,7 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		foreach ($kept as $what => $file) {
 			foreach ($this->readers() as $how => $read) {
 				$jpeg = $read($file);
-				self::assertSame([], $jpeg->getUnreadData(), "$what, $how");
+				self::assertSame($what === 'a scan of no component' ? ['image data not measured'] : [], array_keys($jpeg->getUnreadData()), "$what, $how");
 				self::assertSame(0, $jpeg->clearPrivateData(), "$what, $how");
 				self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), "$what, $how");
 			}
@@ -2094,15 +2108,220 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			$found[$marker] = [array_keys($jpeg->getUnreadData()), $jpeg->clearPrivateData(), bin2hex($jpeg->toBinary())];
 			$expected[$marker] = [['bytes past the end of a segment'], 1, bin2hex("\xFF\xD8" . self::SOF . self::SOS . 'scandata' . $this->segment($marker, $header) . $coded . "\xFF\xD9")];
 		}
-		// One too short to say how many components it lists states no length to hold it
-		// to, and is left as it is.
+		// One too short to say how many components it lists goes whole, where a whole frame
+		// stands ahead of it and a segment between it and the coded data, and one of nothing
+		// holds nothing.
+		$live = $this->segment(TJPEG::DRI, "\0\4");
 		foreach (['a scan header of nothing' => [TJPEG::SOS, ''], 'a frame header of three bytes' => [0xC1, "\x08\x00\x10"], 'a DHP segment of five' => [0xDE, "\x08\x00\x10\x00\x18"]] as $what => [$marker, $header]) {
-			$file = "\xFF\xD8" . self::SOF . self::SOS . 'scandata' . $this->segment($marker, $header) . self::SOS . "more\xFF\xD9";
+			$file = "\xFF\xD8" . self::SOF . self::SOS . 'scandata' . $live . $this->segment($marker, $header) . self::SOS . "more\xFF\xD9";
 			$jpeg = TJPEG::fromString($file);
 			$found[$what] = [array_keys($jpeg->getUnreadData()), $jpeg->clearPrivateData(), bin2hex($jpeg->toBinary())];
-			$expected[$what] = [[], 0, bin2hex($file)];
+			$expected[$what] = $header === '' ? [[], 0, bin2hex($file)] : [['headers cut short'], 1, bin2hex("\xFF\xD8" . self::SOF . self::SOS . 'scandata' . $live . self::SOS . "more\xFF\xD9")];
 		}
 		self::assertSame($expected, $found);
+	}
+
+	public function testAHeaderThatEndsBeforeWhatItStatesIsNotPassedOverInSilence()
+	{
+		// Every byte of a header that states more components than it holds is the header's,
+		// so nothing was past its end and nothing was said of it: a text in one stayed
+		// through a scrub of everything.  One the picture is read without goes.
+		$frame = $this->segment(0xC0, "\x08\x00\x10\x00\x18\xFFSECRET");
+		$scan = $this->segment(TJPEG::SOS, "\xFFSECRET");
+		$deep = $this->segment(0xDE, 'SECRETS');
+		$interval = $this->segment(TJPEG::DRI, 'S');
+		$table = $this->segment(TJPEG::DQT, "\x00" . str_repeat("\x01", 64));
+		$again = $this->segment(TJPEG::DQT, "\x00" . str_repeat("\x02", 64));
+		$lossless = $this->segment(0xF7, "\x08\x00\x10\x00\x18\x01\x01\x11\x00");
+		$live = $this->segment(TJPEG::DRI, "\0\4");
+		$reserved = $this->segment(0xF3, 'SECRET');
+		$word = $this->segment(TJPEG::COM, 'SECRET');
+		$start = "\xFF\xD8";
+		$end = "\xFF\xD9";
+		$whole = $start . $table . self::SOF . self::SOS . 'one' . self::SOS . 'two' . $end;
+		$under = 'segments under a reserved marker';
+		$between = 'segments between the scans';
+		$tails = 'bytes past the end of a segment';
+		$short = ['headers cut short'];
+		$kept = ['image data not measured'];
+		$cases = [
+			'before the scan' => [$start . $deep . $frame . $interval . self::SOF . $table . $frame . self::SOS . 'one' . $end, $short, 1, $start . self::SOF . $table . self::SOS . 'one' . $end],
+			'between the scans' => [$start . $table . self::SOF . self::SOS . 'one' . $again . $deep . $frame . $interval . $this->segment(TJPEG::DNL, 'S') . $scan . self::SOS . 'two' . $end, $short, 1, $start . $table . self::SOF . self::SOS . 'one' . $again . self::SOS . 'two' . $end],
+			'ahead of fill' => [$start . self::SOF . self::SOS . 'one' . $scan . "\xFF" . self::SOS . 'two' . $end, $short, 1, $start . self::SOF . self::SOS . 'one' . "\xFF" . self::SOS . 'two' . $end],
+			'ahead of the first scan header' => [$start . $table . self::SOF . $scan . $scan . self::SOS . 'one' . self::SOS . 'two' . $end, $short, 1, $whole],
+			// With the fill before its marker, which would join what follows.
+			'after the last scan' => [$start . $table . self::SOF . self::SOS . 'one' . self::SOS . 'two' . "\xFF" . $scan . $end, $short, 1, $whole],
+			// What it stood beside is judged as it is without it, or a second scrub found more.
+			'beside a table nothing uses' => [$start . $table . $frame . self::SOF . self::SOS . 'one' . self::SOS . 'two' . $again . $deep . $end, [...$short, 'tables the picture does not use'], 2, $whole],
+			// The picture hangs on these: they are said to be there, and stay.
+			'the frame' => [$start . $frame . self::SOS . 'one' . $end, $kept, 0, null],
+			'the scan' => [$start . self::SOF . $scan . 'one' . $end, $kept, 0, null],
+			'a later scan' => [$start . self::SOF . self::SOS . 'one' . $scan . 'two' . $end, $kept, 0, null],
+			'the scan of a file that ends in it' => [$start . self::SOF . self::SOS . 'one' . $scan, $kept, 0, null],
+			'the scan of a file that ends two bytes after it' => [$start . self::SOF . self::SOS . 'one' . $scan . 'tw', $kept, 0, null],
+			// One the file ends inside states what it states: read as one of no components,
+			// it was cut to the four bytes such a one has.
+			'a scan header the file ends inside' => [$start . self::SOF . "\xFF\xDA\x00\x0C\x03\x01\x00\x02\x11\x03\x11", $kept, 0, null],
+			// Damage makes a frame marker of coded data, which ImageIO decodes on behind it.
+			'a frame after coded data' => [$start . self::SOF . self::SOS . 'one' . $frame . self::SOS . 'two' . $end, $kept, 0, null],
+			'a DHP segment after coded data' => [$start . self::SOF . self::SOS . 'one' . $deep . $end, $kept, 0, null],
+			'a frame where coded data begins' => [$start . self::SOF . self::SOS . $frame . $end, $kept, 0, null],
+			'a frame after another and a scan header of no data' => [$start . self::SOF . self::SOS . 'one' . $deep . $scan . $frame . $end, [...$short, ...$kept], 1, $start . self::SOF . self::SOS . 'one' . $deep . $frame . $end],
+			'a frame after coded data and what goes' => [$start . self::SOF . self::SOS . 'one' . $reserved . $frame . $end, [$under, ...$kept], 1, $start . self::SOF . self::SOS . 'one' . $frame . $end],
+			'a frame after coded data and one of zeros' => [$start . self::SOF . self::SOS . 'one' . $this->segment(0xDE, "\0\0\0") . $frame . $end, $kept, 0, null],
+			'a frame the file ends inside, after an interval' => [$start . self::SOF . self::SOS . 'one' . $live . "\xFF\xC0\x00\x11\x08SECRET", $kept, 0, null],
+			'a later frame, with no whole one' => [$start . self::SOS . 'one' . $live . $frame . $end, $kept, 0, null],
+			// Not where a segment that stays stands between, one of zeros among them.
+			'a DHP segment after an interval, with no frame' => [$start . self::SOS . 'one' . $live . $deep . $end, $short, 1, $start . self::SOS . 'one' . $live . $end],
+			'a frame after an interval' => [$start . self::SOF . self::SOS . 'one' . $live . $frame . self::SOS . 'two' . $end, $short, 1, $start . self::SOF . self::SOS . 'one' . $live . self::SOS . 'two' . $end],
+			'a frame after a number of lines of zeros' => [$start . self::SOF . self::SOS . 'one' . $this->segment(TJPEG::DNL, "\0") . $frame . $end, $short, 1, $start . self::SOF . self::SOS . 'one' . $this->segment(TJPEG::DNL, "\0") . $end],
+			'a frame after a scan header of no data and an interval' => [$start . self::SOF . self::SOS . 'one' . $live . $scan . $frame . self::SOS . 'two' . $end, $short, 1, $start . self::SOF . self::SOS . 'one' . $live . self::SOS . 'two' . $end],
+			'a frame the file ends inside' => [$start . self::SOF . self::SOS . 'one' . "\xFF\xC0\x00\x11\x08\x00\x10\x00\x18\x03\x01", $kept, 0, null],
+			'a whole frame of a segment the file ends inside' => [$start . self::SOF . self::SOS . 'one' . "\xFF\xC1\xE0\x61\x08\x00\x10\x00\x18\x01\x01\x11\x00SECRET", $kept, 0, null],
+			'a DHP segment the file ends inside' => [$start . self::SOF . self::SOS . 'one' . "\xFF\xDE\x00\x40\x08SECRET", $kept, 0, null],
+			'a frame of zeros the file ends inside' => [$start . self::SOF . self::SOS . 'one' . "\xFF\xC0\x00\x11\x00\x00\x00", [], 0, null],
+			'a whole scan header of a segment the file ends inside' => [$start . self::SOF . "\xFF\xDA\x00\x14\x01\x01\x00\x00\x3F\x00SECRET", ['bytes past the end of a segment'], 1, $start . self::SOF . self::SOS],
+			// What follows the first scan header is judged as the same scrub leaves it: judged
+			// as it was, the header went with the second scrub.
+			'the first scan, a comment and another' => [$start . self::SOF . $scan . $word . self::SOS . 'one' . $end, [...$short, $between], 2, $start . self::SOF . self::SOS . 'one' . $end],
+			// Stray bytes behind a comment are the data of the scan once the comment is gone.
+			'a scan, a comment and stray bytes' => [$start . self::SOF . self::SOS . 'one' . $word . $live . $scan . $word . 'gap' . self::SOS . 'two' . $end, [...$short, $between, 'bytes between the segments'], 3, $start . self::SOF . self::SOS . 'one' . $live . self::SOS . 'two' . $end],
+			'the first scan, what no decoder reads and another' => [$start . $table . self::SOF . $scan . $reserved . $frame . $deep . $interval . $scan . $this->segment(TJPEG::DHT, 'words') . 'gap' . self::SOS . 'one' . $end, [...$short, $under, $tails, 'bytes between the segments'], 4, $start . $table . self::SOF . self::SOS . 'one' . $end],
+			'the first scan, tables nothing uses and another' => [$start . $table . self::SOF . $scan . $this->segment(TJPEG::DQT, "\x03" . str_repeat("\x01", 64)) . $this->segment(TJPEG::DQT, "\x03" . str_repeat("\x01", 64) . 'words') . $this->segment(TJPEG::DHT, 'words') . $this->segment(TJPEG::DAC, "\0\1") . self::SOS . 'one' . $end, [...$short, 'tables the picture does not use', $tails], 3, $start . $table . self::SOF . self::SOS . 'one' . $end],
+			'the first scan, an interval and another' => [$start . self::SOF . $scan . $live . self::SOS . 'one' . $end, $kept, 0, null],
+			'the first scan, an empty table segment and another' => [$start . self::SOF . $scan . $this->segment(TJPEG::DQT, '') . self::SOS . 'one' . $end, $kept, 0, null],
+			'the first scan and a table' => [$start . $table . self::SOF . $scan . $this->segment(TJPEG::DHT, 'words') . $end, [$tails, ...$kept], 1, $start . $table . self::SOF . $scan . $end],
+			// The scan begins with a scan header, and none is left to begin it.
+			'the only scan, of no data' => [$start . self::SOF . $scan . $end, $kept, 0, null],
+			'the first scan, of no data, and no other' => [$start . self::SOF . $scan . $deep . $end, [...$short, ...$kept], 1, $start . self::SOF . $scan . $end],
+			// Zeros hold nothing.
+			'zeros' => [$start . $this->segment(0xDE, "\0\0\0") . self::SOF . self::SOS . 'one' . $this->segment(TJPEG::DRI, "\0") . self::SOS . 'two' . $end, [], 0, null],
+			// The frame of JPEG-LS is a frame header like any other.
+			'the frame of JPEG-LS' => [$start . $this->segment(0xF7, "\x08\x00\x10\x00\x18\xFFSECRET") . self::SOS . 'one' . $end, $kept, 0, null],
+			'a second frame of JPEG-LS' => [$start . $lossless . self::SOS . 'one' . $live . $this->segment(0xF7, "\x08\x00\x10\x00\x18\xFFSECRET") . $end, $short, 1, $start . $lossless . self::SOS . 'one' . $live . $end],
+			'and one after coded data' => [$start . $lossless . self::SOS . 'one' . $this->segment(0xF7, "\x08\x00\x10\x00\x18\xFFSECRET") . $end, $kept, 0, null],
+			'what a frame of JPEG-LS holds past its end' => [$start . $this->segment(0xF7, "\x08\x00\x10\x00\x18\x01\x01\x11\x00SECRET") . self::SOS . 'one' . $end, ['bytes past the end of a segment'], 1, $start . $lossless . self::SOS . 'one' . $end],
+			'what a second one holds past its end' => [$start . $lossless . self::SOS . 'one' . $this->segment(0xF7, "\x08\x00\x10\x00\x18\x01\x01\x11\x00SECRET") . $end, ['bytes past the end of a segment'], 1, $start . $lossless . self::SOS . 'one' . $lossless . $end],
+			// In a file of another coding it is a segment under a reserved marker, and that alone.
+			'a frame of JPEG-LS in another picture' => [$start . $this->segment(0xF7, "\x08\x00\x10\x00\x18\xFFSECRET") . self::SOF . self::SOS . 'one' . $this->segment(0xF7, "\x08\x00\x10\x00\x18\xFFSECRET") . $end, ['segments under a reserved marker'], 1, $start . self::SOF . self::SOS . 'one' . $end],
+			'and no whole frame for the one there is' => [$start . $lossless . $frame . self::SOS . 'one' . $end, ['segments under a reserved marker', ...$kept], 1, $start . $frame . self::SOS . 'one' . $end],
+		];
+		$expected = [];
+		$found = [];
+		foreach ($cases as $what => [$file, $names, $removed, $left]) {
+			foreach ($this->readers() as $how => $read) {
+				$jpeg = $read($file);
+				$found["$what, $how"] = [array_keys($jpeg->getUnreadData()), $jpeg->clearPrivateData(), bin2hex($out = $this->written($jpeg)), array_keys($read($out)->getUnreadData()), $read($out)->clearPrivateData()];
+				$expected["$what, $how"] = [$names, $removed, bin2hex($left ?? $file), array_values(array_intersect($names, $kept)), 0];
+			}
+		}
+		self::assertSame($expected, $found);
+
+		// It is an unknown block, and told of with those alone.
+		$jpeg = TJPEG::fromString($cases['the scan'][0]);
+		self::assertStringStartsWith('1 header, 7 bytes: ', TJPEG::fromString($cases['the only scan, of no data'][0])->getUnreadData()['image data not measured']);
+		self::assertSame([], $jpeg->getUnreadData(TPrivacyCategory::UnreadCarrier | TPrivacyCategory::TrailingData));
+		self::assertStringStartsWith('1 header, 7 bytes: ', $jpeg->getUnreadData()['image data not measured']);
+	}
+
+	/** The results of a case, the file they end with in hex. */
+	private static function inHex(array $cases): array
+	{
+		return array_map(static fn (array $case): array => [...array_slice($case, 0, -1), bin2hex(end($case))], $cases);
+	}
+
+	public function testAHeaderIsJudgedByWhatTheKindsAskedForLeaveAroundIt()
+	{
+		$scan = $this->segment(TJPEG::SOS, "\xFFSECRET");
+		$deep = $this->segment(0xDE, 'SECRETS');
+		$word = $this->segment(TJPEG::COM, 'SECRET');
+		$start = "\xFF\xD8" . self::SOF;
+		$end = "\xFF\xD9";
+		$blocks = TPrivacyCategory::UnknownBlock;
+		$carriers = TPrivacyCategory::UnreadCarrier;
+		// The comment between the two goes with unread carriers: without them the scan
+		// would have begun with it, and with them the header is the comment's to wait for.
+		$first = $start . $scan . $word . self::SOS . 'one' . $end;
+		$after = $start . self::SOS . 'one' . $word . $deep . self::SOS . 'two' . $end;
+		$cases = [
+			'the first header, unknown blocks' => [$first, [$blocks, $blocks], [['image data not measured'], 0, 0, $first]],
+			'the first header, unread carriers and then unknown blocks' => [$first, [$carriers, $blocks, $blocks], [['segments between the scans'], 1, 1, 0, $start . self::SOS . 'one' . $end]],
+			'the first header, unknown blocks and then everything' => [$first, [$blocks, TPrivacyCategory::All, $blocks], [['image data not measured'], 0, 2, 0, $start . self::SOS . 'one' . $end]],
+			'the first header, a description' => [$first, [TPrivacyCategory::Description, $blocks | $carriers], [[], 0, 2, $start . self::SOS . 'one' . $end]],
+			'after coded data, unknown blocks' => [$after, [$blocks, $blocks], [['headers cut short'], 1, 0, $start . self::SOS . 'one' . $word . self::SOS . 'two' . $end]],
+			'after coded data, unread carriers and then unknown blocks' => [$after, [$carriers, $blocks], [['segments between the scans'], 1, 0, $start . self::SOS . 'one' . $deep . self::SOS . 'two' . $end]],
+			'after coded data, both' => [$after, [$blocks | $carriers, $blocks], [['segments between the scans', 'image data not measured'], 1, 0, $start . self::SOS . 'one' . $deep . self::SOS . 'two' . $end]],
+		];
+		$expected = [];
+		$found = [];
+		foreach ($cases as $what => [$file, $scrubs, $results]) {
+			foreach ($this->readers() as $how => $read) {
+				$jpeg = $read($file);
+				$again = $file;   // the file read again before each scrub
+				$found["$what, $how"] = [array_keys($jpeg->getUnreadData($scrubs[0]))];
+				$reread = $found["$what, $how"];
+				foreach ($scrubs as $types) {
+					$found["$what, $how"][] = $jpeg->clearPrivateData($types);
+					$next = $read($again);
+					$reread[] = $next->clearPrivateData($types);
+					$again = $this->written($next);
+				}
+				$found["$what, $how"][] = $this->written($jpeg);
+				$found["$what, $how, read again"] = [...$reread, $again];
+				$expected["$what, $how"] = $results;
+				$expected["$what, $how, read again"] = $results;
+			}
+		}
+		self::assertSame(self::inHex($expected), self::inHex($found));
+
+		// The kinds of a scrub are its own: a report asked for afterwards names them all.
+		$jpeg = TJPEG::fromString($first);
+		$jpeg->clearPrivateData($blocks);
+		self::assertSame(['headers cut short', 'segments between the scans'], array_keys($jpeg->getUnreadData()));
+	}
+
+	public function testWhatADecoderReadsOfASegmentIsToldByItsMarkerAndItsBytes()
+	{
+		$table = "\x00" . str_repeat("\x01", 64);
+		$box = TJPEG::JUMBF_IDENTIFIER . "\0\1\0\0\0\1";
+		$cases = [
+			'whole tables' => [TJPEG::DQT, $table, 65],
+			'words after them' => [TJPEG::DQT, $table . 'words', 65],
+			'a table cut short after them' => [TJPEG::DQT, $table . "\1words", null],
+			'words of wide values after them' => [TJPEG::DQT, $table . "\x1Fwords", null],
+			'zeros after them' => [TJPEG::DQT, $table . "\0\0", 67],
+			'words' => [TJPEG::DHT, 'words', 0],
+			'nothing' => [TJPEG::DHT, '', 0],
+			'a comment' => [TJPEG::COM, 'words', 0],
+			'a reserved marker' => [0xF3, 'words', 0],
+			'an interval of one byte' => [TJPEG::DRI, "\1", null],
+			'an interval and more' => [TJPEG::DRI, "\0\1more", 2],
+			// A box of JPEG XT that goes on in the next segment is longer than this one.
+			'a box in parts' => [TJPEG::APP11, $box . "\0\0\1\0SPECpart", 20],
+			'a box and more' => [TJPEG::APP11, $box . "\0\0\0\x0CSPECpartmore", 20],
+		];
+		$found = [];
+		foreach ($cases as $what => [$marker, $payload]) {
+			$found[$what] = TJPEG::pictureLength($marker, $payload);
+		}
+		self::assertSame(array_map(static fn (array $case): ?int => $case[2], $cases), $found);
+
+		// The tables a TIFF file holds for its strips: up to what ends them.
+		$interval = $this->segment(TJPEG::DRI, "\0\1");
+		$word = $this->segment(TJPEG::COM, 'word');
+		$both = [[TJPEG::DRI, "\0\1"], [TJPEG::COM, 'word']];
+		$streams = [
+			"\xFF\xD8" . $interval . "\xFF\xFF" . $word . "\xFF\xD9" . $interval => $both,
+			"\xFF\xD8" . $interval . $word . self::SOF . $interval => $both,
+			"\xFF\xD8" . $interval . $word . $this->segment(0xF3, 'x') . $interval => $both,
+			"\xFF\xD8" . $interval . $word . "\xFF\xDD\0\1" . $interval => $both,
+			"\xFF\xD8" . $interval . $word . "\xFF\xDD\0\5\0" => $both,
+			"\xFF\xD8" . $interval . $word . 'words' . $interval => $both,
+			$interval . $word => [],
+		];
+		foreach ($streams as $stream => $segments) {
+			self::assertSame($segments, iterator_to_array(TJPEG::tableSegments($stream), false), bin2hex($stream));
+		}
 	}
 
 	public function testACarrierThatWasChangedIsWrittenOnceWhereItsFirstSegmentStood()
@@ -2905,12 +3124,39 @@ class TJPEGSegmentsTest extends PHPUnit\Framework\TestCase
 		$ordered->pieces = [[0, 6], [2, strlen($file) - 2]];
 		self::assertSame(bin2hex(substr($file, 0, 6) . substr($file, 2)), bin2hex($ordered->toBinary()));
 	}
+
+	public function testARefusedScrubOrReportIsNotTakenForOneOfItsCategoriesAfterwards()
+	{
+		// What is asked for is noted while a file is gone through, since what stays hangs
+		// on it: left noted where that throws, a later look at the file is one of those
+		// categories alone.
+		$file = TFailingJpeg::fromString("\xFF\xD8" . $this->segment(0xFE, 'text') . "\xFF\xD9");
+		$noted = new \ReflectionProperty(TJPEG::class, '_types');
+		$seen = [];
+		foreach (['clearPrivateData', 'getUnreadData'] as $method) {
+			try {
+				$file->$method(TPrivacyCategory::UnknownBlock);
+			} catch (\RuntimeException $e) {
+				$seen[$method] = [$e->getMessage(), $noted->getValue($file)];
+			}
+		}
+		self::assertSame(array_fill_keys(['clearPrivateData', 'getUnreadData'], ['no more of the file', TPrivacyCategory::All]), $seen);
+	}
 }
 
 /** A JPEG that cuts an ICC profile into short segments, so a profile of too many is a small one. */
 class TShortIccJpeg extends TJPEG
 {
 	protected const ICC_CHUNK_SIZE = 16;
+}
+
+/** A JPEG whose unread data cannot be found, as where the source of a file fails. */
+class TFailingJpeg extends TJPEG
+{
+	protected function findUnreadData(): array
+	{
+		throw new \RuntimeException('no more of the file');
+	}
 }
 
 /** A JPEG that reads a vendor's APP5 segment as a carrier of its own, the way a subclass adds one. */
