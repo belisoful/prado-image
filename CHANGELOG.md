@@ -517,10 +517,70 @@ so.
 
 ### Security
 
-Reported privately, with proof-of-concept files, against v0.1.0 and the unreleased main. Each
-let a small file stop a PHP process, hold it for seconds or minutes, or leave data behind that
-the caller had removed. Each is fixed in this release. An entry marked *also in v0.1.0* is in
-that release as well.
+Reported privately, with proof-of-concept files, or found in the maintainer's own reviews of
+v0.1.0 and the unreleased main. Each let a small file stop a PHP process, hold it for seconds
+or minutes, or leave data behind that the caller had removed. Each is fixed in this release. An
+entry marked *also in v0.1.0* is in that release as well.
+
+#### Advisories for v0.1.0
+
+The advisories published with this release, one for each vulnerability. An advisory covers
+php-image and prado-image alike unless the table says otherwise. Those credited to
+Olav Seyfarth ([nursoda](https://github.com/nursoda)) were reported privately, with files that
+show them; the others were found in the maintainer's own reviews.
+
+| CVE | Advisory | Vulnerability | Found by |
+|---|---|---|---|
+| pending | [GHSA-gmxm-m597-qjcp](https://github.com/belisoful/php-image/security/advisories/GHSA-gmxm-m597-qjcp) | Memory exhaustion from Exif/TIFF fields that all point at the same value | Olav Seyfarth |
+| pending | [GHSA-jqgf-xrmw-qvpq](https://github.com/belisoful/php-image/security/advisories/GHSA-jqgf-xrmw-qvpq) | Memory and disk exhaustion from overlapping TIFF strips | Olav Seyfarth |
+| pending | [GHSA-gqrx-m5vm-qqqw](https://github.com/belisoful/php-image/security/advisories/GHSA-gqrx-m5vm-qqqw) | Memory exhaustion from JPEG segments that state a length of 0 or 1 | Olav Seyfarth |
+| pending | [GHSA-2f6h-pqh6-6f69](https://github.com/belisoful/php-image/security/advisories/GHSA-2f6h-pqh6-6f69) | Memory exhaustion from GIF image data that decodes past its frame | Olav Seyfarth |
+| pending | [GHSA-q6vw-wffw-fvg6](https://github.com/belisoful/php-image/security/advisories/GHSA-q6vw-wffw-fvg6) | Memory exhaustion from TIFF strips compressed with LZW or PackBits | Olav Seyfarth |
+| pending | [GHSA-pj69-xmm6-cj6r](https://github.com/belisoful/php-image/security/advisories/GHSA-pj69-xmm6-cj6r) | Memory exhaustion from the SamplesPerPixel a TIFF states | Olav Seyfarth |
+| pending | [GHSA-w7g8-pc55-m3cg](https://github.com/belisoful/php-image/security/advisories/GHSA-w7g8-pc55-m3cg) | Memory exhaustion from the tile dimensions a TIFF states | Olav Seyfarth |
+| pending | [GHSA-vv98-vhr7-8rg6](https://github.com/belisoful/php-image/security/advisories/GHSA-vv98-vhr7-8rg6) | Memory exhaustion from ICC profile tags that all point at the same data | Olav Seyfarth |
+| pending | [GHSA-r5jg-fqwq-mmwr](https://github.com/belisoful/php-image/security/advisories/GHSA-r5jg-fqwq-mmwr) | Memory exhaustion from files made of very many small parts | Olav Seyfarth |
+| pending | [GHSA-mjfq-992q-9f89](https://github.com/belisoful/php-image/security/advisories/GHSA-mjfq-992q-9f89) | Memory exhaustion from a compressed PNG text, Exif or profile chunk | maintainer |
+| pending | [GHSA-c8x2-qwmf-rwr7](https://github.com/belisoful/php-image/security/advisories/GHSA-c8x2-qwmf-rwr7) | Memory and CPU exhaustion from the picture dimensions a TIFF or GIF states | Olav Seyfarth (CPU), maintainer (memory) |
+| pending | [GHSA-rhmh-vw7r-g486](https://github.com/belisoful/php-image/security/advisories/GHSA-rhmh-vw7r-g486) | Memory exhaustion from handing GD or ImageMagick a picture of any stated size | maintainer |
+| pending | [GHSA-q694-jmmm-xf4c](https://github.com/belisoful/php-image/security/advisories/GHSA-q694-jmmm-xf4c) | Memory exhaustion from negative TIFF strip byte counts | maintainer |
+| pending | [GHSA-h5rx-2f2m-hcjj](https://github.com/belisoful/php-image/security/advisories/GHSA-h5rx-2f2m-hcjj) | Memory exhaustion from XML entity expansion in XMP | maintainer |
+| pending | [GHSA-5q53-vx69-x36q](https://github.com/belisoful/php-image/security/advisories/GHSA-5q53-vx69-x36q) | Memory exhaustion from long binary Exif/TIFF fields expanded into arrays or text | maintainer |
+| pending | [GHSA-8g4j-3f4r-732j](https://github.com/belisoful/php-image/security/advisories/GHSA-8g4j-3f4r-732j) | Memory exhaustion from an ICC tone curve with millions of samples | maintainer |
+| pending | [GHSA-mqxw-rh8h-x64j](https://github.com/belisoful/php-image/security/advisories/GHSA-mqxw-rh8h-x64j) | Memory exhaustion from the change lists of a fax-coded TIFF row | maintainer |
+| pending | [GHSA-j9qw-rv2h-9p3v](https://github.com/belisoful/php-image/security/advisories/GHSA-j9qw-rv2h-9p3v) | Memory exhaustion from the records of an ICC multi-language text tag | maintainer |
+| pending | [GHSA-ccjw-wwhv-6mgh](https://github.com/belisoful/php-image/security/advisories/GHSA-ccjw-wwhv-6mgh) | CPU exhaustion from TIFF/Exif directory pointers that lead back on themselves | Olav Seyfarth |
+| pending | [GHSA-hg69-xg6r-jc5v](https://github.com/belisoful/php-image/security/advisories/GHSA-hg69-xg6r-jc5v) | CPU exhaustion from a JPEG of many segments | Olav Seyfarth |
+| pending | [GHSA-9wfq-xvh7-4v23](https://github.com/belisoful/php-image/security/advisories/GHSA-9wfq-xvh7-4v23) | CPU exhaustion from a TIFF/Exif directory of many fields | Olav Seyfarth |
+| pending | [GHSA-96g4-hpw6-77r3](https://github.com/belisoful/php-image/security/advisories/GHSA-96g4-hpw6-77r3) | CPU exhaustion from a subsampled YCbCr TIFF | Olav Seyfarth |
+| pending | [GHSA-hhgf-mpwr-2778](https://github.com/belisoful/php-image/security/advisories/GHSA-hhgf-mpwr-2778) | CPU exhaustion from a TIFF of many rows | Olav Seyfarth |
+| pending | [GHSA-2qwm-h9j8-mpp6](https://github.com/belisoful/php-image/security/advisories/GHSA-2qwm-h9j8-mpp6) | CPU exhaustion from repeated XMP extensions in a GIF | Olav Seyfarth |
+| pending | [GHSA-hvw3-w6x3-3q36](https://github.com/belisoful/php-image/security/advisories/GHSA-hvw3-w6x3-3q36) | CPU exhaustion from repeated IPTC datasets | maintainer |
+| pending | [GHSA-26fw-3vqg-8h5h](https://github.com/belisoful/php-image/security/advisories/GHSA-26fw-3vqg-8h5h) | Endless loop on a truncated GIF read lazily (prado-image only) | maintainer |
+| pending | [GHSA-39h3-hrvf-rjfg](https://github.com/belisoful/php-image/security/advisories/GHSA-39h3-hrvf-rjfg) | CPU exhaustion from merging extended XMP in a JPEG | maintainer |
+| pending | [GHSA-rvv2-mgfm-jvc6](https://github.com/belisoful/php-image/security/advisories/GHSA-rvv2-mgfm-jvc6) | CPU exhaustion from a Group 4 fax-coded TIFF | maintainer |
+| pending | [GHSA-qc24-69r5-jgq7](https://github.com/belisoful/php-image/security/advisories/GHSA-qc24-69r5-jgq7) | CPU exhaustion from an XMP element with very many attributes | maintainer |
+| pending | [GHSA-q5jv-2x6p-5v2r](https://github.com/belisoful/php-image/security/advisories/GHSA-q5jv-2x6p-5v2r) | CPU exhaustion from `TPNG::setImage()` on a PNG of many text chunks | maintainer |
+| pending | [GHSA-cpgq-3483-xh52](https://github.com/belisoful/php-image/security/advisories/GHSA-cpgq-3483-xh52) | CPU exhaustion from listing the properties of an XMP packet | maintainer |
+| pending | [GHSA-927m-xw3m-rpp2](https://github.com/belisoful/php-image/security/advisories/GHSA-927m-xw3m-rpp2) | `clearPrivateData()` leaves second copies of the Exif or XMP block | Olav Seyfarth |
+| pending | [GHSA-q752-m58v-9hch](https://github.com/belisoful/php-image/security/advisories/GHSA-q752-m58v-9hch) | `clearPrivateData()` leaves metadata copies inside the Photoshop resource block | Olav Seyfarth |
+| pending | [GHSA-v2gq-3v7q-jwgh](https://github.com/belisoful/php-image/security/advisories/GHSA-v2gq-3v7q-jwgh) | `clearPrivateData()` leaves XMP, IPTC and Photoshop data stored inside an Exif block | Olav Seyfarth |
+| pending | [GHSA-mg7p-4fp6-34pv](https://github.com/belisoful/php-image/security/advisories/GHSA-mg7p-4fp6-34pv) | `clearPrivateData()` leaves metadata blocks it could not parse, and says nothing | Olav Seyfarth |
+| pending | [GHSA-jqfh-jgpv-mqm5](https://github.com/belisoful/php-image/security/advisories/GHSA-jqfh-jgpv-mqm5) | `clearPrivateData()` leaves the raw profiles ImageMagick writes in a PNG | Olav Seyfarth |
+| pending | [GHSA-mh2g-7p27-gghg](https://github.com/belisoful/php-image/security/advisories/GHSA-mh2g-7p27-gghg) | `clearPrivateData()` leaves the IPTC and Photoshop extensions ImageMagick writes in a GIF | Olav Seyfarth |
+| pending | [GHSA-cjgq-chv3-49m4](https://github.com/belisoful/php-image/security/advisories/GHSA-cjgq-chv3-49m4) | `clearPrivateData()` leaves everything after the end of a JPEG or GIF picture | maintainer |
+| pending | [GHSA-4342-982h-fmfg](https://github.com/belisoful/php-image/security/advisories/GHSA-4342-982h-fmfg) | `clearPrivateData()` leaves the names of the people tagged in a photo (XMP face regions) | maintainer |
+| pending | [GHSA-9fqx-prcf-p2gj](https://github.com/belisoful/php-image/security/advisories/GHSA-9fqx-prcf-p2gj) | `clearPrivateData()` leaves fields, segments and chunks it does not recognize, and says nothing | maintainer |
+| pending | [GHSA-6r5p-65r4-w4jm](https://github.com/belisoful/php-image/security/advisories/GHSA-6r5p-65r4-w4jm) | `clearPrivateData()` leaves Exif fields stored in another directory than the expected one | maintainer |
+| pending | [GHSA-6xrc-cwg3-jg6h](https://github.com/belisoful/php-image/security/advisories/GHSA-6xrc-cwg3-jg6h) | `clearPrivateData()` leaves metadata segments placed between the scans of a JPEG | maintainer |
+| pending | [GHSA-p7p6-rjgx-6mmj](https://github.com/belisoful/php-image/security/advisories/GHSA-p7p6-rjgx-6mmj) | `clearPrivateData()` leaves the Content Credentials (C2PA/JUMBF) of a JPEG | maintainer |
+| pending | [GHSA-22fg-7w4j-vm4j](https://github.com/belisoful/php-image/security/advisories/GHSA-22fg-7w4j-vm4j) | `clearPrivateData()` keeps the time chunk of a PNG and misfiles its text chunks | maintainer |
+| pending | [GHSA-f3h5-9378-vf87](https://github.com/belisoful/php-image/security/advisories/GHSA-f3h5-9378-vf87) | `clearPrivateData()` leaves identifying text inside ICC color profiles | maintainer |
+| pending | [GHSA-8hmh-ph6w-3322](https://github.com/belisoful/php-image/security/advisories/GHSA-8hmh-ph6w-3322) | `clearPrivateData()` by category leaves the software names in the XMP edit history | maintainer |
+| pending | [GHSA-rj7c-99qf-vcr3](https://github.com/belisoful/php-image/security/advisories/GHSA-rj7c-99qf-vcr3) | `clearPrivateData()` misses IPTC data after a dataset in the extended length form | maintainer |
+| pending | [GHSA-8c9h-qhqv-p3gf](https://github.com/belisoful/php-image/security/advisories/GHSA-8c9h-qhqv-p3gf) | `clearPrivateData()` removes nothing from some JPEG files opened lazily | maintainer |
+| pending | [GHSA-jw36-gfhg-h6qc](https://github.com/belisoful/php-image/security/advisories/GHSA-jw36-gfhg-h6qc) | Uncaught TypeError from Exif/TIFF fields stored in an unexpected type | Olav Seyfarth |
+| pending | [GHSA-45wv-4m47-6353](https://github.com/belisoful/php-image/security/advisories/GHSA-45wv-4m47-6353) | ImageMagick chooses the decoder for bytes taken from a file | maintainer |
 
 #### A small file could run the process out of memory
 
@@ -1791,17 +1851,21 @@ Passing the memory limit is a fatal error that no caller can catch.
 - One IPTC dataset with no definition made the whole block read as absent, and a rewrite of
   the file then dropped it: byline, copyright and all. A dataset in records 1 to 9 that
   `TIPTC` does not define is kept as its bytes and written back where it stood.
+  Reported by Olav Seyfarth.
 - A thumbnail scrub of a multipage TIFF removed its second page. The second directory is the
   thumbnail in an Exif block; in a TIFF file the later directories are pages, and one is
   removed only when it marks itself a reduced-resolution image.
+  Reported by Olav Seyfarth.
 - A Photoshop caption that contained the bytes of the block's own signature lost them on a
   rewrite. The signature is taken off the front of each segment, not out of the block.
+  Reported by Olav Seyfarth.
 - A field stored in a type its tag does not take raised a `\TypeError` or `\ValueError`:
   an ICC profile tag, ComponentsConfiguration, CFAPattern, YCbCrSubSampling or a color map
   stored as rationals; Canon and Minolta maker-note blocks likewise; an `infe` entry or a
   `pitm` box cut short; an IPTC block ending inside a dataset header. Each reads as absent.
 - An Exif block too long for a JPEG segment was written with a length that wrapped, leaving
   a file with no readable picture. A payload over 65,533 bytes now throws `TIOException`.
+  Reported by Olav Seyfarth.
 - A HEIF holding XMP both in a `uuid` box and in an item read one and wrote the other. The
   packet that is read is the one written.
 - Removing a value from a movie whose `moov` box sits ahead of its media with no free space
