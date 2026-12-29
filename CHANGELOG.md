@@ -2219,7 +2219,7 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **The setters of XMP, IPTC, File Info and the Photoshop resources took values the next
   write would fail on, or lose** (also in v0.1.0). Each is now refused with
   `TInvalidDataValueException` before anything changes: an XMP value that lies more than
-  `TXMP::MaxValueDepth` (253) elements inside its property, which libxml cannot read back once
+  `TXMP::MaxValueDepth` (252) elements inside its property, which libxml cannot read back once
   written (`xmp_value_too_deep`), a structure field named by a number (`xmp_field_unnamed`),
   and a field prefix that names no namespace (`xmp_prefix_unregistered`), where `foo:bar` was
   written in the namespace of the property; an IPTC dataset IIM does not define

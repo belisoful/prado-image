@@ -92,7 +92,7 @@ class TExtensionUseTest extends PHPUnit\Framework\TestCase
 		if ($isClass && (class_exists($name, false) || interface_exists($name, false))) {
 			return strtolower((string) (new \ReflectionClass($name))->getExtensionName());
 		}
-		if (!$isClass && function_exists($name)) {
+		if (!$isClass && function_exists($name) && (new \ReflectionFunction($name))->isInternal()) {   // and no stand-in of the tests
 			return strtolower((string) (new \ReflectionFunction($name))->getExtensionName());
 		}
 		if ($isClass) {

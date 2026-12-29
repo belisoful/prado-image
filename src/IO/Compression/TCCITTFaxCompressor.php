@@ -56,7 +56,7 @@ class TCCITTFaxCompressor implements ICompressor
 	 * @var int The bytes of memory one list of a row's changes of colour takes for each
 	 *   column of the row.  A row is decoded into that list and may change at every pixel:
 	 *   measured there at 15.4 to 31.6 bytes a column in every coding, the most where the
-	 *   list has just grown.  The first row of the data is decoded with one list held and
+	 *   list has just grown (and half as much again for the moment it is moved to grow).  The first row of the data is decoded with one list held and
 	 *   every later row with two, its own and that of the row above (measured at 30.8 to
 	 *   63.7), whatever the number of rows.  A caller that takes the row width from a file
 	 *   counts this before it decodes.

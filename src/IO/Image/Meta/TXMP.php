@@ -960,14 +960,15 @@ class TXMP extends TComponent implements IPrivacyScrubbable, IConformable
 	 * @var int The most elements a value given to the packet may lie inside its property:
 	 *   a field of a structure is one element inside what holds it, an item of a list two
 	 *   (the list and the item).  The property lies four deep in a packet (`x:xmpmeta`,
-	 *   `rdf:RDF`, `rdf:Description`), and the XML library opens no element past 256 open
-	 *   ones, so the deepest element a packet that reads holds lies 257 deep.  A value set
+	 *   `rdf:RDF`, `rdf:Description`), and libxml opens no more than 256 elements at once, or
+	 *   257 before its release 2.14, so the deepest element of a packet that every reader
+	 *   built on it opens lies 256 deep.  A value set
 	 *   past that was taken and the packet then could not be written.  A value of the
 	 *   depth a packet is read to is taken: not every value read is, since a field stated
 	 *   as an attribute, or an empty structure, at the innermost level is written one
 	 *   element deeper than it lay, and a packet may hold its `rdf:RDF` deeper than four.
 	 */
-	public const MaxValueDepth = 253;
+	public const MaxValueDepth = 252;
 
 	/**
 	 * Tells whether an array given as a value is a structure, which names its fields, and

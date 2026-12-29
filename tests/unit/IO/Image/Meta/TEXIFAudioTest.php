@@ -1112,14 +1112,17 @@ class TEXIFAudioTest extends PHPUnit\Framework\TestCase
 			. '<![CDATA[<c xmlns:z="3">]]><!-- <d> --><?second <e xmlns:w="4"?><a:S xmlns:e="urn:e"/><T xmlns:a="urn:other"></T></R>';
 		$document = new \DOMDocument();
 		$document->loadXML($text, LIBXML_NOWARNING | LIBXML_NOERROR);
+		// A libxml before 2.14 holds the ampersand of a namespace as a reference to it.
+		$first = $document->documentElement->lookupNamespaceURI('a');
+		$default = $document->documentElement->lookupNamespaceURI(null);
 		$read = [];
 		foreach ([\Prado\IO\Image\Meta\TXMP::class, TWaveNoSimpleXmlXmp::class] as $class) {
 			[$declared, $used] = $class::readNamespaceUse($document->documentElement);
 			$read[$class] = [array_map(static fn (array $declaration): string => $declaration[0]->localName . ' ' . $declaration[1] . ' ' . $declaration[2], $declared), array_keys($used)];
 		}
 		self::assertSame(array_fill_keys([\Prado\IO\Image\Meta\TXMP::class, TWaveNoSimpleXmlXmp::class], [
-			['R a urn:a&#38;1', 'R b urn:b"', 'R c urn:c"\'', 'R  urn:d&#38;2', 'S e urn:e', 'T a urn:other'],
-			[' urn:d&#38;2', 'a urn:a&#38;1'],
+			["R a $first", 'R b urn:b"', 'R c urn:c"\'', "R  $default", 'S e urn:e', 'T a urn:other'],
+			[" $default", "a $first"],
 		]), $read);
 	}
 

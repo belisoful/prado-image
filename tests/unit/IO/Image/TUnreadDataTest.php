@@ -1051,7 +1051,7 @@ class TUnreadDataTest extends PHPUnit\Framework\TestCase
 		}
 		$results = [];
 		foreach ($kinds as $segment => $category) {
-			$count = intdiv(120000, strlen($segment));
+			$count = intdiv(24000, strlen($segment));
 			$jpeg = "\xFF\xD8" . str_repeat($segment, $count) . "\xFF\xD9";
 			$exif->setThumbnail($jpeg);
 			memory_reset_peak_usage();

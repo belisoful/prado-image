@@ -487,6 +487,7 @@ class TPNGWritingTest extends PHPUnit\Framework\TestCase
 		self::assertSame([self::Idat, 'second-frame', 'third'], array_map(static fn (TAPNGFrame $frame): string => $frame->getData(), $frames));
 		self::assertSame([true, false, false], array_map(static fn (TAPNGFrame $frame): bool => $frame->getIsDefault(), $frames));
 		// Asked for one frame, the image data of that one alone is joined.
+		TestGraphics::requireLibrary();
 		$probe = TPngFrameProbe::fromString($png->toBinary());
 		$probe->getApngFrameImage(1);
 		self::assertSame('second-frame', $probe->asked->getData());

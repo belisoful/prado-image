@@ -303,7 +303,8 @@ class TCCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 		// counts ChangeListBytesPerColumn for each list before it decodes: one list for
 		// the first row and two from then on.  Packing a row once copied its list as well,
 		// which this holds it to not doing.  The rows are as short as shows it: a branch
-		// coverage run pays for every turn of a loop.
+		// coverage run pays for every turn of a loop.  A list that has no room to grow where
+		// it lies is moved, and the 1,024 changes it held are held twice for that moment.
 		$columns = 1200;
 		$row = str_repeat("\x55", intdiv($columns, 8));
 		foreach ([[TCCITTFaxCompressor::ModifiedHuffman, 1], [TCCITTFaxCompressor::Group4, 2]] as [$mode, $rows]) {
@@ -316,7 +317,7 @@ class TCCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 			$decoded = $codec->decode($encoded, $rows);
 			$peak = memory_get_peak_usage() - $held;
 			self::assertSame(bin2hex($data), bin2hex($decoded), "mode $mode");
-			self::assertLessThan($rows * $columns * TCCITTFaxCompressor::ChangeListBytesPerColumn + strlen($data) + 2048, $peak, "mode $mode, $rows rows");
+			self::assertLessThan($rows * $columns * TCCITTFaxCompressor::ChangeListBytesPerColumn + 16 * 1024 + strlen($data) + 2048, $peak, "mode $mode, $rows rows");
 		}
 	}
 

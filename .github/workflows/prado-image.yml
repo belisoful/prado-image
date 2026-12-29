@@ -60,7 +60,8 @@ jobs:
           # ctype, dom, intl and mbstring are loaded in every job because the test tools
           # need them, so no job can show a call into one that the library does not check
           # for: TExtensionUseTest reads the source for exactly that instead.
-          extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'brotli, imagick, ' || '' }}intl, json, mbstring, pcre, spl
+          # The runner's PHP has gd and imagick already, so a job without one disables it.
+          extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'brotli, imagick' || ':imagick' }}, intl, json, mbstring, pcre, spl
           # php-cs-fixer and PHPStan are the ones Composer installs, so the checks a push
           # must pass are made by the tools a developer ran; cs2pr, which only relays
           # their findings, is pinned to a release.
@@ -169,14 +170,35 @@ jobs:
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.3'
-          # xdebug is pinned to a stable release: setup-php otherwise takes the newest
-          # PECL build, and 3.6.0alpha1 mis-reports path coverage badly enough to fail
-          # this gate on unchanged code (measured 2026-09-22 — the same commit scored
-          # 28.87% of branches taken under 3.6.0alpha1 and 99.7% under 3.5.3, with every
-          # functional job green). Raise the pin deliberately, after checking a run.
-          extensions: ctype, dom, gd, iconv, imagick, intl, json, mbstring, pcre, spl, xdebug-3.5.3
-          # Branch data comes from xdebug; pcov records lines only.
-          coverage: xdebug
+          # Branch data comes from xdebug, which is built below; pcov records lines only.
+          extensions: ctype, dom, gd, iconv, imagick, intl, json, mbstring, pcre, spl
+          coverage: none
+
+      # xdebug is pinned to a stable release, by its commit: 3.6.0alpha1 mis-reports path
+      # coverage badly enough to fail this gate on unchanged code (measured 2026-09-22 —
+      # the same commit scored 28.87% of branches taken under 3.6.0alpha1 and 99.7% under
+      # 3.5.3, with every functional job green).  Raise the pin deliberately, after
+      # checking a run.  It is built here because the release reads outside its own memory
+      # at the first instruction of a generator, which ended 72 of the run's 235 parts;
+      # the patch says how, and goes once a release has a fix.
+      - name: Checkout Xdebug 3.5.3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # nothing here pushes, so no token stays in the checkout
+          repository: xdebug/xdebug
+          ref: 127bbcb980400752221cfaa54bdc1420e6ef3c12
+          path: xdebug
+
+      - name: Build Xdebug with its generator fix
+        working-directory: xdebug
+        run: |
+          git apply --verbose "$GITHUB_WORKSPACE/prado-image/tests/test_tools/xdebug-generator-branch.patch"
+          phpize
+          ./configure --enable-xdebug
+          make -j"$(nproc)"
+          sudo make install
+          echo 'zend_extension=xdebug' | sudo tee "$(php -r 'echo PHP_CONFIG_FILE_SCAN_DIR;')/99-xdebug.ini"
+          php -r 'exit(phpversion("xdebug") === "3.5.3" ? 0 : 1);'
 
       - name: Install Composer dependencies
         run: composer install --no-progress --prefer-dist

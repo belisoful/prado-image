@@ -1364,6 +1364,7 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 
 	public function testAFailureToOpenOrWriteIsTheDocumentedExceptionUnderAStrictHandler()
 	{
+		$picture = TJPEG::fromString($this->jpegBytes());
 		TestErrors::throwOnWarnings();
 		try {
 			// Asked of a scheme PHP does not know, even is_dir() warns.
@@ -1378,7 +1379,7 @@ class TStreamIOTest extends PHPUnit\Framework\TestCase
 				[$near, $far] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
 				fclose($far);
 				try {
-					TJPEG::fromString($this->jpegBytes())->writeTo($near);
+					$picture->writeTo($near);
 					self::fail('a write to a broken socket was reported as made');
 				} catch (TIOException $e) {
 					// The framework's stream is what found the write refused.

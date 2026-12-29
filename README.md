@@ -893,7 +893,7 @@ A field of a structure is named by a prefix the packet knows — one `TXMP::Pref
 structure namespaces of XMP Part 2 and of the MWG among them, one `registerNamespace()` was
 given, or one the packet declares — and a value is refused with `TInvalidDataValueException`,
 before anything changes, where a prefix names no namespace, a structure names a field by a
-number, or the value lies more than `TXMP::MaxValueDepth` (253) elements inside its property.
+number, or the value lies more than `TXMP::MaxValueDepth` (252) elements inside its property.
 A list is written as its values, whatever it is keyed by.
 
 ### File Info: one edit, three stores
