@@ -8,7 +8,7 @@ This extension is mirrored by [php-image](https://github.com/belisoful/php-image
 carries the same features under its own naming. Entries applying to only one of the two say
 so.
 
-## [0.2.0] — unreleased
+## [0.2.0] — 2026-12-28
 
 ### Added
 
@@ -527,7 +527,8 @@ entry marked *also in v0.1.0* is in that release as well.
 The advisories published with this release, one for each vulnerability. An advisory covers
 php-image and prado-image alike unless the table says otherwise. Those credited to
 Olav Seyfarth ([nursoda](https://github.com/nursoda)) were reported privately, with files that
-show them; the others were found in the maintainer's own reviews.
+show them; the others were found in the maintainer's own reviews. A CVE identifier marked
+*pending* has been requested; once assigned, it is shown on the advisory.
 
 | CVE | Advisory | Vulnerability | Found by |
 |---|---|---|---|
@@ -2247,14 +2248,13 @@ Passing the memory limit is a fatal error that no caller can catch.
   as it, since the JIS X 0201 of macOS's iconv is the seven-bit form (`keepsAscii()`,
   `encodeBeyondAscii()`).
 - **ISO 8859-5 and 8859-9 were not known by their designations**, so a Cyrillic or Turkish
-  caption that declared one became other characters for good at the first edit. The
-  framework's table (`TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP`) has none for them, nor for
-  8859-10, -11, -13, -14, -15 and -16
-  ([prado#1749](https://github.com/pradosoft/prado/issues/1749)): until it does,
-  `TIPTC::EscapeDesignations` names each by its ISO-IR designation — L (8859-5), M (8859-9),
-  and V, T, Y, `_`, b and f — ahead of the framework's table (`escapeDesignations()`), and goes
-  once the framework has them. E, which the register gives to ECMA Cyrillic, is still read as
-  8859-5 and no longer written.
+  caption that declared one became other characters for good at the first edit. Nor were
+  8859-10, -11, -13, -14, -15 and -16. The table is the framework's
+  (`TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP`), which now names each by its ISO-IR
+  designation — L (8859-5), M (8859-9), and V, T, Y, `_`, b and f
+  ([prado#1749](https://github.com/pradosoft/prado/issues/1749)); this needs
+  `pradosoft/prado` at commit `722ddcd2` or later. E, which the register gives to ECMA
+  Cyrillic, is still read as 8859-5 and no longer written.
 - **`TIPTC::clear()` left an envelope number behind** (also in v0.1.0). It went through
   `remove()`, which derives the number again from the sender and the date while they are
   there, so a number that stood ahead of them stayed, and the next set read into the object

@@ -1156,7 +1156,7 @@ class TAVI extends TImageFile
 				$bestGap = $gap;
 			}
 		}
-		if ($best === null || $bestGap === null) {
+		if ($best === null) {
 			return false;
 		}
 		$chunks = $riff->getChunks();

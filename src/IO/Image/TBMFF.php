@@ -3107,7 +3107,7 @@ class TBMFF extends TImageFile
 				$bestGap = $gap;
 			}
 		}
-		if ($best === null || $bestGap === null) {
+		if ($best === null) {
 			return false;
 		}
 		$this->_boxes[$best] = $box;
@@ -5356,13 +5356,13 @@ class TBMFF extends TImageFile
 		$keys = [];
 		foreach (self::PrivacyKeys as $category => $names) {
 			if ($types & $category) {
-				$keys += array_fill_keys($names, true);
+				$keys = [...$keys, ...$names];
 			}
 		}
 		// The tracks that say where the video was taken, and the ones of text, go first and
 		// whole: what one holds is then not gone through for the fields of it.
 		$removed = $this->removeTracks($types & (TPrivacyCategory::Location | TPrivacyCategory::Description));
-		$removed += $this->clearUserData($keys);
+		$removed += $this->clearUserData(array_fill_keys($keys, true));
 		if ($types & TPrivacyCategory::Software) {
 			$removed += $this->clearHandlerNames() + $this->clearCompressorNames();
 		}

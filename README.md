@@ -227,7 +227,7 @@ $exif->getThumbnail();
 | Requirement | Scope | Purpose |
 |---|---|---|
 | PHP 8.2 or higher | required | The language floor, which is the PRADO framework's own |
-| PRADO Framework `^4.4` | required | `TComponent`/`TMap`, the `TStream` IO layer (`TLimitStream`, `TResourceType`, the stream filters, whose `create()` needs commit `53b2902` or later), and `Prado\IO\Compression\ICompressor` |
+| PRADO Framework `^4.4` | required | `TComponent`/`TMap`, the `TStream` IO layer (`TLimitStream`, `TResourceType`, the stream filters), the character set designations of `TEscCharsetConverter` (commit `722ddcd2` or later), and `Prado\IO\Compression\ICompressor` |
 | `ext-gd` | suggested | Thumbnail/caption conversion as `\GdImage` (the preferred `TImageGraphics` library); generates the unit-test fixtures |
 | `ext-imagick` | suggested | Thumbnail/caption conversion as `\Imagick` (the alternate `TImageGraphics` library) |
 | `ext-intl` | required by the framework | Formats every exception's message: without it a `TException` is itself an `\Error` (`MessageFormatter` not found). Composer refuses an install without it; a tree copied whole to a host that lacks it reaches this |

@@ -962,7 +962,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	private function declaredName(): ?string
 	{
 		$declared = $this->_d[TIPTCTags::CodedCharacterSet] ?? null;
-		return $declared === null || static::encodeEscapeCharset((string) $declared) === null ? null : (string) $declared;
+		return $declared === null || TEscCharsetConverter::encodeEscapeCharset((string) $declared) === null ? null : (string) $declared;
 	}
 
 	/**
@@ -1200,7 +1200,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 					if (!static::isEscapeCharset($this->_declared[1])) {
 						$found[$id] = $value;
 					}
-				} elseif (static::encodeEscapeCharset((string) $value) === null && !static::isEscapeCharset((string) $value)) {
+				} elseif (TEscCharsetConverter::encodeEscapeCharset((string) $value) === null && !static::isEscapeCharset((string) $value)) {
 					$found[$id] = null;
 				}
 			} elseif ($id === TIPTCTags::ICC_Profile) {
@@ -1362,7 +1362,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		// there -- for text put beside it that its own character set cannot be shown to
 		// hold -- is not written: as UTF-8, the misreading of it was all the file kept.
 		$declared = $this->_d[TIPTCTags::CodedCharacterSet] ?? null;
-		$escape = $declared === null ? null : static::encodeEscapeCharset((string) $declared);
+		$escape = $declared === null ? null : TEscCharsetConverter::encodeEscapeCharset((string) $declared);
 		if ($escape !== null && $this->_declared !== null && $this->_declared[0] === $declared) {
 			$escape = $this->_declared[1];
 		}
@@ -1378,7 +1378,7 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 		}
 		if ($unicode) {
 			$text = [];
-			$escape = (string) static::encodeEscapeCharset('UTF-8');
+			$escape = (string) TEscCharsetConverter::encodeEscapeCharset('UTF-8');
 		} elseif ($escape === null) {
 			$escape = (string) $declared;   // a designation this library cannot name, over text it can write: as it was read
 		}
@@ -1561,39 +1561,6 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	}
 
 	/**
-	 * @var array<string, string> The designations of the parts of ISO 8859 that the
-	 *   framework's table ({@see TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP}) has none
-	 *   for, by the final byte of each one's registration in the ISO-IR register: L
-	 *   (8859-5, IR 144), M (8859-9, IR 148), V (8859-10), T (8859-11), Y (8859-13), _
-	 *   (8859-14), b (8859-15) and f (8859-16).  Without them the text of a block that
-	 *   declares one was read as Latin-1, and written back so after an edit.  They come
-	 *   ahead of the framework's table, so that ISO 8859-5 is written as `ESC - L` and
-	 *   not under E, which the register gives to ECMA Cyrillic (IR 111) and which is
-	 *   still read as 8859-5.  This is a measure of this class's own until the
-	 *   framework's table has them (pradosoft/prado#1749); then it goes.
-	 */
-	protected const EscapeDesignations = [
-		"\x1B\x2C\x4C" => 'ISO-8859-5', "\x1B\x2D\x4C" => 'ISO-8859-5', "\x1B\x2E\x4C" => 'ISO-8859-5', "\x1B\x2F\x4C" => 'ISO-8859-5',
-		"\x1B\x2C\x4D" => 'ISO-8859-9', "\x1B\x2D\x4D" => 'ISO-8859-9', "\x1B\x2E\x4D" => 'ISO-8859-9', "\x1B\x2F\x4D" => 'ISO-8859-9',
-		"\x1B\x2C\x56" => 'ISO-8859-10', "\x1B\x2D\x56" => 'ISO-8859-10', "\x1B\x2E\x56" => 'ISO-8859-10', "\x1B\x2F\x56" => 'ISO-8859-10',
-		"\x1B\x2C\x54" => 'ISO-8859-11', "\x1B\x2D\x54" => 'ISO-8859-11', "\x1B\x2E\x54" => 'ISO-8859-11', "\x1B\x2F\x54" => 'ISO-8859-11',
-		"\x1B\x2C\x59" => 'ISO-8859-13', "\x1B\x2D\x59" => 'ISO-8859-13', "\x1B\x2E\x59" => 'ISO-8859-13', "\x1B\x2F\x59" => 'ISO-8859-13',
-		"\x1B\x2C\x5F" => 'ISO-8859-14', "\x1B\x2D\x5F" => 'ISO-8859-14', "\x1B\x2E\x5F" => 'ISO-8859-14', "\x1B\x2F\x5F" => 'ISO-8859-14',
-		"\x1B\x2C\x62" => 'ISO-8859-15', "\x1B\x2D\x62" => 'ISO-8859-15', "\x1B\x2E\x62" => 'ISO-8859-15', "\x1B\x2F\x62" => 'ISO-8859-15',
-		"\x1B\x2C\x66" => 'ISO-8859-16', "\x1B\x2D\x66" => 'ISO-8859-16', "\x1B\x2E\x66" => 'ISO-8859-16', "\x1B\x2F\x66" => 'ISO-8859-16',
-	];
-
-	/**
-	 * Answers the table of designations this class reads and writes: its own
-	 * {@see EscapeDesignations} ahead of the framework's.
-	 * @return array<string, string> The character set of each designation.
-	 */
-	protected static function escapeDesignations(): array
-	{
-		return static::EscapeDesignations + TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP;
-	}
-
-	/**
 	 * Names the character set the bytes of a CodedCharacterSet designate.  A sequence may
 	 * designate more than one set: one for each half of the code table, as `ESC ( B`,
 	 * `ESC - A` does for Latin-1.  It names a character set here when the sets it
@@ -1609,9 +1576,8 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	{
 		$esc = "\x1B";
 		$names = [];
-		$table = static::escapeDesignations();
 		foreach (explode($esc, trim($charset, $esc)) as $code) {
-			$name = $table[$esc . $code] ?? null;
+			$name = TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP[$esc . $code] ?? null;
 			if ($name !== null) {
 				$names[$name] = true;
 			}
@@ -1627,40 +1593,19 @@ class TIPTC extends TMap implements IPrivacyScrubbable, IConformable
 	 * Tells whether bytes are designations the framework's table knows and nothing else.
 	 * @param string $charset The bytes of a character set designation.
 	 * @return bool Whether every escape sequence in them is one of
-	 *   {@see escapeDesignations()} and no byte stands outside one.
+	 *   {@see TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP} and no byte stands outside one.
 	 */
 	protected static function isEscapeCharset(string $charset): bool
 	{
 		if (($charset[0] ?? '') !== "\x1B") {
 			return false;
 		}
-		$table = static::escapeDesignations();
 		foreach (explode("\x1B", substr($charset, 1)) as $code) {
-			if (!isset($table["\x1B" . $code])) {
+			if (!isset(TEscCharsetConverter::ESC_CHAR_ENCODINGS_MAP["\x1B" . $code])) {
 				return false;
 			}
 		}
 		return true;
-	}
-
-	/**
-	 * Answers the designation of a character set.  Where the framework's table has
-	 * several for one name, the one that designates the set into the upper half of the
-	 * code table is taken (`ESC - A` for Latin-1, which is how ISO 2022 writes it), and
-	 * otherwise the first, which is the one
-	 * {@see TEscCharsetConverter::encodeEscapeCharset()} answers with for every name.
-	 * @param string $charset The name of the character set.
-	 * @return ?string The bytes that designate it, or null if the table has none.
-	 */
-	protected static function encodeEscapeCharset(string $charset): ?string
-	{
-		$found = array_keys(static::escapeDesignations(), $charset, true);
-		foreach ($found as $sequence) {
-			if ($sequence[1] === "\x2D") {
-				return $sequence;
-			}
-		}
-		return $found[0] ?? null;
 	}
 
 	/**

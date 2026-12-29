@@ -15,6 +15,7 @@ use Prado\IO\Image\TPhotoshopIRB;
 use Prado\IO\Image\TPrivacyCategory;
 use Prado\IO\TStream;
 use Prado\Prado;
+use Prado\Util\Helpers\TEscCharsetConverter;
 
 class TIPTCTest extends PHPUnit\Framework\TestCase
 {
@@ -1464,12 +1465,12 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 
 	public function testEncodeEscapeCharset()
 	{
-		self::assertSame("\x1B\x25\x47", TOpenIPTC::encodeEscapeCharset('UTF-8'));
-		self::assertNull(TOpenIPTC::encodeEscapeCharset('NO-SUCH-CHARSET'));
+		self::assertSame("\x1B\x25\x47", TEscCharsetConverter::encodeEscapeCharset('UTF-8'));
+		self::assertNull(TEscCharsetConverter::encodeEscapeCharset('NO-SUCH-CHARSET'));
 		// A set of the upper half of the code table is designated there, as ISO 2022 does
 		// and other readers expect; one with no such sequence takes the first it has.
-		self::assertSame("\x1B\x2D\x41", TOpenIPTC::encodeEscapeCharset('ISO-8859-1'));
-		self::assertSame("\x1B\x28\x42", TOpenIPTC::encodeEscapeCharset('ASCII.en_US'));
+		self::assertSame("\x1B\x2D\x41", TEscCharsetConverter::encodeEscapeCharset('ISO-8859-1'));
+		self::assertSame("\x1B\x28\x42", TEscCharsetConverter::encodeEscapeCharset('ASCII.en_US'));
 	}
 
 	public function testTheRegisteredPartsOfIso8859AreNamedByTheirDesignations()
@@ -1479,7 +1480,7 @@ class TIPTCTest extends PHPUnit\Framework\TestCase
 		// as ISO 8859-5 still, and never what ISO 8859-5 is written as.
 		$named = [];
 		foreach (['L' => 'ISO-8859-5', 'M' => 'ISO-8859-9', 'V' => 'ISO-8859-10', 'T' => 'ISO-8859-11', 'Y' => 'ISO-8859-13', '_' => 'ISO-8859-14', 'b' => 'ISO-8859-15', 'f' => 'ISO-8859-16'] as $final => $set) {
-			$named[] = [TOpenIPTC::decodeEscapeCharset("\x1B-$final"), TOpenIPTC::encodeEscapeCharset($set)];
+			$named[] = [TOpenIPTC::decodeEscapeCharset("\x1B-$final"), TEscCharsetConverter::encodeEscapeCharset($set)];
 			$expected[] = [$set, "\x1B-$final"];
 		}
 		self::assertSame($expected, $named);
@@ -2783,10 +2784,5 @@ class TOpenIPTC extends TIPTC
 	public static function isEscapeCharset(string $charset): bool
 	{
 		return parent::isEscapeCharset($charset);
-	}
-
-	public static function encodeEscapeCharset(string $charset): ?string
-	{
-		return parent::encodeEscapeCharset($charset);
 	}
 }
