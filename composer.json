@@ -58,7 +58,8 @@
 	],
 	"require": {
 		"php": ">=8.2.0",
-		"pradosoft/prado": "^4.4"
+		"pradosoft/prado": "^4.4",
+		"belisoful/php-image": "^0.2.1"
 	},
 	"suggest": {
 		"ext-gd": "Raster conversion as \\GdImage objects (TImageGraphics's preferred library).",

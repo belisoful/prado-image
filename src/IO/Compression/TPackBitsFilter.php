@@ -10,23 +10,25 @@
 
 namespace Prado\IO\Compression;
 
+use Belisoful\Image\Compression\PackBitsCompressor;
+use Belisoful\Image\Compression\StreamCodec;
+use Belisoful\Image\PNGImage;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Filter\TStreamCodecFilter;
-use Prado\IO\Image\TPNG;
 
 /**
  * TPackBitsFilter class.
  *
  * Streams PackBits run-length coding as a PHP stream filter, producing the same bytes
- * as {@see TPackBitsCompressor} without buffering the whole stream.  It registers under
+ * as {@see PackBitsCompressor} without buffering the whole stream.  It registers under
  * two names so the direction is chosen at attach time: {@see EncodeName} compresses and
  * {@see DecodeName} decompresses.  {@see registerOnce()} registers both.
  *
  * The filter holds no algorithm of its own: it drives the same incremental
- * {@see TPackBitsEncoder}/{@see TPackBitsDecoder} engine that {@see TPackBitsCompressor}
- * uses, feeding each bucket to {@see \Prado\IO\Compression\IStreamCodec::add()} and
- * flushing with {@see \Prado\IO\Compression\IStreamCodec::finish()} on close, so the two
+ * {@see TPackBitsEncoder}/{@see TPackBitsDecoder} engine that {@see PackBitsCompressor}
+ * uses, feeding each bucket to {@see \Prado\IO\Compression\StreamCodec::add()} and
+ * flushing with {@see \Prado\IO\Compression\StreamCodec::finish()} on close, so the two
  * forms can never drift.
  *
  * ```php
@@ -40,7 +42,7 @@ use Prado\IO\Image\TPNG;
  * decodes, after which the data counts as ended.  A few bytes of compressed data can
  * stand for megabytes, and a caller that reads a stream to its end has no other limit to
  * set.  Attached without one, it decodes no more than the
- * {@see TPNG::getMaxInflatedSize() inflation ceiling} the memory budget gives, and data
+ * {@see PNGImage::getMaxInflatedSize() inflation ceiling} the memory budget gives, and data
  * that goes on past that is refused with a {@see TIOException} rather than cut short:
  * PHP hands a read filter what its source gives a read at a time, and what a few
  * kilobytes of it decode to is held whole, as one bucket, before the caller reads a byte
@@ -68,16 +70,16 @@ class TPackBitsFilter extends TStreamCodecFilter
 	public const DecodeName = 'prado.packbits.decode';
 
 	/**
-	 * @var string The class whose {@see TPNG::getMaxInflatedSize() inflation ceiling}
+	 * @var string The class whose {@see PNGImage::getMaxInflatedSize() inflation ceiling}
 	 *   bounds a decode attached without a `maxLength`.
 	 */
-	public const PngClass = TPNG::class;
+	public const PngClass = PNGImage::class;
 
 	/**
-	 * @var IStreamCodec The engine for this instance's direction (set from the filter name).
+	 * @var StreamCodec The engine for this instance's direction (set from the filter name).
 	 *   A filter that refuses its parameters is not attached, and has none.
 	 */
-	private IStreamCodec $_codec;
+	private StreamCodec $_codec;
 
 	/** @var ?int The most bytes a decode attached without a `maxLength` gives, or null. */
 	private ?int $_ceiling = null;
@@ -125,7 +127,7 @@ class TPackBitsFilter extends TStreamCodecFilter
 				$this->_ceiling = static::PngClass::getMaxInflatedSize();
 				$limit = min($this->_ceiling, PHP_INT_MAX - 1) + 1;
 			}
-			$this->_codec = TPackBitsCompressor::decoder($limit);
+			$this->_codec = PackBitsCompressor::decoder($limit);
 			return true;
 		}
 		if ($limit !== null) {
@@ -133,7 +135,7 @@ class TPackBitsFilter extends TStreamCodecFilter
 			// not used is a ceiling the caller believes in.
 			throw new TInvalidDataValueException('compressionfilter_parameters_invalid', $this->filtername, get_debug_type($this->params));
 		}
-		$this->_codec = TPackBitsCompressor::encoder();
+		$this->_codec = PackBitsCompressor::encoder();
 		return true;
 	}
 

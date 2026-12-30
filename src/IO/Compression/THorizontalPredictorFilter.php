@@ -10,15 +10,16 @@
 
 namespace Prado\IO\Compression;
 
+use Belisoful\Image\Compression\HorizontalPredictor;
+use Belisoful\Image\Compression\StreamCodec;
 use Prado\Exceptions\TInvalidDataValueException;
-use Prado\Exceptions\TIOException;
 use Prado\IO\Filter\TStreamCodecFilter;
 
 /**
  * THorizontalPredictorFilter class.
  *
  * Streams TIFF horizontal differencing (Predictor 2) as a PHP stream filter, producing
- * the same bytes as {@see THorizontalPredictor} without buffering the whole stream.  It
+ * the same bytes as {@see HorizontalPredictor} without buffering the whole stream.  It
  * registers under two names so the direction is chosen at attach time: {@see EncodeName}
  * differences and {@see DecodeName} accumulates.  {@see registerOnce()} registers both.
  *
@@ -28,7 +29,7 @@ use Prado\IO\Filter\TStreamCodecFilter;
  * the stream is then read and written as if the filter had never been.  The filter holds
  * no algorithm of its own: it drives the same incremental
  * {@see THorizontalPredictorEncoder}/{@see THorizontalPredictorDecoder} engine that
- * {@see THorizontalPredictor} uses, so it carries at most one partial row between chunks
+ * {@see HorizontalPredictor} uses, so it carries at most one partial row between chunks
  * and transforms a trailing partial row at close, exactly as the whole-string form does.
  *
  * ```php
@@ -50,10 +51,10 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	public const DecodeName = 'prado.tiffpredictor.decode';
 
 	/**
-	 * @var IStreamCodec The engine for this instance's direction and geometry.  A filter
+	 * @var StreamCodec The engine for this instance's direction and geometry.  A filter
 	 *   that refuses its parameters is not attached, and has none.
 	 */
-	private IStreamCodec $_codec;
+	private StreamCodec $_codec;
 
 	/**
 	 * Returns the default (encode) filter name.
@@ -85,7 +86,7 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 * attached: answered with false alone, PHP reports it with a warning of its own.
 	 * @throws TInvalidDataValueException When the parameters are not an array with a
 	 *   whole-number `columns` and, if it has one, a whole-number `samples`.
-	 * @throws TIOException When the columns or the samples are not positive, or a row of
+	 * @throws \RuntimeException When the columns or the samples are not positive, or a row of
 	 *   them is longer than a length can be.
 	 * @return bool Always true.
 	 */
@@ -98,8 +99,8 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 			throw new TInvalidDataValueException('compressionfilter_parameters_invalid', $this->filtername, get_debug_type($params));
 		}
 		$this->_codec = ($this->filtername === static::DecodeName)
-			? THorizontalPredictor::decoder($columns, $samples)
-			: THorizontalPredictor::encoder($columns, $samples);
+			? HorizontalPredictor::decoder($columns, $samples)
+			: HorizontalPredictor::encoder($columns, $samples);
 		return true;
 	}
 

@@ -8,6 +8,7 @@
  */
 
 require_once(__DIR__ . '/../../vendor/autoload.php');
+require_once(__DIR__ . '/trial_aliases.php');
 require_once(__DIR__ . '/ContainerFixtures.php');
 require_once(__DIR__ . '/ICCProfileBuilder.php');
 require_once(__DIR__ . '/TestGraphics.php');
