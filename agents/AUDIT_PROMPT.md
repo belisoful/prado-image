@@ -179,24 +179,17 @@ causes, and the three things you would fix first. Do not file, publish or send a
 
 ## Notes for this repository
 
-- **What it is:** a library that reads and rewrites image containers and their metadata
-  without re-encoding pixels, plus a few pure-PHP raster decoders. Its inputs are files
-  from anyone.
-- **Oracle for lens C:** ExifTool. The security function is `clearPrivateData()`; the
-  canaries go in every carrier of every container, including second copies, carriers other
-  tools write (ImageMagick raw profiles and GIF extensions, Photoshop's copies of EXIF and
-  XMP), compressed boxes, data after the end of the picture, and vendor segments.
-- **Promises worth testing:** the four ceilings (parts, file length, inflated bytes,
-  pixels) and that passing one is an exception, never a fatal error; that malformed
-  metadata reads as absent and raises nothing; that a rewrite adds nothing the file did
-  not hold; that `save()` leaves the original whole when it fails; that `validate()`
-  never changes anything.
-- **Lazy readers** (`fromStreamLazy()`, `scanStream()`) are separate code paths from the
-  eager ones and are audited separately.
-- **The mirror:** every finding is checked in both `prado-image` and `php-image`; a case
-  that fails in one and not the other is itself a finding.
-- **After the audit**, each confirmed case becomes a permanent test built in memory
-  (`THostileInputTest` holds the first round), sized so that the faulty behaviour would
-  be unmistakable while the test itself stays cheap under branch coverage.
-- **History:** the reviews that prompted this file found their faults with lenses A to D
-  on hand-built inputs; random mutation (lens L) found none of them.
+- **What it is:** a PRADO 4 layer over php-image, which reads and writes the image formats and has
+  an audit prompt of its own. Audit here what this repository adds; a fault found in php-image on
+  the way is reported as php-image's.
+- **The security functions** are `TImageUploadScrub`, which must fail closed, `TImageContentValidator`
+  with `RefusedData`, and `ScrubOnSave` of `TImageDocument`. ExifTool is the oracle for what is left
+  in a file.
+- **Attack the page lifecycle**, not only the methods: a control made late, in a repeater, in a
+  callback, with several files, with `TActiveFileUpload`, detached or attached twice; a handler
+  that puts data back, or reads the file ahead of the scrub; a file changed between the two.
+- **Promises worth testing:** that no handler of the page sees a file before it is clean; that a
+  rejected file cannot be saved; that the limits of one application are never another's; that an
+  error is one of PRADO's exceptions; that a decode filter stops at its ceiling; that a file read
+  lazily is never written over its own source through one of PRADO's decorators.
+- **After the audit**, each confirmed case becomes a permanent test built in memory.

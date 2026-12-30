@@ -11,7 +11,8 @@ stream filters.
   with its tests and its notes (`../php-image/CLAUDE.md`). Never work around php-image here.
 - php-image is released first, since this requires it (`^0.3.0`). The `major.minor` of both is the
   same.
-- The old names (`TJPEG`, `TEXIF`, …) are gone, with no aliases. Do not bring one back.
+- The old names (`TJPEG`, `TEXIF`, …) are gone, with no aliases. Do not bring one back. `UPGRADE.md`
+  lists what replaced each.
 
 ## Version
 

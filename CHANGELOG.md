@@ -4,9 +4,31 @@ Notable changes to prado-image. Versions follow [semantic versioning](https://se
 with the caveat that the major version is 0: the API is not frozen, and a minor bump
 may change it.
 
-This extension is mirrored by [php-image](https://github.com/belisoful/php-image), which
-carries the same features under its own naming. Entries applying to only one of the two say
-so.
+From 0.3 the image formats are those of [php-image](https://github.com/belisoful/php-image), and
+what changes in them is in [its changelog](https://github.com/belisoful/php-image/blob/main/CHANGELOG.md).
+Up to 0.2 this extension held a copy of that library, whose changes are listed here.
+
+## [Unreleased]
+
+### Changed
+
+- **The extension requires php-image in place of holding a copy of it.** `TJPEG`, `TEXIF` and the
+  other names of the copy are gone, with no aliases; `JPEGImage`, `EXIF` and the rest of php-image
+  are used under their own names. [UPGRADE.md](UPGRADE.md) lists each old name with its new one,
+  and what else an application has to change.
+- What php-image refuses inside a stream filter comes out as a `TIOException`.
+
+### Added
+
+- **`TImageModule`** sets the memory limits and the graphics library from the application's
+  configuration, for each application of a process.
+- **`TImageUploadScrub`**, a behavior of `TFileUpload`, cleans each uploaded picture before the page
+  works with it, and rejects what it cannot clean.
+- **`TImageContentValidator`** checks an uploaded picture by reading it, HEIC, AVIF and JPEG XL
+  included, and can refuse one that holds private data.
+- **`TImageDocument`**, an image as a component, with events around opening, scrubbing and saving.
+- `TImageStreams`, the streams that protect an Exif block's or a TIFF's maker notes.
+- HEIF, AVIF, MP4 and QuickTime files state their width and height.
 
 ## [0.2.1] — 2026-12-29
 

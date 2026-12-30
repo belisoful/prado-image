@@ -21,7 +21,7 @@ They are in `Prado\IO\Image`, and the filters in `Prado\IO\Compression`. Everyth
 used under php-image's own names, such as `Belisoful\Image\JPEGImage`.
 
 > Up to 0.2 this extension held a copy of php-image under names such as `TJPEG` and `TEXIF`.
-> Those names are gone, with no aliases.
+> Those names are gone, with no aliases: [UPGRADE.md](UPGRADE.md) lists what replaced each.
 
 ## Installation
 

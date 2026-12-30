@@ -19,35 +19,38 @@ A useful report says:
   promise, data left in a file after it was removed, or a file corrupted by a rewrite;
 - a file that shows it, or the script that builds one. Small is better.
 
-prado-image and [php-image](https://github.com/belisoful/php-image) are mirrors of one library, so a
-report against either is treated as a report against both. One report is enough.
+prado-image reads and writes images with [php-image](https://github.com/belisoful/php-image), where
+most faults of this kind will be. If you know which of the two is at fault, report it there; if
+not, either will do. One report is enough.
 
 ## What to expect
 
-This is a one-maintainer project. Reports are acknowledged as they are read, fixed in both
-repositories together, and credited in the changelog unless you would rather not be named.
+This is a one-maintainer project. Reports are acknowledged as they are read, fixed in
+whichever of the two is at fault, and credited in the changelog unless you would rather not be named.
 Please give a fix the chance to ship before publishing details.
 
 ## Advisories
 
 A reported vulnerability is fixed in a tagged release, and an advisory is published with that
-release at <https://github.com/belisoful/php-image/security/advisories>, in the php-image
-repository, which holds them for both mirrors. It says what was wrong, which versions are
-affected and which is patched, and carries a CVE identifier. Advisories are filed for both
-Composer packages, `belisoful/php-image` and `belisoful/prado-image`, so `composer audit` and
-Dependabot report them to anyone who depends on either.
+release. It says what was wrong, which versions are affected and which is patched, and carries a
+CVE identifier, so `composer audit` and Dependabot report it.
+
+- A fault of php-image is in
+  [php-image's advisories](https://github.com/belisoful/php-image/security/advisories). From 0.3
+  `composer update belisoful/php-image` brings the fix. Where the fault is also in the copy that
+  prado-image held up to 0.2, the advisory names this package as well.
+- A fault of the extension's own is in
+  [its advisories](https://github.com/belisoful/prado-image/security/advisories).
 
 ## Supported versions
 
-The library is pre-1.0. Fixes land in the next release; earlier releases are not patched.
+The library is pre-1.0. Fixes land in the next release; earlier releases are not patched. That
+includes 0.2, whose copy of php-image is no longer worked on: move to 0.3 by
+[UPGRADE.md](../UPGRADE.md).
 
 ## Limits you can set
 
-Four ceilings bound what an untrusted file can cost, and each can be moved:
-`TImageFile::setMaxFileSize()` for the length of a file read whole,
-`TPNG::setMaxInflatedSize()` for compressed PNG chunks, `TImageGraphics::setMaxPixels()` for
-the pure-PHP raster decoders, and `TImageFile::setMaxParts()` for the number of structural parts
-a file may hold. All four are sized from a memory budget: half of PHP's `memory_limit` unless
-`TImageFile::setMemoryBudget()` says otherwise, in bytes, as a size such as `'256M'`, or as a share
-of the limit such as `'25%'`. The README
-paragraph that begins "Files from strangers" describes them.
+`TImageModule` sets what an untrusted file may cost: its length read whole (`MaxFileSize`), what
+its compressed parts may inflate to (`MaxInflatedSize`), the pixels decoded (`MaxPixels`,
+`MaxDecodedPixels`) and the number of its parts (`MaxParts`). Those not set follow
+`MemoryBudget`, by default about half of PHP's `memory_limit`. See "Limits" in the README.
