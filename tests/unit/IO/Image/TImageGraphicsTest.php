@@ -1389,6 +1389,34 @@ class TImageGraphicsTest extends PHPUnit\Framework\TestCase
 		self::assertInstanceOf(\Imagick::class, $image);
 		self::assertSame($rgb, TImageGraphics::rgbPixels($image));
 	}
+
+	public function testAPictureIsEncodedInTheFormatAskedForWhateverItWasReadIn()
+	{
+		if (!extension_loaded('imagick')) {
+			self::markTestSkipped('The imagick extension is not installed.');
+		}
+		$graphics = new TImageGraphicsImagick();
+		$canvas = new \Imagick();
+		$canvas->newImage(4, 4, 'red');
+		$signature = fn (string $bytes): string => match (true) {
+			str_starts_with($bytes, "\x89PNG") => 'png',
+			str_starts_with($bytes, "\xFF\xD8") => 'jpeg',
+			substr($bytes, 8, 4) === 'WEBP' => 'webp',
+			default => bin2hex(substr($bytes, 0, 8)),
+		};
+		$formats = $graphics->supports(IImageGraphicsLibrary::CapabilityWebP) ? ['png', 'jpeg', 'webp'] : ['png', 'jpeg'];
+		$seen = $expected = [];
+		foreach ([...$formats, 'gif'] as $from) {
+			$source = clone $canvas;
+			$source->setImageFormat($from);
+			$image = $graphics->decode($source->getImageBlob());
+			foreach ($formats as $to) {
+				$seen["$from to $to"] = $signature((string) $graphics->encode($image, $to));
+				$expected["$from to $to"] = $to;
+			}
+		}
+		self::assertSame($expected, $seen);
+	}
 }
 
 /**

@@ -56,6 +56,7 @@
 	"TWebP": "Prado\\IO\\Image\\TWebP",
 	"TICCProfile": "Prado\\IO\\Image\\ICC\\TICCProfile",
 	"TICCTransform": "Prado\\IO\\Image\\ICC\\TICCTransform",
+	"TTIFFChangeLog": "Prado\\IO\\Image\\TIFF\\TTIFFChangeLog",
 	"TTIFFDataType": "Prado\\IO\\Image\\TIFF\\TTIFFDataType",
 	"TTIFFDocument": "Prado\\IO\\Image\\TIFF\\TTIFFDocument",
 	"TTIFFIfd": "Prado\\IO\\Image\\TIFF\\TTIFFIfd",

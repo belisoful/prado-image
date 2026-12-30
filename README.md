@@ -222,6 +222,21 @@ $exif->getMake();
 $exif->getThumbnail();
 ```
 
+### Several files at once in one process
+
+Files may be gone through in turns, each in a PHP fiber of its own: a scrub that waits for its
+stream keeps what it needs to undo itself apart from the others', and one that is refused
+undoes only its own changes. A server whose coroutines are not PHP fibers says which is
+running, with an object that stays the same for as long as the coroutine does:
+
+```php
+TImageFile::setContextResolver(fn (): ?object => $server->currentCoroutineContext());
+```
+
+One object is still used by one fiber at a time. The ceilings above are the process's, and each
+file gone through may use all of them: where several are open at once, set a smaller
+`TImageFile::setMemoryBudget()`.
+
 ## Requirements
 
 | Requirement | Scope | Purpose |

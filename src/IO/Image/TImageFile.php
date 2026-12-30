@@ -291,11 +291,18 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	private bool $_clearProfileHeader = false;
 
 	/**
-	 * @var array<int, int> The bytes held by each file being scrubbed or reported on, by
-	 *   the object: a file opened out of another, as a further image of a Multi-Picture
-	 *   file is, is held beside it ({@see holdInPass()}, {@see allowsPreviewCut()}).
+	 * @var ?\WeakMap<object, array<int, int>> The bytes held by each file being scrubbed or
+	 *   reported on, by the fiber it is done in ({@see getContext()}) and the object: a file
+	 *   opened out of another, as a further image of a Multi-Picture file is, is held beside
+	 *   it ({@see holdInPass()}, {@see allowsPreviewCut()}).  Null until the first.
 	 */
-	private static array $_heldInPass = [];
+	private static ?\WeakMap $_heldInPass = null;
+
+	/** @var ?\Closure What tells whose work is being done, or null for PHP's fibers ({@see setContextResolver()}). */
+	private static ?\Closure $_contextResolver = null;
+
+	/** @var ?object What stands for the work done in no fiber ({@see getContext()}). */
+	private static ?object $_noContext = null;
 
 	/**
 	 * @var array{0: ?string, 1: ?TXMP, 2: ?array<int, null|bool|int>} The XMP packet last read ({@see readXmp()}): what
@@ -494,6 +501,33 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 			$refusal = $e;   // a seek or a read the source refuses: the place is not in it
 			return false;
 		}
+	}
+
+	/**
+	 * Returns what stands for the work being done: the fiber that asks, or one object for
+	 * all that is done in none.  What the library keeps while a file is gone through, to
+	 * undo a change that is refused or to count what is held, it keeps for this object, so
+	 * files gone through in turns in one process are no part of one another
+	 * ({@see TIFF\TTIFFDocument::keepChanges()}, {@see allowsPreviewCut()}).
+	 * @return object The fiber, or what the {@see setContextResolver() host} answers.
+	 */
+	public static function getContext(): object
+	{
+		return (self::$_contextResolver === null ? \Fiber::getCurrent() : (self::$_contextResolver)()) ?? self::$_noContext ??= new \stdClass();
+	}
+
+	/**
+	 * Sets what tells whose work is being done ({@see getContext()}), for a host that runs
+	 * several in turns by other means than PHP's own fibers, as a server of coroutines may.
+	 * Set it before any file is opened, and not while one is gone through.
+	 *
+	 * One object is not to be used by two of them at once, whatever this answers.
+	 * @param ?\Closure $resolver Answers an object that is the same one for as long as that
+	 *   work goes on and no other's, or null outside of any; null for PHP's fibers.
+	 */
+	public static function setContextResolver(?\Closure $resolver): void
+	{
+		self::$_contextResolver = $resolver;
 	}
 
 	/**
@@ -850,7 +884,7 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	 */
 	public static function allowsPreviewCut(int $length): bool
 	{
-		return self::allowsCost(static::BudgetBytesPerCutByte * $length, max(array_sum(self::$_heldInPass), $length));
+		return self::allowsCost(static::BudgetBytesPerCutByte * $length, max(array_sum(self::$_heldInPass[self::getContext()] ?? []), $length));
 	}
 
 	/**
@@ -1777,14 +1811,16 @@ abstract class TImageFile extends TComponent implements IPrivacyScrubbable, ICon
 	protected function holdInPass(\Closure $work): mixed
 	{
 		$id = spl_object_id($this);
-		if (isset(self::$_heldInPass[$id])) {
+		self::$_heldInPass ??= new \WeakMap();
+		$held = self::$_heldInPass[self::getContext()] ?? [];
+		if (isset($held[$id])) {
 			return $work();
 		}
-		self::$_heldInPass[$id] = $this->getHeldSize();
+		self::$_heldInPass[self::getContext()] = $held + [$id => $this->getHeldSize()];
 		try {
 			return $work();
 		} finally {
-			unset(self::$_heldInPass[$id]);
+			self::$_heldInPass[self::getContext()] = $held;
 		}
 	}
 

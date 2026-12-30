@@ -308,3 +308,18 @@ class TestInnerWindowStream extends TestPsr7Stream
 		return $this->read($this->length);
 	}
 }
+
+/**
+ * A PSR-7 stream that lets another fiber run before each read, as one over a socket or an
+ * event loop does.  Outside a fiber it reads as its parent does.
+ */
+class TestSuspendingStream extends TestPsr7Stream
+{
+	public function read(int $length): string
+	{
+		if (\Fiber::getCurrent() !== null) {
+			\Fiber::suspend();
+		}
+		return parent::read($length);
+	}
+}

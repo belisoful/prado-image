@@ -8,6 +8,26 @@ This extension is mirrored by [php-image](https://github.com/belisoful/php-image
 carries the same features under its own naming. Entries applying to only one of the two say
 so.
 
+## [0.2.1] — 2026-12-29
+
+### Fixed
+
+- **A scrub could be undone by another file's.** What a scrub of a TIFF or of an Exif block
+  keeps, to undo itself where it is refused, was held once for the process. With several files
+  gone through in turns in one process, in PHP fibers, a scrub refused in one fiber put back
+  what another had finished meanwhile: it had reported the names it removed, and they were in
+  the file again. It could also end in a `TypeError`. Each fiber now keeps its own. A process
+  that works on one file at a time was not affected.
+- **ImageMagick wrote the format it had read.** Since 0.2.0 a picture decoded by the ImageMagick
+  backend was encoded in the format it came in, whichever was asked for: a PNG converted to JPEG
+  stayed a PNG.
+- A file being scrubbed in one fiber no longer counts against the memory a scrub in another
+  has for a preview, which could remove the preview whole where only its metadata had to go.
+
+### Added
+
+- `TImageFile::setContextResolver()`, for a server whose coroutines are not PHP fibers.
+
 ## [0.2.0] — 2026-12-28
 
 ### Added
