@@ -14,33 +14,25 @@ permissions:
 
 jobs:
   composerext:
-    name: Image (PHP ${{ matrix.php-versions }}${{ matrix.imagick && ', GD + ImageMagick' || (matrix.nogd && ', no graphics library' || ', GD only') }})
+    name: Image (PHP ${{ matrix.php-versions }}${{ matrix.bare && ', without the suggested extensions' || '' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30    # the suite takes a few minutes; a job that hangs is ended
+    timeout-minutes: 30    # the suite takes seconds; a job that hangs is ended
 
     strategy:
       fail-fast: false
       matrix:
         php-versions: ['8.2', '8.3', '8.4', '8.5']
-        imagick: [true]
+        coverage: [pcov]
         include:
-          # ext-imagick is only "suggested", so one job proves the claim: on a GD-only
-          # install the suite must still pass, with the Imagick-path tests skipping
-          # cleanly rather than erroring.
+          # What php-image only suggests may be missing: with no graphics library, iconv or
+          # zlib the suite must still pass, and the tests that need one skip.
           - php-versions: '8.3'
-            imagick: false
-          # ext-gd is only "suggested" as well.  With neither library the suite must
-          # still pass: the tests that draw or decode a picture skip, and the rest run.
-          - php-versions: '8.3'
-            imagick: false
-            nogd: true
-          # PHP 8.6 runs with GD alone and measures no coverage: the package archive the
-          # runner installs PHP from has no build of ext-imagick or of pcov for it yet
-          # (checked 2026-11-28; pcov's fix for 8.6 is on its main branch, after its last
-          # release).  The suite and the static checks run as in every other job.  When
-          # both are published, 8.6 moves into the list above and this entry goes.
+            coverage: none
+            bare: true
+          # The archive the runner installs PHP from has no build of pcov for 8.6 yet
+          # (checked 2026-11-28).  When it has, 8.6 moves into the list above.
           - php-versions: '8.6'
-            imagick: false
+            coverage: none
 
     defaults:
       run:
@@ -57,17 +49,12 @@ jobs:
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php-versions }}
-          # ctype, dom, intl and mbstring are loaded in every job because the test tools
-          # need them, so no job can show a call into one that the library does not check
-          # for: TExtensionUseTest reads the source for exactly that instead.
-          # The runner's PHP has gd and imagick already, so a job without one disables it.
-          extensions: ctype, dom, ${{ matrix.nogd && ':gd' || 'gd' }}, iconv, ${{ matrix.imagick && 'brotli, imagick' || ':imagick' }}, intl, json, mbstring, pcre, spl
+          extensions: ctype, dom, ${{ matrix.bare && ':gd, :imagick' || 'gd' }}, iconv, intl, json, mbstring, pcre, spl
           # php-cs-fixer and PHPStan are the ones Composer installs, so the checks a push
           # must pass are made by the tools a developer ran; cs2pr, which only relays
           # their findings, is pinned to a release.
           tools: cs2pr:1.8.7
-          # Only the jobs that carry both graphics libraries measure coverage.
-          coverage: ${{ matrix.imagick && 'pcov' || 'none' }}
+          coverage: ${{ matrix.coverage }}
 
       - name: Validate composer.json and composer.lock
         run: composer validate --strict
@@ -99,61 +86,31 @@ jobs:
       - name: Validate code using phpstan
         run: vendor/bin/phpstan analyse --error-format=checkstyle | cs2pr
 
-      # ExifTool reads the same specifications independently, so the conformance tests ask
-      # it to validate what the library writes.  It is pinned to one release by its commit,
-      # so a newer ExifTool with a new check cannot fail an unrelated push, and it runs in
-      # this one job; the tests skip wherever it is not installed.
-      - name: Checkout ExifTool 13.64
-        if: ${{ matrix.imagick && matrix.php-versions == '8.3' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false   # nothing here pushes, so no token stays in the checkout
-          repository: exiftool/exiftool
-          ref: 3d7a0538324e9b04aa8930201b007009491321d2
-          path: exiftool
-
-      - name: Put ExifTool on the path
-        if: ${{ matrix.imagick && matrix.php-versions == '8.3' }}
-        run: |
-          chmod +x "$GITHUB_WORKSPACE/exiftool/exiftool"
-          echo "$GITHUB_WORKSPACE/exiftool" >> "$GITHUB_PATH"
-
       - name: Run Unit Tests
-        if: ${{ !matrix.imagick }}
+        if: ${{ matrix.coverage == 'none' }}
         run: composer unittest
 
-      # iconv and zlib are suggested, not required, and a runner's PHP has zlib compiled in,
-      # so neither can simply be left out.  With their functions disabled the library's own
-      # checks see what they see on a build without them: reads degrade, a write that needs
-      # one is refused, and a test of what the extension itself does is skipped.
+      # A runner's PHP has zlib compiled in, so it cannot be left out.  With their functions
+      # disabled php-image sees what it sees on a build without the two.
       - name: Run Unit Tests without iconv and zlib
-        if: ${{ matrix.nogd }}
+        if: ${{ matrix.bare }}
         run: >-
           php -d disable_functions=iconv,iconv_strlen,iconv_substr,iconv_strpos,iconv_strrpos,iconv_mime_encode,iconv_mime_decode,gzuncompress,gzcompress,gzinflate,gzdeflate,gzencode,gzdecode,zlib_decode,zlib_encode,inflate_init,deflate_init
           vendor/bin/phpunit --testsuite unit
 
-      # The full-extension jobs carry both raster backends, so this run is the one that
-      # reaches every TImageGraphicsGD *and* TImageGraphicsImagick path; the gate then
-      # requires each source file to be completely covered except the few lines that are
-      # unreachable from a test for a reason recorded in AGENTS.md.
-      - name: Run Unit Tests with coverage (GD and ImageMagick)
-        if: ${{ matrix.imagick }}
+      - name: Run Unit Tests with coverage
+        if: ${{ matrix.coverage == 'pcov' }}
         run: vendor/bin/phpunit --testsuite unit --coverage-clover build/logs/clover.xml
 
       - name: Enforce coverage
-        if: ${{ matrix.imagick }}
+        if: ${{ matrix.coverage == 'pcov' }}
         run: php tests/test_tools/coverage-gate.php build/logs/clover.xml
 
   branches:
-    # Branch coverage lives beside the rest of CI rather than in its own workflow, but it
-    # cannot run on every push: instrumenting every branch takes minutes where the suite
-    # takes seconds.  It runs where it pays for itself — on a pull request, on a commit
-    # that lands on main, and on demand, which is every event the workflow takes — so a
-    # failure always names the change that caused it.  Line coverage above says a line ran;
-    # this says the decision on it went both ways.
-    name: Branch coverage (GD and ImageMagick)
+    # Line coverage above says a line ran; this says the decision on it went both ways.
+    name: Branch coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 90    # some twenty minutes when it is well; a job that hangs is ended
+    timeout-minutes: 30    # building Xdebug is most of it; a job that hangs is ended
 
     defaults:
       run:
@@ -171,7 +128,7 @@ jobs:
         with:
           php-version: '8.3'
           # Branch data comes from xdebug, which is built below; pcov records lines only.
-          extensions: ctype, dom, gd, iconv, imagick, intl, json, mbstring, pcre, spl
+          extensions: ctype, dom, gd, iconv, intl, json, mbstring, pcre, spl
           coverage: none
 
       # xdebug is pinned to a stable release, by its commit: 3.6.0alpha1 mis-reports path
@@ -179,8 +136,8 @@ jobs:
       # the same commit scored 28.87% of branches taken under 3.6.0alpha1 and 99.7% under
       # 3.5.3, with every functional job green).  Raise the pin deliberately, after
       # checking a run.  It is built here because the release reads outside its own memory
-      # at the first instruction of a generator, which ended 72 of the run's 235 parts;
-      # the patch says how, and goes once a release has a fix.
+      # at the first instruction of a generator, which ends a process
+      # now and then; the patch says how, and goes once a release has a fix.
       - name: Checkout Xdebug 3.5.3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -203,13 +160,8 @@ jobs:
       - name: Install Composer dependencies
         run: composer install --no-progress --prefer-dist
 
-      # The suite is measured as many short processes, not as one.  Under Xdebug's path
-      # coverage the cost of a call grows with every call the process has already made,
-      # so one process running the whole suite is quadratic in the suite: it took an
-      # hour when the suite was two thirds of what it is, and then no longer finished
-      # inside this job's limit.  tests/test_tools/branch-run.php cuts the suite into
-      # parts of a dozen tests, each loading the sources in one order so that all name
-      # a branch alike, and the gate adds their reports together.
+      # Measured as many short processes: under Xdebug's path coverage the cost of a call
+      # grows with every call the process has already made (tests/test_tools/branch-run.php).
       - name: Measure branch coverage
         run: php tests/test_tools/branch-run.php --jobs=4
 

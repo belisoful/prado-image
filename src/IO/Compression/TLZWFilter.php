@@ -26,9 +26,9 @@ use Prado\IO\Filter\TStreamCodecFilter;
  * {@see DecodeName} decompresses.  {@see registerOnce()} registers both.
  *
  * The filter holds no algorithm of its own: it drives the same incremental
- * {@see TLZWEncoder}/{@see TLZWDecoder} engine that {@see LZWCompressor} uses, feeding
- * each bucket to {@see \Prado\IO\Compression\StreamCodec::add()} and flushing with
- * {@see \Prado\IO\Compression\StreamCodec::finish()} on close, so the two forms can
+ * {@see \Belisoful\Image\Compression\LZWEncoder}/{@see \Belisoful\Image\Compression\LZWDecoder} engine that {@see LZWCompressor} uses, feeding
+ * each bucket to {@see \Belisoful\Image\Compression\StreamCodec::add()} and flushing with
+ * {@see \Belisoful\Image\Compression\StreamCodec::finish()} on close, so the two forms can
  * never drift.
  *
  * ```php
@@ -63,6 +63,8 @@ use Prado\IO\Filter\TStreamCodecFilter;
  */
 class TLZWFilter extends TStreamCodecFilter
 {
+	use TCodecErrorTrait;
+
 	/** @var string The filter name that compresses. */
 	public const EncodeName = 'prado.lzw.encode';
 
@@ -169,7 +171,7 @@ class TLZWFilter extends TStreamCodecFilter
 	 */
 	protected function process(string $data): string
 	{
-		return $this->bounded($this->_codec->add($data));
+		return $this->bounded($this->askCodec(fn (): string => $this->_codec->add($data)));
 	}
 
 	/**
@@ -180,7 +182,7 @@ class TLZWFilter extends TStreamCodecFilter
 	 */
 	protected function finish(): string
 	{
-		return $this->bounded($this->_codec->finish());
+		return $this->bounded($this->askCodec(fn (): string => $this->_codec->finish()));
 	}
 
 	/**

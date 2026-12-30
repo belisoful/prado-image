@@ -9,19 +9,10 @@
  * edges cannot be reached from any input.  Those are counted, not listed by line number,
  * so ordinary edits above them do not break the gate.
  *
- * Most of the allowed entries are not code anyone wrote: PHP emits an implicit
- * `UnhandledMatchError` edge for a `match` whose subject is already range-checked, an
- * implicit `return null` after a `while (true)` that only exits by return or throw, an
- * implicit `default` for a `switch` over a validated private field, and an implicit
- * rethrow for a multi-catch whose `try` can only raise the listed types.  The rest are
- * guards made redundant by an identical earlier check, or failures that need resources a
- * unit test cannot afford (a >4 GiB payload, a ~537 M pixel image).  See AGENTS.md.
- *
- * Because those edges are emitted by the compiler rather than written, *which* site
- * reports one moves between PHP and Xdebug versions: two identical multi-catches can swap
- * which of them carries the dead rethrow.  The per-file figures are therefore maximums,
- * not exact counts, and a total cap keeps that tolerance from hiding real drift.  A file
- * that comes in under its maximum is reported, not failed.
+ * There is none now.  One is allowed only for an edge PHP emits and nobody wrote, such as
+ * the implicit `UnhandledMatchError` of a `match` whose subject was already checked; which
+ * site reports one moves between PHP and Xdebug versions, so a figure is a maximum and not
+ * an exact count, with a total cap.
  *
  * Usage: php tests/test_tools/branch-gate.php <coverage.php | directory of reports>...
  *
@@ -36,23 +27,11 @@
  * @license https://github.com/pradosoft/prado/blob/master/LICENSE
  */
 
-/** The most unreachable branch edges each file may carry. */
-const ALLOWED_UNTAKEN = [
-	'src/IO/Compression/TCCITTFaxCompressor.php' => 4,
-	'src/IO/Image/Meta/JUMBF/TJUMBFBox.php' => 1,
-	'src/IO/Image/Meta/TEXIF.php' => 1,
-	'src/IO/Image/TIFF/TTIFFDocument.php' => 1,
-	'src/IO/Image/TIFF/TTIFFDataType.php' => 2,
-	'src/IO/Image/TBMFF.php' => 2,
-	'src/IO/Image/TImageGraphicsGD.php' => 2,
-	'src/IO/Image/TImageGraphicsImagick.php' => 2,
-	'src/IO/Image/TJPEG.php' => 3,
-	'src/IO/Image/TJXLSizeHeader.php' => 1,
-	'src/IO/Image/TPNG.php' => 2,
-];
+/** @var array<string, int> The most unreachable branch edges each file may carry. */
+const ALLOWED_UNTAKEN = [];
 
 /** The most unreachable branches the library may carry in total, on any PHP version. */
-const MAX_UNTAKEN = 20;
+const MAX_UNTAKEN = 0;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 

@@ -8,17 +8,9 @@
  */
 
 require_once(__DIR__ . '/../../vendor/autoload.php');
-require_once(__DIR__ . '/trial_aliases.php');
 require_once(__DIR__ . '/ContainerFixtures.php');
-require_once(__DIR__ . '/ICCProfileBuilder.php');
-require_once(__DIR__ . '/TestGraphics.php');
 require_once(__DIR__ . '/TestExtensions.php');
-require_once(__DIR__ . '/TestErrors.php');
 require_once(__DIR__ . '/PseudoRandomBytes.php');
-require_once(__DIR__ . '/TChunkedWriteStream.php');
-require_once(__DIR__ . '/TestIOHelper.php');
-require_once(__DIR__ . '/TestScriptedStream.php');
-require_once(__DIR__ . '/TestPsr7Stream.php');
 
 \Prado\Exceptions\TException::addMessageFile(__DIR__ . '/../../config/errorMessages.txt');
 

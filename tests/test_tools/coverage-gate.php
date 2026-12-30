@@ -5,10 +5,8 @@
  *
  * Fails the build when a source file that is expected to be fully covered has grown an
  * uncovered line.  Line coverage alone is a blunt gate — it drifts silently — so the
- * check is per file: every file must be complete except the few whose remaining lines
- * are unreachable from a test for a stated reason (see AGENTS.md), and those must keep
- * exactly the count recorded here.  A new gap anywhere else fails, and so does a file
- * that quietly gains or loses one.
+ * check is per file, and every file must be complete.  A line no test can reach would be
+ * counted in {@see ALLOWED_UNCOVERED}, with its reason in AGENTS.md; there is none.
  *
  * Usage: php tests/test_tools/coverage-gate.php <clover.xml> [minimum-line-percent]
  *
@@ -17,18 +15,11 @@
  * @license https://github.com/pradosoft/prado/blob/master/LICENSE
  */
 
-/**
- * The knowingly-unreachable lines, per file.  Each is justified in AGENTS.md; they are
- * counted, not listed by line number, so ordinary edits above them do not break the gate.
- */
-const ALLOWED_UNCOVERED = [
-	'src/IO/Compression/TCCITTFaxCompressor.php' => 1,
-	'src/IO/Image/TImageGraphicsGD.php' => 1,
-	'src/IO/Image/TImageGraphicsImagick.php' => 1,
-];
+/** @var array<string, int> The lines no test can reach, counted for each file. */
+const ALLOWED_UNCOVERED = [];
 
 $clover = $argv[1] ?? 'build/logs/clover.xml';
-$minimum = (float) ($argv[2] ?? 99.9);
+$minimum = (float) ($argv[2] ?? 100);
 
 if (!is_file($clover)) {
 	fwrite(STDERR, "coverage gate: no clover report at {$clover}\n");
@@ -102,4 +93,4 @@ if ($failures !== []) {
 	exit(1);
 }
 
-echo "Coverage gate passed: every file is complete except the documented exceptions.\n";
+echo "Coverage gate passed: every file is complete but for any documented exception.\n";

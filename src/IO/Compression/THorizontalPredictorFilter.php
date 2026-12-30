@@ -13,6 +13,7 @@ namespace Prado\IO\Compression;
 use Belisoful\Image\Compression\HorizontalPredictor;
 use Belisoful\Image\Compression\StreamCodec;
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\Exceptions\TIOException;
 use Prado\IO\Filter\TStreamCodecFilter;
 
 /**
@@ -28,7 +29,7 @@ use Prado\IO\Filter\TStreamCodecFilter;
  * geometry the filter cannot use is refused when it is attached, with an exception, and
  * the stream is then read and written as if the filter had never been.  The filter holds
  * no algorithm of its own: it drives the same incremental
- * {@see THorizontalPredictorEncoder}/{@see THorizontalPredictorDecoder} engine that
+ * {@see \Belisoful\Image\Compression\HorizontalPredictorEncoder}/{@see \Belisoful\Image\Compression\HorizontalPredictorDecoder} engine that
  * {@see HorizontalPredictor} uses, so it carries at most one partial row between chunks
  * and transforms a trailing partial row at close, exactly as the whole-string form does.
  *
@@ -44,6 +45,8 @@ use Prado\IO\Filter\TStreamCodecFilter;
  */
 class THorizontalPredictorFilter extends TStreamCodecFilter
 {
+	use TCodecErrorTrait;
+
 	/** @var string The filter name that differences. */
 	public const EncodeName = 'prado.tiffpredictor.encode';
 
@@ -86,7 +89,7 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 * attached: answered with false alone, PHP reports it with a warning of its own.
 	 * @throws TInvalidDataValueException When the parameters are not an array with a
 	 *   whole-number `columns` and, if it has one, a whole-number `samples`.
-	 * @throws \RuntimeException When the columns or the samples are not positive, or a row of
+	 * @throws TIOException When the columns or the samples are not positive, or a row of
 	 *   them is longer than a length can be.
 	 * @return bool Always true.
 	 */
@@ -98,9 +101,9 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 		if (!is_int($columns) || !is_int($samples)) {
 			throw new TInvalidDataValueException('compressionfilter_parameters_invalid', $this->filtername, get_debug_type($params));
 		}
-		$this->_codec = ($this->filtername === static::DecodeName)
+		$this->_codec = $this->askCodec(fn (): StreamCodec => ($this->filtername === static::DecodeName)
 			? HorizontalPredictor::decoder($columns, $samples)
-			: HorizontalPredictor::encoder($columns, $samples);
+			: HorizontalPredictor::encoder($columns, $samples));
 		return true;
 	}
 
@@ -111,7 +114,7 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 */
 	protected function process(string $data): string
 	{
-		return $this->_codec->add($data);
+		return $this->askCodec(fn (): string => $this->_codec->add($data));
 	}
 
 	/**
@@ -120,6 +123,6 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 */
 	protected function finish(): string
 	{
-		return $this->_codec->finish();
+		return $this->askCodec(fn (): string => $this->_codec->finish());
 	}
 }

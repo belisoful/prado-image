@@ -3,11 +3,11 @@
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TIOException;
 use Prado\IO\Compression\THorizontalPredictorFilter;
-use Prado\IO\Compression\TLZWCompressor;
+use Belisoful\Image\Compression\LZWCompressor;
 use Prado\IO\Compression\TLZWFilter;
-use Prado\IO\Compression\TPackBitsCompressor;
+use Belisoful\Image\Compression\PackBitsCompressor;
 use Prado\IO\Compression\TPackBitsFilter;
-use Prado\IO\Image\TPNG;
+use Belisoful\Image\PNGImage;
 use Prado\IO\TStream;
 
 class TCompressionFilterTest extends PHPUnit\Framework\TestCase
@@ -35,7 +35,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 
 		// The individually registered names filter in their own direction.
 		self::assertSame('ABC', $this->runFilter(TPackBitsFilter::DecodeName, chr(2) . 'ABC', 64));
-		self::assertSame(TLZWCompressor::compress('ABC'), $this->runFilter(TLZWFilter::EncodeName, 'ABC', 64));
+		self::assertSame(LZWCompressor::compress('ABC'), $this->runFilter(TLZWFilter::EncodeName, 'ABC', 64));
 	}
 
 	public function testPackBitsEncodeFilterMatchesCodec()
@@ -43,14 +43,14 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		$raw = 'AAAAABCDEEEEEE' . str_repeat('Z', 50);
 		$s = TStream::fromString($raw);
 		$s->appendFilter(TPackBitsFilter::EncodeName, STREAM_FILTER_READ);
-		self::assertSame(TPackBitsCompressor::compress($raw), $s->getContents());
+		self::assertSame(PackBitsCompressor::compress($raw), $s->getContents());
 		$s->close();
 	}
 
 	public function testPackBitsDecodeFilterMatchesCodec()
 	{
 		$raw = 'AAAAABCDEEEEEE' . str_repeat('Z', 50);
-		$encoded = TPackBitsCompressor::compress($raw);
+		$encoded = PackBitsCompressor::compress($raw);
 		$s = TStream::fromString($encoded);
 		$s->appendFilter(TPackBitsFilter::DecodeName, STREAM_FILTER_READ);
 		self::assertSame($raw, $s->getContents());
@@ -66,7 +66,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		$encoded = $enc->getContents();
 		$enc->close();
 
-		self::assertSame(TLZWCompressor::compress($raw), $encoded);
+		self::assertSame(LZWCompressor::compress($raw), $encoded);
 
 		$dec = TStream::fromString($encoded);
 		$dec->appendFilter(TLZWFilter::DecodeName, STREAM_FILTER_READ);
@@ -86,7 +86,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		// A kilobyte of compressed zeros stands for a megabyte: read to its end with no
 		// ceiling, all of it is what the stream holds.
 		$raw = str_repeat("\0", 600000);
-		foreach ([TLZWFilter::DecodeName => TLZWCompressor::compress($raw), TPackBitsFilter::DecodeName => TPackBitsCompressor::compress($raw)] as $name => $encoded) {
+		foreach ([TLZWFilter::DecodeName => LZWCompressor::compress($raw), TPackBitsFilter::DecodeName => PackBitsCompressor::compress($raw)] as $name => $encoded) {
 			self::assertLessThan(12000, strlen($encoded), $name);
 			foreach ([null, [], ['maxLength' => null]] as $none) {
 				$whole = TStream::fromString($encoded);
@@ -111,9 +111,9 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		// no length, a decode gives no more than the inflation ceiling, and refuses the
 		// data that goes on past it.
 		$raw = str_repeat("\0", 600000);
-		TPNG::setMaxInflatedSize(100000);
+		PNGImage::setMaxInflatedSize(100000);
 		try {
-			foreach ([TLZWFilter::DecodeName => TLZWCompressor::compress($raw), TPackBitsFilter::DecodeName => TPackBitsCompressor::compress($raw)] as $name => $encoded) {
+			foreach ([TLZWFilter::DecodeName => LZWCompressor::compress($raw), TPackBitsFilter::DecodeName => PackBitsCompressor::compress($raw)] as $name => $encoded) {
 				$stream = TStream::fromString($encoded);
 				$stream->appendFilter($name, STREAM_FILTER_READ);
 				$read = 0;
@@ -136,13 +136,13 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 				self::assertSame(600000, strlen($whole->getContents()), $name);
 				$whole->close();
 			}
-			TPNG::setMaxInflatedSize(600000);
-			$within = TStream::fromString(TLZWCompressor::compress($raw));
+			PNGImage::setMaxInflatedSize(600000);
+			$within = TStream::fromString(LZWCompressor::compress($raw));
 			$within->appendFilter(TLZWFilter::DecodeName, STREAM_FILTER_READ);
 			self::assertSame(600000, strlen($within->getContents()));
 			$within->close();
 		} finally {
-			TPNG::setMaxInflatedSize(null);
+			PNGImage::setMaxInflatedSize(null);
 		}
 	}
 
@@ -213,7 +213,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 			// An encoder attached with an empty array has been given no ceiling.
 			$stream = TStream::fromString('ABC');
 			$stream->appendFilter(TPackBitsFilter::EncodeName, STREAM_FILTER_READ, []);
-			self::assertSame(TPackBitsCompressor::compress('ABC'), $stream->getContents());
+			self::assertSame(PackBitsCompressor::compress('ABC'), $stream->getContents());
 			$stream->close();
 		} finally {
 			restore_error_handler();
@@ -248,7 +248,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 			'AAAAABCDEEEEEE' . str_repeat('Z', 200) . PseudoRandomBytes::bytes(500, 'filter-2'),
 		];
 		foreach ($inputs as $raw) {
-			$expected = TPackBitsCompressor::compress($raw);
+			$expected = PackBitsCompressor::compress($raw);
 			foreach ([1, 3, 7, 128] as $chunk) {
 				$encoded = $this->runFilter(TPackBitsFilter::EncodeName, $raw, $chunk);
 				self::assertSame($expected, $encoded, "PackBits encode chunk={$chunk}");
@@ -268,7 +268,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 			PseudoRandomBytes::bytes(8000, 'filter-3'),
 		];
 		foreach ($inputs as $raw) {
-			$expected = TLZWCompressor::compress($raw);
+			$expected = LZWCompressor::compress($raw);
 			foreach ([1, 5, 13, 64] as $chunk) {
 				$encoded = $this->runFilter(TLZWFilter::EncodeName, $raw, $chunk);
 				self::assertSame($expected, $encoded, 'LZW encode chunk=' . $chunk . ' len=' . strlen($raw));
@@ -286,7 +286,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		for ($i = 0; $i < 8192; $i++) {
 			$raw .= pack('N', $i * 2654435761 & 0xFFFFFFFF);
 		}
-		$expected = TLZWCompressor::compress($raw);
+		$expected = LZWCompressor::compress($raw);
 		$encoded = $this->runFilter(TLZWFilter::EncodeName, $raw, 4096);
 		self::assertSame($expected, $encoded, 'The filter tracks the codec through dictionary clears.');
 		self::assertSame($raw, $this->runFilter(TLZWFilter::DecodeName, $encoded, 4096));
@@ -319,7 +319,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 
 		$encoded = (string) file_get_contents($path);
 		@unlink($path);
-		self::assertSame(TLZWCompressor::compress($raw), $encoded, 'Write mode flushes the tail on close.');
+		self::assertSame(LZWCompressor::compress($raw), $encoded, 'Write mode flushes the tail on close.');
 	}
 
 	public function testPackBitsTruncatedStreamsDecodeTolerantly()
@@ -327,9 +327,9 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		// A literal header wanting 6 bytes with only 2 present is an incomplete packet: the two
 		// bytes are unambiguously literal, so the whole-string codec recovers them exactly as
 		// the streaming filter does, because both now drive the one engine.
-		self::assertSame('AB', TPackBitsCompressor::decompress(chr(5) . 'AB'));
+		self::assertSame('AB', PackBitsCompressor::decompress(chr(5) . 'AB'));
 		// A repeat header with no run byte has nothing to expand, so it decodes to nothing.
-		self::assertSame('', TPackBitsCompressor::decompress(chr(254)));
+		self::assertSame('', PackBitsCompressor::decompress(chr(254)));
 		// The filter recovers the complete literal and drops the trailing truncated repeat,
 		// matching the codec.
 		self::assertSame('AB', $this->runFilter(TPackBitsFilter::DecodeName, chr(1) . 'AB' . chr(254), 64));
@@ -344,7 +344,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 			$raw .= chr($i);
 		}
 		$raw .= chr(200) . chr(200);
-		$expected = TPackBitsCompressor::compress($raw);
+		$expected = PackBitsCompressor::compress($raw);
 		foreach ([1, 64, 128, 8192] as $chunk) {
 			$encoded = $this->runFilter(TPackBitsFilter::EncodeName, $raw, $chunk);
 			self::assertSame($expected, $encoded, "PackBits encode chunk={$chunk}");
@@ -371,7 +371,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		// The trailing padding is long enough to arrive in a later bucket, after the bucket
 		// carrying end-of-information has already finished the decode.
 		$raw = 'hello lzw';
-		$trailing = TLZWCompressor::compress($raw) . str_repeat("\x00", 20000);
+		$trailing = LZWCompressor::compress($raw) . str_repeat("\x00", 20000);
 		self::assertSame($raw, $this->runFilter(TLZWFilter::DecodeName, $trailing, 8192));
 	}
 
@@ -387,7 +387,7 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 			$this->runFilter(TLZWFilter::DecodeName, $bytes, 64);
 			self::fail('A first code beyond the dictionary is rejected.');
 		} catch (\Prado\Exceptions\TIOException $e) {
-			self::assertSame('lzwcompressor_code_invalid', $e->getErrorCode());
+			self::assertSame('compressionfilter_codec_refused', $e->getErrorCode());
 		}
 	}
 
@@ -398,7 +398,14 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		// closing flush has no partial byte to pad.
 		$encoded = $this->runFilter(TLZWFilter::EncodeName, 'ABCDEF', 64);
 		self::assertSame(9, strlen($encoded));
-		self::assertSame(TLZWCompressor::compress('ABCDEF'), $encoded);
+		self::assertSame(LZWCompressor::compress('ABCDEF'), $encoded);
 		self::assertSame('ABCDEF', $this->runFilter(TLZWFilter::DecodeName, $encoded, 64));
+	}
+
+	public function testTheFilterThatCompressesIsTheDefault(): void
+	{
+		foreach ([TLZWFilter::class, TPackBitsFilter::class, THorizontalPredictorFilter::class] as $filter) {
+			self::assertSame($filter::EncodeName, $filter::getFilterName());
+		}
 	}
 }

@@ -144,7 +144,7 @@ class ContainerFixtures
 	public static function track(int $id, string $handler, string $description, string $tables = '', string $more = '', ?string $reference = null, int $version = 0): string
 	{
 		$references = $reference === null ? '' : self::box('dinf', self::fullBox('dref', pack('N', 1) . self::box('url ', $reference)));
-		return self::box('trak', self::fullBox('tkhd', str_repeat("\0", $version === 1 ? 16 : 8) . pack('N', $id) . str_repeat("\0", 68), $version) . $more
+		return self::box('trak', self::fullBox('tkhd', str_repeat("\0", $version === 1 ? 16 : 8) . pack('N', $id) . str_repeat("\0", $version === 1 ? 72 : 68), $version) . $more
 			. self::box('mdia', self::fullBox('hdlr', str_repeat("\0", 4) . $handler . str_repeat("\0", 13))
 				. self::box('minf', $references . self::box('stbl', self::fullBox('stsd', pack('N', 1) . $description) . $tables))));
 	}

@@ -1,38 +1,19 @@
 {
 	"name": "belisoful/prado-image",
 	"type": "prado4-extension",
-	"description": "Image containers, metadata editing, and codecs for the PRADO PHP framework: read-write JPEG, TIFF, PNG, WebP/RIFF, GIF87a/89a, AVI, ISO BMFF (HEIF/AVIF/MP4/QuickTime), and JPEG XL; EXIF through Exif 3.1 with makernotes, XMP (ISO 16684-1), IPTC (IIM), Photoshop 8BIM, JFIF/JFXX, JUMBF, PrintIM, and Exif WAVE audio; read-write ICC profiles with a pure-PHP matrix/TRC color transform; dual GD/ImageMagick raster conversion; and the LZW/GIF-LZW/PackBits/CCITT-fax/horizontal-predictor codecs.",
+	"description": "Image metadata for the PRADO PHP framework, over php-image: memory limits from the application configuration, an image component with events, scrubbing and checking of uploaded pictures, and LZW, PackBits and predictor stream filters.",
 	"keywords": [
 		"prado",
 		"framework",
 		"image",
-		"jpeg",
-		"tiff",
-		"png",
-		"webp",
-		"riff",
-		"gif",
-		"apng",
-		"avi",
-		"bmff",
-		"heif",
-		"avif",
-		"mp4",
-		"quicktime",
-		"jxl",
+		"metadata",
 		"exif",
 		"xmp",
 		"iptc",
-		"jfif",
-		"jumbf",
-		"makernote",
-		"metadata",
-		"icc",
-		"gd",
-		"imagick",
-		"lzw",
-		"packbits",
-		"ccitt",
+		"privacy",
+		"upload",
+		"validator",
+		"heif",
 		"extension"
 	],
 	"homepage": "https://github.com/belisoful/prado-image",
@@ -48,7 +29,10 @@
 	"autoload": {
 		"psr-4": {
 			"Prado\\": "src"
-		}
+		},
+		"files": [
+			"src/IO/Image/register.php"
+		]
 	},
 	"repositories": [
 		{
@@ -59,16 +43,7 @@
 	"require": {
 		"php": ">=8.2.0",
 		"pradosoft/prado": "^4.4",
-		"belisoful/php-image": "^0.2.1"
-	},
-	"suggest": {
-		"ext-gd": "Raster conversion as \\GdImage objects (TImageGraphics's preferred library).",
-		"ext-imagick": "Raster conversion as \\Imagick objects (TImageGraphics's alternate library); required for lookup-table ICC transforms, embedded profiles, and high bit depths.",
-		"ext-dom": "The DOM behind TXMP; required for reading or writing XMP packets.",
-		"ext-simplexml": "Reads an XMP element's own namespace declarations in linear time; without it TXMP reads the namespace axis, with the same result.",
-		"ext-zlib": "Deflate for PNG iCCP/zTXt chunk payloads.",
-		"ext-brotli": "Opens the Brotli-compressed (brob) metadata boxes of a JPEG XL container.",
-		"ext-iconv": "Charset conversion of IPTC text, EXIF UserComment, and Photoshop unicode strings."
+		"belisoful/php-image": "^0.3.0"
 	},
 	"require-dev": {
 		"phpunit/phpunit": "^10",
