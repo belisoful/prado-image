@@ -18,6 +18,8 @@ so.
   what another had finished meanwhile: it had reported the names it removed, and they were in
   the file again. It could also end in a `TypeError`. Each fiber now keeps its own. A process
   that works on one file at a time was not affected.
+  [GHSA-mhrw-vwr4-p3fr](https://github.com/belisoful/php-image/security/advisories/GHSA-mhrw-vwr4-p3fr),
+  low severity, v0.2.0 only; CVE pending.
 - **ImageMagick wrote the format it had read.** Since 0.2.0 a picture decoded by the ImageMagick
   backend was encoded in the format it came in, whichever was asked for: a PNG converted to JPEG
   stayed a PNG.
