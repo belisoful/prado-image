@@ -17,6 +17,12 @@ Up to 0.2 this extension held a copy of that library, whose changes are listed h
   are used under their own names. [UPGRADE.md](UPGRADE.md) lists each old name with its new one,
   and what else an application has to change.
 - What php-image refuses inside a stream filter comes out as a `TIOException`.
+- **The memory left for PHP and the framework is 19 MiB** where `TImageModule` is loaded, from 15
+  (`TImageModule::Reserve`). It is now measured in the request of a page, which holds some 6 MiB
+  more than PHP and the library alone; with 15, a file as long as the limits allow could be a
+  fatal error under a `memory_limit` of up to 27M, and a PNG with alpha at the ceiling on decoding
+  one under 128M. The ceilings that follow the budget are lower for it: under 128M a file of
+  13.6 MiB is read whole, where it was 14.1.
 
 ### Added
 

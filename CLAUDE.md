@@ -36,8 +36,9 @@ stream filters.
   that is no `TStreamDecorator` is added there and to `TImageStreamDecoratorsTest`.
 - `TImageModule` keeps the limits of each application in a `\WeakMap` and answers
   `ImageFile::setLimitsResolver()`; it never sets php-image's process-wide defaults. `Reserve`
-  (15 MiB) is what PHP, the framework and php-image hold before a file is read. It is measured, and
-  measured again before a release.
+  (19 MiB) is what PHP, the framework and php-image hold before a file is read. It is measured in
+  the request of a page, with every class of php-image loaded, and measured again before a release:
+  measured without an application, as it was at 15, it left out what a page holds.
 - **`TImageUploadScrub` fails closed.** Whatever is not known to be clean is rejected: a picture
   that does not read, states no size, or throws anywhere on the way. `KeepOtherFiles` keeps only
   what is no picture at all. It cleans at the page's `OnPreLoad`, ahead of every other handler, and

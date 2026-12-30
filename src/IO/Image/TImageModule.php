@@ -42,9 +42,16 @@ class TImageModule extends TModule
 {
 	/**
 	 * What PHP, the framework and php-image hold before a file is read and while one is,
-	 * which a budget that is a share of the memory limit is not taken of.
+	 * which a budget that is a share of the memory limit is not taken of.  Measured without
+	 * opcache on PHP 8.2, 8.4, 8.5 and 8.6, in the request of a page with a form, an upload
+	 * and its validator: 7.7 to 8.0 MiB before the first image, and 19.9 to 20.7 MiB with every
+	 * source file of php-image loaded.  This is the least whole number of MiB that left no
+	 * file within the limits a fatal error at any `memory_limit` from 24 to 40 MiB, nor a PNG
+	 * with alpha at the ceiling on decoding from 64 to 256 MiB.  Under 24 MiB the classes
+	 * alone leave no room, where every one is loaded; loaded as they are needed, 17 MiB left
+	 * no fatal error from 14 MiB up.
 	 */
-	public const Reserve = 15 * 1024 * 1024;
+	public const Reserve = 19 * 1024 * 1024;
 
 	/** The class that holds the limits; a subclass may name its own. */
 	public const LimitsClass = Limits::class;
