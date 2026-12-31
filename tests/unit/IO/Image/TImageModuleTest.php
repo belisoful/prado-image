@@ -106,6 +106,39 @@ class TImageModuleTest extends TestCase
 		}
 	}
 
+	public function testTheResolverOfAHostIsAskedFirst(): void
+	{
+		$host = new Limits();
+		$host->setMaxParts(5);
+		$answers = true;
+		ImageFile::setLimitsResolver(function () use (&$answers, $host): ?Limits {
+			return $answers ? $host : null;
+		});
+		foreach ([111, 222] as $parts) {
+			Prado::setApplication(self::application());
+			$module = new TImageModule();
+			$module->setMaxParts($parts);
+			$module->init(null);
+			$resolver ??= ImageFile::getLimitsResolver();
+			self::assertSame($resolver, ImageFile::getLimitsResolver(), 'one asks for every module');
+			$answers = true;
+			self::assertSame(5, ImageFile::getMaxParts());
+			$answers = false;
+			self::assertSame($parts, ImageFile::getMaxParts());
+		}
+	}
+
+	public function testACopyHasLimitsOfItsOwn(): void
+	{
+		$module = new TImageModule();
+		self::assertNotSame((clone $module)->getLimits(), $module->getLimits());
+		$module->setMaxParts(111);
+		$copy = clone $module;
+		self::assertSame([111, TImageModule::Reserve], [$copy->getMaxParts(), $copy->getLimits()->getReserve()]);
+		$copy->setMaxParts(222);
+		self::assertSame(111, $module->getMaxParts());
+	}
+
 	public function testAnApplicationThatIsGoneIsNotHeld(): void
 	{
 		Prado::setApplication($application = self::application());

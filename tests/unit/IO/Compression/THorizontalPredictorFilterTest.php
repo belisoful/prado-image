@@ -71,7 +71,7 @@ class THorizontalPredictorFilterTest extends PHPUnit\Framework\TestCase
 			// framework, a refusal is an exception of the library's, and the filter is not
 			// attached; a filter that answers false alone is PHP's warning, and so whatever
 			// an application's handler makes of one.
-			$unusable = [null, [], 64, 'columns', ['samples' => 3], ['columns' => '64'], ['columns' => 64.0], ['columns' => 64, 'samples' => '3']];
+			$unusable = [null, [], 64, 'columns', ['samples' => 3], ['columns' => '64'], ['columns' => 64.0], ['columns' => 64, 'samples' => '3'], ['columns' => 64, 'sample' => 3]];
 			foreach ($unusable as $index => $params) {
 				$h = fopen('php://temp', 'r+b');
 				try {

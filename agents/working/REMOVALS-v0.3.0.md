@@ -1,6 +1,6 @@
 # Files to remove from prado-image for v0.3.0
 
-For approval; nothing on this list has been removed. 173 files, 146,390 lines. All stay in git history and in v0.2.1.
+Approved and removed on 2026-12-29. 173 files, 146,390 lines. All stay in git history and in v0.2.1.
 
 ## Source: 82 files, 75,427 lines
 

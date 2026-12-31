@@ -146,7 +146,7 @@ class TLZWFilter extends TStreamCodecFilter
 	 * a refusal is an exception of the library's; answered with false, PHP reports it
 	 * with a warning of its own.
 	 * @throws TInvalidDataValueException When the parameters are neither absent nor an
-	 *   array whose `maxLength`, if it has one, is a whole number of zero or more.
+	 *   array of nothing but a `maxLength`, a whole number of zero or more.
 	 * @return ?int The ceiling, or null when none was given.
 	 */
 	private function readLimit(): ?int
@@ -155,6 +155,7 @@ class TLZWFilter extends TStreamCodecFilter
 		if ($params === null || $params === '') {
 			return null;   // attached with no parameters
 		}
+		$this->assertParameters('maxLength');
 		$limit = is_array($params) ? ($params['maxLength'] ?? null) : false;
 		if ($limit !== null && (!is_int($limit) || $limit < 0)) {
 			throw new TInvalidDataValueException('compressionfilter_parameters_invalid', $this->filtername, get_debug_type($params));
@@ -195,6 +196,7 @@ class TLZWFilter extends TStreamCodecFilter
 	private function bounded(string $bytes): string
 	{
 		if ($this->_ceiling !== null && ($this->_decoded += strlen($bytes)) > $this->_ceiling) {
+			$this->_isRefused = true;
 			throw new TIOException('compressionfilter_output_too_long', $this->filtername, $this->_ceiling);
 		}
 		return $bytes;

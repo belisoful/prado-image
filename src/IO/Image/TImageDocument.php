@@ -15,10 +15,12 @@ use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
 use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\PrivacyCategory;
+use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TInvalidOperationException;
 use Prado\TComponent;
 use Prado\TEventParameter;
+use Prado\TPropertyValue;
 
 /**
  * TImageDocument class.
@@ -40,8 +42,14 @@ use Prado\TEventParameter;
  * text is cut to fit there alone.  For a scrub, {@see setScrubOnSave() ScrubOnSave} removes
  * these texts too where their category is asked for.
  *
+ * A text that is refused changes nothing.  Where the file holds an XMP packet that does not
+ * read, every text is: a new packet in its place would lose what it holds, which other
+ * software may read.  {@see setReplaceUnreadXmp() ReplaceUnreadXmp} replaces it anyway.
+ *
  * php-image's exceptions come through as they are: `\UnexpectedValueException` for a file it
- * does not read, and `\RuntimeException` for one that cannot be read or written.
+ * does not read, `\RuntimeException` for one that cannot be read or written or has no room for
+ * a text, and `\InvalidArgumentException` for a text no metadata can hold, such as one that is
+ * not UTF-8.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  */
@@ -80,6 +88,9 @@ class TImageDocument extends TComponent
 	/** @var int The categories a save removes. */
 	private int $_scrubOnSave = 0;
 
+	/** @var bool Whether a text replaces a packet that does not read. */
+	private bool $_replaceUnreadXmp = false;
+
 	/**
 	 * Makes the image of a copy its own.
 	 */
@@ -97,7 +108,9 @@ class TImageDocument extends TComponent
 
 	/**
 	 * Opens a file.
-	 * @param string $path The path of a file of this machine, and no stream wrapper.
+	 * @param string $path The path of a file of this machine, and no stream wrapper.  A
+	 *   relative one is of the working directory at the time: {@see save()} writes to the
+	 *   file that was opened, wherever the process is by then.
 	 * @throws \RuntimeException When it cannot be read.
 	 * @throws \UnexpectedValueException When it is in no format php-image reads, or is longer
 	 *   than may be read whole.
@@ -105,7 +118,7 @@ class TImageDocument extends TComponent
 	 */
 	public function open(string $path): static
 	{
-		return $this->take(static::ImageClass::fromFile($path), $path);
+		return $this->take(static::ImageClass::fromFile($path), static::absolutePath($path, getcwd()));
 	}
 
 	/**
@@ -131,6 +144,21 @@ class TImageDocument extends TComponent
 	public function openString(string $bytes): static
 	{
 		return $this->take(static::ImageClass::fromString($bytes), null);
+	}
+
+	/**
+	 * Names a file by its whole path.  Links are left in it, being what the file is saved
+	 * through.
+	 * @param string $path The path.
+	 * @param false|string $directory The working directory, or false where it cannot be told,
+	 *   and the path is left as it is.
+	 * @param string $separator The directory separator of the system.
+	 * @return string The path from the root.
+	 */
+	protected static function absolutePath(string $path, false|string $directory, string $separator = DIRECTORY_SEPARATOR): string
+	{
+		$whole = $separator === '/' ? '~^(?:/|file://)~i' : '~^(?:[/\\\\]|[a-z]:|file://)~i';
+		return $directory === false || preg_match($whole, $path) === 1 ? $path : rtrim($directory, $separator) . $separator . $path;
 	}
 
 	/**
@@ -178,7 +206,7 @@ class TImageDocument extends TComponent
 		$this->_fileName = null;
 	}
 
-	/** @return ?string The path the image was opened from, or null when it was not. */
+	/** @return ?string The whole path of the file the image was opened from, or null when it was not. */
 	public function getFileName(): ?string
 	{
 		return $this->_fileName;
@@ -205,6 +233,10 @@ class TImageDocument extends TComponent
 	/**
 	 * Sets the title, as {@see TImageDocument the class} describes.
 	 * @param ?string $value The text in UTF-8; null or an empty string removes it.
+	 * @throws TInvalidOperationException When the file's XMP packet does not read
+	 *   ({@see setReplaceUnreadXmp()}).
+	 * @throws \InvalidArgumentException When the text cannot be held.
+	 * @throws \RuntimeException When the file has no room for it.
 	 */
 	public function setTitle(?string $value): void
 	{
@@ -220,6 +252,10 @@ class TImageDocument extends TComponent
 	/**
 	 * Sets the description, as {@see TImageDocument the class} describes.
 	 * @param ?string $value The text in UTF-8; null or an empty string removes it.
+	 * @throws TInvalidOperationException When the file's XMP packet does not read
+	 *   ({@see setReplaceUnreadXmp()}).
+	 * @throws \InvalidArgumentException When the text cannot be held.
+	 * @throws \RuntimeException When the file has no room for it.
 	 */
 	public function setDescription(?string $value): void
 	{
@@ -235,6 +271,10 @@ class TImageDocument extends TComponent
 	/**
 	 * Sets the creator, as {@see TImageDocument the class} describes.
 	 * @param ?string $value The text in UTF-8; null or an empty string removes it.
+	 * @throws TInvalidOperationException When the file's XMP packet does not read
+	 *   ({@see setReplaceUnreadXmp()}).
+	 * @throws \InvalidArgumentException When the text cannot be held.
+	 * @throws \RuntimeException When the file has no room for it.
 	 */
 	public function setCreator(?string $value): void
 	{
@@ -250,6 +290,10 @@ class TImageDocument extends TComponent
 	/**
 	 * Sets the copyright, as {@see TImageDocument the class} describes.
 	 * @param ?string $value The text in UTF-8; null or an empty string removes it.
+	 * @throws TInvalidOperationException When the file's XMP packet does not read
+	 *   ({@see setReplaceUnreadXmp()}).
+	 * @throws \InvalidArgumentException When the text cannot be held.
+	 * @throws \RuntimeException When the file has no room for it.
 	 */
 	public function setCopyright(?string $value): void
 	{
@@ -264,13 +308,41 @@ class TImageDocument extends TComponent
 
 	/**
 	 * Sets the keywords, as {@see TImageDocument the class} describes.
-	 * @param null|string|string[] $value The keywords, or one string of them separated by
+	 * @param null|array|string $value The keywords, or one string of them separated by
 	 *   commas; null or none removes them.
+	 * @throws TInvalidDataTypeException When one of them is no text.
+	 * @throws TInvalidOperationException When the file's XMP packet does not read
+	 *   ({@see setReplaceUnreadXmp()}).
+	 * @throws \InvalidArgumentException When the text cannot be held.
+	 * @throws \RuntimeException When the file has no room for it.
 	 */
 	public function setKeywords(null|array|string $value): void
 	{
-		$words = array_map(static fn (mixed $word): string => trim((string) $word), is_array($value) ? $value : explode(',', (string) $value));
+		$words = [];
+		foreach (is_array($value) ? $value : explode(',', (string) $value) as $word) {
+			if (!is_scalar($word) && !$word instanceof \Stringable) {
+				throw new TInvalidDataTypeException('imagedocument_keyword_invalid', get_debug_type($word));
+			}
+			$words[] = trim((string) $word);
+		}
 		$this->writeText('Keywords', array_values(array_filter($words, static fn (string $word): bool => $word !== '')) ?: null);
+	}
+
+	/** @return bool Whether a text replaces an XMP packet that does not read; false by default. */
+	public function getReplaceUnreadXmp(): bool
+	{
+		return $this->_replaceUnreadXmp;
+	}
+
+	/**
+	 * Sets whether setting a text replaces an XMP packet that does not read, with all it
+	 * holds, rather than being refused.  Removing one then removes the packet.
+	 * {@see ImageFile::hasUnreadXMP()} tells whether the file has such a packet.
+	 * @param mixed $value Whether it does.
+	 */
+	public function setReplaceUnreadXmp($value): void
+	{
+		$this->_replaceUnreadXmp = TPropertyValue::ensureBoolean($value);
 	}
 
 	/** @return int The {@see PrivacyCategory} flags a save removes; none by default. */
@@ -295,15 +367,22 @@ class TImageDocument extends TComponent
 	 * @param int|string $value The flags, or the names of {@see PrivacyCategory}'s constants
 	 *   in any case, separated by commas or `|`; `None` is no category.
 	 * @throws TInvalidDataValueException When a name is not a category's, an empty one
-	 *   included, so that a value left out by mistake does not turn a scrub off.
+	 *   included, so that a value left out by mistake does not turn a scrub off, or a number
+	 *   has a flag that is no category's.
 	 * @return int The flags.
 	 */
 	public static function ensureCategories(int|string $value): int
 	{
-		if (is_int($value) || preg_match('/^-?\d+$/D', $value) === 1) {
-			return (int) $value;
-		}
 		$names = array_change_key_case((new \ReflectionClass(PrivacyCategory::class))->getConstants()) + ['none' => 0];
+		if (is_int($value) || preg_match('/^-?\d+$/D', $value) === 1) {
+			$flags = filter_var($value, FILTER_VALIDATE_INT);
+			// One under zero is all but the flags it leaves out, as `All` is all but none.
+			$known = array_reduce(array_filter($names, static fn (int $flag): bool => $flag > 0), static fn (int $all, int $flag): int => $all | $flag, 0);
+			if ($flags === false || (($flags < 0 ? ~$flags : $flags) & ~$known) !== 0) {
+				throw new TInvalidDataValueException('imagedocument_category_unknown', $value);
+			}
+			return $flags;
+		}
 		$flags = 0;
 		foreach (preg_split('/[,|]/', $value) ?: [] as $name) {
 			$name = trim($name);
@@ -368,11 +447,10 @@ class TImageDocument extends TComponent
 		$this->onBeforeSave(new TEventParameter($target));
 		if ($this->_scrubOnSave !== 0) {
 			$this->scrub($this->_scrubOnSave);
-			// A handler of the scrub has the image in hand after it was cleaned.  What it put
-			// there is removed as well: a second scrub of a clean file finds nothing.
-			if ($this->hasEventHandler('OnScrub')) {
-				$this->getImage()->clearPrivateData($this->_scrubOnSave);
-			}
+			// A handler of the scrub has the image in hand after it was cleaned, as has a
+			// subclass that overrides the event.  What it put there is removed as well: a
+			// second scrub of a clean file finds nothing.
+			$this->getImage()->clearPrivateData($this->_scrubOnSave);
 		}
 		$length = $write($this->getImage());
 		$this->onSave(new TEventParameter($target));
@@ -484,40 +562,59 @@ class TImageDocument extends TComponent
 	}
 
 	/**
-	 * Writes a text to the packet, and to the record set and the Exif block the file has.
+	 * Writes a text to the packet, and to the record set and the Exif block the file has, or
+	 * to none of them.
 	 * @param string $field A key of {@see TextFields}.
 	 * @param null|string|string[] $value The text or the keywords, or null to remove them.
+	 * @throws TInvalidOperationException When the file's packet does not read, and is not to
+	 *   be replaced.
 	 */
 	private function writeText(string $field, null|array|string $value): void
 	{
-		[$property, $dataset, $tag, $windowsTag] = static::TextFields[$field];
 		$image = $this->getImage();
+		if (!$this->_replaceUnreadXmp && $image->hasUnreadXMP()) {
+			throw new TInvalidOperationException('imagedocument_xmp_unread', $field);
+		}
+		// On a copy first: a text one of the places has no room for is then in none of them.
+		self::putText(clone $image, $field, $value);
+		self::putText($image, $field, $value);
+	}
+
+	/**
+	 * Writes a text to each place an image has for it.
+	 * @param ImageFile $image The image.
+	 * @param string $field A key of {@see TextFields}.
+	 * @param null|string|string[] $value The text or the keywords, or null to remove them.
+	 */
+	private static function putText(ImageFile $image, string $field, null|array|string $value): void
+	{
+		[$property, $dataset, $tag, $windowsTag] = static::TextFields[$field];
 		$xmp = $image->getXMP();
 		if ($xmp !== null || $value !== null) {
 			$xmp ??= static::XmpClass::blank();
 			$isList = $field === 'Creator' || $field === 'Keywords';
 			$xmp->{'set' . $property}($isList ? (array) $value : $value);
 		}
-		$iptc = $image->hasIPTC() ? $image->getIPTC() : null;
-		if ($iptc !== null && $value === null) {
-			unset($iptc[$dataset]);
-		} elseif ($iptc !== null) {
-			$iptc[$dataset] = $value;
-		}
-		$exif = $image->hasEXIF() ? $image->getEXIF() : null;
-		if ($exif !== null && $tag !== null) {
-			$exif->setValueByName($tag, $value);
-		}
-		if ($exif !== null && $windowsTag !== null && $exif->getValueByName($windowsTag) !== null) {
-			$exif->setValueByName($windowsTag, is_array($value) ? implode(';', $value) : $value);
-		}
-		if ($xmp !== null) {
+		if ($xmp !== null || $image->hasUnreadXMP()) {
 			$image->setXMP($xmp);
 		}
+		$iptc = $image->hasIPTC() ? $image->getIPTC() : null;
 		if ($iptc !== null) {
+			if ($value === null) {
+				unset($iptc[$dataset]);
+			} else {
+				$iptc[$dataset] = $value;
+			}
 			$image->setIPTC($iptc);
 		}
+		$exif = $image->hasEXIF() ? $image->getEXIF() : null;
 		if ($exif !== null) {
+			if ($tag !== null) {
+				$exif->setValueByName($tag, $value);
+			}
+			if ($windowsTag !== null && $exif->getValueByName($windowsTag) !== null) {
+				$exif->setValueByName($windowsTag, is_array($value) ? implode(';', $value) : $value);
+			}
 			$image->setEXIF($exif);
 		}
 	}

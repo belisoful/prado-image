@@ -49,6 +49,9 @@ $image = JPEGImage::fromFile($path);
   completed and none was set, `ServiceIdentifier` (1:30) is `php-image`, where 0.2 wrote `PRADO` and
   the framework's version. Set it to keep the old one.
 - HEIF, AVIF, MP4 and QuickTime files now state a width and height, where 0.2 answered null.
+- **A full scrub refuses a damaged HEIF or AVIF** whose item location table does not say where the
+  metadata lies, with a `\RuntimeException`, where 0.2 left the metadata in the file and said
+  nothing. `getUnreadData()` names it.
 - A subclass that names its own class in a constant, such as `ExifClass`, does so as before. One
   that overrides protected methods has more to change: `parseStream()` takes `mixed`, `sourceEnd()`
   takes a `BinaryReader`, and the stream helpers and their constants (`ReadSize`, `WriteSize`,

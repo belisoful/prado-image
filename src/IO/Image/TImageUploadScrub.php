@@ -33,13 +33,19 @@ use Prado\Web\UI\WebControls\TFileUploadItem;
  * ```
  *
  * Attach it no later than the page's `OnInit`.  The files are then clean ahead of the page's
- * `OnPreLoad` handlers, its `OnLoad`, validation and `OnFileUpload`.  Attached later, or to a
- * control made later, it cleans them ahead of `OnFileUpload` and no sooner.
+ * `OnPreLoad` handlers, its `OnLoad`, validation and `OnFileUpload`.  Attached to a control
+ * that has its files already, it cleans them at once: set its properties and attach the
+ * handlers of `OnImageScrub` to it first.
  *
  * **It fails closed.**  A picture that does not read, states no width or height, or cannot be
  * cleaned or written back is rejected, and so is a file that is no picture, unless
  * {@see setKeepOtherFiles() KeepOtherFiles} says otherwise.  A rejected file has the error
  * `UPLOAD_ERR_EXTENSION` and no local name: `HasFile` is false and `saveAs()` saves nothing.
+ *
+ * A {@see \Prado\Web\UI\ActiveControls\TActiveFileUpload} takes its files in one request and
+ * raises `OnFileUpload` in the next, and `OnImageScrub` is raised in both.  The first says what
+ * was removed.  The second finds the clean file and says that nothing was, and says nothing of
+ * a file that was rejected.
  *
  * The control goes on stating the size the client sent, since PRADO has no way to change it.
  * The size of the clean file is that of its local file.
@@ -100,6 +106,7 @@ class TImageUploadScrub extends TBehavior
 		}
 		parent::attach($owner);
 		$this->listenToPage();
+		$this->scrubUploads();   // the files there are already, which nothing may clean later
 	}
 
 	/**
@@ -169,7 +176,10 @@ class TImageUploadScrub extends TBehavior
 
 	/**
 	 * Sets whether a file in no format php-image reads, a PDF say, is kept as it is rather
-	 * than rejected.  A picture that fails is rejected either way.
+	 * than rejected.  A picture that fails is rejected either way.  Kept too are the pictures
+	 * and movies php-image does not know, with whatever private data they hold: a Photoshop
+	 * document, a camera's raw file in a form of its own, a BigTIFF, or an old QuickTime movie
+	 * with no `ftyp` box.  {@see TImageScrubParameter::getIsKept()} tells the page of each.
 	 * @param mixed $value Whether it is.
 	 */
 	public function setKeepOtherFiles($value): void
@@ -178,7 +188,8 @@ class TImageUploadScrub extends TBehavior
 	}
 
 	/**
-	 * Goes through the files of the control, each once.
+	 * Goes through the files of the control, each once, and then says what was done: a
+	 * handler that is told of one file finds every other clean as well.
 	 */
 	public function scrubUploads(): void
 	{
@@ -187,21 +198,22 @@ class TImageUploadScrub extends TBehavior
 			return;
 		}
 		$this->_done ??= new \WeakMap();
+		$params = [];
 		foreach ($owner->getFiles() as $file) {
 			// One given another local file since is another file.
 			if ($file->getErrorCode() === UPLOAD_ERR_OK && ($this->_done[$file] ?? null) !== $file->getLocalName()) {
-				$param = $this->scrubFile($file);
+				$params[] = $this->scrubFile($file);
 				$this->_done[$file] = $file->getLocalName();
-				if ($param !== null) {
-					$this->onImageScrub($param);
-				}
 			}
+		}
+		foreach ($params as $param) {
+			$this->onImageScrub($param);
 		}
 	}
 
 	/**
 	 * Raises `OnImageScrub`, which the control has through this behavior, for each file that
-	 * was scrubbed or rejected.
+	 * was scrubbed, rejected or kept as it is.
 	 * @param TImageScrubParameter $param Holds the file, what was removed and left, and why
 	 *   it was rejected.
 	 */
@@ -213,14 +225,14 @@ class TImageUploadScrub extends TBehavior
 	/**
 	 * Scrubs one file where it lies, or rejects it.
 	 * @param TFileUploadItem $file The file.
-	 * @return ?TImageScrubParameter What was done, or null for a file kept as it is.
+	 * @return TImageScrubParameter What was done.
 	 */
-	protected function scrubFile(TFileUploadItem $file): ?TImageScrubParameter
+	protected function scrubFile(TFileUploadItem $file): TImageScrubParameter
 	{
 		$path = $file->getLocalName();
 		try {
 			if ($this->_keepOtherFiles && !static::isImage((string) file_get_contents($path, false, null, 0, static::HeadLength))) {
-				return null;
+				return new (static::ScrubParameterClass)($this->_categories, 0, [], $file, null, true);
 			}
 			$image = static::ImageClass::fromFile($path);
 			if (!$image->getWidth() || !$image->getHeight()) {
@@ -235,8 +247,24 @@ class TImageUploadScrub extends TBehavior
 			$file->setErrorCode(UPLOAD_ERR_EXTENSION);
 			$file->setLocalName('');
 			Prado::warning('An uploaded file was rejected: ' . $e->getMessage(), static::class);
-			return new (static::ScrubParameterClass)($this->_categories, 0, [], $file, $e);
+			return new (static::ScrubParameterClass)($this->_categories, 0, [], $file, self::withoutArguments($e));
 		}
+	}
+
+	/**
+	 * Takes what the calls were given out of the trace of an exception, and of those before
+	 * it.  The bytes of the rejected file are among it, so every exception kept until the
+	 * page is told would hold a file, and one that is logged could print it.
+	 * @param \Throwable $error The exception.
+	 * @return \Throwable The same exception.
+	 */
+	private static function withoutArguments(\Throwable $error): \Throwable
+	{
+		for ($each = $error; $each !== null; $each = $each->getPrevious()) {
+			$trace = new \ReflectionProperty($each instanceof \Error ? \Error::class : \Exception::class, 'trace');
+			$trace->setValue($each, array_map(static fn (array $call): array => array_diff_key($call, ['args' => true]), $each->getTrace()));
+		}
+		return $error;
 	}
 
 	/**

@@ -7,6 +7,7 @@ use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\PrivacyCategory;
 use PHPUnit\Framework\TestCase;
 use Prado\Exceptions\TInvalidDataTypeException;
+use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Image\TImageContentValidator;
 use Prado\IO\Image\TImageScrubParameter;
 use Prado\IO\Image\TImageUploadScrub;
@@ -92,6 +93,38 @@ class TImageUploadTest extends TestCase
 		self::assertSame([$upload, $file, 1, [], false], [$sender, $param->getFile(), $param->getCount(), $param->getUnread(), $param->getIsRejected()]);
 	}
 
+	public function testEveryFileIsCleanBeforeThePageIsToldOfOne(): void
+	{
+		$upload = new TFileUpload();
+		$upload->attachBehavior('scrub', new TImageUploadScrub());
+		$seen = [];
+		$upload->attachEventHandler('OnImageScrub', function ($sender) use (&$seen) {
+			foreach ($sender->getFiles() as $file) {
+				$seen[] = str_contains((string) file_get_contents($file->getLocalName()), 'SECRET');
+			}
+		});
+		$this->post($upload, self::jpeg(), self::jpeg());
+		$upload->onFileUpload(null);
+		self::assertSame([false, false, false, false], $seen);
+	}
+
+	public function testAControlThatHasItsFilesAlreadyIsCleanedAtOnce(): void
+	{
+		// An active upload hands its files to the next request ahead of any event a page
+		// that attached the behavior late could still clean them in.
+		$upload = new TFileUpload();
+		$files = $this->post($upload, self::jpeg(), '%PDF-1.4');
+		$scrub = new TImageUploadScrub();
+		$scrub->setKeepOtherFiles(true);
+		$told = [];
+		$scrub->attachEventHandler('OnImageScrub', function ($sender, $param) use (&$told) {
+			$told[] = [$sender::class, $param->getCount(), $param->getIsKept()];
+		});
+		$upload->attachBehavior('scrub', $scrub);
+		self::assertStringNotContainsString('SECRET', (string) file_get_contents($files[0]->getLocalName()));
+		self::assertSame([[TFileUpload::class, 1, false], [TFileUpload::class, 0, true]], $told);
+	}
+
 	public function testThePageIsFoundWhenTheControlIsInitialized(): void
 	{
 		$upload = new TFileUpload();
@@ -150,9 +183,10 @@ class TImageUploadTest extends TestCase
 			$upload = new TFileUpload();
 			$upload->attachBehavior('scrub', $scrub = new TImageUploadScrub());
 			$scrub->setKeepOtherFiles($keep ? 'true' : 'false');
-			$reasons = [];
-			$upload->attachEventHandler('OnImageScrub', function ($sender, $param) use (&$reasons) {
+			$reasons = $kept = [];
+			$upload->attachEventHandler('OnImageScrub', function ($sender, $param) use (&$reasons, &$kept) {
 				$reasons[] = $param->getError()?->getMessage();
+				$kept[] = $param->getIsKept();
 			});
 			$files = $this->post($upload, "\xFF\xD8 is no picture", $damaged, '%PDF-1.4 SECRET', '');
 			$upload->onFileUpload(null);
@@ -165,8 +199,38 @@ class TImageUploadTest extends TestCase
 			} else {
 				self::assertSame([$rejected, $rejected], array_slice($found, 2));
 			}
-			self::assertCount($keep ? 2 : 4, $reasons);
+			self::assertSame([false, false, $keep, $keep], $kept, 'the page is told of a file that is kept as well');
+			self::assertSame([$keep, $keep], [$reasons[2] === null, $reasons[3] === null]);
 			self::assertSame('The picture states no width or height.', $reasons[0]);
+		}
+	}
+
+	public function testTheReasonOfARejectionHoldsNothingOfTheFile(): void
+	{
+		// Each trace held the arguments of the calls, the bytes of the file among them: a few
+		// large files that do not read, and the request ran out of memory.
+		$arguments = ini_set('zend.exception_ignore_args', '0');
+		$upload = new TFileUpload();
+		$errors = [];
+		$upload->attachBehavior('scrub', new class () extends TImageUploadScrub {
+			public const ImageClass = TImageUploadTestImage::class;
+		});
+		$upload->attachEventHandler('OnImageScrub', function ($sender, $param) use (&$errors) {
+			$errors[] = $param->getError();
+		});
+		try {
+			$this->post($upload, 'GIF89a SECRET', 'an Error SECRET');
+			$upload->onFileUpload(null);
+		} finally {
+			ini_set('zend.exception_ignore_args', (string) $arguments);
+		}
+		self::assertSame([\DomainException::class, \TypeError::class], array_map(get_class(...), $errors));
+		foreach ($errors as $error) {
+			for ($calls = 0; $error !== null; $error = $error->getPrevious()) {
+				self::assertSame([], array_filter($error->getTrace(), static fn (array $call): bool => isset($call['args'])));
+				$calls += count($error->getTrace());
+			}
+			self::assertGreaterThan(0, $calls);
 		}
 	}
 
@@ -262,5 +326,71 @@ class TImageUploadTest extends TestCase
 		self::assertTrue($this->validates($validator, self::jpeg()));
 		$validator->RefusedData = 'Location, Author';
 		self::assertFalse($this->validates($validator, self::jpeg()));
+	}
+
+	public function testTheValidatorRefusesWhatItCannotTellTheDataOf(): void
+	{
+		// A position in the movie after the picture, or in a packet that does not parse, was
+		// accepted by a validator told to refuse one.
+		$unparsed = JPEGImage::fromString(self::jpeg());
+		$unparsed->setXmpText('<x:xmpmeta>&nbsp; exif:GPSLatitude');
+		$files = [self::jpeg(), self::jpeg() . 'after the picture', $unparsed->toBinary()];
+		$validator = new TImageContentValidator();
+		$check = fn (): array => array_map(fn (string $bytes): bool => $this->validates($validator, $bytes), $files);
+		self::assertSame(PrivacyCategory::Unread, $validator->getRefusedUnread());
+		self::assertSame([true, true, true], $check(), 'nothing is refused unless asked');
+		$validator->RefusedData = 'Location';
+		$seen = [];
+		foreach ([null, 'None', 'TrailingData', 'UnreadCarrier, UnknownBlock', 'All'] as $kinds) {
+			if ($kinds !== null) {
+				$validator->RefusedUnread = $kinds;
+			}
+			$seen[] = [$validator->getRefusedUnread() & PrivacyCategory::Unread, ...$check()];
+		}
+		self::assertSame([
+			[PrivacyCategory::Unread, true, false, false],
+			[0, true, true, true],
+			[PrivacyCategory::TrailingData, true, false, true],
+			[PrivacyCategory::UnreadCarrier | PrivacyCategory::UnknownBlock, true, true, false],
+			[PrivacyCategory::Unread, true, false, false],
+		], $seen);
+		try {
+			$validator->setRefusedUnread('Location');
+			self::fail('It was taken, and would refuse nothing.');
+		} catch (TInvalidDataValueException $e) {
+			self::assertStringContainsString("does not take 'Location'", $e->getMessage());
+		}
+	}
+
+	public function testAnErrorOfTheReadingIsAFileThatIsNotValid(): void
+	{
+		$validator = new class () extends TImageContentValidator {
+			protected function getImageSize($file)
+			{
+				throw new \TypeError('of a kind nobody expects');
+			}
+		};
+		self::assertFalse($this->validates($validator, self::jpeg()));
+	}
+}
+
+/** An image that refuses its file with the bytes in hand. */
+abstract class TImageUploadTestImage extends ImageFile
+{
+	public static function fromFile(string $path): self
+	{
+		return self::refuse((string) file_get_contents($path));
+	}
+
+	private static function refuse(string $bytes): self
+	{
+		if (str_starts_with($bytes, 'an Error')) {
+			throw new \TypeError('of a kind nobody expects');
+		}
+		try {
+			throw new \UnexpectedValueException('inner');
+		} catch (\Exception $e) {
+			throw new \DomainException('outer', 0, $e);
+		}
 	}
 }

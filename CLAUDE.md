@@ -16,7 +16,7 @@ stream filters.
 
 ## Version
 
-- **Current version: v0.2.1**; what is on this branch becomes v0.3.0. Still 0.x on purpose: the API
+- **Current version: v0.3.0**, the first over php-image. Still 0.x on purpose: the API
   is not frozen, and backward compatibility is not a constraint.
 - Source docblocks carry **no `@since` tags**.
 
@@ -35,26 +35,34 @@ stream filters.
   source through a decorator, which destroys the picture. A new decorator class in the framework
   that is no `TStreamDecorator` is added there and to `TImageStreamDecoratorsTest`.
 - `TImageModule` keeps the limits of each application in a `\WeakMap` and answers
-  `ImageFile::setLimitsResolver()`; it never sets php-image's process-wide defaults. `Reserve`
+  `ImageFile::setLimitsResolver()`, after a resolver the host has set; it never sets php-image's
+  process-wide defaults. `Reserve`
   (19 MiB) is what PHP, the framework and php-image hold before a file is read. It is measured in
   the request of a page, with every class of php-image loaded, and measured again before a release:
   measured without an application, as it was at 15, it left out what a page holds.
 - **`TImageUploadScrub` fails closed.** Whatever is not known to be clean is rejected: a picture
   that does not read, states no size, or throws anywhere on the way. `KeepOtherFiles` keeps only
-  what is no picture at all. It cleans at the page's `OnPreLoad`, ahead of every other handler, and
-  whatever was not cleaned there in `dyPreRaiseEvent()`, ahead of `OnFileUpload`; `TActiveFileUpload` saves its
+  what is no picture at all, and says so (`getIsKept()`). Every file is clean before the first
+  `OnImageScrub` is raised. It cleans at the page's `OnPreLoad`, ahead of every other handler, and
+  whatever was not cleaned there in `dyPreRaiseEvent()`, ahead of `OnFileUpload`, and what a control
+  holds already when it is attached at once; `TActiveFileUpload` saves its
   files without raising that event first, so the page hook is the one that covers it. PHP still
   takes the scrubbed file for an upload; only a web server can show that, which is
   `TImageUploadServerTest`.
 - `TImageContentValidator` uses the client class of `TFileValidator`: PRADO's own for pictures
   refuses every format the browser cannot show, HEIC among them.
-- `TImageDocument` scrubs after the `OnBeforeSave` handlers, and once more where `OnScrub` has a
-  handler, so that nothing a handler puts back is saved. An unknown or empty category name throws,
+- With `RefusedData`, the validator refuses what php-image did not read as well (`RefusedUnread`,
+  all of it by default), and answers an `\Error` of any kind with a refusal.
+- `TImageDocument` scrubs after the `OnBeforeSave` handlers, and always once more after `OnScrub`,
+  so that nothing a handler or a subclass puts back is saved. A text is written to a copy of the
+  image first, so one that is refused is in no place, and none replaces an XMP packet that does not
+  read unless `ReplaceUnreadXmp` is set. An unknown or empty category name throws,
   so that a typing error does not turn a scrub off. Windows' Exif fields (`XP*`) are UTF-16 and are
   read with `getTextByName()`.
 - The filters refuse from the framework's `create()`, never from `onCreate()`: PHP attaches a filter
   whose `onCreate()` throws. What a codec of php-image refuses comes out as `TIOException`
-  (`TCodecErrorTrait`). A decode filter with no `maxLength` stops at the inflation ceiling.
+  (`TCodecErrorTrait`), once: PHP calls a filter again as the stream closes. An unknown parameter is
+  refused. A decode filter with no `maxLength` stops at the inflation ceiling.
 - `TImageStreams` holds a stream to every byte it is given: the framework's temporary stream takes a
   part where the directory is full.
 - Every class the extension creates is named by a class constant and resolved with `static::`, so a

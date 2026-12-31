@@ -146,6 +146,46 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testAFilterThatRefusedItsDataSaysSoOnce()
+	{
+		// PHP asks a filter for its end when the stream is let go, wherever that is: the
+		// refusal the caller had caught was thrown again there, outside of any catch.
+		THorizontalPredictorFilter::registerOnce();
+		$raw = str_repeat("\0", 600000);
+		$data = [
+			TLZWFilter::DecodeName => [LZWCompressor::compress($raw), 'corrupt' => "\x80\x3F\xFF\xFF\xFF"],
+			TPackBitsFilter::DecodeName => [PackBitsCompressor::compress($raw)],
+		];
+		PNGImage::setMaxInflatedSize(100000);
+		try {
+			foreach ($data as $name => $inputs) {
+				foreach ($inputs as $kind => $bytes) {
+					foreach ([STREAM_FILTER_WRITE, STREAM_FILTER_READ] as $mode) {
+						$handle = fopen('php://memory', 'w+b');
+						if ($mode === STREAM_FILTER_READ) {
+							fwrite($handle, $bytes);
+							rewind($handle);
+						}
+						stream_filter_append($handle, $name, $mode);
+						$thrown = [];
+						foreach (['first', 'again'] as $time) {
+							try {
+								$mode === STREAM_FILTER_READ ? stream_get_contents($handle) : fwrite($handle, $bytes);
+							} catch (TIOException $e) {
+								$thrown[] = $time;
+							}
+						}
+						fclose($handle);
+						self::assertSame('first', $thrown[0] ?? null, "$name, $kind, mode $mode");
+						self::assertTrue($mode === STREAM_FILTER_READ || $thrown === ['first', 'again'], "$name, $kind: data written after a refusal is refused");
+					}
+				}
+			}
+		} finally {
+			PNGImage::setMaxInflatedSize(null);
+		}
+	}
+
 	public function testAStreamIsItsOwnBytesAfterAFilterIsRefused()
 	{
 		// A filter that refuses its parameters throws from create(): the framework holds
@@ -193,6 +233,10 @@ class TCompressionFilterTest extends PHPUnit\Framework\TestCase
 				[TPackBitsFilter::DecodeName, 4096],
 				[TPackBitsFilter::DecodeName, ['maxLength' => -1]],
 				[TPackBitsFilter::DecodeName, ['maxLength' => [4096]]],
+				// One it does not know is a ceiling misspelt.
+				[TLZWFilter::DecodeName, ['maxlength' => 4096]],
+				[TPackBitsFilter::DecodeName, ['maxLength' => 4096, 'length' => 1]],
+				[TPackBitsFilter::EncodeName, [4096]],
 				// Nothing is bounded in what is compressed: a ceiling there would be believed in.
 				[TLZWFilter::EncodeName, ['maxLength' => 4096]],
 				[TPackBitsFilter::EncodeName, ['maxLength' => 4096]],

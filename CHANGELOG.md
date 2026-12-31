@@ -8,7 +8,7 @@ From 0.3 the image formats are those of [php-image](https://github.com/belisoful
 what changes in them is in [its changelog](https://github.com/belisoful/php-image/blob/main/CHANGELOG.md).
 Up to 0.2 this extension held a copy of that library, whose changes are listed here.
 
-## [Unreleased]
+## [0.3.0] — 2026-12-30
 
 ### Changed
 
@@ -17,6 +17,8 @@ Up to 0.2 this extension held a copy of that library, whose changes are listed h
   are used under their own names. [UPGRADE.md](UPGRADE.md) lists each old name with its new one,
   and what else an application has to change.
 - What php-image refuses inside a stream filter comes out as a `TIOException`.
+- A stream filter refuses a parameter it does not know, such as `maxlength` for `maxLength`, which
+  left the decode without the ceiling the caller meant.
 - **The memory left for PHP and the framework is 19 MiB** where `TImageModule` is loaded, from 15
   (`TImageModule::Reserve`). It is now measured in the request of a page, which holds some 6 MiB
   more than PHP and the library alone; with 15, a file as long as the limits allow could be a
@@ -35,6 +37,17 @@ Up to 0.2 this extension held a copy of that library, whose changes are listed h
 - **`TImageDocument`**, an image as a component, with events around opening, scrubbing and saving.
 - `TImageStreams`, the streams that protect an Exif block's or a TIFF's maker notes.
 - HEIF, AVIF, MP4 and QuickTime files state their width and height.
+
+### Fixed
+
+- A decode filter that refused its data threw a second time when the stream was closed or let go,
+  after the caller had caught the first.
+- **A damaged HEIF or AVIF was scrubbed of nothing, and nothing said so.** Where the item location
+  table did not place the Exif block and the XMP packet, both stayed in the file and the scrub
+  answered as if all was well. php-image 0.3.0 reports them and refuses the scrub, so
+  `TImageUploadScrub` rejects such an upload.
+  [GHSA-hhgr-xpgv-qh2q](https://github.com/belisoful/php-image/security/advisories/GHSA-hhgr-xpgv-qh2q),
+  low severity, v0.2.0 and v0.2.1; CVE pending.
 
 ## [0.2.1] — 2026-12-29
 

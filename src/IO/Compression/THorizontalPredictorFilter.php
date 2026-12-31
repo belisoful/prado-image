@@ -88,13 +88,14 @@ class THorizontalPredictorFilter extends TStreamCodecFilter
 	 * from here, held by the framework and rethrown by the attach, and the filter is not
 	 * attached: answered with false alone, PHP reports it with a warning of its own.
 	 * @throws TInvalidDataValueException When the parameters are not an array with a
-	 *   whole-number `columns` and, if it has one, a whole-number `samples`.
+	 *   whole-number `columns` and, if it has one, a whole-number `samples`, or hold more.
 	 * @throws TIOException When the columns or the samples are not positive, or a row of
 	 *   them is longer than a length can be.
 	 * @return bool Always true.
 	 */
 	protected function create(): bool
 	{
+		$this->assertParameters('columns', 'samples');
 		$params = $this->params;
 		$columns = is_array($params) ? ($params['columns'] ?? null) : null;
 		$samples = is_array($params) ? ($params['samples'] ?? 1) : null;

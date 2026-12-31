@@ -69,14 +69,23 @@ public function onInit($param)
 ```
 
 Every picture is then cleaned before the page's `OnPreLoad` handlers, validation and
-`OnFileUpload`. All private data goes unless `Categories` names less, such as
+`OnFileUpload`. Attached to a control that has its files already, the behavior cleans them at once,
+so set its properties before attaching it. All private data goes unless `Categories` names less, such as
 `'Location, SerialNumber'` (the names of php-image's `PrivacyCategory`).
 
 **It fails closed.** A picture that cannot be read, cleaned or written back is rejected, and so is
-one that states no width or height, and a file that is no picture. `KeepOtherFiles` keeps the last
-kind, a PDF say. A rejected file has no local name, `HasFile` is false and `saveAs()` saves
-nothing. The event `OnImageScrub` says for each file what was removed, what was left unread and
-why one was rejected.
+one that states no width or height, and a file that is no picture. A rejected file has no local
+name, `HasFile` is false and `saveAs()` saves nothing.
+
+`KeepOtherFiles` keeps a file that is in none of php-image's formats, a PDF say, **as it is**. That
+includes pictures and movies php-image does not know, with any position in them: a Photoshop
+document, a BigTIFF, some cameras' raw files, an old QuickTime movie with no `ftyp` box. Check the
+type of the files you keep.
+
+The event `OnImageScrub` says for each file what was removed, what was left unread, why one was
+rejected (`getError()`) and whether one was kept unread (`getIsKept()`). It is raised once every
+file is clean. With a `TActiveFileUpload` it is raised in the upload and again in the callback after it, where the
+files are clean already and the count is 0; a rejected file is named only the first time.
 
 To ask the user for another file instead, use the validator:
 
@@ -84,6 +93,11 @@ To ask the user for another file instead, use the validator:
 <com:TImageContentValidator ControlToValidate="Upload" MaxImageWidth="8000"
 	RefusedData="Location" ErrorMessage="Please remove the position from the photo." />
 ```
+
+With `RefusedData` set, a picture is also refused for what php-image does not read, since the
+position may be there: in the movie a phone keeps after the picture, or in a damaged packet. Many
+ordinary photos hold some such data. `RefusedUnread` names the kinds that count (`TrailingData`,
+`UnreadCarrier`, `UnknownBlock`), or `None`.
 
 The width and height are those of the picture as stored, before a rotation the file asks for.
 
@@ -102,7 +116,9 @@ $document->save('photo-web.jpg');
 
 `Title`, `Description`, `Creator`, `Copyright` and `Keywords` are read from the XMP packet, else
 the IPTC record set, else the Exif block. One that is set is written to the XMP packet, and to the
-others where the file has them. The events are `OnOpen`, `OnBeforeScrub`, `OnScrub`,
+others where the file has them, or to none where one of them refuses it. A file whose XMP packet
+does not read refuses every text, since a new packet would lose what the old one holds; set
+`ReplaceUnreadXmp` to replace it. The events are `OnOpen`, `OnBeforeScrub`, `OnScrub`,
 `OnBeforeSave` and `OnSave`. What `ScrubOnSave` names is removed after the handlers have run, so
 none can put it back.
 
@@ -111,7 +127,8 @@ none can put it back.
 ## Streams
 
 php-image reads and writes PRADO's streams as it does any PSR-7 stream. The extension tells it what
-PRADO's decorators wrap, so that a picture read lazily is not written over its own source.
+PRADO's decorators wrap, so that a picture read lazily is not written over its own source. A
+`TFnStream` hides what it wraps, and is not recognized: do not save a picture to one over its source.
 
 `TImageStreams::toReservedSpaceStream()` gives a stream over the bytes of an `EXIF` or `TIFFImage`
 that keeps the maker notes from being written over, and `toFreeSpaceStream()` one of all but them.
@@ -129,7 +146,7 @@ $raw = $stream->getContents();
 ```
 
 A decode filter with no `maxLength` stops with a `TIOException` at the inflation ceiling. A filter
-that cannot use its data or parameters throws PRADO's exceptions. The rest of php-image throws its
+that cannot use its data, or is given a parameter it does not know, throws PRADO's exceptions. The rest of php-image throws its
 own: `\UnexpectedValueException` for a file it does not read, `\RuntimeException` for one that
 cannot be read or written.
 

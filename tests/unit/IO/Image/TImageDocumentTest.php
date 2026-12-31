@@ -6,6 +6,7 @@ use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
 use Belisoful\Image\PrivacyCategory;
 use PHPUnit\Framework\TestCase;
+use Prado\Exceptions\TInvalidDataTypeException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\Exceptions\TInvalidOperationException;
 use Prado\IO\Image\TImageDocument;
@@ -155,7 +156,8 @@ class TImageDocumentTest extends TestCase
 		self::assertSame(PrivacyCategory::Location | PrivacyCategory::SerialNumber, TImageDocument::ensureCategories('location, SerialNumber'));
 		self::assertSame(PrivacyCategory::Location | PrivacyCategory::Author, TImageDocument::ensureCategories('Location|Author'));
 		self::assertSame([0, -1, 5, 6], array_map(TImageDocument::ensureCategories(...), ['None', '-1', '5', 6]));
-		foreach (['', 'Place', 'Location,'] as $value) {
+		self::assertSame([~PrivacyCategory::Location, PHP_INT_MIN >> 49], array_map(TImageDocument::ensureCategories(...), [(string) ~PrivacyCategory::Location, PHP_INT_MIN >> 49]));
+		foreach (['', 'Place', 'Location,', 1 << 14, (string) (1 << 30), -(1 << 30), '99999999999999999999'] as $value) {
 			try {
 				TImageDocument::ensureCategories($value);
 				self::fail("'$value' was taken.");
@@ -202,6 +204,122 @@ class TImageDocumentTest extends TestCase
 		self::assertSame($stream, $target);
 		$stream->rewind();
 		self::assertStringNotContainsString('SECRET', $stream->getContents());
+	}
+
+	public function testNoListenerOfTheScrubPutsAnythingIntoTheFile(): void
+	{
+		// The image was scrubbed again only where a handler was still attached once the event
+		// was over: one that had detached itself, and a subclass, were passed over.
+		$once = new TImageDocument();
+		$handler = static function (TImageDocument $sender) use (&$handler): void {
+			$sender->detachEventHandler('OnScrub', $handler);
+			$sender->setCreator('SECRET');
+		};
+		$once->attachEventHandler('OnScrub', $handler);
+		$subclass = new class () extends TImageDocument {
+			public function onScrub(\Prado\IO\Image\TImageScrubParameter $param): void
+			{
+				$this->setCreator('SECRET');
+			}
+		};
+		foreach ([$once, $subclass] as $document) {
+			$path = $this->path(self::jpeg('Name'));
+			$document->open($path)->setScrubOnSave('Author');
+			$document->save();
+			self::assertStringNotContainsString('SECRET', (string) file_get_contents($path));
+		}
+	}
+
+	public function testATextThatIsRefusedIsInNoPlace(): void
+	{
+		$document = (new TImageDocument())->openString(self::jpeg('Name'));
+		$document->setDescription('Before');
+		$iptc = new IPTC();
+		$iptc[IPTCTags::CaptionAbstract] = 'Before';
+		$document->getImage()->setIPTC($iptc);
+		$before = $document->getImage()->toBinary();
+		$tooLong = str_repeat('x', 70000);       // for the one segment an Exif block has
+		foreach ([$tooLong => \RuntimeException::class, "\xFF" => \InvalidArgumentException::class] as $text => $class) {
+			$thrown = null;
+			try {
+				$document->setDescription($text);
+			} catch (\Exception $e) {
+				$thrown = $e;
+			}
+			self::assertInstanceOf($class, $thrown);
+			self::assertSame('Before', $document->getDescription());
+			self::assertTrue($document->getImage()->toBinary() === $before);
+		}
+	}
+
+	public function testAPacketThatDoesNotReadIsNotReplacedUnlessAsked(): void
+	{
+		$packet = '<?xml version="1.0" encoding="ISO-8859-15"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:source="KEEP"/></rdf:RDF></x:xmpmeta>';
+		$document = (new TImageDocument())->openString(self::jpeg('Name'));
+		$document->getImage()->setXmpText($packet);
+		$before = $document->getImage()->toBinary();
+		self::assertFalse($document->getReplaceUnreadXmp());
+		foreach (['Title' => 'New', 'Creator' => null, 'Keywords' => 'a, b'] as $name => $value) {
+			try {
+				$document->$name = $value;
+				self::fail("$name was set.");
+			} catch (TInvalidOperationException $e) {
+				self::assertStringStartsWith("$name cannot be set: the file holds an XMP packet", $e->getMessage());
+			}
+			self::assertTrue($document->getImage()->toBinary() === $before);
+		}
+		$document->ReplaceUnreadXmp = 'true';
+		$copy = clone $document;
+		$document->setTitle('New');
+		self::assertSame(['New', false], [$document->getTitle(), str_contains($document->getImage()->toBinary(), 'KEEP')]);
+		$copy->setTitle(null);
+		self::assertNull($copy->getImage()->getXmpText(), 'nothing is left of the packet, and none is made');
+	}
+
+	public function testAKeywordThatIsNoTextIsRefused(): void
+	{
+		$document = (new TImageDocument())->openString(self::jpeg());
+		$document->setKeywords([2026, new class () {
+			public function __toString(): string
+			{
+				return 'sea';
+			}
+		}]);
+		self::assertSame(['2026', 'sea'], $document->getKeywords());
+		foreach ([['a', ['b']], [new stdClass()], [null]] as $words) {
+			try {
+				$document->setKeywords($words);
+				self::fail('They were taken.');
+			} catch (TInvalidDataTypeException $e) {
+				self::assertStringStartsWith('A keyword is a text', $e->getMessage());
+			}
+		}
+		self::assertSame(['2026', 'sea'], $document->getKeywords());
+	}
+
+	public function testAFileIsSavedWhereItWasOpenedWhateverTheWorkingDirectoryIsSince(): void
+	{
+		$path = $this->path(self::jpeg('Name'));
+		$directory = (string) getcwd();
+		try {
+			chdir(dirname($path));
+			$document = (new TImageDocument())->open(basename($path));
+			chdir('/');
+			$document->setScrubOnSave('Author');
+			$document->save();
+		} finally {
+			chdir($directory);
+		}
+		self::assertSame(realpath($path), realpath((string) $document->getFileName()));
+		self::assertStringNotContainsString('Name', (string) file_get_contents($path));
+
+		$whole = (new ReflectionMethod(TImageDocument::class, 'absolutePath'))->invoke(...);
+		$paths = [['a.jpg', '/', '/'], ['a.jpg', '/dir', '/'], ['/a.jpg', '/dir', '/'], ['FILE:///a.jpg', '/dir', '/'], ['c:/a.jpg', '/dir', '/'], ['a.jpg', false, '/'],
+			['a.jpg', 'C:\\dir', '\\'], ['c:\\a.jpg', 'C:\\dir', '\\'], ['\\\\host\\a.jpg', 'C:\\dir', '\\']];
+		self::assertSame(
+			['/a.jpg', '/dir/a.jpg', '/a.jpg', 'FILE:///a.jpg', '/dir/c:/a.jpg', 'a.jpg', 'C:\\dir\\a.jpg', 'c:\\a.jpg', '\\\\host\\a.jpg'],
+			array_map(static fn (array $given): string => $whole(null, ...$given), $paths),
+		);
 	}
 
 	public function testAHandlerThatThrowsStopsTheSave(): void

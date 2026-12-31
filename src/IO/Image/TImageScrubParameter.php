@@ -39,6 +39,9 @@ class TImageScrubParameter extends TEventParameter
 	/** @var ?\Throwable Why the uploaded file was rejected. */
 	private ?\Throwable $_error;
 
+	/** @var bool Whether the uploaded file was kept as it is. */
+	private bool $_isKept;
+
 	/**
 	 * Constructor.
 	 * @param int $categories The {@see \Belisoful\Image\PrivacyCategory} flags asked for.
@@ -46,14 +49,16 @@ class TImageScrubParameter extends TEventParameter
 	 * @param array<string, string> $unread What the file still holds that was not read.
 	 * @param ?TFileUploadItem $file The uploaded file, for an upload.
 	 * @param ?\Throwable $error Why the uploaded file was rejected, or null.
+	 * @param bool $isKept Whether the uploaded file was kept as it is, being no picture.
 	 */
-	public function __construct(int $categories, int $count = 0, array $unread = [], ?TFileUploadItem $file = null, ?\Throwable $error = null)
+	public function __construct(int $categories, int $count = 0, array $unread = [], ?TFileUploadItem $file = null, ?\Throwable $error = null, bool $isKept = false)
 	{
 		$this->_categories = $categories;
 		$this->_count = $count;
 		$this->_unread = $unread;
 		$this->_file = $file;
 		$this->_error = $error;
+		$this->_isKept = $isKept;
 		parent::__construct();
 	}
 
@@ -91,7 +96,22 @@ class TImageScrubParameter extends TEventParameter
 		return $this->_error !== null;
 	}
 
-	/** @return ?\Throwable Why the uploaded file was rejected, or null when it was not. */
+	/**
+	 * Tells whether the uploaded file was kept as it is, in no format php-image reads.
+	 * Nothing was removed from it, and what it holds is not known: a movie or a picture in a
+	 * form php-image does not open is such a file as much as a PDF is.
+	 * @return bool Whether it was.
+	 */
+	public function getIsKept(): bool
+	{
+		return $this->_isKept;
+	}
+
+	/**
+	 * Returns why the uploaded file was rejected.  The trace of the exception names the calls
+	 * it came through and not what they were given, which holds the content of the file.
+	 * @return ?\Throwable The exception, or null when the file was not rejected.
+	 */
 	public function getError(): ?\Throwable
 	{
 		return $this->_error;

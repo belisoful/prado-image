@@ -32,9 +32,13 @@ use Prado\TModule;
  * process has its own, or php-image's where it has no such module.  Each ceiling that is not
  * set follows the memory budget.
  *
- * The module answers {@see ImageFile::setLimitsResolver()} for the whole process.  A server
- * that sets a resolver of its own does so after its applications have started, and asks
- * {@see getApplicationLimits()} from it.
+ * The module answers {@see ImageFile::setLimitsResolver()} for the whole process.  Where a
+ * server has set a resolver of its own, that one is asked first, and the module answers where
+ * it has none.  One set after the applications have started asks
+ * {@see getApplicationLimits()} itself.
+ *
+ * PRADO has one current application in a process, and the limits are that one's: files of two
+ * applications gone through in turns, in fibers, need a resolver that tells them apart.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  */
@@ -59,8 +63,22 @@ class TImageModule extends TModule
 	/** @var ?\WeakMap<TApplication, Limits> The limits of each application that has a module. */
 	private static ?\WeakMap $_applications = null;
 
+	/** @var ?\Closure The resolver the modules of this process have set. */
+	private static ?\Closure $_resolver = null;
+
 	/** @var ?Limits The limits this module sets. */
 	private ?Limits $_limits = null;
+
+	/**
+	 * Gives a copy limits of its own.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		if ($this->_limits !== null) {
+			$this->_limits = clone $this->_limits;
+		}
+	}
 
 	/**
 	 * Makes the limits those of the application.
@@ -71,7 +89,11 @@ class TImageModule extends TModule
 		parent::init($config);
 		self::$_applications ??= new \WeakMap();
 		self::$_applications[$this->getApplication()] = $this->getLimits();
-		ImageFile::setLimitsResolver(static::getApplicationLimits(...));
+		$host = ImageFile::getLimitsResolver();
+		if ($host === null || $host !== self::$_resolver) {
+			self::$_resolver = static fn (): ?Limits => ($host === null ? null : $host()) ?? self::getApplicationLimits();
+			ImageFile::setLimitsResolver(self::$_resolver);
+		}
 	}
 
 	/**
